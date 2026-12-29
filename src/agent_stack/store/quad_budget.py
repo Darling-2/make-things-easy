@@ -14,6 +14,167 @@ from agent_stack.ports import filelock as FILELOCK
 from agent_stack.store.quad_common import _prune_settled, _reservation_expired
 
 
+def _normalize_usage(raw: dict | None) -> dict:
+    """把账面上的用量字段规整成数字（坏值按 0 处理，不抛）。"""
+    usage = dict(raw or {})
+    for key in ("calls", "tokens_in", "tokens_out", "reserved_tokens",
+                "estimated_tokens"):
+        try:
+            usage[key] = int(usage.get(key) or 0)
+        except (TypeError, ValueError):
+            usage[key] = 0
+    for key in ("active_s", "reserved_active_s"):
+        try:
+            usage[key] = float(usage.get(key) or 0)
+        except (TypeError, ValueError):
+            usage[key] = 0.0
+    return usage
+
+
+def _reclaim_expired(usage: dict, reservations: dict, settled: dict,
+                     settle_sid: str | None, now_ts: float
+                     ) -> tuple[list[dict], bool]:
+    """对账回收过期租约 + legacy 无账余量（就地改 usage/reservations/settled）。"""
+    reclaimed: list[dict] = []
+    reclaimed_settle = False
+    for rid, entry in list(reservations.items()):
+        entry = dict(entry or {})
+        if not _reservation_expired(entry, now_ts):
+            continue
+        est = max(0, int(entry.get("tokens") or 0))
+        usage["reserved_tokens"] = max(
+            0, usage["reserved_tokens"] - est)
+        usage["reserved_active_s"] = max(
+            0.0, usage["reserved_active_s"]
+            - float(entry.get("active_s") or 0))
+        # 已派发可能真花了钱：按估算入账，不假装没花。
+        usage["tokens_in"] += est
+        usage["estimated_tokens"] += est
+        del reservations[rid]
+        settled[rid] = {"at": now_ts, "state": "reclaimed"}
+        if settle_sid is not None and rid == settle_sid:
+            reclaimed_settle = True
+        reclaimed.append({"id": rid, "role": entry.get("role", ""),
+                          "tokens": est, "legacy": False})
+    ledger_tokens = sum(
+        max(0, int((e or {}).get("tokens") or 0))
+        for e in reservations.values())
+    legacy = usage["reserved_tokens"] - ledger_tokens
+    if legacy > 0:
+        # 旧版本无账预留：无法按 id 结算，留着即永久泄漏。
+        usage["reserved_tokens"] -= legacy
+        reclaimed.append({"id": "", "role": "legacy",
+                          "tokens": legacy, "legacy": True})
+    ledger_active = sum(
+        max(0.0, float((e or {}).get("active_s") or 0))
+        for e in reservations.values())
+    if usage["reserved_active_s"] > ledger_active:
+        usage["reserved_active_s"] = ledger_active
+    return reclaimed, reclaimed_settle
+
+
+def _cap_reserve_tokens(reserve_tokens: int, budgets: dict,
+                        usage: dict) -> tuple[int, float]:
+    """按 token 硬上限封顶本次生效预留；剩余额度 ≤0 拒绝（fail-closed）。"""
+    eff_tokens = int(reserve_tokens)
+    cap_tokens = float(budgets.get("topic_max_tokens") or 0)
+    if not math.isfinite(cap_tokens):
+        cap_tokens = 0.0
+    if eff_tokens > 0 and cap_tokens > 0:
+        remaining = cap_tokens - (usage["tokens_in"]
+                                  + usage["tokens_out"]
+                                  + usage["reserved_tokens"])
+        if remaining <= 0:
+            raise RuntimeError(
+                f"budget:tokens={usage['tokens_in'] + usage['tokens_out'] + usage['reserved_tokens']:g}"
+                f"/{cap_tokens:g}")
+        eff_tokens = min(eff_tokens, int(remaining))
+    return eff_tokens, cap_tokens
+
+
+def _cap_reserve_active(reserve_active_s: float, budgets: dict,
+                        usage: dict) -> tuple[float, float]:
+    """按活跃墙钟硬上限封顶本次生效预留；剩余额度 ≤0 拒绝（fail-closed）。"""
+    eff_active = float(reserve_active_s)
+    cap_active = float(budgets.get("topic_max_active_wall_h") or 0) * 3600.0
+    if not math.isfinite(cap_active):
+        cap_active = 0.0
+    if eff_active > 0 and cap_active > 0:
+        remaining_s = cap_active - (usage["active_s"]
+                                    + usage["reserved_active_s"])
+        if remaining_s <= 0:
+            raise RuntimeError(
+                f"budget:active_s={usage['active_s'] + usage['reserved_active_s']:g}"
+                f"/{cap_active:g}")
+        eff_active = min(eff_active, remaining_s)
+    return eff_active, cap_active
+
+
+def _apply_settlement(new: dict, usage: dict, reservations: dict,
+                      settled: dict, settle_sid: str, settle_entry: dict,
+                      reclaimed_settle: bool, eff_tokens: int,
+                      eff_active: float) -> tuple[int, float]:
+    """按租约账结算：释放量以账面为准，重复/伪造的负 reserve_* 不参与。"""
+    rel_tokens = max(0, int(settle_entry.get("tokens") or 0))
+    rel_active = max(0.0, float(settle_entry.get("active_s") or 0))
+    # 若本次带 budgets 触发的对账回收已经把这条租约回收，
+    # 预留额度已释放并计入估算，不能再重复释放/二次 del。
+    if reclaimed_settle or settle_sid not in reservations:
+        new["reserved_tokens"] = max(0, usage["reserved_tokens"])
+        new["reserved_active_s"] = max(0.0, usage["reserved_active_s"])
+        settled.setdefault(settle_sid, {
+            "at": time.time(), "state": "reclaimed"})
+        return 0, 0.0
+    new["reserved_tokens"] = max(0, usage["reserved_tokens"] - rel_tokens)
+    new["reserved_active_s"] = max(
+        0.0, usage["reserved_active_s"] - rel_active)
+    del reservations[settle_sid]
+    settled[settle_sid] = {"at": time.time(), "state": "settled"}
+    return -rel_tokens, -rel_active
+
+
+def _check_hard_caps(new: dict, usage: dict, budgets: dict,
+                     cap_tokens: float, cap_active: float, calls: int,
+                     eff_tokens: int, eff_active: float) -> None:
+    """记完本次用量后的硬上限校验（超限抛错、整笔不落盘）。"""
+    cap_calls = float(budgets.get("topic_max_calls") or 0)
+    if not math.isfinite(cap_calls):
+        cap_calls = 0.0
+    if calls and cap_calls > 0 and new["calls"] > cap_calls:
+        raise RuntimeError(
+            f"budget:calls={usage['calls']:g}/{cap_calls:g}")
+    if eff_tokens > 0 and cap_tokens > 0:
+        total = (new["tokens_in"] + new["tokens_out"]
+                 + new["reserved_tokens"])
+        if total > cap_tokens:
+            raise RuntimeError(f"budget:tokens={total:g}/{cap_tokens:g}")
+    if eff_active > 0 and cap_active > 0:
+        total_s = new["active_s"] + new["reserved_active_s"]
+        if total_s > cap_active:
+            raise RuntimeError(
+                f"budget:active_s={total_s:g}/{cap_active:g}")
+
+
+def _add_reservation(reservations: dict, settled: dict, reservation: dict,
+                     eff_tokens: int, eff_active: float) -> None:
+    """新增一条预留租约账（id 缺失/重复一律 fail-closed）。"""
+    rid = str(reservation.get("id") or "")
+    if not rid:
+        raise ValueError("预留租约缺 id")
+    if rid in reservations or rid in settled:
+        raise RuntimeError(f"budget:duplicate_reservation:{rid}")
+    reservations[rid] = {
+        "role": str(reservation.get("role") or ""),
+        "unit_id": str(reservation.get("unit_id") or ""),
+        "owner_pid": int(reservation.get("owner_pid")
+                         or os.getpid()),
+        "created_at": float(reservation.get("created_at")
+                            or time.time()),
+        "tokens": max(0, eff_tokens),
+        "active_s": max(0.0, eff_active),
+    }
+
+
 class QuadBudgetMixin:
     def record_session_usage(self, unit_id: str, sid: str, *,
                              input_tokens: int, output_tokens: int) -> dict:
@@ -78,18 +239,8 @@ class QuadBudgetMixin:
         ``duplicate_settle``，不落盘。
         """
         with self._locked():
-            rec = self.load(root_id); usage = dict(rec.usage or {})
-            for key in ("calls", "tokens_in", "tokens_out", "reserved_tokens",
-                        "estimated_tokens"):
-                try:
-                    usage[key] = int(usage.get(key) or 0)
-                except (TypeError, ValueError):
-                    usage[key] = 0
-            for key in ("active_s", "reserved_active_s"):
-                try:
-                    usage[key] = float(usage.get(key) or 0)
-                except (TypeError, ValueError):
-                    usage[key] = 0.0
+            rec = self.load(root_id)
+            usage = _normalize_usage(rec.usage)
             reservations = dict(usage.get("reservations") or {})
             settled = dict(usage.get("settled_reservations") or {})
             budgets = budgets or {}
@@ -113,68 +264,17 @@ class QuadBudgetMixin:
             # ── 预留前对账回收过期租约 + legacy 余量 ──
             reclaimed_settle = False
             if budgets:
-                now_ts = time.time()
-                for rid, entry in list(reservations.items()):
-                    entry = dict(entry or {})
-                    if not _reservation_expired(entry, now_ts):
-                        continue
-                    est = max(0, int(entry.get("tokens") or 0))
-                    usage["reserved_tokens"] = max(
-                        0, usage["reserved_tokens"] - est)
-                    usage["reserved_active_s"] = max(
-                        0.0, usage["reserved_active_s"]
-                        - float(entry.get("active_s") or 0))
-                    # 已派发可能真花了钱：按估算入账，不假装没花。
-                    usage["tokens_in"] += est
-                    usage["estimated_tokens"] += est
-                    del reservations[rid]
-                    settled[rid] = {"at": now_ts, "state": "reclaimed"}
-                    if settle_entry is not None and rid == str(settle_reservation_id):
-                        reclaimed_settle = True
-                    reclaimed.append({"id": rid, "role": entry.get("role", ""),
-                                      "tokens": est, "legacy": False})
-                ledger_tokens = sum(
-                    max(0, int((e or {}).get("tokens") or 0))
-                    for e in reservations.values())
-                legacy = usage["reserved_tokens"] - ledger_tokens
-                if legacy > 0:
-                    # 旧版本无账预留：无法按 id 结算，留着即永久泄漏。
-                    usage["reserved_tokens"] -= legacy
-                    reclaimed.append({"id": "", "role": "legacy",
-                                      "tokens": legacy, "legacy": True})
-                ledger_active = sum(
-                    max(0.0, float((e or {}).get("active_s") or 0))
-                    for e in reservations.values())
-                if usage["reserved_active_s"] > ledger_active:
-                    usage["reserved_active_s"] = ledger_active
+                reclaimed, reclaimed_settle = _reclaim_expired(
+                    usage, reservations, settled,
+                    str(settle_reservation_id) if settle_reservation_id else None,
+                    time.time())
 
             # 先算封顶后的生效预留（只在带 budgets 且该维有硬上限时封顶；
             # 无上限时全额预留，结算照常释放，账面仍可审计）。
-            eff_tokens = int(reserve_tokens)
-            cap_tokens = float(budgets.get("topic_max_tokens") or 0)
-            if not math.isfinite(cap_tokens):
-                cap_tokens = 0.0
-            if eff_tokens > 0 and cap_tokens > 0:
-                remaining = cap_tokens - (usage["tokens_in"]
-                                          + usage["tokens_out"]
-                                          + usage["reserved_tokens"])
-                if remaining <= 0:
-                    raise RuntimeError(
-                        f"budget:tokens={usage['tokens_in'] + usage['tokens_out'] + usage['reserved_tokens']:g}"
-                        f"/{cap_tokens:g}")
-                eff_tokens = min(eff_tokens, int(remaining))
-            eff_active = float(reserve_active_s)
-            cap_active = float(budgets.get("topic_max_active_wall_h") or 0) * 3600.0
-            if not math.isfinite(cap_active):
-                cap_active = 0.0
-            if eff_active > 0 and cap_active > 0:
-                remaining_s = cap_active - (usage["active_s"]
-                                            + usage["reserved_active_s"])
-                if remaining_s <= 0:
-                    raise RuntimeError(
-                        f"budget:active_s={usage['active_s'] + usage['reserved_active_s']:g}"
-                        f"/{cap_active:g}")
-                eff_active = min(eff_active, remaining_s)
+            eff_tokens, cap_tokens = _cap_reserve_tokens(
+                reserve_tokens, budgets, usage)
+            eff_active, cap_active = _cap_reserve_active(
+                reserve_active_s, budgets, usage)
 
             new = dict(usage)
             new["calls"] += int(calls)
@@ -183,66 +283,20 @@ class QuadBudgetMixin:
             new["estimated_tokens"] += max(0, int(estimated_tokens))
             new["active_s"] += max(0.0, float(active_s))
             if settle_entry is not None:
-                # 释放量以租约账为准；重复/伪造的负 reserve_* 不参与。
-                # 若本次带 budgets 触发的对账回收已经把这条租约回收，
-                # 预留额度已释放并计入估算，不能再重复释放/二次 del。
-                rel_tokens = max(0, int(settle_entry.get("tokens") or 0))
-                rel_active = max(0.0, float(settle_entry.get("active_s") or 0))
-                if reclaimed_settle or str(settle_reservation_id) not in reservations:
-                    new["reserved_tokens"] = max(0, usage["reserved_tokens"])
-                    new["reserved_active_s"] = max(
-                        0.0, usage["reserved_active_s"])
-                    eff_tokens = 0
-                    eff_active = 0.0
-                    settled.setdefault(str(settle_reservation_id), {
-                        "at": time.time(), "state": "reclaimed"})
-                else:
-                    new["reserved_tokens"] = max(
-                        0, usage["reserved_tokens"] - rel_tokens)
-                    new["reserved_active_s"] = max(
-                        0.0, usage["reserved_active_s"] - rel_active)
-                    eff_tokens = -rel_tokens
-                    eff_active = -rel_active
-                    del reservations[str(settle_reservation_id)]
-                    settled[str(settle_reservation_id)] = {
-                        "at": time.time(), "state": "settled"}
+                eff_tokens, eff_active = _apply_settlement(
+                    new, usage, reservations, settled,
+                    str(settle_reservation_id), settle_entry,
+                    reclaimed_settle, eff_tokens, eff_active)
             else:
                 # 释放不得把预留打成负数（旧式结算钳到 0）。
                 new["reserved_tokens"] = max(0, usage["reserved_tokens"] + eff_tokens)
                 new["reserved_active_s"] = max(
                     0.0, usage["reserved_active_s"] + eff_active)
-            cap_calls = float(budgets.get("topic_max_calls") or 0)
-            if not math.isfinite(cap_calls):
-                cap_calls = 0.0
-            if calls and cap_calls > 0 and new["calls"] > cap_calls:
-                raise RuntimeError(
-                    f"budget:calls={usage['calls']:g}/{cap_calls:g}")
-            if eff_tokens > 0 and cap_tokens > 0:
-                total = (new["tokens_in"] + new["tokens_out"]
-                         + new["reserved_tokens"])
-                if total > cap_tokens:
-                    raise RuntimeError(f"budget:tokens={total:g}/{cap_tokens:g}")
-            if eff_active > 0 and cap_active > 0:
-                total_s = new["active_s"] + new["reserved_active_s"]
-                if total_s > cap_active:
-                    raise RuntimeError(
-                        f"budget:active_s={total_s:g}/{cap_active:g}")
+            _check_hard_caps(new, usage, budgets, cap_tokens, cap_active,
+                             calls, eff_tokens, eff_active)
             if reservation:
-                rid = str(reservation.get("id") or "")
-                if not rid:
-                    raise ValueError("预留租约缺 id")
-                if rid in reservations or rid in settled:
-                    raise RuntimeError(f"budget:duplicate_reservation:{rid}")
-                reservations[rid] = {
-                    "role": str(reservation.get("role") or ""),
-                    "unit_id": str(reservation.get("unit_id") or ""),
-                    "owner_pid": int(reservation.get("owner_pid")
-                                     or os.getpid()),
-                    "created_at": float(reservation.get("created_at")
-                                        or time.time()),
-                    "tokens": max(0, eff_tokens),
-                    "active_s": max(0.0, eff_active),
-                }
+                _add_reservation(reservations, settled, reservation,
+                                 eff_tokens, eff_active)
             new["reservations"] = reservations
             new["settled_reservations"] = _prune_settled(settled)
             d = rec.to_dict()

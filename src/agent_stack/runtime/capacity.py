@@ -489,6 +489,105 @@ def psi_pressure():
 _PSI_PRESSURE_IMPL = psi_pressure
 
 
+def _resolve_active_sessions(active: int | None, cpu, avail_mb, cap,
+                             test_fixture: bool) -> int:
+    """活跃会话数：缺省走真实读数；测试夹具全缺省时钉 0。"""
+    ambient_fixture = (test_fixture and cpu is None
+                       and avail_mb is None and cap is None)
+    return max(0, int(active if active is not None
+                       else 0 if ambient_fixture
+                       else active_sessions()))
+
+
+def _resolve_cpu_obs(cpu):
+    """CPU 观测值：None 读真实采样；显式数字/读数原样采用。"""
+    if cpu is None:
+        return cpu_percent(0.10)
+    if isinstance(cpu, PR.CpuReading):
+        return cpu
+    return PR.CpuReading(float(cpu), "explicit", "")
+
+
+def _resolve_mem_obs(avail_mb):
+    """内存观测值；AGENT_STACK_TEST=1 时无样本走确定性夹具预算。"""
+    if avail_mb is None and os.environ.get("AGENT_STACK_TEST") == "1":
+        # 离线回归确定性夹具：测试机真实 MemAvailable 不应让集成测试
+        # 随宿主压力随机停摆；显式 avail_mb 的边界测试仍走真实判定。
+        return PR.MemoryReading(design_budget_mb(), None, "test-fixture", "")
+    if avail_mb is None:
+        return _mem_avail_mb()
+    if isinstance(avail_mb, PR.MemoryReading):
+        return avail_mb
+    return PR.MemoryReading(int(avail_mb), None, "explicit", "")
+
+
+def _resolve_api_pressure(test_fixture: bool):
+    """API 饱和观测；测试夹具下函数未被 patch 时钉 clear。"""
+    if test_fixture and api_pressure is _API_PRESSURE_IMPL:
+        return "clear", 0.0, "AGENT_STACK_TEST 确定性夹具"
+    return api_pressure()
+
+
+def _resolve_slot_total(cap: int | None, avail_mb, mem_obs, mem_known: bool,
+                        legacy_missing_zero: bool) -> tuple[int, str]:
+    """槽总量：显式 cap 优先，否则取设计上限与硬件额度的较小值。"""
+    if cap is not None:
+        total = max(0, int(cap))
+        budget = f"系统并行上限 {total}"
+        if not mem_known:
+            total = min(total, UNKNOWN_MAX_NEW)
+            budget += "｜内存 unknown → 有界保守总量 1 路"
+        return total, budget
+    design_mb = design_budget_mb()
+    per, per_why = session_cost()
+    # 不传 avail_mb 时把“读真实内存”交给 hardware_allowance_mb，
+    # 让离线回归的确定性开关（AGENT_STACK_TEST）在同一处生效。
+    allowance = hardware_allowance_mb(
+        0 if legacy_missing_zero else (None if avail_mb is None else mem_obs))
+    if per <= 0:
+        # 还没有实测：先跑 1 路取样，不拿默认 MB 冒充实测。
+        design = 1
+        total = 1 if allowance > 0 or not mem_known else 0
+        budget = (f"会话占用{per_why} → 先跑 1 路取样"
+                  f"｜硬件额度 {allowance}MB")
+    else:
+        design = min(HARD_CEILING, max(1, design_mb // per))
+        total = min(design, allowance // per) if allowance > 0 else 0
+        budget = (f"设计上限 {design_mb}MB｜会话 {per}MB（{per_why}）"
+                  f"｜硬件额度 {allowance}MB={total} 会话")
+    if not mem_known:
+        # 无样本时本来就是 1 路；有样本也不能因 unknown 放开设计上限。
+        total = min(max(1, design), UNKNOWN_MAX_NEW)
+        budget += "｜内存 unknown → 有界保守总量 1 路"
+    return total, budget
+
+
+def _psi_adjust_slots(n: int, active: int,
+                      test_fixture: bool) -> tuple[int, str, str | None]:
+    """高 PSI 压力时压低低优先级槽；返回 (n, 注记, 早退原因)。"""
+    psi_note = ""
+    try:
+        # TEST 夹具下 PSI 宿主压力不进判定（patch 注入除外，见 system_slots 注释）。
+        psi = (None if test_fixture
+               and psi_pressure is _PSI_PRESSURE_IMPL
+               else psi_pressure())
+        if psi is not None and psi.known and psi.high:
+            # 高压力（memory full/ some 或 cpu some 高）时优先压低低优先级
+            # （其他 Topic / 后台 RSI）会话槽；高优先级 task/unit 仍可受限放行。
+            mem_txt = f"mem={max(psi.memory_full or 0.0, psi.memory_some or 0.0):.0f}"
+            cpu_txt = f"cpu={psi.cpu_some or 0.0:.0f}"
+            if current_priority() >= PRIORITY_TOPIC:
+                return 0, "", (
+                    f"PSI 高压（{mem_txt}, {cpu_txt}）→ 压低低优先级"
+                    f"（其他 Topic/后台）会话槽，维持当前 {active} 路")
+            n = min(n, 1) if active > 0 else n
+            psi_note = (f"｜PSI 高压（{mem_txt}, {cpu_txt}）"
+                        f"→ 高优先级受限放行 {n} 路")
+    except Exception:  # noqa: BLE001  # noqa: swallow（PSI 不可用时静默降级为现有内存/CPU 指标）
+        psi_note = ""
+    return n, psi_note, None
+
+
 def system_slots(requested: int, *, cpu: float | None = None,
                  avail_mb: int | None = None, active: int | None = None,
                  cap: int | None = None) -> tuple[int, str]:
@@ -519,27 +618,9 @@ def system_slots(requested: int, *, cpu: float | None = None,
     # 测试显式 patch 注入 → 走真实判定，边界测试不受夹具影响。
     # active 只在 ambient 调用（cpu/avail_mb/cap 全缺省）时钉 0。
     test_fixture = os.environ.get("AGENT_STACK_TEST") == "1"
-    ambient_fixture = (test_fixture and cpu is None
-                       and avail_mb is None and cap is None)
-    active = max(0, int(active if active is not None
-                       else 0 if ambient_fixture
-                       else active_sessions()))
-    if cpu is None:
-        cpu_obs = cpu_percent(0.10)
-    elif isinstance(cpu, PR.CpuReading):
-        cpu_obs = cpu
-    else:
-        cpu_obs = PR.CpuReading(float(cpu), "explicit", "")
-    if avail_mb is None and os.environ.get("AGENT_STACK_TEST") == "1":
-        # 离线回归确定性夹具：测试机真实 MemAvailable 不应让集成测试
-        # 随宿主压力随机停摆；显式 avail_mb 的边界测试仍走真实判定。
-        mem_obs = PR.MemoryReading(design_budget_mb(), None, "test-fixture", "")
-    elif avail_mb is None:
-        mem_obs = _mem_avail_mb()
-    elif isinstance(avail_mb, PR.MemoryReading):
-        mem_obs = avail_mb
-    else:
-        mem_obs = PR.MemoryReading(int(avail_mb), None, "explicit", "")
+    active = _resolve_active_sessions(active, cpu, avail_mb, cap, test_fixture)
+    cpu_obs = _resolve_cpu_obs(cpu)
+    mem_obs = _resolve_mem_obs(avail_mb)
     mem_known = getattr(mem_obs, "known", True)
     legacy_missing_zero = (mem_known and isinstance(avail_mb, int)
                            and not isinstance(avail_mb, PR.MemoryReading)
@@ -547,46 +628,15 @@ def system_slots(requested: int, *, cpu: float | None = None,
     cpu_known = getattr(cpu_obs, "known", True)
     cpu_value = float(cpu_obs)
     avail_value = int(mem_obs)
-    if test_fixture and api_pressure is _API_PRESSURE_IMPL:
-        api_state, api_score, api_reason = (
-            "clear", 0.0, "AGENT_STACK_TEST 确定性夹具")
-    else:
-        api_state, api_score, api_reason = api_pressure()
+    api_state, api_score, api_reason = _resolve_api_pressure(test_fixture)
     unknown_notes = []
     if not mem_known:
         unknown_notes.append(_unknown_reason(mem_obs, "可用内存"))
     if not cpu_known:
         unknown_notes.append(_unknown_reason(cpu_obs, "CPU"))
     unknown_suffix = ("｜" + "；".join(unknown_notes)) if unknown_notes else ""
-
-    if cap is None:
-        design_mb = design_budget_mb()
-        per, per_why = session_cost()
-        # 不传 avail_mb 时把“读真实内存”交给 hardware_allowance_mb，
-        # 让离线回归的确定性开关（AGENT_STACK_TEST）在同一处生效。
-        allowance = hardware_allowance_mb(
-            0 if legacy_missing_zero else (None if avail_mb is None else mem_obs))
-        if per <= 0:
-            # 还没有实测：先跑 1 路取样，不拿默认 MB 冒充实测。
-            design = 1
-            total = 1 if allowance > 0 or not mem_known else 0
-            budget = (f"会话占用{per_why} → 先跑 1 路取样"
-                      f"｜硬件额度 {allowance}MB")
-        else:
-            design = min(HARD_CEILING, max(1, design_mb // per))
-            total = min(design, allowance // per) if allowance > 0 else 0
-            budget = (f"设计上限 {design_mb}MB｜会话 {per}MB（{per_why}）"
-                      f"｜硬件额度 {allowance}MB={total} 会话")
-        if not mem_known:
-            # 无样本时本来就是 1 路；有样本也不能因 unknown 放开设计上限。
-            total = min(max(1, design), UNKNOWN_MAX_NEW)
-            budget += "｜内存 unknown → 有界保守总量 1 路"
-    else:
-        total = max(0, int(cap))
-        budget = f"系统并行上限 {total}"
-        if not mem_known:
-            total = min(total, UNKNOWN_MAX_NEW)
-            budget += "｜内存 unknown → 有界保守总量 1 路"
+    total, budget = _resolve_slot_total(cap, avail_mb, mem_obs, mem_known,
+                                        legacy_missing_zero)
 
     if mem_known and not legacy_missing_zero and avail_value <= MEM_RESERVE_MB:
         return 0, (f"MemAvailable {avail_value}MB ≤ 保留线 {MEM_RESERVE_MB}MB，"
@@ -618,24 +668,9 @@ def system_slots(requested: int, *, cpu: float | None = None,
     n = min(requested, remaining)
     if not mem_known:
         n = min(n, UNKNOWN_MAX_NEW)
-    psi_note = ""
-    try:
-        # TEST 夹具下 PSI 宿主压力不进判定（patch 注入除外，见头注释）。
-        psi = (None if test_fixture
-               and psi_pressure is _PSI_PRESSURE_IMPL
-               else psi_pressure())
-        if psi is not None and psi.known and psi.high:
-            # 高压力（memory full/ some 或 cpu some 高）时优先压低低优先级
-            # （其他 Topic / 后台 RSI）会话槽；高优先级 task/unit 仍可受限放行。
-            if current_priority() >= PRIORITY_TOPIC:
-                return 0, (f"PSI 高压（mem={max(psi.memory_full or 0.0, psi.memory_some or 0.0):.0f}, "
-                           f"cpu={psi.cpu_some or 0.0:.0f}）→ 压低低优先级"
-                           f"（其他 Topic/后台）会话槽，维持当前 {active} 路")
-            n = min(n, 1) if active > 0 else n
-            psi_note = (f"｜PSI 高压（mem={max(psi.memory_full or 0.0, psi.memory_some or 0.0):.0f}, "
-                        f"cpu={psi.cpu_some or 0.0:.0f}）→ 高优先级受限放行 {n} 路")
-    except Exception:  # noqa: BLE001  # noqa: swallow（PSI 不可用时静默降级为现有内存/CPU 指标）
-        psi_note = ""
+    n, psi_note, blocked = _psi_adjust_slots(n, active, test_fixture)
+    if blocked is not None:
+        return 0, blocked
     return n, (f"{budget}｜活跃 {active}｜剩余 {remaining}｜"
                f"CPU {cpu_value:.0f}%＜{CPU_LIMIT_PCT:.0f}% → 放行 {n} 路"
                f"{psi_note}{unknown_suffix}")

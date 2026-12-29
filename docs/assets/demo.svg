@@ -1,4 +1,4 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="1280" height="440" viewBox="0 0 1280 440" role="img" aria-label="Agent Stack 30-second zero-key demo terminal output">
+<svg xmlns="http://www.w3.org/2000/svg" width="1280" height="440" viewBox="0 0 1280 440" role="img" aria-label="mte 30-second zero-key demo terminal output">
   <rect width="1280" height="440" fill="#f5f0e6"/>
   <rect x="0.5" y="0.5" width="1279" height="439" fill="none" stroke="#d8cfbf"/>
 
@@ -24,7 +24,7 @@
   </g>
   <line x1="72" y1="340" x2="1208" y2="340" stroke="#3c3730"/>
   <text x="72" y="368" font-family="'SFMono-Regular', Consolas, monospace" font-size="11.5" fill="#a89f91">fake llm / session / checker · real state machine, gates, verify &amp; delivery · mode=fake, capability_claim=false</text>
-  <text x="72" y="390" font-family="'SFMono-Regular', Consolas, monospace" font-size="11.5" fill="#c9a96a">$ agent-stack demo --keep /tmp/my-first-delivery</text>
+  <text x="72" y="390" font-family="'SFMono-Regular', Consolas, monospace" font-size="11.5" fill="#c9a96a">$ python3 scripts/demo.py --keep /tmp/my-first-delivery</text>
 
   <text x="48" y="428" font-family="'SFMono-Regular', Consolas, monospace" font-size="10.5" fill="#8c8273">PYTHON STANDARD LIBRARY ONLY · NO API KEY · NO NETWORK · WORKS ON LINUX / macOS / WINDOWS</text>
 </svg>

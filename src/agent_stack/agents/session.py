@@ -1017,9 +1017,13 @@ def _cleanup_session(role: str, llm, hold_key: str,
         pass
 
 
-def _final_session_id(prep: _InnerPrep, attempt: _AttemptLoop, out: str,
-                      log: Callable[[str], None],
-                      ) -> tuple[str, SessionResult | None]:
+def _discover_session_id(prep: _InnerPrep, attempt: _AttemptLoop) -> str:
+    if prep.sandbox and attempt.resumed and session_exists(attempt.resume_id):
+        return attempt.resume_id
+    return latest_session_id(attempt.t_start, str(prep.cwd))
+
+
+def _wait_session_id(prep: _InnerPrep, attempt: _AttemptLoop, out: str) -> str:
     envelope = prep.envelope
     sid = ""
     if prep.manifest_local and envelope.meta.get("session_id"):
@@ -1029,10 +1033,7 @@ def _final_session_id(prep: _InnerPrep, attempt: _AttemptLoop, out: str,
         while True:
             if prep.manifest_local:
                 break
-            sid = (attempt.resume_id
-                   if prep.sandbox and attempt.resumed
-                   and session_exists(attempt.resume_id)
-                   else latest_session_id(attempt.t_start, str(prep.cwd)))
+            sid = _discover_session_id(prep, attempt)
             if sid or time.monotonic() >= deadline:
                 break
             time.sleep(0.1)
@@ -1042,19 +1043,32 @@ def _final_session_id(prep: _InnerPrep, attempt: _AttemptLoop, out: str,
                 out, str(prep.manifest.get("session_id_regex") or ""))
         if not sid and prep.manifest_local and attempt.resumed:
             sid = attempt.resume_id
-        if prep.sandbox and not sid and not prep.manifest_local:
-            detail = (out or "").strip()[-300:]
-            error = ("沙箱会话已执行但未持久化 session id（拒绝冒充成功）"
-                     + (f"：{detail}" if detail else ""))
-            _, error, _guard_error, _hits = _apply_output_guardrail(
-                1, error, "", role=prep.role,
-                modes=prep.guard_modes, log=log)
-            if _hits:
-                error = f"{error}；{_guard_error}"
-            log(f"  ! {error}")
-            return "", SessionResult(
-                rc=1, out=error, model=attempt.model, resumed=attempt.resumed,
-                elapsed=round(time.time() - prep.t_start, 1), error=error)
+    return sid
+
+
+def _guard_sandbox_error(error: str, prep: _InnerPrep,
+                         log: Callable[[str], None]) -> str:
+    _, error, _guard_error, _hits = _apply_output_guardrail(
+        1, error, "", role=prep.role,
+        modes=prep.guard_modes, log=log)
+    if _hits:
+        error = f"{error}；{_guard_error}"
+    return error
+
+
+def _final_session_id(prep: _InnerPrep, attempt: _AttemptLoop, out: str,
+                      log: Callable[[str], None],
+                      ) -> tuple[str, SessionResult | None]:
+    sid = _wait_session_id(prep, attempt, out)
+    if prep.sandbox and not sid and not prep.manifest_local:
+        detail = (out or "").strip()[-300:]
+        error = ("沙箱会话已执行但未持久化 session id（拒绝冒充成功）"
+                 + (f"：{detail}" if detail else ""))
+        error = _guard_sandbox_error(error, prep, log)
+        log(f"  ! {error}")
+        return "", SessionResult(
+            rc=1, out=error, model=attempt.model, resumed=attempt.resumed,
+            elapsed=round(time.time() - prep.t_start, 1), error=error)
     return sid, None
 
 

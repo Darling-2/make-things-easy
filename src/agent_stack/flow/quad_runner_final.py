@@ -411,6 +411,42 @@ def _final_material(u: QuadUnit, *, human: str, brief_block: str,
 
 
 
+def _final_verify_issues(u: QuadUnit, row: dict, final_verify: dict, FV,
+                          tree_ids: set[str]) -> list[dict]:
+    """把 final_verify 的失败行转成结构化缺陷；F1 一次只定向一个 Unit。"""
+    # 复验失败逐条带归属喂定向返工；F1 一次只定向一个
+    # target（首个非根失败 Unit），其余只写 where。
+    # holdout 原文不进 issues，防判据经返工反馈泄漏。
+    target_set = False
+    issues: list[dict] = []
+    fv_rows = FV.failures(final_verify) or [
+        r for r in (final_verify.get("commands") or [])
+        if isinstance(r, dict) and r.get("censored")]
+    if not fv_rows:
+        issues.append({
+            "where": "final_verify",
+            "what": row.get("detail") or "零判据/复验未过",
+            "fix": "补齐可执行 verify_commands 或 holdout 判据后重跑终审",
+        })
+    for fr in fv_rows[:8]:
+        unit_id = str(fr.get("unit") or "")
+        issue = {
+            "where": (f"final_verify.{unit_id or 'holdout'}"
+                      f".{fr.get('task') or ''}"),
+            "what": ("holdout 验收未通过（原文隔离）"
+                     if fr.get("source") == "holdout"
+                     else f"复验未过 rc={fr.get('rc')}："
+                          f"{str(fr.get('command') or '')[:120]}"),
+            "fix": "修复产物使该验收命令在干净快照下通过后重跑终审",
+        }
+        if (not target_set and unit_id and unit_id != u.unit_id
+                and unit_id in tree_ids):
+            issue["target_unit"] = unit_id
+            target_set = True
+        issues.append(issue)
+    return issues
+
+
 def _final_scorecard_issues(u: QuadUnit, scorecard: dict, failures: set[str],
                             final_verify: dict, FV, tree_ids: set[str]):
     """把评分卡失败项转成结构化缺陷；final_verify 按归属定向返工。"""
@@ -420,35 +456,7 @@ def _final_scorecard_issues(u: QuadUnit, scorecard: dict, failures: set[str],
             continue
         reasons.append(f"{row.get('title')}：{row.get('detail')}")
         if row.get("id") == "final_verify":
-            # 复验失败逐条带归属喂定向返工；F1 一次只定向一个
-            # target（首个非根失败 Unit），其余只写 where。
-            # holdout 原文不进 issues，防判据经返工反馈泄漏。
-            target_set = False
-            fv_rows = FV.failures(final_verify) or [
-                r for r in (final_verify.get("commands") or [])
-                if isinstance(r, dict) and r.get("censored")]
-            if not fv_rows:
-                issues.append({
-                    "where": "final_verify",
-                    "what": row.get("detail") or "零判据/复验未过",
-                    "fix": "补齐可执行 verify_commands 或 holdout 判据后重跑终审",
-                })
-            for fr in fv_rows[:8]:
-                unit_id = str(fr.get("unit") or "")
-                issue = {
-                    "where": (f"final_verify.{unit_id or 'holdout'}"
-                              f".{fr.get('task') or ''}"),
-                    "what": ("holdout 验收未通过（原文隔离）"
-                             if fr.get("source") == "holdout"
-                             else f"复验未过 rc={fr.get('rc')}："
-                                  f"{str(fr.get('command') or '')[:120]}"),
-                    "fix": "修复产物使该验收命令在干净快照下通过后重跑终审",
-                }
-                if (not target_set and unit_id and unit_id != u.unit_id
-                        and unit_id in tree_ids):
-                    issue["target_unit"] = unit_id
-                    target_set = True
-                issues.append(issue)
+            issues.extend(_final_verify_issues(u, row, final_verify, FV, tree_ids))
             continue
         issues.append({
             "where": f"delivery_scorecard.{row.get('id')}",
@@ -456,8 +464,6 @@ def _final_scorecard_issues(u: QuadUnit, scorecard: dict, failures: set[str],
             "fix": "按任务书补齐该交付标准后重跑（见 BRIEF.md）",
         })
     return reasons, issues
-
-
 
 
 def _final_run_check(ctx: QuadContext, u: QuadUnit, *, producer_models,

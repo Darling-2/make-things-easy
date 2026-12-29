@@ -364,21 +364,13 @@ def _day_cut(daily_reset: str, now: float) -> tuple[float, float]:
     return day0, day0 + 86400.0 - now
 
 
-def snapshot(key: str, model_scope: bool = False, model: str = "",
-             daily_reset: str = "utc", *, now: float | None = None,
-             rows: list[dict] | None = None) -> dict:
-    """本地记账键的当前用量，探活计入，local 行排除。
+def _empty_snapshot() -> dict:
+    return {k: None for k in ("r60", "r_day", "t60", "t_day",
+                              "oldest_60_ts", "oldest_day_ts")}
 
-    空账本或窗口内缺 token coverage 返回 None，不代表真实上游利用率。
-    """
-    rows = usage.rows(None) if rows is None else rows
-    if not rows:
-        return {k: None for k in ("r60", "r_day", "t60", "t_day",
-                                 "oldest_60_ts", "oldest_day_ts")}
-    key = str(key or "gateway")
-    model = str(model or "")
-    now = time.time() if now is None else now
-    day0, _ = _day_cut(daily_reset, now)
+
+def _count_usage(rows: list[dict], key: str, model_scope: bool, model: str,
+                 now: float, day0: float, daily_reset: str) -> dict:
     r60 = r_day = t60 = t_day = 0
     known60 = known_day = True
     oldest60 = oldest_day = None
@@ -403,6 +395,23 @@ def snapshot(key: str, model_scope: bool = False, model: str = "",
     return {"r60": r60, "r_day": r_day,
             "t60": t60 if known60 else None, "t_day": t_day if known_day else None,
             "oldest_60_ts": oldest60, "oldest_day_ts": oldest_day}
+
+
+def snapshot(key: str, model_scope: bool = False, model: str = "",
+             daily_reset: str = "utc", *, now: float | None = None,
+             rows: list[dict] | None = None) -> dict:
+    """本地记账键的当前用量，探活计入，local 行排除。
+
+    空账本或窗口内缺 token coverage 返回 None，不代表真实上游利用率。
+    """
+    rows = usage.rows(None) if rows is None else rows
+    if not rows:
+        return _empty_snapshot()
+    key = str(key or "gateway")
+    model = str(model or "")
+    now = time.time() if now is None else now
+    day0, _ = _day_cut(daily_reset, now)
+    return _count_usage(rows, key, model_scope, model, now, day0, daily_reset)
 
 
 def _matches(row: dict, key: str, model_scope: bool, model: str) -> bool:

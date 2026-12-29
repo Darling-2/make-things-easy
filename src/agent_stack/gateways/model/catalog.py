@@ -518,6 +518,70 @@ def inventory(*, include_state: bool = True, live: bool = True,
     }
 
 
+def _catalog_key_label(p: dict) -> str:
+    return "免密钥" if p["keyless"] else ("有" if p["has_key"] else "**缺**")
+
+
+def _catalog_kind(p: dict) -> str:
+    if p["dynamic"]:
+        return "动态反代"
+    if p["name"] == "gateway":
+        return "聚合器"
+    if p.get("egress"):
+        return f"目录（经 {p['egress']}）"
+    return "直连"
+
+
+def _catalog_provider_rows(inv: dict) -> list[str]:
+    lines = []
+    for p in inv.get("providers") or []:
+        key = _catalog_key_label(p)
+        kind = _catalog_kind(p)
+        lines.append(
+            f"| `{p['name']}` | `{p['base_url']}` | {p['priority']} | {key} | {kind} "
+            f"| {p['declared']} | {p['live']} | {p['ranked']} | **{p['total']}** | {p['chat']} |")
+    return lines
+
+
+def _catalog_manager_lines(inv: dict) -> list[str]:
+    lines: list[str] = []
+    for m in inv.get("managers") or []:
+        lines += ["", "**管理工具（不是模型来源，不计入上面的家数）：**", "",
+                  "| 工具 | 地址 | 角色 | 暴露的模型数 |",
+                  "|---|---|---|---|",
+                  f"| `{m['name']}` | `{m['base_url']}` | {m['role']} | {m['models']} |"]
+    return lines
+
+
+def _catalog_state_lines(totals: dict) -> list[str]:
+    st = (totals.get("states") or {})
+    if not st:
+        return []
+    return ["", "状态分布（探活结论优先，其次排序表）："
+            + "、".join(f"{k} {v}" for k, v in sorted(st.items(), key=lambda kv: -kv[1])), ""]
+
+
+def _catalog_model_sections(inv: dict) -> list[str]:
+    lines = ["## 二、各家模型完整列表", ""]
+    for p in inv.get("providers") or []:
+        names = [m["model"] for m in (inv.get("models") or [])
+                 if m["provider"] == p["name"]]
+        lines += [f"### `{p['name']}`（{len(names)} 个）", ""]
+        if not names:
+            lines += ["_这家现在列不出模型（没起、没密钥、或目录为空）。_", ""]
+            continue
+        buf = ""
+        for m in names:
+            if len(buf) + len(m) + 2 > 100:
+                lines.append(buf.rstrip())
+                buf = ""
+            buf += m + "、"
+        if buf:
+            lines.append(buf.rstrip("、"))
+        lines.append("")
+    return lines
+
+
 def render_markdown(inv: dict) -> str:
     """把 inventory() 渲染成人看的 Markdown（供应商总表 + 每家完整模型列表）。"""
     t = inv.get("totals") or {}
@@ -539,19 +603,7 @@ def render_markdown(inv: dict) -> str:
         "| 供应商 | 地址 | 优先级 | 密钥 | 类型 | 声明 | 动态 | 已登记 | 合计 | chat |",
         "|---|---|---|---|---|---|---|---|---|---|",
     ]
-    for p in inv.get("providers") or []:
-        key = "免密钥" if p["keyless"] else ("有" if p["has_key"] else "**缺**")
-        if p["dynamic"]:
-            kind = "动态反代"
-        elif p["name"] == "gateway":
-            kind = "聚合器"
-        elif p.get("egress"):
-            kind = f"目录（经 {p['egress']}）"
-        else:
-            kind = "直连"
-        lines.append(
-            f"| `{p['name']}` | `{p['base_url']}` | {p['priority']} | {key} | {kind} "
-            f"| {p['declared']} | {p['live']} | {p['ranked']} | **{p['total']}** | {p['chat']} |")
+    lines.extend(_catalog_provider_rows(inv))
     lines += [
         "",
         "> **「声明」和「live」不是一回事，别混：**",
@@ -563,32 +615,9 @@ def render_markdown(inv: dict) -> str:
         "> - **已登记** = 进了 `model-rank.json`，能参与选型。",
         "",
     ]
-    for m in inv.get("managers") or []:
-        lines += ["", "**管理工具（不是模型来源，不计入上面的家数）：**", "",
-                  "| 工具 | 地址 | 角色 | 暴露的模型数 |",
-                  "|---|---|---|---|",
-                  f"| `{m['name']}` | `{m['base_url']}` | {m['role']} | {m['models']} |"]
-    st = (t.get("states") or {})
-    if st:
-        lines += ["", "状态分布（探活结论优先，其次排序表）："
-                  + "、".join(f"{k} {v}" for k, v in sorted(st.items(), key=lambda kv: -kv[1])), ""]
-    lines += ["## 二、各家模型完整列表", ""]
-    for p in inv.get("providers") or []:
-        names = [m["model"] for m in (inv.get("models") or [])
-                 if m["provider"] == p["name"]]
-        lines += [f"### `{p['name']}`（{len(names)} 个）", ""]
-        if not names:
-            lines += ["_这家现在列不出模型（没起、没密钥、或目录为空）。_", ""]
-            continue
-        buf = ""
-        for m in names:
-            if len(buf) + len(m) + 2 > 100:
-                lines.append(buf.rstrip())
-                buf = ""
-            buf += m + "、"
-        if buf:
-            lines.append(buf.rstrip("、"))
-        lines.append("")
+    lines.extend(_catalog_manager_lines(inv))
+    lines.extend(_catalog_state_lines(t))
+    lines.extend(_catalog_model_sections(inv))
     return "\n".join(lines) + "\n"
 
 

@@ -83,18 +83,7 @@ def mark_selected(pid: str, topic: str, source: str, *, log=None) -> bool:
     return ok
 
 
-def mark_outcome(topic: str, *, store=None, log=None) -> bool:
-    """topic 关闭 → 把交付结局写回血统账（幂等：一 topic 一行）。
-
-    读不到账本细节（store 不可用/topic 已不在）时记最小行——结局缺失
-    好过整条血统断链。终审通过/跳过续做/取消全都如实记，不粉饰。
-    """
-    topic = str(topic or "").strip()
-    if not topic:
-        return False
-    if any(r.get("event") == "outcome" and str(r.get("topic")) == topic
-           for r in _read_rows()):
-        return False
+def _outcome_snapshot(topic: str, store) -> tuple[str, str, str]:
     closed_reason = ""
     ws_ok = ws_total = ""
     try:
@@ -115,6 +104,22 @@ def mark_outcome(topic: str, *, store=None, log=None) -> bool:
                 ws_total = str(len(wss))
     except Exception:  # noqa: swallow（账本细节读不到就记最小行：审计增强不挡关闭收尾）
         pass
+    return closed_reason, ws_ok, ws_total
+
+
+def mark_outcome(topic: str, *, store=None, log=None) -> bool:
+    """topic 关闭 → 把交付结局写回血统账（幂等：一 topic 一行）。
+
+    读不到账本细节（store 不可用/topic 已不在）时记最小行——结局缺失
+    好过整条血统断链。终审通过/跳过续做/取消全都如实记，不粉饰。
+    """
+    topic = str(topic or "").strip()
+    if not topic:
+        return False
+    if any(r.get("event") == "outcome" and str(r.get("topic")) == topic
+           for r in _read_rows()):
+        return False
+    closed_reason, ws_ok, ws_total = _outcome_snapshot(topic, store)
     ok = _append({"event": "outcome", "topic": topic,
                   "closed_reason": closed_reason[:200],
                   "ws_ok": ws_ok, "ws_total": ws_total, "at": _now()})

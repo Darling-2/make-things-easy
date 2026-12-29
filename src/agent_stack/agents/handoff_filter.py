@@ -280,6 +280,90 @@ def _strip_tool_history(history, dropped: list[str]) -> tuple[dict, ...]:
     return tuple(out)
 
 
+def _apply_history_policy(cur, policy, dropped: list[str]):
+    # 1) 历史只留最近 N 条 + 工具结果剥离（与预算无关的先行策略）。
+    if len(cur.history) > policy.history_keep:
+        n = len(cur.history) - policy.history_keep
+        dropped.append(f"history 最早 {n} 条（只留最近 {policy.history_keep} 条）")
+        cur = replace(cur, history=cur.history[-policy.history_keep:]
+                      if policy.history_keep else ())
+    if policy.strip_tool_results and cur.history:
+        cur = replace(cur, history=_strip_tool_history(cur.history, dropped))
+    return cur
+
+
+def _cap_summary(cur, policy, truncated: list[str]):
+    # 2) summary 单独上限。字符口径走旧路径逐字节不变；真计数口径
+    # 按字符当量量、截断后连标记一起压回上限内。
+    if (policy.summary_max_chars is None
+            or TC.measure(cur.summary) <= policy.summary_max_chars):
+        return cur
+    if not TC.using_tokenizer():
+        cut = len(cur.summary) - policy.summary_max_chars
+        truncated.append(f"summary 截断 {cut} 字符（上限 "
+                         f"{policy.summary_max_chars}）")
+        return replace(cur, summary=cur.summary[:policy.summary_max_chars]
+                       + f"…[summary 截断 {cut} 字符]")
+    cut = TC.measure(cur.summary) - policy.summary_max_chars
+    truncated.append(f"summary 截断 {cut} 字符当量（上限 "
+                     f"{policy.summary_max_chars}）")
+    suffix = f"…[summary 截断 {cut} 字符当量]"
+    keep = TC.clip_units(
+        cur.summary,
+        max(0, policy.summary_max_chars - TC.measure(suffix) + 1))
+    return replace(cur, summary=keep[:-1] + suffix
+                   if keep.endswith("…") else keep + suffix)
+
+
+def _trim_low_priority_fields(cur, policy, dropped: list[str], over):
+    # 3) 总预算：先逐条裁低优先级段，再截 summary，最后才裁 risks。
+    # risks 是父级整合决策的第一信息（限流/未验证边界），旧顺序
+    # 在 summary 还占着几千字时先把 risks 尾条裁掉，保真方向反了。
+    for field_name in ("history", "evidence_refs", "assumptions",
+                       "open_questions"):
+        while over(cur) > 0 and getattr(cur, field_name):
+            items = getattr(cur, field_name)
+            if field_name == "history":
+                dropped.append("history 最早 1 条（预算裁剪）")
+                cur = replace(cur, history=items[1:])
+            else:
+                dropped.append(f"{field_name} 尾条：{items[-1][:60]}")
+                cur = replace(cur, **{field_name: items[:-1]})
+    return cur
+
+
+def _trim_summary_budget(cur, policy, over, truncated: list[str]):
+    if over(cur) <= 0 or not cur.summary:
+        return cur
+    if not TC.using_tokenizer():
+        keep = max(0, len(cur.summary) - over(cur) - 24)
+        cut = len(cur.summary) - keep
+        if cut > 0:
+            truncated.append(f"summary 截断 {cut} 字符（总预算 "
+                             f"{policy.budget_chars}）")
+            return replace(cur, summary=cur.summary[:keep]
+                           + f"…[summary 截断 {cut} 字符]")
+        return cur
+    suffix = "…[summary 截断 字符当量]"
+    room = TC.measure(cur.summary) - over(cur) - TC.measure(suffix)
+    kept = TC.clip_units(cur.summary, max(0, room + 1))
+    cut = TC.measure(cur.summary) - TC.measure(kept)
+    if cut <= 0:
+        return cur
+    truncated.append(f"summary 截断 {cut} 字符当量（总预算 "
+                     f"{policy.budget_chars}）")
+    return replace(
+        cur, summary=(kept[:-1] if kept.endswith("…") else kept)
+        + f"…[summary 截断 {cut} 字符当量]")
+
+
+def _trim_risks_budget(cur, over, dropped: list[str]):
+    while over(cur) > 0 and cur.risks:
+        dropped.append(f"risks 尾条：{cur.risks[-1][:60]}")
+        cur = replace(cur, risks=cur.risks[:-1])
+    return cur
+
+
 def filter_handoff(payload: HandoffPayload,
                    policy: FilterPolicy | None = None) -> FilteredHandoff:
     """按策略裁剪接收方上下文。
@@ -298,78 +382,15 @@ def filter_handoff(payload: HandoffPayload,
     original = render_handoff(payload)
     dropped: list[str] = []
     truncated: list[str] = []
-    cur = payload
+    cur = _apply_history_policy(payload, policy, dropped)
+    cur = _cap_summary(cur, policy, truncated)
 
-    # 1) 历史只留最近 N 条 + 工具结果剥离（与预算无关的先行策略）。
-    if len(cur.history) > policy.history_keep:
-        n = len(cur.history) - policy.history_keep
-        dropped.append(f"history 最早 {n} 条（只留最近 {policy.history_keep} 条）")
-        cur = replace(cur, history=cur.history[-policy.history_keep:]
-                      if policy.history_keep else ())
-    if policy.strip_tool_results and cur.history:
-        cur = replace(cur, history=_strip_tool_history(cur.history, dropped))
+    def over(state) -> int:
+        return TC.measure(render_handoff(state)) - policy.budget_chars
 
-    # 2) summary 单独上限。字符口径走旧路径逐字节不变；真计数口径
-    # 按字符当量量、截断后连标记一起压回上限内。
-    if (policy.summary_max_chars is not None
-            and TC.measure(cur.summary) > policy.summary_max_chars):
-        if not TC.using_tokenizer():
-            cut = len(cur.summary) - policy.summary_max_chars
-            truncated.append(f"summary 截断 {cut} 字符（上限 "
-                             f"{policy.summary_max_chars}）")
-            cur = replace(cur, summary=cur.summary[:policy.summary_max_chars]
-                          + f"…[summary 截断 {cut} 字符]")
-        else:
-            cut = TC.measure(cur.summary) - policy.summary_max_chars
-            truncated.append(f"summary 截断 {cut} 字符当量（上限 "
-                             f"{policy.summary_max_chars}）")
-            suffix = f"…[summary 截断 {cut} 字符当量]"
-            keep = TC.clip_units(
-                cur.summary,
-                max(0, policy.summary_max_chars - TC.measure(suffix) + 1))
-            cur = replace(cur, summary=keep[:-1] + suffix
-                          if keep.endswith("…") else keep + suffix)
-
-    # 3) 总预算：先逐条裁低优先级段，再截 summary，最后才裁 risks。
-    # risks 是父级整合决策的第一信息（限流/未验证边界），旧顺序
-    # 在 summary 还占着几千字时先把 risks 尾条裁掉，保真方向反了。
-    def over() -> int:
-        return TC.measure(render_handoff(cur)) - policy.budget_chars
-
-    for field_name in ("history", "evidence_refs", "assumptions",
-                       "open_questions"):
-        while over() > 0 and getattr(cur, field_name):
-            items = getattr(cur, field_name)
-            if field_name == "history":
-                dropped.append("history 最早 1 条（预算裁剪）")
-                cur = replace(cur, history=items[1:])
-            else:
-                dropped.append(f"{field_name} 尾条：{items[-1][:60]}")
-                cur = replace(cur, **{field_name: items[:-1]})
-    if over() > 0 and cur.summary:
-        if not TC.using_tokenizer():
-            keep = max(0, len(cur.summary) - over() - 24)
-            cut = len(cur.summary) - keep
-            if cut > 0:
-                truncated.append(f"summary 截断 {cut} 字符（总预算 "
-                                 f"{policy.budget_chars}）")
-                cur = replace(cur, summary=cur.summary[:keep]
-                              + f"…[summary 截断 {cut} 字符]")
-        else:
-            suffix = "…[summary 截断 字符当量]"
-            room = TC.measure(cur.summary) - over() - TC.measure(suffix)
-            kept = TC.clip_units(cur.summary, max(0, room + 1))
-            cut = TC.measure(cur.summary) - TC.measure(kept)
-            if cut > 0:
-                truncated.append(f"summary 截断 {cut} 字符当量（总预算 "
-                                 f"{policy.budget_chars}）")
-                cur = replace(
-                    cur, summary=(kept[:-1] if kept.endswith("…") else kept)
-                    + f"…[summary 截断 {cut} 字符当量]")
-
-    while over() > 0 and cur.risks:
-        dropped.append(f"risks 尾条：{cur.risks[-1][:60]}")
-        cur = replace(cur, risks=cur.risks[:-1])
+    cur = _trim_low_priority_fields(cur, policy, dropped, over)
+    cur = _trim_summary_budget(cur, policy, over, truncated)
+    cur = _trim_risks_budget(cur, over, dropped)
 
     context = render_handoff(cur)
     return FilteredHandoff(

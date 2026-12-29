@@ -818,14 +818,8 @@ def _claim_allow(life: Path | None, gate_id: str, fp: str) -> bool:
 _PRIOR_ROW_SKIP = object()
 
 
-def _prior_row_decision(row: dict, *, dedupe_key: str, fp: str, now,
-                        claim_window: float, deny_window: float,
-                        life: Path | None) -> object:
-    """评估单条既往裁决。
-
-    返回 ``_PRIOR_ROW_SKIP`` 表示该行不适用、继续看更旧记录；
-    返回 dict 表示可直接定案；返回 None 表示停止扫描并建新 gate/等待。
-    """
+def _prior_row_context(row: dict, *, dedupe_key: str, fp: str):
+    """校验既往裁决是否适用；返回 ext 字典 / None（停止）/ SKIP。"""
     if row.get("dedupe_key") != dedupe_key:
         return _PRIOR_ROW_SKIP
     if row.get("status") == "pending":
@@ -837,6 +831,43 @@ def _prior_row_decision(row: dict, *, dedupe_key: str, fp: str, now,
     bound = str(ext.get("content_fingerprint") or "")
     if fp and bound and bound != fp:
         return _PRIOR_ROW_SKIP
+    return ext
+
+
+def _prior_allow_decision(life: Path | None, gate_id: str, fp: str,
+                          age, claim_window: float):
+    if age is not None and age <= claim_window:
+        if _claim_allow(life, gate_id, fp):
+            return {"decision": "allow", "gate_id": gate_id,
+                    "detail": "迟批批准已原子消费（只对这一次"
+                              "调用有效）",
+                    "content_fingerprint": fp}
+        return None  # 被并发抢先 claim：建新 gate
+    return None  # 批准已超窗作废：建新 gate
+
+
+def _prior_deny_decision(gate_id: str, age, deny_window: float):
+    if deny_window > 0 and age is not None and age <= deny_window:
+        return {"decision": "deny", "gate_id": gate_id,
+                "detail": (f"同一调用 {int(age)}s 前已被拒绝"
+                           f"（负缓存 {deny_window:g}s 内不重复"
+                           "建 gate 刷审批），未执行，换路继续")}
+    return None
+
+
+def _prior_row_decision(row: dict, *, dedupe_key: str, fp: str, now,
+                        claim_window: float, deny_window: float,
+                        life: Path | None) -> object:
+    """评估单条既往裁决。
+
+    返回 ``_PRIOR_ROW_SKIP`` 表示该行不适用、继续看更旧记录；
+    返回 dict 表示可直接定案；返回 None 表示停止扫描并建新 gate/等待。
+    """
+    ext = _prior_row_context(row, dedupe_key=dedupe_key, fp=fp)
+    if ext is _PRIOR_ROW_SKIP:
+        return _PRIOR_ROW_SKIP
+    if ext is None:
+        return None
     option = str((row.get("resolution") or {}).get("option") or "")
     resolved_at = _parse(str(
         (row.get("resolution") or {}).get("at") or ""))
@@ -844,20 +875,9 @@ def _prior_row_decision(row: dict, *, dedupe_key: str, fp: str, now,
         if resolved_at else None
     gate_id = str(row.get("gate_id") or "")
     if option == "allow" and not ext.get("claimed_at"):
-        if age is not None and age <= claim_window:
-            if _claim_allow(life, gate_id, fp):
-                return {"decision": "allow", "gate_id": gate_id,
-                        "detail": "迟批批准已原子消费（只对这一次"
-                                  "调用有效）",
-                        "content_fingerprint": fp}
-            return None  # 被并发抢先 claim：建新 gate
-        return None  # 批准已超窗作废：建新 gate
-    if option == "deny" and deny_window > 0 \
-            and age is not None and age <= deny_window:
-        return {"decision": "deny", "gate_id": gate_id,
-                "detail": (f"同一调用 {int(age)}s 前已被拒绝"
-                           f"（负缓存 {deny_window:g}s 内不重复"
-                           "建 gate 刷审批），未执行，换路继续")}
+        return _prior_allow_decision(life, gate_id, fp, age, claim_window)
+    if option == "deny":
+        return _prior_deny_decision(gate_id, age, deny_window)
     return None  # 最近裁决已消费/超窗：建新 gate
 
 

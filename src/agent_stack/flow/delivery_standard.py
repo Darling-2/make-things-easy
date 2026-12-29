@@ -703,6 +703,44 @@ def _result_outcome_text(card: dict) -> str:
     return outcome_text
 
 
+def _result_delivery_lines(delivery: dict) -> list[str]:
+    if delivery.get("ready"):
+        comp = delivery.get("completeness") or {}
+        return [
+            f"- 交付包：`{delivery.get('dir')}` · {delivery.get('files')} 个文件"
+            + (f" · 完整性 `{comp.get('status')}`" if comp else "")]
+    return ["- 交付包：尚未收口（关闭后自动生成）"]
+
+
+def _result_holdout_lines(comp: dict) -> list[str]:
+    ho = comp.get("holdout") if isinstance(comp.get("holdout"), dict) else None
+    if not ho:
+        return []
+    if ho.get("degraded"):
+        return ["- holdout 隔离判据：未执行（生成降级"
+                + (f"：{ho.get('reason')}" if ho.get("reason") else "")
+                + "）"]
+    if ho.get("present"):
+        return [f"- holdout 隔离判据：{ho.get('count')} 条"
+                "（终审干净快照复验）"]
+    return []
+
+
+def _result_usage_lines(card: dict) -> list[str]:
+    usage = card.get("usage") or {}
+    if not usage.get("calls"):
+        return []
+    tok = (int(usage.get("tokens_in") or 0)
+           + int(usage.get("tokens_out") or 0))
+    est_txt = ""
+    if usage.get("estimated"):
+        est_txt = (f"（含估算 {int(usage.get('estimated_tokens') or 0):,}，"
+                   "上游未回报真实 token）")
+    return [
+        f"- 用量：{usage.get('calls')} 次调用 · {tok:,} tokens{est_txt}"
+        f" · 活跃 {round(float(usage.get('active_s') or 0) / 60.0, 1)} 分钟"]
+
+
 def _result_summary_lines(card: dict, brief: dict, scorecard: dict,
                           delivery: dict) -> list[str]:
     outcome_text = _result_outcome_text(card)
@@ -725,34 +763,10 @@ def _result_summary_lines(card: dict, brief: dict, scorecard: dict,
                      f"（{scorecard.get('score')} 分）")
     else:
         lines.append("- 交付标准：未评估（尚无聚合证据）")
-    if delivery.get("ready"):
-        comp = delivery.get("completeness") or {}
-        lines.append(
-            f"- 交付包：`{delivery.get('dir')}` · {delivery.get('files')} 个文件"
-            + (f" · 完整性 `{comp.get('status')}`" if comp else ""))
-    else:
-        lines.append("- 交付包：尚未收口（关闭后自动生成）")
+    lines.extend(_result_delivery_lines(delivery))
     comp = delivery.get("completeness") or {}
-    ho = comp.get("holdout") if isinstance(comp.get("holdout"), dict) else None
-    if ho:
-        if ho.get("degraded"):
-            lines.append("- holdout 隔离判据：未执行（生成降级"
-                         + (f"：{ho.get('reason')}" if ho.get("reason") else "")
-                         + "）")
-        elif ho.get("present"):
-            lines.append(f"- holdout 隔离判据：{ho.get('count')} 条"
-                         "（终审干净快照复验）")
-    usage = card.get("usage") or {}
-    if usage.get("calls"):
-        tok = (int(usage.get("tokens_in") or 0)
-               + int(usage.get("tokens_out") or 0))
-        est_txt = ""
-        if usage.get("estimated"):
-            est_txt = (f"（含估算 {int(usage.get('estimated_tokens') or 0):,}，"
-                       "上游未回报真实 token）")
-        lines.append(
-            f"- 用量：{usage.get('calls')} 次调用 · {tok:,} tokens{est_txt}"
-            f" · 活跃 {round(float(usage.get('active_s') or 0) / 60.0, 1)} 分钟")
+    lines.extend(_result_holdout_lines(comp))
+    lines.extend(_result_usage_lines(card))
     return lines
 
 

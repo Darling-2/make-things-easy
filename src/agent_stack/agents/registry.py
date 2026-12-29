@@ -99,6 +99,46 @@ def discover(which=shutil.which, *, probe: bool = False,
     return found
 
 
+def _cli_available(opts: dict, which) -> tuple[bool, str]:
+    cmd = str(opts.get("command") or "")
+    if cmd:
+        return bool(which(cmd)), "" if which(cmd) else f"二进制不在 PATH：{cmd}"
+    return True, "未声明 command：按名字/manifest 解析"
+
+
+def _orca_available(opts: dict, which) -> tuple[bool, str]:
+    try:
+        from agent_stack.agents.drivers.orca import resolve_command
+        argv = resolve_command(opts)
+    except Exception as exc:  # noqa: BLE001  # noqa: swallow（解析失败=不可用并点名）
+        return False, f"orca 命令解析失败：{type(exc).__name__}: {exc}"
+    exe = str(argv[0] if argv else "")
+    if not exe:
+        return False, "orca 驱动没有可执行命令"
+    if "/" in exe:
+        import os
+        from pathlib import Path
+        ok = os.access(Path(exe).expanduser(), os.X_OK)
+    else:
+        ok = bool(which(exe))
+    return ok, "" if ok else (
+        f"Orca CLI 不在 PATH：{exe}（装 Orca，或设 opts.command / ORCA_CLI_COMMAND）")
+
+
+def _scripted_available(opts: dict) -> tuple[bool, str]:
+    script = opts.get("script")
+    if isinstance(script, list) and script:
+        return True, "确定性脚本驱动（不调模型，按 script 逐轮回复）"
+    sf = str(opts.get("script_file") or "").strip()
+    if sf:
+        from pathlib import Path
+        p = Path(sf).expanduser()
+        if p.is_file():
+            return True, "确定性脚本驱动（script_file 可读）"
+        return False, f"script_file 读不到：{p}"
+    return False, "scripted 驱动缺 script / script_file"
+
+
 def _configured_available(kind: str, opts: dict, which) -> tuple[bool, str]:
     """配置驱动的可用性廉价判定：声明了不等于可用。
 
@@ -106,44 +146,16 @@ def _configured_available(kind: str, opts: dict, which) -> tuple[bool, str]:
     判不了的（外部 worker 是否在监听）标 unverified 不假装。
     """
     if kind in ("cli", "hermes", "command"):
-        cmd = str(opts.get("command") or "")
-        if cmd:
-            return bool(which(cmd)), "" if which(cmd) else f"二进制不在 PATH：{cmd}"
-        return True, "未声明 command：按名字/manifest 解析"
+        return _cli_available(opts, which)
     if kind in ("api", "http"):
         ep = str(opts.get("endpoint") or "")
         return bool(ep), "" if ep else "未配置 endpoint"
     if kind == "mailbox":
         return bool(opts.get("root")), "外部 worker 是否在监听未验证"
     if kind == "orca":
-        try:
-            from agent_stack.agents.drivers.orca import resolve_command
-            argv = resolve_command(opts)
-        except Exception as exc:  # noqa: BLE001  # noqa: swallow（解析失败=不可用并点名）
-            return False, f"orca 命令解析失败：{type(exc).__name__}: {exc}"
-        exe = str(argv[0] if argv else "")
-        if not exe:
-            return False, "orca 驱动没有可执行命令"
-        if "/" in exe:
-            import os
-            from pathlib import Path
-            ok = os.access(Path(exe).expanduser(), os.X_OK)
-        else:
-            ok = bool(which(exe))
-        return ok, "" if ok else (
-            f"Orca CLI 不在 PATH：{exe}（装 Orca，或设 opts.command / ORCA_CLI_COMMAND）")
+        return _orca_available(opts, which)
     if kind == "scripted":
-        script = opts.get("script")
-        if isinstance(script, list) and script:
-            return True, "确定性脚本驱动（不调模型，按 script 逐轮回复）"
-        sf = str(opts.get("script_file") or "").strip()
-        if sf:
-            from pathlib import Path
-            p = Path(sf).expanduser()
-            if p.is_file():
-                return True, "确定性脚本驱动（script_file 可读）"
-            return False, f"script_file 读不到：{p}"
-        return False, "scripted 驱动缺 script / script_file"
+        return _scripted_available(opts)
     if kind in ("openai_agents", "agents_sdk"):
         import importlib.util
         if importlib.util.find_spec("agents") is None:

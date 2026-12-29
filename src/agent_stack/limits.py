@@ -203,6 +203,15 @@ def unit_gate_problems(cfg: dict) -> list[str]:
     ov_on = bool(ov) if ov is not None else False
     ta = _unit_bool(u, "turnaround")
     ct = _unit_bool(u, "contracts")
+    problems.extend(_unit_gate_enabled_problems(
+        u, md_on=md_on, ov_on=ov_on, ta=ta, ct=ct))
+    return problems
+
+
+def _unit_gate_enabled_problems(u: dict, *, md_on: bool, ov_on: bool,
+                                ta: bool, ct: bool) -> list[str]:
+    """规则①②③的拆分：校验 unit.* 启用后的预算与开关组合。"""
+    problems: list[str] = []
     dyn = _unit_bool(u, "dynamic_budget")
     if md_on or ov_on or ta or ct:            # 规则①
         for key in _UNIT_BUDGET_KEYS:

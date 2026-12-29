@@ -314,6 +314,29 @@ def route(session: str = "", timeout: float = DEFAULT_TIMEOUT_S) -> dict:
             "route": r if isinstance(r, dict) else None, "error": ""}
 
 
+def _route_evidence(rt: dict) -> dict:
+    tries = rt.get("tries") if isinstance(rt.get("tries"), list) else []
+    return {
+        "status": rt.get("status"),
+        "error": str(rt.get("error") or "")[:200],
+        "tries": [{"model": t.get("model"), "status": t.get("status"),
+                   "fail": t.get("fail")} for t in tries
+                  if isinstance(t, dict)][:8],
+    }
+
+
+def _route_verdict(tries: list) -> str:
+    fails = [str(t.get("fail") or "").lower() for t in tries
+             if isinstance(t, dict)]
+    statuses = [int(t.get("status") or 0) for t in tries
+                if isinstance(t, dict)]
+    if any(s in (401, 402, 403, 404) for s in statuses):
+        return "gone"
+    if fails and all(f for f in fails):
+        return "busy"
+    return "unknown"
+
+
 def failure_verdict(out: str, session: str = "",
                     timeout: float = DEFAULT_TIMEOUT_S) -> dict:
     """Magpie 供给下，判断一次失败是"全员忙/等超时"还是"真下线"。
@@ -336,23 +359,10 @@ def failure_verdict(out: str, session: str = "",
         if r.get("ok"):
             rt = r.get("route") or {}
             tries = rt.get("tries") if isinstance(rt.get("tries"), list) else []
-            evidence["route"] = {
-                "status": rt.get("status"),
-                "error": str(rt.get("error") or "")[:200],
-                "tries": [{"model": t.get("model"), "status": t.get("status"),
-                           "fail": t.get("fail")} for t in tries
-                          if isinstance(t, dict)][:8],
-            }
+            evidence["route"] = _route_evidence(rt)
             if verdict == "unknown" and tries:
                 # 所有尝试都是忙/休息类失败 → busy；有 404/不存在 → gone。
-                fails = [str(t.get("fail") or "").lower() for t in tries
-                         if isinstance(t, dict)]
-                statuses = [int(t.get("status") or 0) for t in tries
-                            if isinstance(t, dict)]
-                if any(s in (401, 402, 403, 404) for s in statuses):
-                    verdict = "gone"
-                elif fails and all(f for f in fails):
-                    verdict = "busy"
+                verdict = _route_verdict(tries)
     evidence["verdict"] = verdict
     return evidence
 

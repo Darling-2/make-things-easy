@@ -303,6 +303,52 @@ def _call_series(*, minutes: int = 60) -> dict:
     return out
 
 
+def _load_jsonl_tail(path, limit: int) -> list[dict]:
+    rows: list[dict] = []
+    if not path.exists():
+        return rows
+    for ln in path.read_text(encoding="utf-8", errors="replace").splitlines()[-limit:]:
+        try:
+            d = json.loads(ln)
+        except ValueError:  # noqa: swallow（坏行跳过：少一条收据不影响其余）
+            continue
+        if isinstance(d, dict):
+            rows.append(d)
+    return rows
+
+
+def _healed_rows(rows: list[dict], limit: int) -> list[dict]:
+    out = []
+    for r in [x for x in rows if x.get("outcome") == "healed"][-limit:]:
+        out.append({"at": str(r.get("at") or "")[:16],
+                    "pkg": str(r.get("pkg") or "")[:60],
+                    "from": str(r.get("from") or "")[:24],
+                    "to": str(r.get("to") or "")[:24]})
+    return out
+
+
+def _failed_streak(rows: list[dict]) -> int:
+    streak = 0
+    for r in reversed(rows):
+        if r.get("outcome") == "failed":
+            streak += 1
+        else:
+            break
+    return streak
+
+
+def _watch_rows(wp) -> list[dict]:
+    out = []
+    for d in _load_jsonl_tail(wp, 20):
+        out.append({
+            "pkg": str(d.get("pkg") or "")[:60],
+            "want": str(d.get("want") or "")[:24],
+            "blocker": str(d.get("blocker") or "")[:120],
+            "attempts": int(d.get("attempts") or 0),
+            "since": str(d.get("since") or "")[:16]})
+    return out
+
+
 def _selfheal_summary(*, limit: int = 4) -> dict:
     """供应链自愈的可见性：最近收据 + 盯梢中 + 失败连击。
 
@@ -312,47 +358,13 @@ def _selfheal_summary(*, limit: int = 4) -> dict:
     """
     out = {"healed": [], "watching": [], "failed_streak": 0, "unreadable": ""}
     try:
-        p = life_dir() / "selfheal.jsonl"
-        rows = []
-        if p.exists():
-            for ln in p.read_text(encoding="utf-8", errors="replace").splitlines()[-40:]:
-                try:
-                    d = json.loads(ln)
-                except ValueError:  # noqa: swallow（坏行跳过：少一条收据不影响其余）
-                    continue
-                if isinstance(d, dict):
-                    rows.append(d)
-        for r in [x for x in rows if x.get("outcome") == "healed"][-limit:]:
-            out["healed"].append({"at": str(r.get("at") or "")[:16],
-                                  "pkg": str(r.get("pkg") or "")[:60],
-                                  "from": str(r.get("from") or "")[:24],
-                                  "to": str(r.get("to") or "")[:24]})
-        streak = 0
-        for r in reversed(rows):
-            if r.get("outcome") == "failed":
-                streak += 1
-            else:
-                break
-        out["failed_streak"] = streak
-        wp = life_dir() / "upstream-watch.jsonl"
-        if wp.exists():
-            for ln in wp.read_text(encoding="utf-8", errors="replace").splitlines()[-20:]:
-                try:
-                    d = json.loads(ln)
-                except ValueError:  # noqa: swallow（丢这一条残缺的 metrics 账本行：统计按行聚合，坏行只少一个样本，不挡其余行的读取）
-                    continue
-                if isinstance(d, dict):
-                    out["watching"].append({
-                        "pkg": str(d.get("pkg") or "")[:60],
-                        "want": str(d.get("want") or "")[:24],
-                        "blocker": str(d.get("blocker") or "")[:120],
-                        "attempts": int(d.get("attempts") or 0),
-                        "since": str(d.get("since") or "")[:16]})
+        rows = _load_jsonl_tail(life_dir() / "selfheal.jsonl", 40)
+        out["healed"] = _healed_rows(rows, limit)
+        out["failed_streak"] = _failed_streak(rows)
+        out["watching"] = _watch_rows(life_dir() / "upstream-watch.jsonl")
     except OSError as exc:
         out["unreadable"] = type(exc).__name__
     return out
-
-
 
 
 def _outbox_items(*, limit: int = 12) -> dict:

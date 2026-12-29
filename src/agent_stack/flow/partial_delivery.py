@@ -112,28 +112,32 @@ def _replacement_problem(uid: str, repl: str, by_unit: dict,
     return ""
 
 
-def _validate_partial_entry(entry: dict, *, rows: list, idx_by_id: dict,
-                            by_unit: dict, parent_id: str, seen: set,
-                            problems: list[str], source: str):
+def _resolve_partial_unit(entry: dict, *, rows: list, idx_by_id: dict,
+                          by_unit: dict, parent_id: str, seen: set,
+                          problems: list[str]):
     uid = str(entry.get("unit_id") or "").strip()
     if not uid:
         problems.append("处置条目缺 unit_id")
-        return None
+        return None, None
     if uid in seen:
         problems.append(f"重复处置同一失败子 Unit：{uid}")
-        return None
+        return None, None
     seen.add(uid)
     if uid not in idx_by_id:
         problems.append(f"不是本父级的失败子 Unit：{uid}")
-        return None
+        return None, None
     fu = by_unit.get(uid)
     if fu is None:
         problems.append(f"{uid}: Unit 账本中不存在")
-        return None
+        return None, None
     if str(fu.parent_id or "") != str(parent_id):
         problems.append(f"{uid}: 归属父 Unit 不是 {parent_id}")
-        return None
-    row = rows[idx_by_id[uid]]
+        return None, None
+    return uid, rows[idx_by_id[uid]]
+
+
+def _partial_disposition(uid: str, entry: dict, row: dict, *, by_unit: dict,
+                         parent_id: str, problems: list[str]):
     disp = str(entry.get("disposition") or "").strip()
     if disp not in PARTIAL_DISPOSITIONS:
         problems.append(f"{uid}: disposition 不合法：{disp!r}")
@@ -152,6 +156,23 @@ def _validate_partial_entry(entry: dict, *, rows: list, idx_by_id: dict,
         if why:
             problems.append(why)
             return None
+    return disp, unmet, repl
+
+
+def _validate_partial_entry(entry: dict, *, rows: list, idx_by_id: dict,
+                            by_unit: dict, parent_id: str, seen: set,
+                            problems: list[str], source: str):
+    uid, row = _resolve_partial_unit(
+        entry, rows=rows, idx_by_id=idx_by_id, by_unit=by_unit,
+        parent_id=parent_id, seen=seen, problems=problems)
+    if uid is None:
+        return None
+    checked = _partial_disposition(
+        uid, entry, row, by_unit=by_unit, parent_id=parent_id,
+        problems=problems)
+    if checked is None:
+        return None
+    disp, unmet, repl = checked
     row.update({
         "disposition": disp,
         "unmet_acceptance": unmet[:20],

@@ -509,6 +509,31 @@ try:
                 pass
             check("请求中断也释放 active", not any(r.get("active") for r in isolated.read_lines(rateplan.RESERVATIONS)))
 
+    print("\n[U0] rateplan.gate 对存储瞬态 OSError 短退避重试，真限速不重试")
+    with patch.object(rateplan, "_enabled", return_value=True), \
+            patch.object(rateplan, "check", return_value=[]), \
+            patch.object(rateplan, "plan_for", return_value=({"rpm": 8}, "race")), \
+            patch.object(rateplan, "_spacing_wait"), \
+            patch.object(rateplan, "_reserve") as _mock_res:
+        _mock_res.side_effect = [OSError("sharing violation"),
+                                 PermissionError(13, "locked"), []]
+        _r0 = rateplan.gate("m", "race", attempt_id="retry-ok")
+        check("瞬态 OSError 重试后放行且不抛异常", _r0 is None and _mock_res.call_count == 3,
+              str((_r0, _mock_res.call_count)))
+        _mock_res.reset_mock()
+        _mock_res.side_effect = [[{"limit": "rpm", "cap": 8, "used": 8, "wait_s": 60}]]
+        _r1 = rateplan.gate("m", "race", attempt_id="limit-hit")
+        check("真限速违规不重试、直接返回限速原因",
+              bool(_r1) and "RATEPLAN cool=" in _r1 and _mock_res.call_count == 1,
+              str((_r1, _mock_res.call_count)))
+        # 上次其实已落盘但收尾抛 OSError → 重试撞同 attempt_id 占位视为已获租约
+        _mock_res.reset_mock()
+        _mock_res.side_effect = [OSError("unlock failed"),
+                                 ValueError("duplicate attempt_id")]
+        _r2 = rateplan.gate("m", "race", attempt_id="committed-once")
+        check("重试撞自身已提交占位不误判重复拦截",
+              _r2 is None and _mock_res.call_count == 2, str((_r2, _mock_res.call_count)))
+
     print("\n[U] 线程与跨进程并发：有额度放行、满额不发 HTTP")
     def concurrent_batch(processes, cap):
         store = type(usage.STORE)(Path(tmp) / f"concurrent-{processes}-{cap}")
@@ -517,6 +542,7 @@ try:
         barrier = ctx.Barrier(8) if processes else threading.Barrier(8)
         events = ctx.Queue() if processes else queue.Queue()
         done = ctx.Event() if processes else threading.Event()
+        rejects: list[str] = []
         def worker():
             client = gw._Client("http://127.0.0.1:9", "k", "race")
             def http(*args):
@@ -527,6 +553,8 @@ try:
             client._post = http
             barrier.wait(timeout=10)
             out = client.post("m", [], 4, 5, 0.2, probe=True)
+            if out != "pong":
+                rejects.append(str(out)[:160])
             events.put("ok" if out == "pong" else "blocked")
         with patch.object(usage, "STORE", store), patch.object(rateplan, "load", return_value=plans), \
                 patch.object(rateplan, "_enabled", return_value=True), \
@@ -542,7 +570,8 @@ try:
             try:
                 admission = [events.get(timeout=15) for _ in range(8)]
                 check(f"并发 processes={processes} cap={cap} HTTP 不超发", admission.count("http") == cap
-                      and admission.count("blocked") == 8 - cap, str(admission))
+                      and admission.count("blocked") == 8 - cap,
+                      f"{admission} reject_reasons={rejects[:4]} last_trace={rateplan.LAST_ERRORS[-2:]}")
                 done.set()
                 final = [events.get(timeout=15) for _ in range(cap)]
                 check(f"并发 processes={processes} cap={cap} 允许请求完成", final == ["ok"] * cap, str(final))
@@ -622,9 +651,12 @@ try:
           str(cooldown.call_count))
 
 finally:
+    # 不在 finally 里 sys.exit：否则会把 try 体里尚未处理的异常（如 queue.Empty
+    # 超时）静默吞掉，只留下第一条 check 失败，排障时完全看不到真栈。
     print("\n" + "=" * 50)
     print(f"通过 {_ok} / 失败 {len(_bad)}")
     if _bad:
         print("失败项：" + ", ".join(_bad))
-        sys.exit(1)
+if _bad:
+    sys.exit(1)
 print("全部通过")

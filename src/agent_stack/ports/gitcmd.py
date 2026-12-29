@@ -141,13 +141,17 @@ def config_danger(cwd: Path) -> str:
 
 
 def run(args: list[str], *, cwd: Path | str | None = None,
-        config_root: Path | str | None = None, **kwargs):
+        config_root: Path | str | None = None, no_ascend: bool = False,
+        **kwargs):
     """唯一的宿主 git 入口：硬化参数 + env + config 危险族拒绝。
 
     args 是子命令起的参数（不含 "git" 本身）；调用方原有的
     -c user.* / --literal-pathspecs 排在硬化串之后，照常生效。
     config_root 是要核查 .git/config 的仓库根（缺省 = cwd）；
     clone 这类 cwd 不是目标仓库的调用显式给源仓库。
+    `no_ascend=True`（且给了 `cwd`）时设置 `GIT_CEILING_DIRECTORIES=cwd.parent`：
+    git 只认 `cwd` 自身的 `.git`，不沿父目录向上找仓库——防止 workspace 的
+    `.git` 缺失/为空/损坏时，commit/merge/reset 逃逸写进外层父仓库。
     调用方 env 与硬化 env 合并，硬化键优先（不被调用方冲掉）。
     """
     root = config_root if config_root is not None else cwd
@@ -157,7 +161,14 @@ def run(args: list[str], *, cwd: Path | str | None = None,
             raise GitConfigDanger(
                 f"拒绝在预置了命令型 git 配置的 workspace 里跑 git：{danger}；"
                 "清理 .git/config 后重试")
-    env = {**(kwargs.pop("env", None) or {}), **git_env()}
+    caller_env = dict(kwargs.pop("env", None) or {})
+    env = {**caller_env, **git_env()}
+    if no_ascend and cwd is not None:
+        ceil = str(Path(cwd).resolve().parent)
+        prev = env.get("GIT_CEILING_DIRECTORIES") or caller_env.get(
+            "GIT_CEILING_DIRECTORIES") or ""
+        env["GIT_CEILING_DIRECTORIES"] = (
+            f"{prev}{os.pathsep}{ceil}" if prev else ceil)
     return PEXEC.run(argv(args),
                      cwd=str(cwd) if cwd is not None else None,
                      env=env, **kwargs)

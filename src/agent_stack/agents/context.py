@@ -260,6 +260,9 @@ def _meter_path(topic: str, meter_root: Path | str | None = None) -> Path | None
     else:
         from agent_stack.ports.session import topics_root
         base = topics_root()
+    # 与 _transcribe 同一纪律：相对根只出现在测试假存储里，落盘会污染 cwd。
+    if not Path(base).is_absolute():
+        return None
     from agent_stack.store import transcripts as TR
     return TR.transcript_dir(base, topic).parent / METER_FILE
 

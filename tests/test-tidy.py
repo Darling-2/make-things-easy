@@ -77,9 +77,14 @@ tidy.TOPICS = _tmp / "topics"
 n = tidy.gc_worktrees(log=lambda m: None, phases={"tp1": "closed"})
 check("closed topic 的检出被回收", n == 1 and not wt.is_dir(), f"n={n}")
 import subprocess  # noqa: E402
-reg = subprocess.run(["git", "-C", str(wsrepo), "worktree", "list"],
-                     capture_output=True, text=True).stdout
-check("workspace 的 worktree 注册已 prune", "t1" not in reg, reg)
+_lst = subprocess.run(["git", "-C", str(wsrepo), "worktree", "list", "--porcelain"],
+                      capture_output=True, text=True)
+reg = _lst.stdout
+# 精确匹配分支引用与 worktree 路径：裸子串 "t1" 会误中路径里的 topic 名 "tp1"；
+# 同时要求 rc==0，防止仓库损坏输出空串时假过。
+check("workspace 的 worktree 注册已 prune",
+      _lst.returncode == 0 and "branch refs/heads/pipe/tp1/t1" not in reg,
+      f"rc={_lst.returncode} {reg}")
 
 print("\n[C] 残留归档")
 fake_life = _tmp / "life"

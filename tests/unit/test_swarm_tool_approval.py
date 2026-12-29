@@ -123,20 +123,33 @@ def _request(tool="write_file", args=None, topic="t1", key="root:u1:e0:executor"
 def _resolve_when_pending(life: Path, option: str) -> threading.Thread:
     # 不用固定 sleep 猜调用方进度（负载下竞态）：轮询到 pending
     # 出现即裁决；裁决先于调用方进入等待也成立（复用已裁决 gate）。
+    # 注意：resolve_gate 业务拒绝时返回 {"ok": False, "why": ...}（不抛异常），
+    # 不能因为"调用了它"就退出线程；失败原因/异常记录进 t.errors 供断言回显。
+    errs: list[str] = []
+
     def run():
+        saw_pending = False
         deadline = time.monotonic() + 20
         while time.monotonic() < deadline:
             try:
                 items = DG.list_gates(life=life)["items"]
                 if items:
-                    DG.resolve_gate(items[0]["gate_id"], option,
-                                    by="human", life=life)
-                    return
-            except Exception:  # noqa: BLE001（并发创建/落盘瞬态：下一轮重试）
-                pass
+                    saw_pending = True
+                    r = DG.resolve_gate(items[0]["gate_id"], option,
+                                        by="human", life=life)
+                    if isinstance(r, dict) and r.get("ok"):
+                        return
+                    errs.append(str((r or {}).get("why") or r)[:200])
+                elif saw_pending:
+                    return  # pending 已清空（上次裁决已生效）
+            except Exception as exc:  # noqa: BLE001（并发瞬态重试，但留证据）
+                errs.append(f"{type(exc).__name__}: {exc}"[:200])
             time.sleep(0.02)
+        errs.append("resolver deadline (20s) exhausted")
+
     t = threading.Thread(target=run, daemon=True)
     t.start()
+    t.errors = errs
     return t
 
 
@@ -160,12 +173,42 @@ def test_gate_sink(tmp: Path) -> None:
           == TA.content_fingerprint("write_file",
                                     {"path": "a.txt", "content": "hi"}),
           str(gates[0].get("external")))
-    # 重试同一调用复用 pending gate，裁决 allow 后放行
-    t = _resolve_when_pending(life, "allow")
-    out = DG.gate_for_tool_approval(
-        _request(args={"path": "a.txt", "content": "hi"}),
-        life=life, wait_s=15, poll_s=0.02)
-    t.join(timeout=20)
+    # 重试同一调用复用 pending gate，裁决 allow 后放行。
+    # 竞态防护：若裁决线程在主线程 create_gate(dedupe_key) 之前就把 G1 裁成
+    # resolved，dedupe（只复用 status=='pending'）会新建 G2 而裁决线程已退出，
+    # G2 必超时。故裁决线程先等 attached 事件（主线程首次 get_gate 即已进入
+    # 等待循环、已确定复用 G1）再动手，时序完全确定。
+    attached = threading.Event()
+    orig_get_gate = DG.get_gate
+
+    def _wrapped_get_gate(gid, **kw):
+        row = orig_get_gate(gid, **kw)
+        attached.set()
+        return row
+
+    # 直接用 Event 包装 _resolve_when_pending 的底层逻辑：先等 attached 再启动
+    def _synced_resolver(life_p: Path, opt: str) -> threading.Thread:
+        errs: list[str] = []
+
+        def _run():
+            if not attached.wait(timeout=10):
+                errs.append("attached timeout (10s)")
+                return
+            inner = _resolve_when_pending(life_p, opt)
+            inner.join(timeout=20)
+            errs.extend(getattr(inner, "errors", [])[-5:])
+
+        t = threading.Thread(target=_run, daemon=True)
+        t.start()
+        t.errors = errs
+        return t
+
+    with patch.object(DG, "get_gate", side_effect=_wrapped_get_gate):
+        t = _synced_resolver(life, "allow")
+        out = DG.gate_for_tool_approval(
+            _request(args={"path": "a.txt", "content": "hi"}),
+            life=life, wait_s=15, poll_s=0.02)
+        t.join(timeout=20)
     check("裁决线程已结束", not t.is_alive())
     check("重试复用 gate 且 allow 放行",
           out["decision"] == "allow"
@@ -173,7 +216,7 @@ def test_gate_sink(tmp: Path) -> None:
           and out.get("content_fingerprint")
           == TA.content_fingerprint("write_file",
                                     {"path": "a.txt", "content": "hi"}),
-          str(out))
+          f"{out} resolver_errs={t.errors[-5:]}")
     check("裁决后无 pending", DG.list_gates(life=life)["count"] == 0)
     # 批准不 blanket：同一调用再来建新 gate，deny 不执行
     t = _resolve_when_pending(life, "deny")
@@ -183,7 +226,8 @@ def test_gate_sink(tmp: Path) -> None:
     t.join(timeout=20)
     check("裁决线程已结束", not t.is_alive())
     check("再调用重新审批且 deny", out["decision"] == "deny"
-          and out["gate_id"] != gates[0]["gate_id"], str(out))
+          and out["gate_id"] != gates[0]["gate_id"],
+          f"{out} resolver_errs={t.errors[-5:]}")
     audit = (life / "human-actions.jsonl").read_text(encoding="utf-8")
     check("审计账本留痕", "gate_create" in audit
           and "gate_resolve" in audit, audit[:200])

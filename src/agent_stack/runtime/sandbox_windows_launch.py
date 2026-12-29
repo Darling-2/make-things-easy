@@ -449,6 +449,7 @@ def apply_acl(
             DENY_ACCESS if entry.get("deny") else GRANT_ACCESS,
             inheritance,
         )
+        _debug(f"acl start {'deny' if entry.get('deny') else 'grant'} {path}")
         old_acl, sd = _get_dacl(path)
         new_acl = c_void_p()
         rc = advapi32.SetEntriesInAclW(
@@ -466,6 +467,7 @@ def apply_acl(
             kernel32.LocalFree(new_acl)
         if sd.value:
             kernel32.LocalFree(sd)
+        _debug(f"acl end {path} rc={rc}")
         if rc != 0:
             mask = int(entry.get("mask", 0))
             readonly_grant = (

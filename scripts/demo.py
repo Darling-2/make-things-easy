@@ -193,7 +193,8 @@ def _collect_demo_events(ev_file: Path) -> dict:
                 scorecard = row
             elif ev == "unit.delivery.final_verify":
                 final_verify = row
-            elif ev in ("unit.infra", "unit.error", "unit.task.policy_rejected"):
+            elif ev in ("unit.infra", "unit.error", "unit.task.policy_rejected",
+                        "unit.task.verify_failed"):
                 diagnostics.append(row)
     return {"events": events, "phases": phases, "verify_text": verify_text,
             "scorecard": scorecard, "final_verify": final_verify,

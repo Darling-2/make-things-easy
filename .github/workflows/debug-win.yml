@@ -1,0 +1,17 @@
+name: debug-win
+on:
+  push:
+    branches: [feat/cross-platform]
+  workflow_dispatch:
+jobs:
+  demo:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: run demo
+        run: |
+          $env:PYTHONPATH = "src"
+          python -u tests/unit/test_demo.py -v

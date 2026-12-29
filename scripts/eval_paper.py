@@ -331,6 +331,7 @@ from agent_stack.flow.eval_paper_pilot import (
     _pilot_claim_blockers,
     _pilot_verdict_word,
     _pilot_per_family,
+    pilot_superiority_gate,
     pilot_verdict,
     render_pilot_markdown,
     cmd_pilot_preflight,

@@ -40,6 +40,14 @@ EXAM_FILES = [
     "scripts/eval_baseline.py",
     "scripts/eval_replay.py",
     "scripts/eval_compare.py",
+    # equal-budget pilot 考卷与评测器：改考卷/判读口径同样必须重冻
+    "eval/equal-budget-pilot.json",
+    "eval/quad-bench-pilot.json",
+    "scripts/validate-pilot-tasks.py",
+    "src/agent_stack/flow/quad_bench.py",
+    "scripts/eval_paper.py",
+    "src/agent_stack/flow/eval_paper_pilot.py",
+    "src/agent_stack/flow/pilot_stats.py",
 ]
 
 

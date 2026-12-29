@@ -142,6 +142,47 @@ class VerdictTests(unittest.TestCase):
         self.assertIn("结论：go", md)
         self.assertIn("每成功成本", md)
         self.assertIn("parallel_breadth", md)
+        self.assertIn("superiority_claim=", md)
+        self.assertIn("扩样门槛", md)
+
+
+class SuperiorityTests(unittest.TestCase):
+    def test_exact_mcnemar_p(self):
+        from agent_stack.flow import pilot_stats as PS
+        self.assertIsNone(PS.exact_mcnemar_p(0, 0))
+        self.assertEqual(PS.exact_mcnemar_p(1, 1), 1.0)
+        self.assertAlmostEqual(PS.exact_mcnemar_p(5, 0), 0.0625, places=6)
+        self.assertAlmostEqual(PS.exact_mcnemar_p(10, 0), 2 / 1024, places=6)
+
+    def test_go_does_not_imply_superiority(self):
+        """go（扩样门槛）可以成立而严格优越性不成立：p 值过了才可宣称。"""
+        v = EP.pilot_verdict(_rows(q_pass=9, s_pass=5))
+        self.assertEqual(v["verdict"], "go")
+        self.assertFalse(v["superiority_claim"], v)
+        self.assertTrue(any("McNemar" in r for r in v["superiority_blockers"]))
+        gate = EP.pilot_superiority_gate(_rows(q_pass=9, s_pass=5))
+        self.assertFalse(gate["superiority_claim"])
+        self.assertGreater(gate["wins"], 0)
+
+    def test_strong_separation_claims_superiority(self):
+        v = EP.pilot_verdict(_rows(q_pass=10, s_pass=1, q_tok=100000,
+                                   s_tok=100000))
+        self.assertTrue(v["capability_claim"], v["claim_blockers"])
+        self.assertTrue(v["superiority_claim"], v["superiority_blockers"])
+        self.assertLessEqual(v["exact_mcnemar_p"], 0.05)
+        self.assertEqual(v["paired_losses"], 0)
+
+    def test_cost_ratio_blocks_superiority(self):
+        v = EP.pilot_verdict(_rows(q_pass=10, s_pass=1, q_tok=2000000,
+                                   s_tok=100000))
+        self.assertGreater(v["cost_ratio"], 1.5)
+        self.assertFalse(v["superiority_claim"])
+        self.assertTrue(any("成本" in r for r in v["superiority_blockers"]))
+
+    def test_not_claimable_blocks_superiority_with_reasons(self):
+        v = EP.pilot_verdict(_rows(q_pass=10, s_pass=1, fake=True))
+        self.assertFalse(v["superiority_claim"])
+        self.assertTrue(any("口径不满足" in r for r in v["superiority_blockers"]))
 
 
 if __name__ == "__main__":

@@ -148,6 +148,52 @@ def _header_value(headers, name: str) -> str:
     return ""
 
 
+_NON_RETRYABLE_STATUS = frozenset({400, 401, 403, 404, 410, 415, 422})
+_RETRYABLE_STATUS = frozenset({408, 409, 425, 500, 502, 503, 504})
+_DELAYED_TOKENS = ("retry-after", "too many requests", "rate limit",
+                   "rate limited", "429")
+_NON_RETRYABLE_TOKENS = (
+    "400 bad request", "401 unauthorized", "403 forbidden",
+    "404 not found", "410 gone", "415 unsupported media",
+    "422 unprocessable", "invalid request", "bad request",
+    "unauthorized", "forbidden", "not found")
+
+
+def _error_status_code(error, status_code):
+    if status_code is not None or error is None:
+        return status_code
+    status = getattr(error, "status_code", None)
+    return getattr(error, "status", None) if status is None else status
+
+
+def _error_retry_after_value(error, headers, retry_after):
+    if retry_after:
+        return retry_after
+    value = _header_value(headers, "Retry-After")
+    if value or error is None:
+        return value
+    value = _header_value(getattr(error, "headers", None), "Retry-After")
+    if value:
+        return value
+    return (getattr(error, "retry_after", None)
+            or getattr(error, "retry_after_s", None))
+
+
+def _classify_error_category(status, lowered: str,
+                             retry_after_s) -> str:
+    if retry_after_s is not None or status == 429:
+        return ERROR_DELAYED
+    if isinstance(status, int) and status in _NON_RETRYABLE_STATUS:
+        return ERROR_NON_RETRYABLE
+    if isinstance(status, int) and status in _RETRYABLE_STATUS:
+        return ERROR_RETRYABLE
+    if any(token in lowered for token in _DELAYED_TOKENS):
+        return ERROR_DELAYED
+    if any(token in lowered for token in _NON_RETRYABLE_TOKENS):
+        return ERROR_NON_RETRYABLE
+    return ERROR_RETRYABLE
+
+
 def classify_delivery_error(error=None, *, status_code: int | None = None,
                             headers=None, retry_after=None,
                             error_text: str = "") -> dict:
@@ -157,50 +203,13 @@ def classify_delivery_error(error=None, *, status_code: int | None = None,
     默认 retryable（保留旧的指数退避语义，不把未知错误误判成毒信）。
     返回 ``{category, retry_after_s, status_code}``。
     """
-    status = status_code
-    if status is None and error is not None:
-        status = getattr(error, "status_code", None)
-        if status is None:
-            status = getattr(error, "status", None)
-    retry_value = retry_after
-    if not retry_value:
-        retry_value = _header_value(headers, "Retry-After")
-    if not retry_value and error is not None:
-        error_headers = getattr(error, "headers", None)
-        retry_value = _header_value(error_headers, "Retry-After")
-    if not retry_value and error is not None:
-        retry_value = getattr(error, "retry_after", None) \
-            or getattr(error, "retry_after_s", None)
+    status = _error_status_code(error, status_code)
+    retry_value = _error_retry_after_value(error, headers, retry_after)
     retry_after_s = parse_retry_after(retry_value)
-
     text = error_text or ""
     if error is not None and not text:
         text = f"{type(error).__name__}: {error}"
-    lowered = text.lower()
-
-    if retry_after_s is not None:
-        category = ERROR_DELAYED
-    elif status == 429:
-        category = ERROR_DELAYED
-    elif isinstance(status, int) and status in {
-            400, 401, 403, 404, 410, 415, 422}:
-        category = ERROR_NON_RETRYABLE
-    elif isinstance(status, int) and status in {
-            408, 409, 425, 500, 502, 503, 504}:
-        category = ERROR_RETRYABLE
-    elif any(token in lowered for token in (
-            "retry-after", "too many requests", "rate limit",
-            "rate limited", "429")):
-        category = ERROR_DELAYED
-    elif any(token in lowered for token in (
-            "400 bad request", "401 unauthorized", "403 forbidden",
-            "404 not found", "410 gone", "415 unsupported media",
-            "422 unprocessable", "invalid request", "bad request",
-            "unauthorized", "forbidden", "not found")):
-        category = ERROR_NON_RETRYABLE
-    else:
-        category = ERROR_RETRYABLE
-
+    category = _classify_error_category(status, text.lower(), retry_after_s)
     if category == ERROR_DELAYED and retry_after_s is None:
         retry_after_s = 1.0
     return {"category": category, "retry_after_s": retry_after_s,

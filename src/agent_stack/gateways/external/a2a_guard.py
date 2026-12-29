@@ -1,0 +1,184 @@
+"""a2a_guard —— A2A client 的错误类型与 URL/传输守卫（纯 stdlib）。
+
+从 a2a_client 拆出的基础层：统一错误形状 A2AClientError、SSRF/凭据
+重定向硬线（_validate_url / _require_same_origin /
+_require_credential_transport / _validate_push_url）以及不跟随重定向的
+_urlopen。a2a_client 原样 re-export 这些名字，既有调用方与测试不受影响。
+"""
+from __future__ import annotations
+
+import ipaddress
+import os
+import urllib.parse
+import urllib.request
+
+#: 私网/回环 push URL 的测试/本机部署开关；默认拒绝 SSRF 面。
+PUSH_PRIVATE_URL_ENV = "AGENT_STACK_A2A_ALLOW_PRIVATE_PUSH_URLS"
+PUSH_PRIVATE_URL_ALIASES = (
+    "AGENT_STACK_A2A_PUSH_ALLOW_PRIVATE",
+    "AGENT_STACK_A2A_PUSH_URL_ALLOW_PRIVATE",
+    "AGENT_STACK_A2A_ALLOW_LOCAL_PUSH_URLS",
+)
+
+#: 云元数据端点：任何来源声明指向它都拒绝（SSRF 硬线，用户配置
+#: 的 base_url 也不例外——把凭据/请求发给元数据服务没有合法用途）。
+_METADATA_HOSTS = frozenset({
+    "169.254.169.254", "169.254.170.2", "fd00:ec2::254",
+    "metadata.google.internal", "metadata.goog"})
+
+
+class A2AClientError(Exception):
+    """client 侧一切失败的统一形状：kind 机器可判，message 人可读。
+
+    kind ∈ disabled / bad_url / http / timeout / network /
+    bad_shape / rpc_error / unknown_skill / missing_token /
+    unsupported / stream_ended / oauth（token 端点失败）
+
+    events_received 只对流式路径有意义：失败前已成功解析的 SSE
+    事件数（0 也如实写，不拿它冒充进度之外的东西）。
+    """
+
+    def __init__(self, kind: str, message: str, *, status: int = 0,
+                 events_received: int = 0):
+        super().__init__(message)
+        self.kind = kind
+        self.status = status
+        self.events_received = events_received
+
+
+def _host_of(parts) -> str:
+    return (parts.hostname or "").strip().lower().rstrip(".")
+
+
+def _is_loopback_host(host: str) -> bool:
+    if host in ("localhost",):
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
+
+
+def _push_private_allowed(env: dict | None = None) -> bool:
+    values = os.environ if env is None else env
+    names = (PUSH_PRIVATE_URL_ENV,) + PUSH_PRIVATE_URL_ALIASES
+    return any(str(values.get(name, "")).strip().lower() in (
+        "1", "true", "on", "yes", "y") for name in names)
+
+
+def _is_blocked_push_host(host: str) -> bool:
+    """字面 IP/本机名 SSRF 粗筛；不做 DNS 解析，避免离线测试发网络请求。"""
+    lowered = host.lower().rstrip(".")
+    if lowered == "localhost" or lowered.endswith(".localhost") \
+            or lowered.endswith(".local"):
+        return True
+    try:
+        addr = ipaddress.ip_address(host)
+    except ValueError:
+        return False
+    return bool(addr.is_loopback or addr.is_private
+                or addr.is_link_local or addr.is_multicast
+                or addr.is_reserved or addr.is_unspecified)
+
+
+def _validate_push_url(url: str, *, env: dict | None = None) -> str:
+    normalized = _validate_url(url, "push_notification.url")
+    parsed = urllib.parse.urlsplit(normalized)
+    host = _host_of(parsed)
+    if not _push_private_allowed(env) and _is_blocked_push_host(host):
+        raise A2AClientError(
+            "push_url_blocked",
+            "push URL 指向回环/私网/链路本地地址；"
+            "如确为本机测试，请设置 "
+            "AGENT_STACK_A2A_ALLOW_PRIVATE_PUSH_URLS=1")
+    return url
+
+
+def _origin(url: str) -> tuple[str, str, int]:
+    parts = urllib.parse.urlsplit(str(url or ""))
+    scheme = parts.scheme.lower()
+    port = parts.port or (443 if scheme == "https" else 80)
+    return scheme, _host_of(parts), port
+
+
+def _validate_url(url: str, what: str) -> str:
+    url = str(url or "").strip()
+    parts = urllib.parse.urlsplit(url)
+    if parts.scheme not in ("http", "https") or not parts.netloc:
+        raise A2AClientError(
+            "bad_url", f"{what} 不是合法 http/https URL：{url[:120]!r}")
+    if parts.username or parts.password:
+        raise A2AClientError(
+            "bad_url", f"{what} 带 userinfo 凭据，拒绝（凭据走 token_env）")
+    if _host_of(parts) in _METADATA_HOSTS:
+        raise A2AClientError(
+            "bad_url", f"{what} 指向云元数据端点，拒绝（SSRF 硬线）")
+    return url
+
+
+def _require_same_origin(url: str, reference_url: str, what: str) -> None:
+    """card 自报端点必须与拉 card 的 origin 一致。
+
+    card 是远端未清洗输入：它自报的 url/tokenUrl 若可指向任意
+    origin，等于让远端决定我方 bearer token / OAuth client_secret
+    发给谁（凭据重定向），也能借我方进程打私网（SSRF）。同 origin
+    是硬线；跨 origin 部署须由用户改配置 card_url 指向新 origin
+    重新拉卡，不由远端一句话搬走凭据。reference 为空（手工构造
+    card、无拉取来源）时不做 origin 判定，凭据面另有 https 硬线。
+    """
+    if not reference_url:
+        return
+    if _origin(url) != _origin(reference_url):
+        raise A2AClientError(
+            "bad_url",
+            f"{what} 与 card 来源不同 origin（{url[:120]!r} vs "
+            f"{reference_url[:120]!r}），拒绝把凭据/请求发往远端"
+            "自报的异地端点；跨 origin 请改配置 card_url 重新拉卡")
+    # 同 origin 但私网：origin 本身是用户配置的 card_url，属显式
+    # 本地/LAN 部署，放行；元数据已在 _validate_url 硬拒。
+
+
+def _require_credential_transport(url: str, what: str) -> None:
+    """带凭据（bearer/OAuth secret）的请求只走 https 或回环 http。"""
+    parts = urllib.parse.urlsplit(str(url or ""))
+    if parts.scheme == "https" or _is_loopback_host(_host_of(parts)):
+        return
+    raise A2AClientError(
+        "bad_url",
+        f"{what} 是明文 http 且非回环地址，拒绝发送凭据"
+        f"（{url[:120]!r}）；请改 https 或本机回环")
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    """拒绝跟随重定向：302 能把带 Authorization 的请求搬到异地
+    origin（urllib 默认跟随且可能转发头）。A2A 端点应直接应答；
+    真要搬家由用户改配置，不由远端响应决定凭据去向。"""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+def _urlopen(req, timeout: float):
+    return urllib.request.build_opener(_NoRedirect).open(
+        req, timeout=timeout)
+
+#: 硬拉闸开关：AGENT_STACK_A2A_CLIENT=off 时显式调用也拒绝联网。
+_KILL_SWITCH = "AGENT_STACK_A2A_CLIENT"
+
+
+def _check_enabled() -> None:
+    v = str(os.environ.get(_KILL_SWITCH, "")).strip().lower()
+    if v in ("0", "off", "false", "no"):
+        raise A2AClientError(
+            "disabled", f"A2A client 已被 {_KILL_SWITCH}={v} 拉闸，拒绝联网")
+
+
+def _auth_headers(token_env: str) -> dict:
+    if not token_env:
+        return {}
+    token = os.environ.get(token_env, "")
+    if not token:
+        raise A2AClientError(
+            "missing_token",
+            f"鉴权环境变量 {token_env} 未设置，联网前拒绝（不裸奔发请求）")
+    return {"Authorization": f"Bearer {token}"}

@@ -276,6 +276,62 @@ def _finalize_lock(store: TopicStore, topic: str):
                 FILELOCK.unlock(fh)
 
 
+def _record_recovered_claim(store, row: dict, prev_recovered: int) -> None:
+    if int(row.get("recovered_claims") or 0) <= prev_recovered:
+        return
+    # 接管了租约过期的 sending 行：上一次发送结果未知，可能已送达。
+    # 事件留痕 + 行上 duplicate_risk 标记，外部按 id 幂等去重。
+    store.append_event(str(row.get("topic") or ""), {
+        "event": "delivery.recovered", "id": row["id"],
+        "attempts": row["attempts"], "duplicate_risk": True,
+        "why": "上一次发送租约过期未落账（可能已发出）；本次投递标记为可能重复"})
+
+
+def _dispatch_with_lease(store, item: str, row: dict, token: str,
+                         sink) -> dict:
+    evidence = (sink or default_sink)(row)
+    row, applied = OUTBOX.try_mark_delivered(
+        item, evidence=json.dumps(evidence, ensure_ascii=False),
+        lease_token=token)
+    if not applied:
+        # 租约已过期并被其他 worker 接管；只有本人完成 delivered
+        # 迁移才能记 sent，不能把接管者的状态当成自己的结果。
+        return row
+    store.append_event(str(row.get("topic") or ""), {
+        "event": "delivery.sent", "id": row["id"],
+        "state": row["state"], "attempts": row["attempts"],
+        "duplicate_risk": bool(row.get("duplicate_risk"))})
+    return row
+
+
+def _record_dispatch_failure(store, item: str, token: str, exc) -> dict:
+    status_code = getattr(exc, "status_code", None) or getattr(
+        exc, "code", None)
+    headers = getattr(exc, "headers", None)
+    retry_after = getattr(exc, "retry_after", None) or getattr(
+        exc, "retry_after_s", None)
+    try:
+        row, applied = OUTBOX.try_mark_attempt(
+            item, f"{type(exc).__name__}: {exc}", lease_token=token,
+            error_obj=exc, status_code=status_code, headers=headers,
+            retry_after_s=retry_after)
+    except Exception:  # noqa: BLE001（记账失败也要释放自己的租约）
+        OUTBOX.release_claim(item, token)
+        raise
+    if not applied:
+        # 旧 token 的失败记账被拒绝；即使接管者已经完成投递或退避，
+        # 也不能把对方的 state/last_error 写成自己的 retry/dead。
+        return row
+    event = "delivery.dead" if row.get("state") == OUTBOX.DEAD \
+        else "delivery.retry"
+    store.append_event(str(row.get("topic") or ""), {
+        "event": event, "id": row["id"], "attempts": row["attempts"],
+        "error_category": str(row.get("last_error_category") or ""),
+        "retry_after_s": row.get("last_retry_after_s"),
+        "why": str(row.get("last_error") or "")[:240]})
+    return row
+
+
 def dispatch_one(row: dict, store: TopicStore | None = None, *,
                  sink=None, owner: str = "", force: bool = True) -> dict:
     """投递一行；发送前抢占行级租约，避免并发重复调用外部 sink。
@@ -295,53 +351,12 @@ def dispatch_one(row: dict, store: TopicStore | None = None, *,
     if claimed is None:
         return OUTBOX.load(item) or row
     row = claimed
-    if int(row.get("recovered_claims") or 0) > prev_recovered:
-        # 接管了租约过期的 sending 行：上一次发送结果未知，可能已送达。
-        # 事件留痕 + 行上 duplicate_risk 标记，外部按 id 幂等去重。
-        store.append_event(str(row.get("topic") or ""), {
-            "event": "delivery.recovered", "id": row["id"],
-            "attempts": row["attempts"], "duplicate_risk": True,
-            "why": "上一次发送租约过期未落账（可能已发出）；本次投递标记为可能重复"})
+    _record_recovered_claim(store, row, prev_recovered)
     token = str((row.get("delivery_lease") or {}).get("token") or "")
     try:
-        evidence = (sink or default_sink)(row)
-        row, applied = OUTBOX.try_mark_delivered(
-            item, evidence=json.dumps(evidence, ensure_ascii=False),
-            lease_token=token)
-        if not applied:
-            # 租约已过期并被其他 worker 接管；只有本人完成 delivered
-            # 迁移才能记 sent，不能把接管者的状态当成自己的结果。
-            return row
-        store.append_event(str(row.get("topic") or ""), {
-            "event": "delivery.sent", "id": row["id"],
-            "state": row["state"], "attempts": row["attempts"],
-            "duplicate_risk": bool(row.get("duplicate_risk"))})
-        return row
+        return _dispatch_with_lease(store, item, row, token, sink)
     except Exception as exc:  # noqa: BLE001
-        status_code = getattr(exc, "status_code", None) or getattr(
-            exc, "code", None)
-        headers = getattr(exc, "headers", None)
-        retry_after = getattr(exc, "retry_after", None) or getattr(
-            exc, "retry_after_s", None)
-        try:
-            row, applied = OUTBOX.try_mark_attempt(
-                item, f"{type(exc).__name__}: {exc}", lease_token=token,
-                error_obj=exc, status_code=status_code, headers=headers,
-                retry_after_s=retry_after)
-        except Exception:  # noqa: BLE001（记账失败也要释放自己的租约）
-            OUTBOX.release_claim(item, token)
-            raise
-        if not applied:
-            # 旧 token 的失败记账被拒绝；即使接管者已经完成投递或退避，
-            # 也不能把对方的 state/last_error 写成自己的 retry/dead。
-            return row
-        event = "delivery.dead" if row.get("state") == OUTBOX.DEAD else "delivery.retry"
-        store.append_event(str(row.get("topic") or ""), {
-            "event": event, "id": row["id"], "attempts": row["attempts"],
-            "error_category": str(row.get("last_error_category") or ""),
-            "retry_after_s": row.get("last_retry_after_s"),
-            "why": str(row.get("last_error") or "")[:240]})
-        return row
+        return _record_dispatch_failure(store, item, token, exc)
 
 
 def submit_external(goal: str, *, store: TopicStore | None = None,

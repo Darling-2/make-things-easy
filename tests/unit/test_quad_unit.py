@@ -726,6 +726,44 @@ class QuadStepTests(unittest.TestCase):
         self.assertEqual([u.unit_id for u in qs.list()], ["root"])
         self.assertFalse(marker.exists())
 
+    def test_children_transaction_replays_lca_contracts_after_crash_window(self):
+        """子节点已提交、LCA 契约合并前崩溃：marker 保留，list() 恢复时重放合并。"""
+        name = self.topic()
+        qs = self.QuadStore(self.store, name)
+        qs.create_children("root", [
+            {"unit_id": "p1", "goal": "g1", "parent_id": "root"},
+            {"unit_id": "p2", "goal": "g2", "parent_id": "root"},
+        ])
+        qs.create_children("p1", [
+            {"unit_id": "a", "goal": "ga", "parent_id": "p1"},
+        ])
+        marker = qs.root / ".children-transaction.json"
+        with patch.object(qs, "_merge_lca_contracts",
+                          side_effect=OSError("crash before contract merge")):
+            with self.assertRaises(OSError):
+                qs.create_children("p2", [
+                    {"unit_id": "c", "goal": "gc", "parent_id": "p2",
+                     "depends_on": ["a"]},
+                ])
+        self.assertTrue(marker.exists())
+        self.assertIn("c", qs.load("p2").children_ids)
+        current = qs.root / "root" / "contracts" / "current.json"
+        before = (json.loads(current.read_text(encoding="utf-8"))
+                  if current.exists() else {"contracts": []})
+        self.assertFalse(any(
+            c.get("consumer_id") == "c" for c in before.get("contracts", [])))
+        self.assertIn("c", {u.unit_id for u in qs.list()})
+        self.assertFalse(marker.exists())
+        bundle = json.loads(current.read_text(encoding="utf-8"))
+        self.assertTrue(any(
+            c.get("provider_id") == "a" and c.get("consumer_id") == "c"
+            for c in bundle.get("contracts", [])), bundle)
+        # 恢复幂等：再次 list() 不重复记契约
+        qs.list()
+        again = json.loads(current.read_text(encoding="utf-8"))
+        self.assertEqual(len(again.get("contracts", [])),
+                         len(bundle.get("contracts", [])))
+
     def test_child_creation_rejects_id_collision_without_partial_rows(self):
         name = self.topic()
         qs = self.QuadStore(self.store, name)
@@ -2150,6 +2188,28 @@ class QuadStepTests(unittest.TestCase):
         self.assertEqual((t2.paused_at, t2.updated_at),
                          (t1.paused_at, t1.updated_at))
 
+    def test_project_topic_premarks_pending_before_terminal_finalize(self):
+        """终态投影先落 pending 再翻相位：收口前被 kill 也能被对账捡起。"""
+        from agent_stack.flow import quad_runner as QR
+        from agent_stack.flow import delivery_dispatch as DD
+        name = self.topic()
+        qs = self.QuadStore(self.store, name)
+        root = qs.load("root")
+        qs.transition("root", QuadPhase.FAILED.value, expected_rev=root.rev)
+        ctx = self.context(name)
+        pending = self.store.dir(name) / "delivery-finalize-pending.json"
+        with patch.object(DD, "finalize_topic", side_effect=SystemExit("killed")):
+            with self.assertRaises(SystemExit):
+                QR._project_topic(ctx)
+        self.assertEqual(self.store.load(name).phase, "failed")
+        self.assertTrue(pending.is_file(),
+                        "set_phase 后、收口前崩溃时必须已留下 pending 标记")
+        out = DD.retry_pending_finalize(self.store)
+        self.assertEqual(out.get("pending"), 1, out)
+        self.assertFalse(pending.exists(), "对账成功后应清理 pending")
+        self.assertTrue(
+            (self.home / "deliverables" / name / "manifest.json").is_file())
+
     def test_wave_lead_and_fatal_are_deterministic(self):
         from itertools import permutations
         from agent_stack.flow import quad_runner as QR
@@ -2381,6 +2441,99 @@ class QuadStepTests(unittest.TestCase):
         self.assertEqual(calls[0], 3)
         after = {u.unit_id: u.to_dict() for u in qs.list() if u.unit_id in revs}
         self.assertEqual(after, before)
+
+    def test_cas_many_recovers_after_process_kill_mid_batch(self):
+        """kill -9 打在逐文件写中途（不进 except）：下次读取按 marker 幂等回滚。"""
+        name = self.topic()
+        qs = self.QuadStore(self.store, name)
+        kids = qs.create_children("root", [
+            {"unit_id": "a", "goal": "ga", "parent_id": "root"},
+            {"unit_id": "b", "goal": "gb", "parent_id": "root"},
+        ])
+        before = {u.unit_id: u.to_dict() for u in qs.list()
+                  if u.unit_id in {"a", "b"}}
+        script = (
+            "import os, sys\n"
+            "sys.path.insert(0, sys.argv[3])\n"
+            "from agent_stack.store.topic import TopicStore\n"
+            "from agent_stack.store.quad import QuadStore\n"
+            "qs = QuadStore(TopicStore(sys.argv[1]), sys.argv[2])\n"
+            "orig = qs._atomic_raw\n"
+            "calls = [0]\n"
+            "def flaky(path, raw):\n"
+            "    calls[0] += 1\n"
+            "    if calls[0] == 2:\n"
+            "        os._exit(9)\n"
+            "    return orig(path, raw)\n"
+            "qs._atomic_raw = flaky\n"
+            "qs.cas_many({'a': 0, 'b': 0},\n"
+            "            {'a': {'control_state': 'paused'},\n"
+            "             'b': {'control_state': 'paused'}})\n"
+        )
+        proc = subprocess.run(
+            [sys.executable, "-c", script, str(self.store.root), name,
+             str(ROOT / "src")],
+            capture_output=True, text=True, timeout=60)
+        self.assertEqual(proc.returncode, 9, proc.stderr)
+        marker = qs.root / ".batch-transaction.json"
+        self.assertTrue(marker.exists())
+        # 不只是 list()：直接 load() 也必须先观察到已回滚的全旧状态
+        self.assertEqual(qs.load("a").to_dict(), before["a"])
+        self.assertEqual(qs.load("b").to_dict(), before["b"])
+        self.assertFalse(marker.exists())
+        after = {u.unit_id: u.to_dict() for u in qs.list()
+                 if u.unit_id in {"a", "b"}}
+        self.assertEqual(after, before)
+
+    def test_reopen_many_rolls_back_all_units_on_mid_batch_failure(self):
+        name = self.topic()
+        qs = self.QuadStore(self.store, name)
+        kids = qs.create_children("root", [
+            {"unit_id": "a", "goal": "ga", "parent_id": "root"},
+            {"unit_id": "b", "goal": "gb", "parent_id": "root"},
+        ])
+        failed = {}
+        for u in kids:
+            rec = qs.transition(u.unit_id, QuadPhase.FAILED.value,
+                                expected_rev=u.rev)
+            failed[u.unit_id] = rec
+        revs = {uid: rec.rev for uid, rec in failed.items()}
+        epochs = {uid: rec.epoch for uid, rec in failed.items()}
+        before = {u.unit_id: u.to_dict() for u in qs.list()
+                  if u.unit_id in revs}
+        orig = qs._atomic_raw
+        calls = [0]
+
+        def flaky(path, raw):
+            calls[0] += 1
+            if calls[0] == 2:
+                raise OSError("disk full (simulated)")
+            return orig(path, raw)
+
+        with patch.object(qs, "_atomic_raw", side_effect=flaky):
+            with self.assertRaises(OSError):
+                qs.reopen_many(
+                    revs, {uid: {} for uid in revs}, expected_epochs=epochs,
+                    resume_phases={uid: QuadPhase.MICRO_PLANNING.value
+                                   for uid in revs})
+        after = {u.unit_id: u.to_dict() for u in qs.list() if u.unit_id in revs}
+        self.assertEqual(after, before)
+        self.assertFalse((qs.root / ".batch-transaction.json").exists())
+
+    def test_corrupt_batch_transaction_marker_is_quarantined_not_fatal(self):
+        name = self.topic()
+        qs = self.QuadStore(self.store, name)
+        kids = qs.create_children("root", [
+            {"unit_id": "a", "goal": "ga", "parent_id": "root"},
+        ])
+        marker = qs.root / ".batch-transaction.json"
+        marker.write_text("{not json", encoding="utf-8")
+        units = {u.unit_id: u for u in qs.list()}
+        self.assertIn("a", units)
+        self.assertEqual(units["a"].rev, kids[0].rev)
+        self.assertFalse(marker.exists())
+        self.assertTrue(any("corrupt" in p.name for p in qs.root.glob(
+            ".batch-transaction.corrupt.*.json")))
 
 
 class StateMatrixTests(unittest.TestCase):

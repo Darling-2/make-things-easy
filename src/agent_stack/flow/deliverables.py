@@ -724,10 +724,13 @@ class _DeliveryCollector:
         keep = {f["path"] for f in self.files} | (
             {REPORT_COPY} if self.report_entry else set())
         keep |= {README, MANIFEST, BRIEF_COPY, SCORECARD_COPY, RESULT_COPY}
-        removed = _prune(self.dest, keep, _old_paths(self.old))
+        # 落盘顺序：先在 manifest 里登记新版本，再清理旧副本。旧顺序先 prune
+        # 后写 manifest，若在两者之间崩溃，旧 manifest 会指向已被删掉的文件；
+        # 新顺序崩溃只会多留旧副本（下一次 collect 再清理），不会出现断链。
         atomic_text(self.dest / README, _render_readme(manifest))
         atomic_text(self.dest / MANIFEST,
                     json.dumps(manifest, ensure_ascii=False, indent=1) + "\n")
+        removed = _prune(self.dest, keep, _old_paths(self.old))
         rebuild_index()
         self.log(f"  ⊙ 交付物已集中：deliverables/{self.topic}（{len(self.files)} 个文件"
                  + (f"，缺 {len(self.missing)}" if self.missing else "")

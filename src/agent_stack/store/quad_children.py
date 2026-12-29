@@ -198,10 +198,12 @@ class QuadChildrenMixin:
         return made, lca_contracts
 
     def _persist_children_locked(self, parent_id: str, made: list[QuadUnit],
-                                 append: bool) -> None:
+                                 append: bool, *,
+                                 lca_contracts: dict | None = None) -> None:
         marker = self.root / ".children-transaction.json"
         self._atomic(marker, {"parent_id": parent_id,
-                              "child_ids": [u.unit_id for u in made]})
+                              "child_ids": [u.unit_id for u in made],
+                              "lca_contracts": lca_contracts or {}})
         try:
             for rec in made:
                 if self._path(rec.unit_id).exists():
@@ -220,7 +222,11 @@ class QuadChildrenMixin:
         except Exception:
             self._recover_children_transaction_locked()
             raise
+        # 契约合并与子节点创建同属一个事务：失败时 marker 保留，下一次
+        # 恢复（list/load/下一次 create）按 marker 幂等重放合并。
+        self._merge_lca_contracts(lca_contracts or {})
         marker.unlink(missing_ok=True)
+        fsync_dir(self.root)
 
     def _merge_lca_contracts(self,
                              lca_contracts: dict[str, list[dict]]) -> None:
@@ -296,7 +302,7 @@ class QuadChildrenMixin:
                         graph.setdefault(row.unit_id, []).append(child)
             graph.setdefault(parent.unit_id, []).extend(u.unit_id for u in made)
             _validate_wait_graph(graph)
-            self._persist_children_locked(parent_id, made, append)
-            self._merge_lca_contracts(lca_contracts)
+            self._persist_children_locked(parent_id, made, append,
+                                          lca_contracts=lca_contracts)
             fsync_dir(self.root)
         return made

@@ -1,5 +1,29 @@
 # 系统现状（STATUS）
 
+> **2026-12-29 四方向外部调研 P0/P1 落地批次（本地提交，未 push）**：
+> ① 可靠性（docs/research/reliability-20261229）：批量 Unit 更新（cas_many/reopen_many/
+> resume_many）引入事务 marker 崩溃回滚与坏 marker 隔离；Topic append_event 对齐文件锁
+> +fsync；终态投影前预写收口 pending 标记覆盖 set_phase 后崩溃窗口；deliverables finalize
+> 先写 manifest 再 prune 旧副本；children 事务 marker 携带 LCA 契约并在恢复时幂等重放；
+> 预留租约时钟回拨夹到 0 并写明 wall clock 假设。新增 kill -9 子进程与回滚回归。
+> ② 提示词/Checker（prompt-eval）：四份 checker 输出 schema 副本对齐（补 complete/
+> evidence_coverage/uncertainties/route_to 与 defects severity/category/repro，清退役
+> scribe）；终审 nit 缺省不拦交付；阈值 0.5/0.75 写进裁判提示词；unresolved/
+> uncertainties 归一合并；新增 ops/checker.defect_anchors 路径级定位校验；planner 微计划
+> 补 outreach 字段与对外审批硬要求；离线评测装置落地 eval/prompt_eval/ 并配
+> tests/unit/test_prompt_eval.py（schema 一致性闸 + 负向自测 + golden 20 例基线）。
+> ③ Benchmark：新增 flow/pilot_stats.py（exact McNemar、题级 win/loss/tie、
+> superiority_gate 与判读说明），pilot_verdict 增加独立于 go 扩样门槛的
+> superiority_claim 及 blockers，freeze_benchmark.EXAM_FILES 纳入 pilot 考卷/评测器。
+> ④ 集成（integration）：落地 scripts/integration-harness.py 离线跨组件联调（Agent Card、
+> Slack/GitHub 验签与重放、A2A 拉卡→send→get→push、outbox 幂等/退避/死信，27 项断言）；
+> outbox 自动退避加 ±25% jitter、新增 dead_letters()/redrive() 与 flow deliveries
+> --dead/--redrive；自动收口路径不再 force 绕退避。Archify 复检 0 error / 1 warning
+> （仅单包集中度）；本地全量回归 **325 通过 / 0 失败 / 30 跳过**；各静态闸全绿。
+> 未做：A2A v1.0.1 profile 升级与双向任务端点、MCP 对齐 2026-07-28、outbox 错误分类/
+> Retry-After、PID 复用启动时间令牌；store/**、roles/checker.md、agents/checker.py、
+> ops/checker.py、final_review.py、flow/quad_*.py 命中冻结区，待人工审阅。
+
 > **2026-12-29 v6.86.0 agent 间交互质量批次（feat/agent-interaction，基线 main 808f30e）**：
 > 审计结论：机制已建成但未成为主链路默认协议，落盘保真强、进模型上下文保真弱。
 > 六批落地：①反馈保真（统一 renderer、确定性 defect_id、按 task 归属、REBUTTAL 解析+

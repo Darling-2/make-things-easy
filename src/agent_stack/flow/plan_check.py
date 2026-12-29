@@ -709,6 +709,65 @@ def _truthy(v: object) -> bool:
     return str(v or "").strip().lower() in ("1", "true", "yes", "y", "是")
 
 
+def _stack_license_problems(label: str, lic: str, note: str,
+                            approved: bool) -> list[str]:
+    """oss 条目的许可证合规检查。"""
+    if not lic:
+        return [f"{label}: 缺 license——许可证未知的方案不能直接采用"]
+    if lic in PERMISSIVE_LICENSES:
+        return []
+    if lic in WEAK_COPYLEFT_LICENSES:
+        if not note:
+            return [f"{label}: {lic} 是弱传染协议，license_note 要写清"
+                    "修改库本身/分发时的开源义务"]
+        return []
+    if lic in STRONG_COPYLEFT_LICENSES:
+        if not (approved and note):
+            return [f"{label}: {lic} 是强传染协议，必须 human_approved=true "
+                    "且 license_note 写清商用/开源义务——等人工决定"]
+        return []
+    if lic in INTERNAL_LICENSES:
+        if not (approved and note):
+            return [f"{label}: license={lic} 不是可核的开源协议，"
+                    "必须人工批准并说明授权来源"]
+        return []
+    return [f"{label}: 许可证 {lic!r} 未知——先调研清楚，"
+            "不能把未知许可证当宽松协议用"]
+
+
+def _stack_entry_problems(e: dict, i: int, names: set[str]) -> list[str]:
+    name = str(e.get("name") or "").strip()
+    label = f"stack[{i}]" + (f" {name}" if name else "")
+    kind = str(e.get("kind") or "").strip().lower()
+    source = str(e.get("source") or "").strip()
+    lic = _norm_license(e.get("license"))
+    note = str(e.get("license_note") or "").strip()
+    approved = _truthy(e.get("human_approved"))
+    why_not = str(e.get("why_not_existing") or "").strip()
+    probs: list[str] = []
+    if not name:
+        probs.append(f"{label}: 缺 name")
+    elif name in names:
+        probs.append(f"{label}: 重名——同一方案只写一条")
+    names.add(name)
+    if kind not in STACK_KINDS:
+        probs.append(f"{label}: kind={kind or '（空）'} 不是 oss|internal|build")
+        return probs
+    if kind in ("oss", "internal") and not source:
+        probs.append(f"{label}: 缺 source（仓库/URL/内部路径）")
+    if kind == "internal":
+        # 仓内实现不需要外部许可证，但写 internal 更清楚。
+        return probs
+    if kind == "build":
+        if not why_not:
+            probs.append(f"{label}: 自研必须写 why_not_existing"
+                         "（查过哪些现成实现、为什么不用）")
+        return probs
+    # kind == oss：许可证是硬信息。
+    probs.extend(_stack_license_problems(label, lic, note, approved))
+    return probs
+
+
 def stack_problems(stack: list[dict] | None, stack_note: str,
                    tasks: list[dict]) -> list[str]:
     """选型声明是否合格。返回空 = 通过；否则是计划级问题（不可剔任务蒙混）。
@@ -722,56 +781,7 @@ def stack_problems(stack: list[dict] | None, stack_note: str,
     probs: list[str] = []
     names: set[str] = set()
     for i, e in enumerate(entries, 1):
-        name = str(e.get("name") or "").strip()
-        label = f"stack[{i}]" + (f" {name}" if name else "")
-        kind = str(e.get("kind") or "").strip().lower()
-        source = str(e.get("source") or "").strip()
-        lic = _norm_license(e.get("license"))
-        note = str(e.get("license_note") or "").strip()
-        approved = _truthy(e.get("human_approved"))
-        why_not = str(e.get("why_not_existing") or "").strip()
-
-        if not name:
-            probs.append(f"{label}: 缺 name")
-        elif name in names:
-            probs.append(f"{label}: 重名——同一方案只写一条")
-        names.add(name)
-        if kind not in STACK_KINDS:
-            probs.append(f"{label}: kind={kind or '（空）'} 不是 oss|internal|build")
-            continue
-        if kind in ("oss", "internal") and not source:
-            probs.append(f"{label}: 缺 source（仓库/URL/内部路径）")
-        if kind == "internal":
-            if not lic:
-                # 仓内实现不需要外部许可证，但写 internal 更清楚。
-                pass
-            continue
-        if kind == "build":
-            if not why_not:
-                probs.append(f"{label}: 自研必须写 why_not_existing"
-                             "（查过哪些现成实现、为什么不用）")
-            continue
-
-        # kind == oss：许可证是硬信息。
-        if not lic:
-            probs.append(f"{label}: 缺 license——许可证未知的方案不能直接采用")
-        elif lic in PERMISSIVE_LICENSES:
-            pass
-        elif lic in WEAK_COPYLEFT_LICENSES:
-            if not note:
-                probs.append(f"{label}: {lic} 是弱传染协议，license_note 要写清"
-                             "修改库本身/分发时的开源义务")
-        elif lic in STRONG_COPYLEFT_LICENSES:
-            if not (approved and note):
-                probs.append(f"{label}: {lic} 是强传染协议，必须 human_approved=true "
-                             "且 license_note 写清商用/开源义务——等人工决定")
-        elif lic in INTERNAL_LICENSES:
-            if not (approved and note):
-                probs.append(f"{label}: license={lic} 不是可核的开源协议，"
-                             "必须人工批准并说明授权来源")
-        else:
-            probs.append(f"{label}: 许可证 {lic!r} 未知——先调研清楚，"
-                         "不能把未知许可证当宽松协议用")
+        probs.extend(_stack_entry_problems(e, i, names))
 
     manifests = sorted({
         norm_rel(x) for t in tasks for x in (t.get("write_set") or [])
@@ -1012,6 +1022,57 @@ def check_plan(tasks: list[dict], *, require_part: bool = False,
     return bad
 
 
+def _outreach_hit(bound: list[dict], original_cmd: str, need: int) -> bool:
+    """绑定审批工作流是否原样纳入验收命令且 min_records 达标。"""
+    if not (original_cmd and need >= 1):
+        return False
+    for t in bound:
+        outreach = t.get("outreach") if isinstance(t.get("outreach"), dict) else {}
+        try:
+            count = int(outreach.get("min_records") or 0)
+        except (TypeError, ValueError, OverflowError):
+            count = 0
+        if count >= need and original_cmd in [
+                str(c).strip() for c in (t.get("verify_commands") or [])]:
+            return True
+    return False
+
+
+def _req_external_contact_missing(rid: str, r: dict, tasks: list[dict],
+                                  cmd: str) -> list[str]:
+    missing: list[str] = []
+    bound = [t for t in tasks
+             if str(t.get("approval") or "") == "external_contact"
+             and rid in [str(x) for x in (t.get("requirement_ids") or [])]]
+    if not bound:
+        missing.append(f"{rid}: external_contact 没有对应的审批工作流")
+    original_cmd = str(r.get("cmd") or "").strip()
+    if not original_cmd:
+        missing.append(f"{rid}: external_contact 需求缺原始验收命令")
+    try:
+        need = int(r.get("min_evidence") or 0)
+    except (TypeError, ValueError, OverflowError):
+        need = 0
+    if need < 1:
+        missing.append(f"{rid}: external_contact 需求缺有效 min_evidence")
+    if bound and original_cmd and need >= 1 \
+            and not _outreach_hit(bound, original_cmd, need):
+        missing.append(f"{rid}: 绑定的审批工作流必须原样纳入验收命令 "
+                       f"`{original_cmd[:80]}` 且 min_records >= min_evidence ({need})")
+    return missing
+
+
+def _req_cmd_missing(rid: str, cls: str, cmd: str,
+                     cmds: list[str]) -> list[str]:
+    if cmd:
+        if cmd in cmds:
+            return []
+        return [f"{rid}: 计划没有原样纳入验收命令 `{cmd[:80]}`"]
+    if cls == "machine":
+        return [f"{rid}: machine 需求缺验收命令"]
+    return []
+
+
 def requirement_uncovered(requirements: list[dict] | None,
                           tasks: list[dict]) -> list[str]:
     """Epic 的每条需求是否被计划真的覆盖。
@@ -1028,42 +1089,9 @@ def requirement_uncovered(requirements: list[dict] | None,
         cls = str(r.get("req_class") or "").strip()
         cmd = str(r.get("cmd") or "").strip()
         if cls == "external_contact":
-            bound = [t for t in tasks
-                     if str(t.get("approval") or "") == "external_contact"
-                     and rid in [str(x) for x in (t.get("requirement_ids") or [])]]
-            if not bound:
-                missing.append(f"{rid}: external_contact 没有对应的审批工作流")
-            original_cmd = str(r.get("cmd") or "").strip()
-            if not original_cmd:
-                missing.append(f"{rid}: external_contact 需求缺原始验收命令")
-            try:
-                need = int(r.get("min_evidence") or 0)
-            except (TypeError, ValueError, OverflowError):
-                need = 0
-            if need < 1:
-                missing.append(f"{rid}: external_contact 需求缺有效 min_evidence")
-            hit = False
-            for t in bound:
-                outreach = t.get("outreach") if isinstance(t.get("outreach"), dict) else {}
-                try:
-                    count = int(outreach.get("min_records") or 0)
-                except (TypeError, ValueError, OverflowError):
-                    count = 0
-                if (original_cmd and need >= 1 and count >= need
-                        and original_cmd in [str(c).strip()
-                                             for c in (t.get("verify_commands") or [])]):
-                    hit = True
-                    break
-            if bound and original_cmd and need >= 1 and not hit:
-                missing.append(f"{rid}: 绑定的审批工作流必须原样纳入验收命令 "
-                               f"`{original_cmd[:80]}` 且 min_records >= min_evidence ({need})")
-            continue
-        if cmd:
-            hit = cmd in cmds
-            if not hit:
-                missing.append(f"{rid}: 计划没有原样纳入验收命令 `{cmd[:80]}`")
-        elif cls == "machine":
-            missing.append(f"{rid}: machine 需求缺验收命令")
+            missing.extend(_req_external_contact_missing(rid, r, tasks, cmd))
+        else:
+            missing.extend(_req_cmd_missing(rid, cls, cmd, cmds))
     return missing
 
 

@@ -543,17 +543,9 @@ def make_reject_ticket(parent_id: str, child_id: str, *, defects: list | None = 
     return ticket
 
 
-def reject_child(qs: QuadStore, parent_id: str, child_id: str,
-                 ticket: dict | None = None, *, root_id: str = "",
-                 acting_attempt: str = "", acting_unit: str = "",
-                 request_id: str = "", reason: str = "",
-                 evidence: list[str] | None = None,
-                 defects: list | None = None,
-                 consumed_f1_round: int | None = None,
-                 max_rejects: int = MAX_REJECTS_PER_EDGE,
-                 max_same: int = MAX_SAME_FINGERPRINT) -> dict:
-    """通用逐层打回：parent 只能打回自己的直接子节点（child_id）。"""
-    ticket = dict(ticket or {})
+def _resolve_reject_edge(qs: QuadStore, parent_id: str, child_id: str,
+                         ticket: dict):
+    """校验逐层打回关系并定位目标节点；返回 (parent_id, child_id, child, target)。"""
     parent_id = qs._safe_id(parent_id)
     child_id = qs._safe_id(child_id)
     units = qs.list()
@@ -577,6 +569,14 @@ def reject_child(qs: QuadStore, parent_id: str, child_id: str,
         if node is None or not node.parent_id:
             raise TargetedReworkError(f"跨层打回被拒绝：{target} 不在 {child_id} 子树内")
         probe = node.parent_id
+    return parent_id, child_id, child, target
+
+
+def _fill_reject_ticket(ticket: dict, parent_id: str, child_id: str,
+                        target: str, reason: str,
+                        evidence: list[str] | None, defects: list | None
+                        ) -> str:
+    """补齐 RejectTicket 的默认字段并返回 error_fingerprint。"""
     if defects and not ticket.get("defects"):
         ticket["defects"] = list(defects)[:12]
     if evidence and not ticket.get("evidence"):
@@ -599,6 +599,12 @@ def reject_child(qs: QuadStore, parent_id: str, child_id: str,
     ticket["parent_id"] = parent_id
     ticket["child_id"] = child_id
     ticket.setdefault("target_unit", target)
+    return fp
+
+
+def _reject_request_id(qs: QuadStore, ticket: dict, parent_id: str,
+                       child_id: str, target: str, child, fp: str,
+                       request_id: str) -> str:
     rid = str(request_id or ticket.get("request_id") or ticket.get("ticket_id")
               or "").strip()
     if not rid:
@@ -609,6 +615,26 @@ def reject_child(qs: QuadStore, parent_id: str, child_id: str,
     rid = qs._safe_id(rid)
     ticket["ticket_id"] = str(ticket.get("ticket_id") or rid)
     ticket["request_id"] = rid
+    return rid
+
+
+def reject_child(qs: QuadStore, parent_id: str, child_id: str,
+                 ticket: dict | None = None, *, root_id: str = "",
+                 acting_attempt: str = "", acting_unit: str = "",
+                 request_id: str = "", reason: str = "",
+                 evidence: list[str] | None = None,
+                 defects: list | None = None,
+                 consumed_f1_round: int | None = None,
+                 max_rejects: int = MAX_REJECTS_PER_EDGE,
+                 max_same: int = MAX_SAME_FINGERPRINT) -> dict:
+    """通用逐层打回：parent 只能打回自己的直接子节点（child_id）。"""
+    ticket = dict(ticket or {})
+    parent_id, child_id, child, target = _resolve_reject_edge(
+        qs, parent_id, child_id, ticket)
+    fp = _fill_reject_ticket(ticket, parent_id, child_id, target, reason,
+                             evidence, defects)
+    rid = _reject_request_id(qs, ticket, parent_id, child_id, target, child,
+                             fp, request_id)
     limit = _reject_limit_reason(qs, parent_id, child_id, fp,
                                  max_rejects=max_rejects, max_same=max_same)
     if limit:

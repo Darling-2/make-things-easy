@@ -286,6 +286,110 @@ def _feed_stdin(stream, data: bytes) -> None:
             pass
 
 
+def _resolve_stall(stall_s, reasoning_floor_s, live) -> tuple[float, float]:
+    if stall_s is None:
+        try:
+            stall_s = float(os.environ.get(
+                "AGENT_STACK_SESSION_STALL_S", "0") or 0)
+        except ValueError:
+            stall_s = 0.0
+    stall_s = max(0.0, float(stall_s or 0))
+    floor_s = float(reasoning_floor_s if reasoning_floor_s is not None
+                    else live.DEFAULT_REASONING_FLOOR_S)
+    return stall_s, floor_s
+
+
+def _limit_context():
+    if os.name != "posix":
+        return [], ("rlimit 不可用：非 POSIX 平台，命令仅受超时与输出上限约束",)
+    return _limit_plan()
+
+
+def _exec_argv(cmd, shell: bool):
+    """返回 (argv_for_error, argv_for_popen)。"""
+    if shell:
+        argv = str(cmd) if not isinstance(cmd, (list, tuple)) else " ".join(
+            str(c) for c in cmd)
+        return argv, argv
+    argv = ([str(c) for c in cmd] if isinstance(cmd, (list, tuple))
+            else shlex.split(str(cmd)))
+    return argv, _native_argv(argv)
+
+
+def _start_pumps(p, out_sink, err_sink, stdin) -> list:
+    threads = [
+        threading.Thread(target=_pump, args=(p.stdout, out_sink),
+                         daemon=True),
+        threading.Thread(target=_pump, args=(p.stderr, err_sink),
+                         daemon=True),
+    ]
+    for th in threads:
+        th.start()
+    if stdin is not None and p.stdin is not None:
+        threading.Thread(
+            target=_feed_stdin,
+            args=(p.stdin, str(stdin).encode("utf-8", "replace")),
+            daemon=True).start()
+    return threads
+
+
+def _wait_process(p, tmo: float, stall_s: float, floor_s: float,
+                  out_sink, err_sink) -> tuple[bool, str]:
+    """等进程退出或超时/空闲看门狗触发；返回 (timed_out, stall_reason)。"""
+    if stall_s > 0:
+        deadline = time.monotonic() + tmo
+        while True:
+            left = deadline - time.monotonic()
+            if left <= 0:
+                return True, ""
+            if p.poll() is not None:
+                return False, ""
+            time.sleep(min(0.5, left))
+            a0, a1 = out_sink.monitor.activity, err_sink.monitor.activity
+            last_ev = max(a0.last_event_at or a0.started_at,
+                          a1.last_event_at or a1.started_at)
+            grace = floor_s if (a0.reasoning_chunks or a1.reasoning_chunks) \
+                else stall_s
+            quiet = time.monotonic() - last_ev
+            if quiet > grace:
+                return True, f"no_activity_{grace:g}s（quiet={quiet:.1f}s）"
+    try:
+        p.wait(timeout=tmo)
+    except subprocess.TimeoutExpired:
+        return True, ""
+    return False, ""
+
+
+def _build_exec_result(p, out_sink, err_sink, t0: float, tmo: float,
+                       timed_out: bool, stall_reason: str,
+                       limit_warnings) -> ExecResult:
+    out, err = out_sink.text(), err_sink.text()
+    truncated = out_sink.truncated or err_sink.truncated
+    a0, a1 = out_sink.monitor.activity, err_sink.monitor.activity
+    ev = max(a0.last_event_at or a0.started_at,
+             a1.last_event_at or a1.started_at)
+    activity = {"bytes": a0.bytes_seen + a1.bytes_seen,
+                "chunks": a0.chunks + a1.chunks,
+                "quiet_s": round(max(0.0, time.monotonic() - ev), 2)}
+    if timed_out:
+        detail = (f"STALL {stall_reason}" if stall_reason
+                  else f"超时（{tmo}s）")
+        return ExecResult(124, out, err or detail, True,
+                          round(time.time() - t0, 2),
+                          truncated=truncated,
+                          warnings=limit_warnings,
+                          activity_bytes=activity["bytes"],
+                          activity_chunks=activity["chunks"],
+                          activity_quiet_s=activity["quiet_s"],
+                          stall_reason=stall_reason)
+    return ExecResult(p.returncode if p.returncode is not None else 124,
+                      out, err, False, round(time.time() - t0, 2),
+                      truncated=truncated, warnings=limit_warnings,
+                      activity_bytes=activity["bytes"],
+                      activity_chunks=activity["chunks"],
+                      activity_quiet_s=activity["quiet_s"])
+
+
 class SubprocessExec:
     """默认实现。**唯一**允许调 subprocess 的地方。
 
@@ -302,6 +406,41 @@ class SubprocessExec:
             raise ValueError(
                 f"default_timeout 必须为正数：{default_timeout!r}")
         self.default_timeout = float(default_timeout)
+
+    def _resolve_timeout(self, timeout) -> float:
+        if timeout is None:
+            return self.default_timeout
+        tmo = float(timeout)
+        if not (math.isfinite(tmo) and tmo > 0):
+            raise ValueError(
+                f"timeout 必须为正数（None=默认 {self.default_timeout}s）："
+                f"{timeout!r}")
+        return tmo
+
+    def _popen(self, argv, popen_argv, *, shell: bool, cwd, env: dict,
+               stdin, plan, t0: float, limit_warnings):
+        """起子进程；返回 (Popen, None) 或 (None, 失败结果)。"""
+        try:
+            p = subprocess.Popen(
+                popen_argv,
+                shell=shell,
+                cwd=str(cwd) if cwd else None,
+                env=env,
+                stdin=subprocess.PIPE if stdin is not None else subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                start_new_session=True,  # 超时才能杀整组
+                preexec_fn=_make_preexec(plan) if plan else None,
+            )
+            return p, None
+        except FileNotFoundError:
+            return None, ExecResult(127, "", f"命令不存在：{argv[0]}", False,
+                                    round(time.time() - t0, 2),
+                                    warnings=limit_warnings)
+        except OSError as exc:
+            return None, ExecResult(126, "", f"{type(exc).__name__}: {exc}", False,
+                                    round(time.time() - t0, 2),
+                                    warnings=limit_warnings)
 
     def run(self, cmd, *, cwd=None, timeout=None, env=None,
             stdin: str | None = None, input: str | None = None,
@@ -321,99 +460,23 @@ class SubprocessExec:
         `stall_reason`，让上层把这一轮迅速交给另一路供应，而不是干等总超时。
         """
         from agent_stack.ports import liveness as _LIVE
-        if stall_s is None:
-            try:
-                stall_s = float(os.environ.get(
-                    "AGENT_STACK_SESSION_STALL_S", "0") or 0)
-            except ValueError:
-                stall_s = 0.0
-        stall_s = max(0.0, float(stall_s or 0))
-        floor_s = float(reasoning_floor_s if reasoning_floor_s is not None
-                        else _LIVE.DEFAULT_REASONING_FLOOR_S)
+        stall_s, floor_s = _resolve_stall(stall_s, reasoning_floor_s, _LIVE)
         if stdin is None and input is not None:
             stdin = input
-        if timeout is None:
-            tmo = self.default_timeout
-        else:
-            tmo = float(timeout)
-            if not (math.isfinite(tmo) and tmo > 0):
-                raise ValueError(
-                    f"timeout 必须为正数（None=默认 {self.default_timeout}s）："
-                    f"{timeout!r}")
-        if shell:
-            argv = str(cmd) if not isinstance(cmd, (list, tuple)) else " ".join(
-                str(c) for c in cmd)
-        else:
-            argv = ([str(c) for c in cmd] if isinstance(cmd, (list, tuple))
-                    else shlex.split(str(cmd)))
+        tmo = self._resolve_timeout(timeout)
+        argv, popen_argv = _exec_argv(cmd, shell)
         t0 = time.time()
         full_env = {**os.environ, **(env or {})}
-        plan, limit_warnings = ([], ()) if os.name != "posix" \
-            else _limit_plan()
-        if os.name != "posix":
-            limit_warnings = ("rlimit 不可用：非 POSIX 平台，命令仅受超时与输出上限约束",)
-        try:
-            p = subprocess.Popen(
-                _native_argv(argv) if not shell else argv,
-                shell=shell,
-                cwd=str(cwd) if cwd else None,
-                env=full_env,
-                stdin=subprocess.PIPE if stdin is not None else subprocess.DEVNULL,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                start_new_session=True,  # 超时才能杀整组
-                preexec_fn=_make_preexec(plan) if plan else None,
-            )
-        except FileNotFoundError:
-            return ExecResult(127, "", f"命令不存在：{argv[0]}", False,
-                              round(time.time() - t0, 2),
-                              warnings=limit_warnings)
-        except OSError as exc:
-            return ExecResult(126, "", f"{type(exc).__name__}: {exc}", False,
-                              round(time.time() - t0, 2),
-                              warnings=limit_warnings)
-
+        plan, limit_warnings = _limit_context()
+        p, err_result = self._popen(
+            argv, popen_argv, shell=shell, cwd=cwd, env=full_env,
+            stdin=stdin, plan=plan, t0=t0, limit_warnings=limit_warnings)
+        if p is None:
+            return err_result
         out_sink, err_sink = _StreamSink(), _StreamSink()
-        threads = [
-            threading.Thread(target=_pump, args=(p.stdout, out_sink),
-                             daemon=True),
-            threading.Thread(target=_pump, args=(p.stderr, err_sink),
-                             daemon=True),
-        ]
-        for th in threads:
-            th.start()
-        if stdin is not None and p.stdin is not None:
-            threading.Thread(
-                target=_feed_stdin,
-                args=(p.stdin, str(stdin).encode("utf-8", "replace")),
-                daemon=True).start()
-        timed_out = False
-        stall_reason = ""
-        if stall_s > 0:
-            deadline = time.monotonic() + tmo
-            while True:
-                left = deadline - time.monotonic()
-                if left <= 0:
-                    timed_out = True
-                    break
-                if p.poll() is not None:
-                    break
-                time.sleep(min(0.5, left))
-                a0, a1 = out_sink.monitor.activity, err_sink.monitor.activity
-                last_ev = max(a0.last_event_at or a0.started_at,
-                              a1.last_event_at or a1.started_at)
-                grace = floor_s if (a0.reasoning_chunks or a1.reasoning_chunks) \
-                    else stall_s
-                quiet = time.monotonic() - last_ev
-                if quiet > grace:
-                    timed_out = True
-                    stall_reason = f"no_activity_{grace:g}s（quiet={quiet:.1f}s）"
-                    break
-        else:
-            try:
-                p.wait(timeout=tmo)
-            except subprocess.TimeoutExpired:
-                timed_out = True
+        threads = _start_pumps(p, out_sink, err_sink, stdin)
+        timed_out, stall_reason = _wait_process(
+            p, tmo, stall_s, floor_s, out_sink, err_sink)
         if timed_out:
             _kill_tree(p.pid)
             try:
@@ -424,31 +487,9 @@ class SubprocessExec:
         # 孙进程若继承管道不放手也不许把调用方拖死。
         for th in threads:
             th.join(timeout=2)
-        out, err = out_sink.text(), err_sink.text()
-        truncated = out_sink.truncated or err_sink.truncated
-        a0, a1 = out_sink.monitor.activity, err_sink.monitor.activity
-        ev = max(a0.last_event_at or a0.started_at,
-                 a1.last_event_at or a1.started_at)
-        activity = {"bytes": a0.bytes_seen + a1.bytes_seen,
-                    "chunks": a0.chunks + a1.chunks,
-                    "quiet_s": round(max(0.0, time.monotonic() - ev), 2)}
-        if timed_out:
-            detail = (f"STALL {stall_reason}" if stall_reason
-                      else f"超时（{tmo}s）")
-            return ExecResult(124, out, err or detail, True,
-                              round(time.time() - t0, 2),
-                              truncated=truncated,
-                              warnings=limit_warnings,
-                              activity_bytes=activity["bytes"],
-                              activity_chunks=activity["chunks"],
-                              activity_quiet_s=activity["quiet_s"],
-                              stall_reason=stall_reason)
-        return ExecResult(p.returncode if p.returncode is not None else 124,
-                          out, err, False, round(time.time() - t0, 2),
-                          truncated=truncated, warnings=limit_warnings,
-                          activity_bytes=activity["bytes"],
-                          activity_chunks=activity["chunks"],
-                          activity_quiet_s=activity["quiet_s"])
+        return _build_exec_result(p, out_sink, err_sink, t0, tmo, timed_out,
+                                  stall_reason, limit_warnings)
+
 
 
 # 模块级默认实例：调用方不想持有依赖时用它（生产/测试都可以替换）

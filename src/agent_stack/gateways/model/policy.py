@@ -642,6 +642,48 @@ def snapshot() -> dict:
     return {"entries": out, "holds": st.get("holds") or {}}
 
 
+def _available_pass(e: dict, *, hermes_only: bool, max_score: float | None,
+                    exclude_family: str, provider: str, policy_cfg,
+                    is_dead, only_free: bool) -> bool:
+    """候选的资格过滤：hermes 会话走 _eligible，直连走本地规则。"""
+    if hermes_only:
+        return _eligible(e, max_score, exclude_family, provider, True,
+                         policy_cfg, is_dead)
+    if is_dead(e):
+        return False                  # 没密钥/已下线：选了也一定失败
+    if only_free and _paid(e):
+        return False                  # 付费模型：默认不碰
+    fam = str(e.get("family") or "")
+    # **支持逗号分隔的多个家族**：双重盲审要求"第二个裁判既不是实现者的
+    # 家族、也不是第一个裁判的家族"。原来只能排一个，于是第二次调用要么
+    # 排不掉第一个裁判（可能又选中它，等于同一个模型判两遍），
+    # 要么得在外面过滤候选——而过滤候选会让"降级顺序"失效。
+    if exclude_family and fam.casefold() in _family_set(exclude_family):
+        return False
+    if provider and (e.get("provider") or "gateway") != provider:
+        return False
+    if max_score is not None and float(e.get("score") or 0) > max_score:
+        return False
+    return True
+
+
+def _available_candidate(e: dict, st: dict, holds: dict, mine: dict,
+                         agent: str, now: float, include_cooling: bool,
+                         include_held: bool) -> tuple[dict, bool, bool] | None:
+    """冷却/占用过滤并构造候选行；返回 (row, cooling, held) 或 None。"""
+    k = key_of(e["model"], e.get("provider") or "gateway")
+    rec = (st.get("entries") or {}).get(k) or {}
+    cooling = float(rec.get("cooldown_until") or 0) > now
+    if cooling and not include_cooling:
+        return None
+    holder = next((a for a, h in holds.items()
+                   if (h or {}).get("key") == k and a != agent), "")
+    if holder and not include_held:
+        return None                   # 别的 agent 正在用，换一个
+    row = {**e, "key": k, "mine": mine.get("key") == k}
+    return row, cooling, bool(holder)
+
+
 def available(agent: str = "", exclude_family: str = "",
               include_cooling: bool = False,
               provider: str = "", max_score: float | None = None,
@@ -676,42 +718,21 @@ def available(agent: str = "", exclude_family: str = "",
     out: list[dict] = []
     over: list[dict] = []                 # 打满自己额度的，排到最后而不是剔除
     for e in entries():
-        if hermes_only:
-            if not _eligible(e, max_score, exclude_family, provider, True,
-                             policy_cfg, is_dead):
-                continue
-        else:
-            if is_dead(e):
-                continue                  # 没密钥/已下线：选了也一定失败
-            if only_free and _paid(e):
-                continue                  # 付费模型：默认不碰
-        fam = str(e.get("family") or "")
-        # **支持逗号分隔的多个家族**：双重盲审要求"第二个裁判既不是实现者的
-        # 家族、也不是第一个裁判的家族"。原来只能排一个，于是第二次调用要么
-        # 排不掉第一个裁判（可能又选中它，等于同一个模型判两遍），
-        # 要么得在外面过滤候选——而过滤候选会让"降级顺序"失效。
-        if not hermes_only:
-            if exclude_family and fam.casefold() in _family_set(exclude_family):
-                continue
-            if provider and (e.get("provider") or "gateway") != provider:
-                continue
-            if max_score is not None and float(e.get("score") or 0) > max_score:
-                continue
-        k = key_of(e["model"], e.get("provider") or "gateway")
-        rec = (st.get("entries") or {}).get(k) or {}
-        cooling = float(rec.get("cooldown_until") or 0) > now
-        if cooling and not include_cooling:
+        if not _available_pass(e, hermes_only=hermes_only,
+                               max_score=max_score,
+                               exclude_family=exclude_family,
+                               provider=provider, policy_cfg=policy_cfg,
+                               is_dead=is_dead, only_free=only_free):
             continue
-        holder = next((a for a, h in holds.items()
-                       if (h or {}).get("key") == k and a != agent), "")
-        if holder and not include_held:
-            continue                      # 别的 agent 正在用，换一个
-        row = {**e, "key": k, "mine": mine.get("key") == k}
-        if not apply_order:
-            row["available_now"] = not cooling and not holder
+        picked = _available_candidate(e, st, holds, mine, agent, now,
+                                      include_cooling, include_held)
+        if picked is None:
+            continue
+        row, cooling, held = picked
         if apply_order:
             (over if over_quota(e, recent, daily) else out).append(row)
         else:
+            row["available_now"] = not cooling and not held
             out.append(row)
     if not apply_order:
         return out

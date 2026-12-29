@@ -334,6 +334,118 @@ def _live_models(name: str, timeout: int = 20) -> list[str]:
         return []
 
 
+def _rank_index() -> dict[tuple[str, str], dict]:
+    """排序表里的 provider 是**上游标签**（custom/ovh/kilo…），不是供应商名。
+    直接拿 (provider, model) 比会一条都对不上——必须先用 resolve() 归一，
+    才知道"这条登记的是哪家的哪个模型"。"""
+    rank: dict[tuple[str, str], dict] = {}
+    for e in policy.entries():
+        m = str(e["model"])
+        lbl = str(e.get("provider") or "gateway")
+        rank[(providers.resolve(m, lbl).name, m)] = e
+    return rank
+
+
+def _inventory_manager(p) -> dict:
+    # 管理工具（magpie）单独列，不混进"接了几家模型源"这个数字里。
+    return {
+        "name": p.name, "base_url": p.base_url, "role": p.role,
+        "priority": p.priority, "has_key": bool(p.key),
+        "models": len(_live_models(p.name)),
+        "note": "模型管理软件，不是模型源；它的 auto:* 是选择器，不登记",
+    }
+
+
+def _merge_model_names(declared: dict, seen_live: list) -> list[str]:
+    names: list[str] = []
+    for m in list(declared) + list(seen_live):
+        if m and m not in names:
+            names.append(m)
+    return names
+
+
+def _inventory_model_row(p, m: str, declared: dict, seen_live: list,
+                         rank: dict, used: dict,
+                         include_state: bool) -> dict:
+    r = rank.get((p.name, m))
+    u = used.get(m) or {}
+    row = {
+        "model": m,
+        "provider": p.name,
+        "declared": m in declared,
+        "live": m in seen_live,
+        "ranked": r is not None,
+        "chat": bool(p.meta(m).get("chat", True)),
+        "family": str((r or {}).get("family") or p.meta(m).get("family") or ""),
+        "score": float((r or {}).get("score") or 0),
+        "free": (r or {}).get("free") is not False,
+        "calls": int(u.get("calls") or 0),
+        "ok_rate": float(u.get("ok_rate") or 0),
+    }
+    if include_state:
+        # 快照的键是 `provider::model`，而这里的 provider 用的是
+        # **排序表的标签**（网关下面还有 custom/ovh/kilo 等上游标签）。
+        # 用真实供应商名去查会查不到——那是两套命名，必须对齐。
+        lbl = str((r or {}).get("provider") or p.name)
+        row["state"] = (probe_mod.state_of(m, lbl)
+                        or str((r or {}).get("state") or ""))
+    return row
+
+
+def _inventory_provider_entry(p, declared: dict, seen_live: list,
+                              names: list[str], rank: dict,
+                              rows: list[dict], eg: str) -> dict:
+    return {
+        "name": p.name,
+        "base_url": p.base_url,
+        "kind": str(p.spec.get("kind") or "openai"),
+        "priority": p.priority,
+        "dynamic": p.dynamic,
+        "keyless": p.keyless,
+        "has_key": bool(p.key),
+        # 会话实际会用的 provider（按出口取）。单出口时是 llmhub。
+        "hermes_provider": p.endpoint.hermes_provider,
+        "egress": eg,
+        "declared": len(declared),
+        "live": len(seen_live),
+        "ranked": sum(1 for m in names if (p.name, m) in rank),
+        "total": len(names),
+        "chat": sum(1 for x in rows if x["chat"]),
+    }
+
+
+def _inventory_source(p, rank: dict, used: dict, *, eg: str,
+                      live: bool, timeout: int,
+                      include_state: bool) -> tuple[dict, list[dict]]:
+    declared = p.models(chat_only=False)
+    # 对所有来源都问一次 /v1/models：直连的 nvidia 也会新增模型，
+    # 只查"动态或没声明"的会让清单永远落后于现实。
+    # `live=False` 可以跳过（离线环境 / 只想看静态表）。
+    # 单出口时只有出口问目录；其他来源只看 declared（目录元数据）。
+    seen_live = (_live_models(p.name, timeout)
+                 if live and (not eg or p.name == eg) else [])
+    names = _merge_model_names(declared, seen_live)
+    rows = [_inventory_model_row(p, m, declared, seen_live, rank, used,
+                                 include_state) for m in names]
+    entry = _inventory_provider_entry(p, declared, seen_live, names, rank,
+                                      rows, eg)
+    return entry, rows
+
+
+def _inventory_totals(provs: list[dict], managers: list[dict],
+                      models: list[dict], states: dict[str, int]) -> dict:
+    return {
+        "providers": len(provs),
+        "managers": len(managers),
+        "models": len(models),
+        "ranked": sum(1 for m in models if m["ranked"]),
+        "chat": sum(1 for m in models if m["chat"]),
+        "free": sum(1 for m in models if m["free"]),
+        "paid": sum(1 for m in models if not m["free"]),
+        "states": states,
+    }
+
+
 def inventory(*, include_state: bool = True, live: bool = True,
               timeout: int = 8) -> dict:
     """**全部供应商 + 全部模型**的一张总表。
@@ -347,15 +459,7 @@ def inventory(*, include_state: bool = True, live: bool = True,
     只出现在 `live` 里的模型是"接得进来但还没登记"——用 `register()` 收编。
     """
     used = {e["model"]: e for e in usage.by_model(None)}
-    # 排序表里的 provider 是**上游标签**（custom/ovh/kilo…），不是供应商名。
-    # 直接拿 (provider, model) 比会一条都对不上——必须先用 resolve() 归一，
-    # 才知道"这条登记的是哪家的哪个模型"。
-    rank: dict[tuple[str, str], dict] = {}
-    for e in policy.entries():
-        m = str(e["model"])
-        lbl = str(e.get("provider") or "gateway")
-        rank[(providers.resolve(m, lbl).name, m)] = e
-
+    rank = _rank_index()
     provs: list[dict] = []
     managers: list[dict] = []
     models: list[dict] = []
@@ -364,67 +468,13 @@ def inventory(*, include_state: bool = True, live: bool = True,
     eg = providers.egress_name()
     for p in _providers():
         if not p.is_source:
-            # 管理工具（magpie）单独列，不混进"接了几家模型源"这个数字里。
-            managers.append({
-                "name": p.name, "base_url": p.base_url, "role": p.role,
-                "priority": p.priority, "has_key": bool(p.key),
-                "models": len(_live_models(p.name)),
-                "note": "模型管理软件，不是模型源；它的 auto:* 是选择器，不登记",
-            })
+            managers.append(_inventory_manager(p))
             continue
-        declared = p.models(chat_only=False)
-        # 对所有来源都问一次 /v1/models：直连的 nvidia 也会新增模型，
-        # 只查"动态或没声明"的会让清单永远落后于现实。
-        # `live=False` 可以跳过（离线环境 / 只想看静态表）。
-        # 单出口时只有出口问目录；其他来源只看 declared（目录元数据）。
-        seen_live = (_live_models(p.name, timeout)
-                     if live and (not eg or p.name == eg) else [])
-        names: list[str] = []
-        for m in list(declared) + list(seen_live):
-            if m and m not in names:
-                names.append(m)
-        for m in names:
-            r = rank.get((p.name, m))
-            u = used.get(m) or {}
-            row = {
-                "model": m,
-                "provider": p.name,
-                "declared": m in declared,
-                "live": m in seen_live,
-                "ranked": r is not None,
-                "chat": bool(p.meta(m).get("chat", True)),
-                "family": str((r or {}).get("family") or p.meta(m).get("family") or ""),
-                "score": float((r or {}).get("score") or 0),
-                "free": (r or {}).get("free") is not False,
-                "calls": int(u.get("calls") or 0),
-                "ok_rate": float(u.get("ok_rate") or 0),
-            }
-            if include_state:
-                # 快照的键是 `provider::model`，而这里的 provider 用的是
-                # **排序表的标签**（网关下面还有 custom/ovh/kilo 等上游标签）。
-                # 用真实供应商名去查会查不到——那是两套命名，必须对齐。
-                lbl = str((r or {}).get("provider") or p.name)
-                row["state"] = (probe_mod.state_of(m, lbl)
-                                or str((r or {}).get("state") or ""))
-            models.append(row)
-        provs.append({
-            "name": p.name,
-            "base_url": p.base_url,
-            "kind": str(p.spec.get("kind") or "openai"),
-            "priority": p.priority,
-            "dynamic": p.dynamic,
-            "keyless": p.keyless,
-            "has_key": bool(p.key),
-            # 会话实际会用的 provider（按出口取）。单出口时是 llmhub。
-            "hermes_provider": p.endpoint.hermes_provider,
-            "egress": providers.egress_name(),
-            "declared": len(declared),
-            "live": len(seen_live),
-            "ranked": sum(1 for m in names if (p.name, m) in rank),
-            "total": len(names),
-            "chat": sum(1 for x in models
-                        if x["provider"] == p.name and x["chat"]),
-        })
+        entry, rows = _inventory_source(
+            p, rank, used, eg=eg, live=live, timeout=timeout,
+            include_state=include_state)
+        models.extend(rows)
+        provs.append(entry)
     states: dict[str, int] = {}
     if include_state:
         for m in models:
@@ -435,16 +485,7 @@ def inventory(*, include_state: bool = True, live: bool = True,
         "providers": provs,
         "managers": managers,
         "models": models,
-        "totals": {
-            "providers": len(provs),
-            "managers": len(managers),
-            "models": len(models),
-            "ranked": sum(1 for m in models if m["ranked"]),
-            "chat": sum(1 for m in models if m["chat"]),
-            "free": sum(1 for m in models if m["free"]),
-            "paid": sum(1 for m in models if not m["free"]),
-            "states": states,
-        },
+        "totals": _inventory_totals(provs, managers, models, states),
     }
 
 

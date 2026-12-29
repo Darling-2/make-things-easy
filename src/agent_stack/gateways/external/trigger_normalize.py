@@ -273,20 +273,28 @@ def _github_login(obj: dict, key: str, label: str) -> str:
     return _github_opt_str(who, "login", f"{label}.login")
 
 
+def _github_issue_action_and_labels(cfg: TriggerConfig, payload: dict):
+    action = str(payload.get("action") or "")
+    if cfg.actions and action not in cfg.actions:
+        return action, None
+    issue = payload["issue"]
+    labels = [str(x.get("name") or "") if isinstance(x, dict) else str(x)
+              for x in (issue.get("labels") or [])]
+    if cfg.labels and not (set(labels) & set(cfg.labels)):
+        return action, None
+    return action, labels
+
+
 def normalize_github_issue(cfg: TriggerConfig, payload: dict
                            ) -> NormalizedRequest | None:
     """GitHub issues webhook 形状。不受理的 action/label 返回 None
     （这是过滤不是错误）；形状坏掉抛 TriggerError。"""
     if not isinstance(payload, dict) or not isinstance(payload.get("issue"), dict):
         raise TriggerError("github_issue payload 缺 issue 对象")
-    action = str(payload.get("action") or "")
-    if cfg.actions and action not in cfg.actions:
+    action, labels = _github_issue_action_and_labels(cfg, payload)
+    if labels is None:
         return None
     issue = payload["issue"]
-    labels = [str(x.get("name") or "") if isinstance(x, dict) else str(x)
-              for x in (issue.get("labels") or [])]
-    if cfg.labels and not (set(labels) & set(cfg.labels)):
-        return None
     repo = str((payload.get("repository") or {}).get("full_name") or "")
     number = issue.get("number")
     if not repo or number is None:
@@ -337,6 +345,13 @@ def _github_pull_request_request(cfg: TriggerConfig, payload: dict, repo: str, d
               "repo": repo, "number": number, "action": action})
 
 
+def _github_push_messages(payload: dict):
+    commits = [c for c in (payload.get("commits") or [])
+               if isinstance(c, dict)]
+    messages = [str(c.get("message") or "").strip() for c in commits]
+    return commits, [m for m in messages if m]
+
+
 def _github_push_request(cfg: TriggerConfig, payload: dict, repo: str, delivery: str,
     event_type: str):
     """GitHub push 事件归一化（删分支过滤、消息拼接）。"""
@@ -346,11 +361,7 @@ def _github_push_request(cfg: TriggerConfig, payload: dict, repo: str, delivery:
         return None
     head = payload.get("head_commit") \
         if isinstance(payload.get("head_commit"), dict) else {}
-    commits = [c for c in (payload.get("commits") or [])
-               if isinstance(c, dict)]
-    messages = [str(c.get("message") or "").strip()
-                for c in commits]
-    messages = [m for m in messages if m]
+    commits, messages = _github_push_messages(payload)
     ref = str(payload.get("ref") or "")
     title = (str(head.get("message") or "").strip().splitlines()
              or [f"push {ref}"])[0][:120]
@@ -369,6 +380,18 @@ def _github_push_request(cfg: TriggerConfig, payload: dict, repo: str, delivery:
         meta={"platform": "github", "event_type": event_type,
               "repo": repo, "ref": ref, "after": after,
               "commits": len(commits)})
+
+
+def _github_workflow_body(run: dict, name: str, repo: str, branch: str,
+                          sha: str, conclusion: str) -> str:
+    body_lines = [f"workflow {name} 在 {repo}"
+                  f"{f' 的 {branch} 分支' if branch else ''}"
+                  f"运行失败（结论 {conclusion}），定位并修复。"]
+    if sha:
+        body_lines.append(f"head_sha: {sha}")
+    if run.get("event"):
+        body_lines.append(f"触发事件: {run['event']}")
+    return "\n".join(body_lines)
 
 
 def _github_workflow_run_request(cfg: TriggerConfig, payload: dict, repo: str, delivery: str,
@@ -395,19 +418,13 @@ def _github_workflow_run_request(cfg: TriggerConfig, payload: dict, repo: str, d
     sha = str(run.get("head_sha") or "")
     attempt = run.get("run_attempt")
     actor = str((run.get("actor") or {}).get("login") or "")
-    body_lines = [f"workflow {name} 在 {repo}"
-                  f"{f' 的 {branch} 分支' if branch else ''}"
-                  f"运行失败（结论 {conclusion}），定位并修复。"]
-    if sha:
-        body_lines.append(f"head_sha: {sha}")
-    if run.get("event"):
-        body_lines.append(f"触发事件: {run['event']}")
+    body = _github_workflow_body(run, name, repo, branch, sha, conclusion)
     return _request(
         cfg,
         goal=_compose_goal(
             f"CI 失败：{name}"
             f"{f'（{branch}）' if branch else ''}",
-            "\n".join(body_lines), cfg.goal_template),
+            body, cfg.goal_template),
         event_key=delivery or (
             f"{repo}:workflow_run:{run_id}:"
             f"{attempt if attempt is not None else run.get('updated_at') or ''}"),
@@ -538,6 +555,30 @@ def _github_discussion_request(cfg: TriggerConfig, payload: dict, repo: str, del
               "category": cat_name, "category_slug": cat_slug})
 
 
+def _github_event_type(payload: dict) -> str:
+    event_type = str(payload.get("github_event") or "")
+    if event_type:
+        return event_type
+    if isinstance(payload.get("issue"), dict):
+        return "issues"
+    if isinstance(payload.get("pull_request"), dict):
+        return "pull_request"
+    if isinstance(payload.get("workflow_run"), dict):
+        return "workflow_run"
+    if isinstance(payload.get("release"), dict):
+        return "release"
+    if isinstance(payload.get("discussion"), dict):
+        return "discussion"
+    if "ref" in payload and "commits" in payload:
+        return "push"
+    if "zen" in payload and "hook_id" in payload:
+        return "ping"
+    raise TriggerError(
+        "github payload 认不出事件形状（缺 X-GitHub-Event "
+        "且无 issue/pull_request/push/workflow_run/"
+        "release/discussion 字段），拒绝按通用形状受理")
+
+
 def normalize_github_event(cfg: TriggerConfig, payload: dict
                            ) -> NormalizedRequest | None:
     """GitHub webhook 形状（kind=webhook + scheme=github）。
@@ -558,27 +599,7 @@ def normalize_github_event(cfg: TriggerConfig, payload: dict
     """
     if not isinstance(payload, dict):
         raise TriggerError("github payload 不是对象")
-    event_type = str(payload.get("github_event") or "")
-    if not event_type:
-        if isinstance(payload.get("issue"), dict):
-            event_type = "issues"
-        elif isinstance(payload.get("pull_request"), dict):
-            event_type = "pull_request"
-        elif isinstance(payload.get("workflow_run"), dict):
-            event_type = "workflow_run"
-        elif isinstance(payload.get("release"), dict):
-            event_type = "release"
-        elif isinstance(payload.get("discussion"), dict):
-            event_type = "discussion"
-        elif "ref" in payload and "commits" in payload:
-            event_type = "push"
-        elif "zen" in payload and "hook_id" in payload:
-            event_type = "ping"
-        else:
-            raise TriggerError(
-                "github payload 认不出事件形状（缺 X-GitHub-Event "
-                "且无 issue/pull_request/push/workflow_run/"
-                "release/discussion 字段），拒绝按通用形状受理")
+    event_type = _github_event_type(payload)
     if event_type == "ping":
         return None
     if event_type in GITHUB_EVENT_TYPES and \

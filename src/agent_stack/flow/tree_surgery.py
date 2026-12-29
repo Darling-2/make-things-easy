@@ -75,6 +75,48 @@ def _as_share(raw) -> float | None:
     return value if math.isfinite(value) else None
 
 
+def _rebalance_proposed(rows, shares, ids, problems) -> dict:
+    if isinstance(shares, (list, tuple)):
+        if len(shares) != len(rows):
+            problems.append("shares list 长度与 children 不一致")
+            return {}
+        return dict(zip(ids, shares))
+    if isinstance(shares, dict):
+        return dict(shares)
+    problems.append("shares 必须是 dict 或 list")
+    return {}
+
+
+def _rebalance_apply_row(row, uid: str, proposed: dict, new_shares: dict,
+                         frozen: list, changed: dict, problems: list) -> None:
+    current = _current_share(row)
+    if uid in proposed:
+        value = _as_share(proposed[uid])
+        if value is None:
+            problems.append(f"{uid} 的新份额不是有限数字：{proposed[uid]!r}")
+            return
+    elif current is not None:
+        value = current
+    else:
+        problems.append(f"{uid} 无现份额且未给新份额，无法守恒计算")
+        return
+    if _is_terminal(row):
+        frozen.append(uid)
+        if current is not None and abs(value - current) > _EPS:
+            problems.append(
+                f"{uid} 已终态/退役，份额冻结（现 {current}，"
+                f"提议 {value}）；已结算的账不许事后改写")
+            return
+        value = current if current is not None else value
+    if not MIN_SHARE - _EPS <= value <= TOTAL_SHARE + _EPS:
+        problems.append(
+            f"{uid} 份额 {value} 不在 {MIN_SHARE}..{TOTAL_SHARE}")
+        return
+    new_shares[uid] = round(value, 6)
+    if current is None or abs(value - current) > _EPS:
+        changed[uid] = {"from": current, "to": round(value, 6)}
+
+
 def rebalance(parent, children, shares) -> dict:
     """校验并计算子份额再分配（纯函数，不落盘）。
 
@@ -89,17 +131,7 @@ def rebalance(parent, children, shares) -> dict:
     ids = [_unit_id(c) for c in rows]
     if len(ids) != len(set(ids)):
         problems.append("children 存在重复 unit_id")
-    if isinstance(shares, (list, tuple)):
-        if len(shares) != len(rows):
-            problems.append("shares list 长度与 children 不一致")
-            proposed = {}
-        else:
-            proposed = dict(zip(ids, shares))
-    elif isinstance(shares, dict):
-        proposed = dict(shares)
-    else:
-        problems.append("shares 必须是 dict 或 list")
-        proposed = {}
+    proposed = _rebalance_proposed(rows, shares, ids, problems)
     unknown = sorted(set(proposed) - set(ids))
     if unknown:
         problems.append(f"shares 含未知子 Unit：{unknown}")
@@ -108,33 +140,9 @@ def rebalance(parent, children, shares) -> dict:
     frozen: list[str] = []
     changed: dict[str, dict] = {}
     for row in rows:
-        uid = _unit_id(row)
-        current = _current_share(row)
-        if uid in proposed:
-            value = _as_share(proposed[uid])
-            if value is None:
-                problems.append(f"{uid} 的新份额不是有限数字：{proposed[uid]!r}")
-                continue
-        elif current is not None:
-            value = current
-        else:
-            problems.append(f"{uid} 无现份额且未给新份额，无法守恒计算")
-            continue
-        if _is_terminal(row):
-            frozen.append(uid)
-            if current is not None and abs(value - current) > _EPS:
-                problems.append(
-                    f"{uid} 已终态/退役，份额冻结（现 {current}，"
-                    f"提议 {value}）；已结算的账不许事后改写")
-                continue
-            value = current if current is not None else value
-        if not MIN_SHARE - _EPS <= value <= TOTAL_SHARE + _EPS:
-            problems.append(
-                f"{uid} 份额 {value} 不在 {MIN_SHARE}..{TOTAL_SHARE}")
-            continue
-        new_shares[uid] = round(value, 6)
-        if current is None or abs(value - current) > _EPS:
-            changed[uid] = {"from": current, "to": round(value, 6)}
+        _rebalance_apply_row(
+            row, _unit_id(row), proposed, new_shares, frozen, changed,
+            problems)
 
     total = round(sum(new_shares.values()), 6)
     if not problems and total > TOTAL_SHARE + 1e-6:
@@ -154,7 +162,6 @@ def rebalance(parent, children, shares) -> dict:
         "changed": changed if ok else {},
     }
 
-
 def _normalize_units(units) -> dict[str, object]:
     if isinstance(units, dict):
         rows = []
@@ -165,6 +172,35 @@ def _normalize_units(units) -> dict[str, object]:
     else:
         rows = list(units or [])
     return {_unit_id(r): r for r in rows if _unit_id(r)}
+
+
+def _prune_dependents(by_id: dict, retire: set[str]) -> list[str]:
+    return sorted(
+        uid for uid, row in by_id.items()
+        if uid not in retire
+        and retire.intersection(
+            str(d) for d in (_get(row, "depends_on", default=[]) or [])))
+
+
+def _prune_sort_key(by_id: dict, uid: str):
+    seq = _get(by_id[uid], "created_seq", default=0)
+    return (seq if isinstance(seq, (int, float)) else 0, uid)
+
+
+def _prune_lists(by_id: dict, children_of: dict, retire: set[str],
+                 target: str, parent_id: str):
+    key = lambda uid: _prune_sort_key(by_id, uid)
+    already_retired = sorted(
+        (uid for uid in retire
+         if str(_get(by_id[uid], "control_state", default="") or "").lower()
+         == "retired"), key=key)
+    siblings = sorted(
+        (uid for uid in children_of.get(parent_id, ())
+         if uid != target), key=key) if parent_id else []
+    preserved_completed = sorted(
+        (uid for uid, row in by_id.items()
+         if uid not in retire and _phase(row) == "COMPLETED"), key=key)
+    return already_retired, siblings, preserved_completed
 
 
 def prune_plan(units, target_id: str, *, reason: str = "") -> dict:
@@ -186,56 +222,19 @@ def prune_plan(units, target_id: str, *, reason: str = "") -> dict:
     parent_id = str(_get(by_id[target], "parent_id", default="") or "")
     if not parent_id:
         problems.append("根 Unit 不可 prune（整树终止走 topic 级流程）")
-
-    children_of: dict[str, set[str]] = {uid: set() for uid in by_id}
-    for uid, row in by_id.items():
-        pid = str(_get(row, "parent_id", default="") or "")
-        if pid in children_of:
-            children_of[pid].add(uid)
-        for cid in _get(row, "children_ids", default=[]) or []:
-            cid = str(cid)
-            if cid in by_id:
-                children_of[uid].add(cid)
-
-    retire: set[str] = set()
-    stack = [target]
-    while stack:
-        uid = stack.pop()
-        if uid in retire:
-            continue
-        retire.add(uid)
-        stack.extend(children_of.get(uid, ()))
-
-    dependents = sorted(
-        uid for uid, row in by_id.items()
-        if uid not in retire
-        and retire.intersection(
-            str(d) for d in (_get(row, "depends_on", default=[]) or [])))
+    children_of = _children_map(by_id)
+    retire = _subtree(children_of, target)
+    dependents = _prune_dependents(by_id, retire)
     if dependents:
         problems.append(
             f"子树外 Unit 依赖目标产物：{dependents}；"
             "先处理依赖再 prune，不静默 discard 依赖者")
-    active = sorted(
-        uid for uid in retire
-        if str(_get(by_id[uid], "active_attempt_id", default="") or ""))
+    active = _active_in(by_id, retire)
     if active:
         problems.append(f"目标子树有活跃 attempt：{active}；先到安全点再 prune")
-
-    def sort_key(uid: str):
-        seq = _get(by_id[uid], "created_seq", default=0)
-        return (seq if isinstance(seq, (int, float)) else 0, uid)
-
-    already_retired = sorted(
-        (uid for uid in retire
-         if str(_get(by_id[uid], "control_state", default="") or "").lower()
-         == "retired"), key=sort_key)
-    siblings = sorted(
-        (uid for uid in children_of.get(parent_id, ())
-         if uid != target), key=sort_key) if parent_id else []
-    preserved_completed = sorted(
-        (uid for uid, row in by_id.items()
-         if uid not in retire and _phase(row) == "COMPLETED"),
-        key=sort_key)
+    already_retired, siblings, preserved_completed = _prune_lists(
+        by_id, children_of, retire, target, parent_id)
+    key = lambda uid: _prune_sort_key(by_id, uid)
     ok = not problems
     return {
         "ok": ok,
@@ -244,7 +243,7 @@ def prune_plan(units, target_id: str, *, reason: str = "") -> dict:
         "parent_id": parent_id,
         "reason": str(reason or ""),
         "problems": problems,
-        "retire_ids": sorted(retire, key=sort_key) if ok else [],
+        "retire_ids": sorted(retire, key=key) if ok else [],
         "already_retired_ids": already_retired,
         "dependents": dependents,
         "active_attempt_ids": active,
@@ -281,17 +280,7 @@ def _usage_ratio(row) -> float | None:
     return spent_f / cap_f
 
 
-def share_imbalance(children_usage, *, total: float = TOTAL_SHARE,
-                    hungry_ratio: float = 0.8,
-                    idle_ratio: float = 0.2) -> dict:
-    """检测份额失衡并给出 rebalance 提议（纯函数）。
-
-    失衡 = 未终态子消耗 >80% 份额信封未完成，且存在可调剂来源：
-    合计未用满的 headroom（0.85-Σ份额）、闲置未终态兄弟（消耗
-    <20% 或标 idle，可让出下限以上部分）。终态兄弟只作证据列出，
-    其份额冻结不参与调剂。提议份额可直接喂 ``rebalance`` 校验。
-    """
-    rows = [r for r in (children_usage or []) if _unit_id(r)]
+def _imbalance_scan(rows, hungry_ratio: float, idle_ratio: float):
     hungry, donors, terminal_evidence = [], [], []
     shares: dict[str, float] = {}
     for row in rows:
@@ -313,41 +302,61 @@ def share_imbalance(children_usage, *, total: float = TOTAL_SHARE,
                            "spent_ratio": (round(ratio, 4)
                                            if ratio is not None else None),
                            "share": share})
+    return shares, hungry, donors, terminal_evidence
+
+
+def _imbalance_allocate(hungry, donors, headroom: float, proposed: dict):
+    notes: list[str] = []
+    available = headroom
+    donor_capacity: dict[str, float] = {}
+    for donor in donors:
+        share = donor["share"] or 0.0
+        ratio = donor["spent_ratio"] or 0.0
+        floor = max(MIN_SHARE, share * ratio * 1.25)
+        capacity = max(0.0, share - floor)
+        donor_capacity[donor["unit_id"]] = capacity
+        available += capacity
+    for entry in hungry:
+        share = entry["share"] or 0.0
+        want = share * 0.5
+        grant = min(want, available)
+        if grant <= _EPS:
+            notes.append(f"{entry['unit_id']} 无可调剂来源")
+            continue
+        proposed[entry["unit_id"]] = round(share + grant, 6)
+        entry["proposed_share"] = proposed[entry["unit_id"]]
+        available -= grant
+        remaining = grant - min(grant, headroom)
+        headroom -= min(grant, headroom)
+        for uid, capacity in donor_capacity.items():
+            if remaining <= _EPS:
+                break
+            take = min(capacity, remaining)
+            if take > _EPS:
+                proposed[uid] = round(proposed[uid] - take, 6)
+                donor_capacity[uid] -= take
+                remaining -= take
+    return notes
+
+
+def share_imbalance(children_usage, *, total: float = TOTAL_SHARE,
+                    hungry_ratio: float = 0.8,
+                    idle_ratio: float = 0.2) -> dict:
+    """检测份额失衡并给出 rebalance 提议（纯函数）。
+
+    失衡 = 未终态子消耗 >80% 份额信封未完成，且存在可调剂来源：
+    合计未用满的 headroom（0.85-Σ份额）、闲置未终态兄弟（消耗
+    <20% 或标 idle，可让出下限以上部分）。终态兄弟只作证据列出，
+    其份额冻结不参与调剂。提议份额可直接喂 ``rebalance`` 校验。
+    """
+    rows = [r for r in (children_usage or []) if _unit_id(r)]
+    shares, hungry, donors, terminal_evidence = _imbalance_scan(
+        rows, hungry_ratio, idle_ratio)
     headroom = max(0.0, total - sum(shares.values()))
     proposed = dict(shares)
     notes: list[str] = []
     if hungry and (headroom > _EPS or donors):
-        # 每名饥饿子目标增幅为现份额 50%；来源先 headroom 后闲置兄弟
-        # 让出（保留 max(下限, 已消耗等值份额×1.25) 的安全垫）。
-        available = headroom
-        donor_capacity: dict[str, float] = {}
-        for donor in donors:
-            share = donor["share"] or 0.0
-            ratio = donor["spent_ratio"] or 0.0
-            floor = max(MIN_SHARE, share * ratio * 1.25)
-            capacity = max(0.0, share - floor)
-            donor_capacity[donor["unit_id"]] = capacity
-            available += capacity
-        for entry in hungry:
-            share = entry["share"] or 0.0
-            want = share * 0.5
-            grant = min(want, available)
-            if grant <= _EPS:
-                notes.append(f"{entry['unit_id']} 无可调剂来源")
-                continue
-            proposed[entry["unit_id"]] = round(share + grant, 6)
-            entry["proposed_share"] = proposed[entry["unit_id"]]
-            available -= grant
-            remaining = grant - min(grant, headroom)
-            headroom -= min(grant, headroom)
-            for uid, capacity in donor_capacity.items():
-                if remaining <= _EPS:
-                    break
-                take = min(capacity, remaining)
-                if take > _EPS:
-                    proposed[uid] = round(proposed[uid] - take, 6)
-                    donor_capacity[uid] -= take
-                    remaining -= take
+        notes = _imbalance_allocate(hungry, donors, headroom, proposed)
     imbalanced = bool(hungry) and proposed != shares
     if hungry and not imbalanced:
         notes.append("存在饥饿子但无 headroom/闲置兄弟可调剂；"
@@ -382,26 +391,8 @@ def _progress_ratio(row) -> float | None:
     return min(1.0, max(0.0, value))
 
 
-def burn_rate_rebalance(children_usage, *, total: float = TOTAL_SHARE,
-                        min_progress: float = 0.1,
-                        risk_projected: float = 1.0,
-                        donor_projected: float = 0.5) -> dict:
-    """burn-rate 份额再分配提议（纯函数）。
-
-    share_imbalance 是事后检测：消耗 >80% 信封才算饥饿，那时
-    往往只剩硬停/降级。本函数事前投影：投影终局消耗比 =
-    已耗比 / 进度比（速率不变假设，显式标注）。投影 >1.0 的
-    未终态子将超支（at_risk），在烧光前从 headroom 与投影
-    <0.5 的闲置兄弟调剂；donor 保留 max(下限, 投影等值份额
-    ×1.25) 安全垫。守恒/下限/终态冻结与 rebalance 一致，
-    提议可直接喂 rebalance 校验。
-
-    无消耗或进度数据（或进度 <min_progress 样本太小）的子列
-    unknown，不参与调剂也不被当 donor——不编造速率。终态子
-    冻结只作证据。投影是线性外推不是承诺：速率变化时下一拍
-    重算，治理队列幂等防重复调剂。
-    """
-    rows = [r for r in (children_usage or []) if _unit_id(r)]
+def _burn_scan(rows, min_progress: float, risk_projected: float,
+               donor_projected: float):
     at_risk, donors, unknown, terminal_evidence = [], [], [], []
     shares: dict[str, float] = {}
     for row in rows:
@@ -429,43 +420,72 @@ def burn_rate_rebalance(children_usage, *, total: float = TOTAL_SHARE,
             at_risk.append(entry)
         elif projected < donor_projected and spent_ratio < 0.4:
             donors.append(entry)
+    return shares, at_risk, donors, unknown, terminal_evidence
+
+
+def _burn_allocate(at_risk, donors, headroom: float, proposed: dict):
+    notes: list[str] = []
+    available = headroom
+    donor_capacity: dict[str, float] = {}
+    for donor in donors:
+        share = donor["share"]
+        floor = max(MIN_SHARE,
+                    share * donor["projected_ratio"] * 1.25)
+        capacity = max(0.0, share - floor)
+        donor_capacity[donor["unit_id"]] = capacity
+        available += capacity
+    for entry in at_risk:
+        share = entry["share"]
+        want = min(share * 0.5,
+                   share * (entry["projected_ratio"] / SOFT_TARGET - 1.0))
+        grant = min(max(want, 0.0), available)
+        if grant <= _EPS:
+            notes.append(f"{entry['unit_id']} 投影超支但无可调剂来源")
+            continue
+        proposed[entry["unit_id"]] = round(share + grant, 6)
+        entry["proposed_share"] = proposed[entry["unit_id"]]
+        entry["grant"] = round(grant, 6)
+        available -= grant
+        remaining = grant - min(grant, headroom)
+        headroom -= min(grant, headroom)
+        for uid, capacity in donor_capacity.items():
+            if remaining <= _EPS:
+                break
+            take = min(capacity, remaining)
+            if take > _EPS:
+                proposed[uid] = round(proposed[uid] - take, 6)
+                donor_capacity[uid] -= take
+                remaining -= take
+    return notes
+
+
+def burn_rate_rebalance(children_usage, *, total: float = TOTAL_SHARE,
+                        min_progress: float = 0.1,
+                        risk_projected: float = 1.0,
+                        donor_projected: float = 0.5) -> dict:
+    """burn-rate 份额再分配提议（纯函数）。
+
+    share_imbalance 是事后检测：消耗 >80% 信封才算饥饿，那时
+    往往只剩硬停/降级。本函数事前投影：投影终局消耗比 =
+    已耗比 / 进度比（速率不变假设，显式标注）。投影 >1.0 的
+    未终态子将超支（at_risk），在烧光前从 headroom 与投影
+    <0.5 的闲置兄弟调剂；donor 保留 max(下限, 投影等值份额
+    ×1.25) 安全垫。守恒/下限/终态冻结与 rebalance 一致，
+    提议可直接喂 rebalance 校验。
+
+    无消耗或进度数据（或进度 <min_progress 样本太小）的子列
+    unknown，不参与调剂也不被当 donor——不编造速率。终态子
+    冻结只作证据。投影是线性外推不是承诺：速率变化时下一拍
+    重算，治理队列幂等防重复调剂。
+    """
+    rows = [r for r in (children_usage or []) if _unit_id(r)]
+    shares, at_risk, donors, unknown, terminal_evidence = _burn_scan(
+        rows, min_progress, risk_projected, donor_projected)
     headroom = max(0.0, total - sum(shares.values()))
     proposed = dict(shares)
     notes: list[str] = []
     if at_risk and (headroom > _EPS or donors):
-        available = headroom
-        donor_capacity: dict[str, float] = {}
-        for donor in donors:
-            share = donor["share"]
-            floor = max(MIN_SHARE,
-                        share * donor["projected_ratio"] * 1.25)
-            capacity = max(0.0, share - floor)
-            donor_capacity[donor["unit_id"]] = capacity
-            available += capacity
-        for entry in at_risk:
-            share = entry["share"]
-            # 目标：把投影压回软上限内；增幅封顶现份额 50%，
-            # 一次调剂不解决深层超支（那该走收敛/prune/重规划）。
-            want = min(share * 0.5,
-                       share * (entry["projected_ratio"] / SOFT_TARGET - 1.0))
-            grant = min(max(want, 0.0), available)
-            if grant <= _EPS:
-                notes.append(f"{entry['unit_id']} 投影超支但无可调剂来源")
-                continue
-            proposed[entry["unit_id"]] = round(share + grant, 6)
-            entry["proposed_share"] = proposed[entry["unit_id"]]
-            entry["grant"] = round(grant, 6)
-            available -= grant
-            remaining = grant - min(grant, headroom)
-            headroom -= min(grant, headroom)
-            for uid, capacity in donor_capacity.items():
-                if remaining <= _EPS:
-                    break
-                take = min(capacity, remaining)
-                if take > _EPS:
-                    proposed[uid] = round(proposed[uid] - take, 6)
-                    donor_capacity[uid] -= take
-                    remaining -= take
+        notes = _burn_allocate(at_risk, donors, headroom, proposed)
     imbalanced = bool(at_risk) and proposed != shares
     if at_risk and not imbalanced:
         notes.append("存在投影超支子但无 headroom/闲置兄弟可调剂；"
@@ -541,6 +561,39 @@ def _children_share_total(by_id: dict, children_of: dict, parent: str,
     return round(total, 6)
 
 
+def _reparent_dependency_problems(by_id: dict, subtree: set[str],
+                                  new_parent: str, problems: list[str]) -> None:
+    guard = {new_parent, *_ancestors(by_id, new_parent)}
+    for uid in sorted(subtree):
+        deps = {str(d) for d in (_get(by_id[uid], "depends_on",
+                                      default=[]) or [])}
+        hit = sorted(deps & guard)
+        if hit:
+            problems.append(f"{uid} depends_on {hit}（新父级链），改挂成等待环")
+    new_deps = {str(d) for d in (_get(by_id[new_parent], "depends_on",
+                                      default=[]) or [])}
+    if new_deps & subtree:
+        problems.append(f"新父级 depends_on 目标子树 {sorted(new_deps & subtree)}，改挂成等待环")
+
+
+def _reparent_share_plan(by_id: dict, children_of: dict, target: str,
+                         new_parent: str, share, problems: list[str]):
+    proposed = _as_share(share) if share is not None else _current_share(by_id[target])
+    if proposed is None:
+        problems.append("目标无现份额且未提议新份额，无法守恒计算")
+    elif not MIN_SHARE - _EPS <= proposed <= TOTAL_SHARE + _EPS:
+        problems.append(f"目标份额 {proposed} 不在 {MIN_SHARE}..{TOTAL_SHARE}")
+    new_total = None
+    if proposed is not None:
+        new_total = round(_children_share_total(
+            by_id, children_of, new_parent, exclude=target) + proposed, 6)
+        if new_total > TOTAL_SHARE + 1e-6:
+            problems.append(
+                f"新父级子份额合计将达 {new_total:.4f} 超过 {TOTAL_SHARE}；"
+                "先 rebalance 或提议更小份额")
+    return proposed, new_total
+
+
 def reparent_plan(units, target_id: str, new_parent_id: str, *,
                   share=None, reason: str = "") -> dict:
     """计算 reparent 计划（纯函数）：子树改挂新父级。
@@ -578,32 +631,10 @@ def reparent_plan(units, target_id: str, new_parent_id: str, *,
     active = _active_in(by_id, subtree)
     if active:
         problems.append(f"目标子树有活跃 attempt：{active}；先到安全点")
-    # 依赖等待环：子树依赖新父级链，或新父级依赖子树
-    guard = {new_parent, *_ancestors(by_id, new_parent)}
-    for uid in sorted(subtree):
-        deps = {str(d) for d in (_get(by_id[uid], "depends_on",
-                                      default=[]) or [])}
-        hit = sorted(deps & guard)
-        if hit:
-            problems.append(f"{uid} depends_on {hit}（新父级链），改挂成等待环")
-    new_deps = {str(d) for d in (_get(by_id[new_parent], "depends_on",
-                                      default=[]) or [])}
-    if new_deps & subtree:
-        problems.append(f"新父级 depends_on 目标子树 {sorted(new_deps & subtree)}，改挂成等待环")
-    # 份额守恒
-    proposed = _as_share(share) if share is not None else _current_share(by_id[target])
-    if proposed is None:
-        problems.append("目标无现份额且未提议新份额，无法守恒计算")
-    elif not MIN_SHARE - _EPS <= proposed <= TOTAL_SHARE + _EPS:
-        problems.append(f"目标份额 {proposed} 不在 {MIN_SHARE}..{TOTAL_SHARE}")
-    new_total = None
-    if proposed is not None:
-        new_total = round(_children_share_total(
-            by_id, children_of, new_parent, exclude=target) + proposed, 6)
-        if new_total > TOTAL_SHARE + 1e-6:
-            problems.append(
-                f"新父级子份额合计将达 {new_total:.4f} 超过 {TOTAL_SHARE}；"
-                "先 rebalance 或提议更小份额")
+    # 等待环 + 份额守恒
+    _reparent_dependency_problems(by_id, subtree, new_parent, problems)
+    proposed, new_total = _reparent_share_plan(
+        by_id, children_of, target, new_parent, share, problems)
     ok = not problems
     return {
         "ok": ok, "action": "reparent", "target_id": target,

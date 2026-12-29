@@ -134,20 +134,22 @@ def _windows_state_root() -> Path:
     return root / "agent-stack"
 
 
-def _windows_service_dir() -> Path:
+def _windows_service_dir(*, create: bool = True) -> Path:
     path = _windows_state_root() / "services"
-    path.mkdir(parents=True, exist_ok=True)
+    if create:
+        path.mkdir(parents=True, exist_ok=True)
     return path
 
 
-def _windows_run_dir() -> Path:
+def _windows_run_dir(*, create: bool = True) -> Path:
     path = _windows_state_root() / "run"
-    path.mkdir(parents=True, exist_ok=True)
+    if create:
+        path.mkdir(parents=True, exist_ok=True)
     return path
 
 
 def _pid_file(base: str) -> Path:
-    return _windows_run_dir() / f"{base}.pid"
+    return _windows_run_dir(create=False) / f"{base}.pid"
 
 
 def _service_env(extra: dict[str, str] | None = None) -> dict[str, str]:
@@ -268,14 +270,14 @@ def unit_file(unit: str) -> Path | None:
     if sys.platform == "darwin":
         return _launchd_dir() / f"{label(unit)}.plist"
     if sys.platform == "win32":
-        return _windows_service_dir() / f"{_base(unit)}.xml"
+        return _windows_service_dir(create=False) / f"{_base(unit)}.xml"
     return None
 
 
 def _argv_sidecar(unit: str) -> Path | None:
     if sys.platform != "win32":
         return None
-    return _windows_service_dir() / f"{_base(unit)}.argv.json"
+    return _windows_service_dir(create=False) / f"{_base(unit)}.argv.json"
 
 
 # ---------------------------------------------------------------------------
@@ -930,7 +932,7 @@ def _windows_task_name(unit: str) -> str:
 
 
 def _windows_xml_path(unit: str) -> Path:
-    return _windows_service_dir() / f"{_base(unit)}.xml"
+    return _windows_service_dir(create=False) / f"{_base(unit)}.xml"
 
 
 def _windows_quote(value: str) -> str:
@@ -1157,6 +1159,7 @@ def _windows_install(
     effective_env.update(env or {})
 
     xml_path = _windows_xml_path(unit)
+    xml_path.parent.mkdir(parents=True, exist_ok=True)
     xml_text = _windows_xml(
         unit, argv, workdir, effective_env, logs,
         description or f"agent-stack service {base}",

@@ -583,8 +583,16 @@ def preempt(pid: int, task: str, topic: str = "", grace: int = 0) -> dict:
     except Exception as exc:  # noqa: BLE001
         timeline["handoff"] = f"失败：{type(exc).__name__}"
 
-    # 2. SIGTERM（步骤边界）
-    if PPROC.terminate(pid, force=False):
+    # 2. SIGTERM（步骤边界；Windows 无 SIGTERM，taskkill 非强制对控制台
+    # 进程可能返回「只能强制终止」——这表示优雅请求已尝试、进程仍在，
+    # 继续走宽限等待与 force 收尾，不把整次抢占抛崩）。
+    try:
+        delivered = PPROC.terminate(pid, force=False)
+    except OSError as exc:
+        if os.name != "nt" or "forcefully" not in str(exc).lower():
+            raise
+        delivered = True
+    if delivered:
         timeline["sigterm"] = "已发送"
     else:
         timeline["sigterm"] = "进程已不在"

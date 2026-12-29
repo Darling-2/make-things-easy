@@ -213,8 +213,10 @@ def is_within_path(child: str, parent: str) -> bool:
 
 
 def is_drive_root(path: str) -> bool:
-    """判断 ``C:\\`` / UNC share root。"""
+    """判断 ``C:\\`` / UNC share root / 裸根 ``\\``（Windows 的 Path('/')）。"""
     p = ntpath.normpath(path)
+    if p in ("\\", "/", "\\/"):
+        return True
     if ntpath.dirname(p) == p:
         return True
     drive, tail = ntpath.splitdrive(p)
@@ -990,8 +992,8 @@ def wrap_shell(
         pythonpath=pythonpath,
     )
     comspec = os.environ.get("COMSPEC") or "cmd.exe"
-    argv = launcher_argv(spec) + [comspec, "/c", str(cmd)]
-    return argv, "Windows AppContainer 沙箱已配置（一次性 profile/精确 ACL/Job 收口）"
+    argv = launcher_argv(spec) + [comspec, "/s", "/c", str(cmd)]
+    return argv, "Windows AppContainer 沙箱已隔离（一次性 profile/精确 ACL/Job 收口）"
 
 
 def wrap_argv(
@@ -1054,7 +1056,7 @@ def wrap_argv(
     )
     return (
         launcher_argv(spec) + [str(x) for x in argv],
-        "Windows AppContainer 沙箱已配置（一次性 profile/精确 ACL/Job 收口）",
+        "Windows AppContainer 沙箱已隔离（一次性 profile/精确 ACL/Job 收口）",
     )
 
 
@@ -1123,5 +1125,5 @@ def wrap_overlay(
     )
     return (
         launcher_argv(spec) + [str(x) for x in argv],
-        "Windows AppContainer overlay 已配置：源树只读，写入复制到每会话临时副本",
+        "Windows AppContainer overlay 已隔离：源树只读，写入复制到每会话临时副本",
     )

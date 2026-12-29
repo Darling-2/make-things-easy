@@ -24,6 +24,7 @@ import ctypes
 import json
 import os
 import re
+import ntpath
 import shutil
 import subprocess
 import sys
@@ -1135,6 +1136,77 @@ def _inheritable_std_handle(handle: HANDLE) -> HANDLE:
     return duplicated
 
 
+def _acquire_acl_mutex() -> HANDLE | None:
+    """跨进程串行化 ACL 读-改-写。
+
+    多个沙箱会话（run-local -j4 / 并行 Unit）会同时修改同一个祖先目录的
+    DACL；不加锁时后写者会覆盖先写者刚加的 SID ACE，导致子进程突然
+    Access denied（退出码 0xFFFFFFFF）。锁只包住 ACL 变更段，不包住子进程
+    执行——不同沙箱仍可并行。拿不到锁时告警后继续，不让清理卡死。
+    """
+    try:
+        kernel32 = _api()[2]
+        kernel32.CreateMutexW.restype = HANDLE
+        kernel32.CreateMutexW.argtypes = [c_void_p, BOOL, LPCWSTR]
+        kernel32.WaitForSingleObject.restype = DWORD
+        kernel32.WaitForSingleObject.argtypes = [HANDLE, DWORD]
+        kernel32.ReleaseMutex.restype = BOOL
+        kernel32.ReleaseMutex.argtypes = [HANDLE]
+        kernel32.CloseHandle.restype = BOOL
+        kernel32.CloseHandle.argtypes = [HANDLE]
+        handle = kernel32.CreateMutexW(None, False, "Local\\agent-stack-acl-mutation-v1")
+        if not handle:
+            return None
+        waited = kernel32.WaitForSingleObject(handle, 180000)
+        if waited not in (0, 0x80):  # WAIT_OBJECT_0 / WAIT_ABANDONED
+            print(
+                "[agent-stack-windows] 警告：等待 ACL 变更锁超时，继续执行",
+                file=sys.stderr,
+            )
+            kernel32.CloseHandle(handle)
+            return None
+        return handle
+    except Exception:  # noqa: BLE001  # noqa: swallow（锁不可用不应阻断沙箱本身）
+        return None
+
+
+def _release_acl_mutex(handle: HANDLE | None) -> None:
+    if not handle:
+        return
+    try:
+        kernel32 = _api()[2]
+        kernel32.ReleaseMutex(handle)
+        kernel32.CloseHandle(handle)
+    except Exception:  # noqa: BLE001  # noqa: swallow（释放失败不覆盖退出码）
+        pass
+
+
+def _cmd_command_line(inner: list[str]) -> str | None:
+    """cmd.exe 的 /s /c 命令串必须按 cmd 自己的引号规则拼接。
+
+    subprocess.list2cmdline 会给内部引号加反斜杠转义（``\"``），cmd.exe
+    不认识这种转义，会把整条 python/pytest 命令弄坏。这里只给外层加引号，
+    并把 /s 放在 /c 前让 cmd 剥掉最外一层引号、其余原样保留。
+    """
+    if len(inner) < 3:
+        return None
+    exe = ntpath.basename(str(inner[0])).lower()
+    if exe not in ("cmd", "cmd.exe"):
+        return None
+    lowered = [str(x).lower() for x in inner]
+    if "/c" not in lowered[1:]:
+        return None
+    idx = lowered.index("/c", 1)
+    if idx + 1 >= len(inner):
+        return None
+    cmd_text = " ".join(str(x) for x in inner[idx + 1:])
+    flags = [str(x) for x in inner[1:idx] if str(x).lower() != "/c"]
+    flag_text = " ".join(flags + ["/c"]) if flags else "/c"
+    if "/s" not in [f.lower() for f in flags]:
+        flag_text = "/s " + flag_text
+    return f'"{inner[0]}" {flag_text} "{cmd_text}"'
+
+
 def spawn_child(
     spec: dict[str, Any],
     inner: list[str],
@@ -1146,7 +1218,9 @@ def spawn_child(
 ) -> int:
     kernel32 = _api()[2]
 
-    command_line = subprocess.list2cmdline([str(x) for x in inner])
+    command_line = _cmd_command_line(inner)
+    if command_line is None:
+        command_line = subprocess.list2cmdline([str(x) for x in inner])
     command_buffer = ctypes.create_unicode_buffer(command_line)
 
     env_text = "".join(f"{key}={value}\0" for key, value in env.items()) + "\0"
@@ -1275,11 +1349,15 @@ def run(spec: dict[str, Any], inner: list[str]) -> int:
 
         protected_restores: list[tuple[str, bytes, bool]] = []
         no_propagate_paths: list[str] = []
-        apply_acl(
-            sid, grants + denies, applied_paths,
-            protected_restores=protected_restores,
-            no_propagate_paths=no_propagate_paths,
-        )
+        acl_lock = _acquire_acl_mutex()
+        try:
+            apply_acl(
+                sid, grants + denies, applied_paths,
+                protected_restores=protected_restores,
+                no_propagate_paths=no_propagate_paths,
+            )
+        finally:
+            _release_acl_mutex(acl_lock)
         _debug(f"acl applied paths={len(applied_paths)} grants={len(grants)} denies={len(denies)}")
 
         # Low Integrity 标签：只处理宿主侧、确实需要写且没有被显式 deny 的
@@ -1362,12 +1440,16 @@ def run(spec: dict[str, Any], inner: list[str]) -> int:
                         file=sys.stderr,
                     )
             no_propagate_set = set(no_propagate_paths)
-            for path in original_paths:
-                if path in applied_paths and path not in restored_paths:
-                    revoke_sid_aces(
-                        path, sid,
-                        no_propagate=path in no_propagate_set,
-                    )
+            acl_lock = _acquire_acl_mutex()
+            try:
+                for path in original_paths:
+                    if path in applied_paths and path not in restored_paths:
+                        revoke_sid_aces(
+                            path, sid,
+                            no_propagate=path in no_propagate_set,
+                        )
+            finally:
+                _release_acl_mutex(acl_lock)
             _api()[1].FreeSid(sid)
         if job is not None:
             _api()[2].CloseHandle(job)

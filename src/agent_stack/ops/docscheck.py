@@ -605,25 +605,49 @@ FLOW_HUMAN_VERBS = (
 )
 
 
+def _bin_help_text(binf: Path) -> str:
+    """bin --help 文本：能跑就跑，跑不动（Windows 无 bash 直执
+    bash 脚本只回错误文本）就静态提取 cmd_help 函数体——help
+    文案本体就在那里，核对对象不变，不假绿也不误报。"""
+    try:
+        r = PEXEC.run([str(binf), "--help"], capture_output=True,
+                      text=True, timeout=20)
+        text = (r.stdout or "") + (r.stderr or "")
+        if "demo" in text and "doctor" in text:
+            return text
+    except Exception:  # noqa: BLE001  # noqa: swallow（--help 执行失败不丢核对，落静态提取 cmd_help 函数体）
+        pass
+    try:
+        src = binf.read_text(encoding="utf-8", errors="replace")
+    except Exception:  # noqa: BLE001  # noqa: swallow（读不到返回空，上层报跑不动）
+        return ""
+    m = re.search(r"^cmd_help\(\) \{.*?^\}", src,
+                  flags=re.MULTILINE | re.DOTALL)
+    return m.group(0) if m else ""
+
+
 def help_mismatches(stack: Path | None = None) -> list[dict]:
     """核心命令必须出现在 --help（反向完整性，收窄清单见上）。"""
+    import sys
     base = Path(stack) if stack else (
         globals().get("STACK") or _stack_root())
     out: list[dict] = []
     checks = (
-        ("bin/agent-stack", [str(base / "bin" / "agent-stack"),
-                             "--help"], HELP_CORE_COMMANDS),
-        ("scripts/flow.py", ["python3",
+        ("bin/agent-stack", None, HELP_CORE_COMMANDS),
+        ("scripts/flow.py", [sys.executable,
                              str(base / "scripts" / "flow.py"),
                              "--help"], FLOW_HUMAN_VERBS),
     )
     for label, argv, commands in checks:
-        try:
-            r = PEXEC.run(argv, capture_output=True, text=True,
-                          timeout=20)
-            text = (r.stdout or "") + (r.stderr or "")
-        except Exception:  # noqa: BLE001  # noqa: swallow（help 跑不动就报一条，不静默假绿）
-            text = ""
+        if argv is None:
+            text = _bin_help_text(base / "bin" / "agent-stack")
+        else:
+            try:
+                r = PEXEC.run(argv, capture_output=True, text=True,
+                              timeout=20)
+                text = (r.stdout or "") + (r.stderr or "")
+            except Exception:  # noqa: BLE001  # noqa: swallow（help 跑不动就报一条，不静默假绿）
+                text = ""
         if not text:
             out.append({
                 "id": "help-mismatch", "severity": "low",

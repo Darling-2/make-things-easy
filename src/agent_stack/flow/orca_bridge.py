@@ -347,6 +347,58 @@ def create_dispatch(driver, root=None, *, topic_id: str, unit_id: str,
             "binding": binding, "error": ""}
 
 
+def _resolve_wait_link(root, key: str, topic_id: str, unit_id: str,
+                        attempt_no: int, wave: int):
+    if not key and topic_id and unit_id:
+        return link_for(root, topic_id=topic_id, unit_id=unit_id,
+                        attempt_no=attempt_no, wave=wave)
+    return (load(root).get("links") or {}).get(str(key or ""))
+
+
+def _matches_done_event(ev: dict, task_id: str, dispatch_id: str) -> bool:
+    if ev.get("kind") != "worker_done":
+        return False
+    if task_id and ev.get("task_id") and ev.get("task_id") != task_id:
+        return False
+    if dispatch_id and ev.get("dispatch_id") \
+            and ev.get("dispatch_id") != dispatch_id:
+        return False
+    return True
+
+
+def _record_worker_done(root, key: str, link: dict, ev: dict,
+                        *, topic_id: str, unit_id: str,
+                        attempt_no: int, wave: int) -> dict:
+    target_key = str(key or link.get("key") or "")
+    if target_key:
+        # poll_events 按 task/dispatch 反查可能命中同 id 的旧映射；
+        # 等待方明确知道自己在等哪条 key，直接落这一条的证据。
+        update_link(
+            target_key, root, status="worker_done",
+            outcome=str(ev.get("outcome") or "unknown"),
+            evidence={
+                "subject": ev.get("subject") or "",
+                "body": (ev.get("body") or "")[:500],
+                "files": list(ev.get("files") or []),
+                "message_id": ev.get("message_id") or ""})
+    return link_for(root, topic_id=topic_id, unit_id=unit_id,
+                    attempt_no=attempt_no, wave=wave) or link
+
+
+def _wait_done_result(root, key: str, link: dict, ev: dict,
+                      all_events: list, *, topic_id: str, unit_id: str,
+                      attempt_no: int, wave: int) -> dict:
+    output = "\n".join(
+        x for x in (ev.get("subject") or "", ev.get("body") or "")
+        if x).strip()
+    current = _record_worker_done(
+        root, key, link, ev, topic_id=topic_id, unit_id=unit_id,
+        attempt_no=attempt_no, wave=wave)
+    return {"ok": True, "done": True, "event": ev,
+            "events": all_events, "link": current,
+            "output": output, "error": ""}
+
+
 def wait_for_done(driver, root=None, *, key: str = "", topic_id: str = "",
                   unit_id: str = "", attempt_no: int = 1, wave: int = 0,
                   run_id: str = "", cwd=None, timeout_s: float = 120.0,
@@ -358,11 +410,7 @@ def wait_for_done(driver, root=None, *, key: str = "", topic_id: str = "",
     不在这里判交付/合并——调用方仍须跑 verify_commands 与检查闸。
     """
     from agent_stack.runtime import shutdown as _SHUTDOWN
-    if not key and topic_id and unit_id:
-        link = link_for(root, topic_id=topic_id, unit_id=unit_id,
-                        attempt_no=attempt_no, wave=wave)
-    else:
-        link = (load(root).get("links") or {}).get(str(key or ""))
+    link = _resolve_wait_link(root, key, topic_id, unit_id, attempt_no, wave)
     if not isinstance(link, dict):
         return {"ok": False, "done": False, "events": [], "link": None,
                 "output": "", "error": "Orca 映射不存在，无法等待 worker_done"}
@@ -388,41 +436,17 @@ def wait_for_done(driver, root=None, *, key: str = "", topic_id: str = "",
         else:
             for ev in res.get("events") or []:
                 all_events.append(ev)
-                if ev.get("kind") != "worker_done":
+                if not _matches_done_event(ev, task_id, dispatch_id):
                     continue
-                if task_id and ev.get("task_id") \
-                        and ev.get("task_id") != task_id:
-                    continue
-                if dispatch_id and ev.get("dispatch_id") \
-                        and ev.get("dispatch_id") != dispatch_id:
-                    continue
-                output = "\n".join(
-                    x for x in (ev.get("subject") or "", ev.get("body") or "")
-                    if x).strip()
-                target_key = str(key or link.get("key") or "")
-                if target_key:
-                    # poll_events 按 task/dispatch 反查可能命中同 id 的旧映射；
-                    # 等待方明确知道自己在等哪条 key，直接落这一条的证据。
-                    update_link(
-                        target_key, root, status="worker_done",
-                        outcome=str(ev.get("outcome") or "unknown"),
-                        evidence={
-                            "subject": ev.get("subject") or "",
-                            "body": (ev.get("body") or "")[:500],
-                            "files": list(ev.get("files") or []),
-                            "message_id": ev.get("message_id") or ""})
-                current = link_for(root, topic_id=topic_id, unit_id=unit_id,
-                                   attempt_no=attempt_no, wave=wave) or link
-                return {"ok": True, "done": True, "event": ev,
-                        "events": all_events, "link": current,
-                        "output": output, "error": ""}
+                return _wait_done_result(
+                    root, key, link, ev, all_events, topic_id=topic_id,
+                    unit_id=unit_id, attempt_no=attempt_no, wave=wave)
         if time.time() >= deadline:
             return {"ok": False, "done": False, "events": all_events,
                     "link": link, "output": "",
                     "error": (f"等待 Orca worker_done 超时（{timeout_s}s）："
                               f"{last_err or '无匹配事件'}")}
         time.sleep(max(0.01, float(poll_s or 0.01)))
-
 
 # ── 事件消费与归一化 ─────────────────────────────────────────
 def normalize_message(msg: dict) -> dict:

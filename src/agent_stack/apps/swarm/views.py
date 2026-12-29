@@ -3870,11 +3870,7 @@ def _is_number(value) -> bool:
         and not isinstance(value, bool)
 
 
-def _validate_meta(meta, errors: list) -> None:
-    """meta 自述形状：计数/模式/逐面耗时，坏一处报一处。"""
-    if not isinstance(meta, dict):
-        errors.append("meta 缺失或不是 dict")
-        return
+def _validate_meta_scalars(meta: dict, errors: list) -> None:
     for key in ("face_count", "ok_count", "workers"):
         value = meta.get(key)
         if isinstance(value, bool) or not isinstance(value, int) \
@@ -3894,6 +3890,21 @@ def _validate_meta(meta, errors: list) -> None:
             errors.append(f"meta.{key} 不是非负数（{value!r}）")
     if not isinstance(meta.get("parallel_config_error"), str):
         errors.append("meta.parallel_config_error 缺失或不是 str")
+
+
+def _validate_meta_face(key: str, face: dict, errors: list) -> None:
+    elapsed = face.get("elapsed_ms")
+    if not (_is_number(elapsed) and elapsed >= 0):
+        errors.append(f"meta.faces.{key}.elapsed_ms "
+                      f"不是非负数（{elapsed!r}）")
+    for flag in ("ok", "skipped", "timed_out"):
+        if not isinstance(face.get(flag), bool):
+            errors.append(f"meta.faces.{key}.{flag} 不是 bool")
+    if not isinstance(face.get("error"), str):
+        errors.append(f"meta.faces.{key}.error 不是 str")
+
+
+def _validate_meta_faces(meta: dict, errors: list) -> dict:
     faces = meta.get("faces")
     if not isinstance(faces, dict):
         errors.append("meta.faces 缺失或不是 dict")
@@ -3904,15 +3915,11 @@ def _validate_meta(meta, errors: list) -> None:
             if key not in _OPTIONAL_FACES or key in faces:
                 errors.append(f"meta.faces.{key} 缺失或不是 dict")
             continue
-        elapsed = face.get("elapsed_ms")
-        if not (_is_number(elapsed) and elapsed >= 0):
-            errors.append(f"meta.faces.{key}.elapsed_ms "
-                          f"不是非负数（{elapsed!r}）")
-        for flag in ("ok", "skipped", "timed_out"):
-            if not isinstance(face.get(flag), bool):
-                errors.append(f"meta.faces.{key}.{flag} 不是 bool")
-        if not isinstance(face.get("error"), str):
-            errors.append(f"meta.faces.{key}.error 不是 str")
+        _validate_meta_face(key, face, errors)
+    return faces
+
+
+def _validate_meta_lists(meta: dict, faces: dict, errors: list) -> None:
     for key in ("failed_faces", "timed_out_faces"):
         names = meta.get(key)
         if not isinstance(names, list) or any(
@@ -3925,6 +3932,9 @@ def _validate_meta(meta, errors: list) -> None:
     if slowest is not None and slowest not in faces:
         errors.append(f"meta.slowest_face 不是已知面"
                       f"（{slowest!r}）")
+
+
+def _validate_meta_counts(meta: dict, faces: dict, errors: list) -> None:
     # 计数自洽（生产方不变量，同版本加面仍成立）：截断/篡改
     # 的 meta 在这里现形，不让消费方拿错计数当真。
     face_count = meta.get("face_count")
@@ -3943,6 +3953,16 @@ def _validate_meta(meta, errors: list) -> None:
         errors.append(f"meta.ok_count={ok_count} 与 face_count"
                       f"-len(failed_faces) 不一致")
 
+
+def _validate_meta(meta, errors: list) -> None:
+    """meta 自述形状：计数/模式/逐面耗时，坏一处报一处。"""
+    if not isinstance(meta, dict):
+        errors.append("meta 缺失或不是 dict")
+        return
+    _validate_meta_scalars(meta, errors)
+    faces = _validate_meta_faces(meta, errors)
+    _validate_meta_lists(meta, faces, errors)
+    _validate_meta_counts(meta, faces, errors)
 
 def validate_overview(ov, *, allow_legacy: bool = False) -> list:
     """校验 overview 是否符合当前 JSON 契约，返回错误清单（空=过）。

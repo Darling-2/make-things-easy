@@ -925,6 +925,114 @@ def _mark_topic_submitted(tdir: Path, tid: str, topic_id: str) -> None:
                 "note": "已提交受审；未执行、未验收"})
 
 
+def _reclaim_stale_processing(tdir) -> None:
+    # 崩溃恢复：`.processing` 是"正在跑"的临时标记，但如果 bridge 被
+    # kill -9，它会留在那里，任务再也捡不起来（实测 t-f1673f18）。
+    #
+    # **判据是 pid，不是时长**：执行时会把子进程 pid 写进消息文件。
+    # pid 还活着 → 无论过了多久都别抢（它可能正在等一个慢模型）；
+    # pid 已经死了 → 立刻放回队列，不用再等 15 分钟。
+    # 只有"还没记下 pid 就崩了"的极小窗口才退回 mtime 兜底。
+    for pf in list((tdir / "queue").glob("*/*.processing")):
+        try:
+            _pm = TOPIC._read_json(pf, {})   # 半截文件 → {}
+            _pid = int(_pm.get("worker_pid") or 0)
+            if _pid and LIVE.pid_alive(_pid):
+                continue
+            if _pid:
+                _reclaim, _why = True, f"执行者进程 {_pid} 已退出"
+            else:
+                _reclaim = (time.time() - pf.stat().st_mtime
+                            > STALE_PROCESSING_S)
+                _why = "没有 pid 记录（启动瞬间崩溃）"
+            if _reclaim:
+                pf.rename(pf.with_suffix(".json"))
+                log(f"  ↺ [{tdir.name}] {pf.stem[:10]} 残留 .processing"
+                    f"（{_why}），已放回队列")
+        except OSError:  # noqa: swallow（搬回队列时文件可能刚被别的轮次处理掉，跳过这一个）
+            pass
+
+
+def _bridge_ready_item(qf, tdir, ledger: dict, seen: set):
+    """读取并过滤一条队列消息；返回 (msg, tid, role, sender, body, depth) 或 None。"""
+    if SHUTDOWN.requested():
+        return None
+    if str(qf) in seen:
+        return None
+    try:
+        msg = json.loads(qf.read_text(encoding="utf-8"))
+    except Exception:  # noqa: BLE001  # noqa: swallow（消息文件读不出就跳过（多半是正在写的半截文件），下一轮再取）
+        return None
+    tid = msg.get("id") or qf.stem
+    if tid in seen:
+        return None
+    # **I3：response 永不触发执行。**
+    # 漏了这个过滤，交付消息会被当成任务再跑一遍——实测发生过：
+    # demo 里的 resp-17933（交付给 human 的报告）被执行，
+    # 还因为 profile 'human' 不存在回退到了 default。
+    if str(msg.get("type") or "") not in TRIGGERING:
+        return None
+    # 源 topic 只作为背景，不沿用其来源/优先级来冒充人类授权。
+    rec = (ledger.get("tasks") or {}).get(tid) or {}
+    if msg.get("state") in ("submitted", "failed_terminal") or rec.get("state") in (
+            "succeeded", "submitted", "failed_terminal", "cancelled"):
+        return None
+    try:
+        meta = json.loads((tdir / "meta.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        log(f"topic metadata unavailable; retained queue item: {type(exc).__name__}")
+        return None
+    if meta.get("paused") or meta.get("phase") == "paused":
+        return None
+    role = str(msg.get("recipient") or qf.parent.name)
+    if role in HUMAN_MAILBOX or qf.parent.name in ("done", "failed", "submitted"):
+        return None
+    sender = str(msg.get("sender") or "")
+    body = str(msg.get("content") or "")
+    depth = depth_of(body)
+    if sender == role or depth >= _depth_limit():
+        return None
+    return msg, tid, role, sender, body, depth
+
+
+def _bridge_claim_item(qf):
+    busy = qf.with_suffix(".processing")
+    try:
+        qf.rename(busy)
+    except OSError as exc:
+        log(f"queue item claim failed; leaving it for retry: {type(exc).__name__}")
+        return None
+    return busy
+
+
+def _bridge_finish_item(qf, tdir, busy, msg: dict, tid: str, role: str,
+                        sender: str, body: str, depth: int, code: int,
+                        out: str, topic_id: str) -> bool:
+    """落账并回复；返回是否因停机停止循环。"""
+    if code == SHUTDOWN.STOPPED_RC:
+        busy.rename(qf)
+        return True  # 没有提交，不增加 attempts
+    attempts = int(msg.get("attempts") or 0) + 1
+    if code == 0:
+        _patch_state(busy, state="submitted", read=True,
+                     submitted_topic=topic_id, worker_pid=0,
+                     attempts=attempts, finished_at=time.time())
+        try:
+            _mark_topic_submitted(tdir, tid, topic_id)
+        except OSError as exc:
+            log(f"旧账回执写入失败：{type(exc).__name__}")
+        dest = tdir / "queue" / "submitted"
+        dest.mkdir(parents=True, exist_ok=True)
+        busy.replace(dest / (busy.stem + ".json"))
+        status = "submitted"
+    else:
+        status = _finish(busy, False, attempts, out)
+        _patch_state(busy, attempts=attempts, read=False)
+        busy.rename(qf)
+    _reply(role, sender, strip_hops(body), depth, status, out)
+    log(f"[{tdir.name}] {tid[:10]} {status} {topic_id}")
+    return False
+
 def _pass_topics(dry_run: bool, limit: int, seen: set[str]) -> int:
     """处理 topic 队列。与 _pass 分开，避免把旧路径的假设带进新路径。"""
     if TOPIC is None or not TOPICS.is_dir():
@@ -939,112 +1047,34 @@ def _pass_topics(dry_run: bool, limit: int, seen: set[str]) -> int:
         if not (tdir / "meta.json").exists():
             continue
         ledger = TOPIC.ledger_load(tdir.name)
-
-        # 崩溃恢复：`.processing` 是"正在跑"的临时标记，但如果 bridge 被
-        # kill -9，它会留在那里，任务再也捡不起来（实测 t-f1673f18）。
-        #
-        # **判据是 pid，不是时长**：执行时会把子进程 pid 写进消息文件。
-        # pid 还活着 → 无论过了多久都别抢（它可能正在等一个慢模型）；
-        # pid 已经死了 → 立刻放回队列，不用再等 15 分钟。
-        # 只有"还没记下 pid 就崩了"的极小窗口才退回 mtime 兜底。
-        for pf in list((tdir / "queue").glob("*/*.processing")):
-            try:
-                _pm = TOPIC._read_json(pf, {})   # 半截文件 → {}
-                _pid = int(_pm.get("worker_pid") or 0)
-                if _pid and LIVE.pid_alive(_pid):
-                    continue
-                if _pid:
-                    _reclaim, _why = True, f"执行者进程 {_pid} 已退出"
-                else:
-                    _reclaim = (time.time() - pf.stat().st_mtime
-                                > STALE_PROCESSING_S)
-                    _why = "没有 pid 记录（启动瞬间崩溃）"
-                if _reclaim:
-                    pf.rename(pf.with_suffix(".json"))
-                    log(f"  ↺ [{tdir.name}] {pf.stem[:10]} 残留 .processing"
-                        f"（{_why}），已放回队列")
-            except OSError:  # noqa: swallow（搬回队列时文件可能刚被别的轮次处理掉，跳过这一个）
-                pass
+        _reclaim_stale_processing(tdir)
 
         for qf in sorted((tdir / "queue").glob("*/*.json")):
             if handled >= limit:
                 break
             if SHUTDOWN.requested():
                 break          # 原因由上面那条日志写过
-            if str(qf) in seen:
+            ready = _bridge_ready_item(qf, tdir, ledger, seen)
+            if ready is None:
                 continue
-            try:
-                msg = json.loads(qf.read_text(encoding="utf-8"))
-            except Exception:  # noqa: BLE001  # noqa: swallow（消息文件读不出就跳过（多半是正在写的半截文件），下一轮再取）
-                continue
-            tid = msg.get("id") or qf.stem
-            if tid in seen:
-                continue
-            # **I3：response 永不触发执行。**
-            # 漏了这个过滤，交付消息会被当成任务再跑一遍——实测发生过：
-            # demo 里的 resp-17933（交付给 human 的报告）被执行，
-            # 还因为 profile 'human' 不存在回退到了 default。
-            if str(msg.get("type") or "") not in TRIGGERING:
-                continue
-            # 源 topic 只作为背景，不沿用其来源/优先级来冒充人类授权。
-            rec = (ledger.get("tasks") or {}).get(tid) or {}
-            if msg.get("state") in ("submitted", "failed_terminal") or rec.get("state") in (
-                    "succeeded", "submitted", "failed_terminal", "cancelled"):
-                continue
-            try:
-                meta = json.loads((tdir / "meta.json").read_text(encoding="utf-8"))
-            except (OSError, ValueError) as exc:
-                log(f"topic metadata unavailable; retained queue item: {type(exc).__name__}")
-                continue
-            if meta.get("paused") or meta.get("phase") == "paused":
-                continue
-            role = str(msg.get("recipient") or qf.parent.name)
-            if role in HUMAN_MAILBOX or qf.parent.name in ("done", "failed", "submitted"):
-                continue
-            sender = str(msg.get("sender") or "")
-            body = str(msg.get("content") or "")
-            depth = depth_of(body)
-            if sender == role or depth >= _depth_limit():
-                continue
+            msg, tid, role, sender, body, depth = ready
             seen.add(str(qf))
             if dry_run:
                 log(f"[dry] [{tdir.name}] 提交受审 {tid[:10]} → {role}")
                 handled += 1
                 continue
-            busy = qf.with_suffix(".processing")
-            try:
-                qf.rename(busy)
-            except OSError as exc:
-                log(f"queue item claim failed; leaving it for retry: {type(exc).__name__}")
+            busy = _bridge_claim_item(qf)
+            if busy is None:
                 continue
             code, out, topic_id = _submit_work(
                 role, sender, body, msg.get("verify_commands"),
                 source_topic=tdir.name, depends_on=msg.get("depends_on"))
-            if code == SHUTDOWN.STOPPED_RC:
-                busy.rename(qf)
-                break  # 没有提交，不增加 attempts
-            attempts = int(msg.get("attempts") or 0) + 1
-            if code == 0:
-                _patch_state(busy, state="submitted", read=True,
-                             submitted_topic=topic_id, worker_pid=0,
-                             attempts=attempts, finished_at=time.time())
-                try:
-                    _mark_topic_submitted(tdir, tid, topic_id)
-                except OSError as exc:
-                    log(f"旧账回执写入失败：{type(exc).__name__}")
-                dest = tdir / "queue" / "submitted"
-                dest.mkdir(parents=True, exist_ok=True)
-                busy.replace(dest / (busy.stem + ".json"))
-                status = "submitted"
-            else:
-                status = _finish(busy, False, attempts, out)
-                _patch_state(busy, attempts=attempts, read=False)
-                busy.rename(qf)
-            _reply(role, sender, strip_hops(body), depth, status, out)
-            log(f"[{tdir.name}] {tid[:10]} {status} {topic_id}")
+            if _bridge_finish_item(
+                    qf, tdir, busy, msg, tid, role, sender, body, depth,
+                    code, out, topic_id):
+                break
             handled += 1
     return handled
-
 
 def agent_cmd(profile: str, toolsets: str, model: str, prompt: str,
               session: str = "") -> list[str]:

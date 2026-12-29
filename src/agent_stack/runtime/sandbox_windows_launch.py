@@ -412,6 +412,65 @@ def _explicit_access(sid: c_void_p, mask: int, mode: int,
     return entry
 
 
+def _dacl_grants_appcontainer_read(path: str) -> bool:
+    """True if path's DACL already lets AppContainer packages read+execute.
+
+    C:\ (and therefore Windows/Program Files/hosted toolchains) ships
+    inherited ALL APPLICATION PACKAGES / ALL RESTRICTED APPLICATION PACKAGES
+    RX ACEs. Re-setting an inheritable ACE there triggers NTFS propagation
+    across tens of thousands of files (tens of seconds per launch), so reuse
+    the existing grant instead of mutating the tree.
+    """
+    _, advapi32, kernel32 = _api()
+    old_acl, sd = _get_dacl(path)
+    if not old_acl.value:
+        if sd.value:
+            kernel32.LocalFree(sd)
+        return False
+    try:
+        info = _ACL_SIZE_INFORMATION()
+        if not advapi32.GetAclInformation(
+            old_acl, ctypes.byref(info), ctypes.sizeof(info), 2
+        ):
+            return False
+        targets: list[c_void_p] = []
+        for text in ("S-1-15-2-1", "S-1-15-2-2"):
+            sid = c_void_p()
+            if advapi32.ConvertStringSidToSidW(text, ctypes.byref(sid)):
+                targets.append(sid)
+        try:
+            for index in range(int(info.AceCount)):
+                ace_ptr = c_void_p()
+                if not advapi32.GetAce(old_acl, index, ctypes.byref(ace_ptr)):
+                    continue
+                if not ace_ptr.value:
+                    continue
+                header = ctypes.cast(
+                    ace_ptr, ctypes.POINTER(_ACE_HEADER)
+                ).contents
+                if header.AceType != 0:  # ACCESS_ALLOWED_ACE_TYPE
+                    continue
+                if header.AceFlags & 0x08:  # INHERIT_ONLY_ACE
+                    continue
+                ace = ctypes.cast(
+                    ace_ptr, ctypes.POINTER(_ACCESS_ALLOWED_ACE)
+                ).contents
+                # FILE_GENERIC_READ | FILE_GENERIC_EXECUTE = 0x001200A9
+                if (int(ace.Mask) & 0x001200A9) != 0x001200A9:
+                    continue
+                sid_start = ctypes.c_void_p(ctypes.addressof(ace) + 8)
+                for target in targets:
+                    if advapi32.EqualSid(target, sid_start):
+                        return True
+        finally:
+            for target in targets:
+                kernel32.LocalFree(target)
+        return False
+    finally:
+        if sd.value:
+            kernel32.LocalFree(sd)
+
+
 def apply_acl(
     sid: c_void_p,
     entries: list[dict[str, Any]],
@@ -438,6 +497,14 @@ def apply_acl(
             is_dir = Path(path).is_dir()
         except OSError:  # noqa: swallow（无法判断类型时按计划继承标志处理）
             is_dir = entry.get("expected_kind") == "dir"
+        mask = int(entry.get("mask", GENERIC_ALL))
+        readonly_grant = (
+            not entry.get("deny")
+            and (mask & (GENERIC_WRITE | GENERIC_ALL)) == 0
+        )
+        if readonly_grant and _dacl_grants_appcontainer_read(path):
+            _debug(f"acl skip existing appcontainer read {path}")
+            continue
         inheritance = (
             OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE
             if is_dir and entry.get("inherit", True)

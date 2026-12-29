@@ -588,9 +588,10 @@ def _apply_protected_dacl(
             old_acl, ctypes.byref(info), ctypes.sizeof(info), 2
         ):
             raise RuntimeError(f"GetAclInformation({path}) 失败")
-        buffer_size = 65536
+        buffer_size = ((int(info.AclBytesInUse) + 256 + 3) // 4) * 4
         new_acl = ctypes.create_string_buffer(buffer_size)
-        if not advapi32.InitializeAcl(new_acl, buffer_size, 2):
+        new_acl_ptr = ctypes.cast(new_acl, c_void_p)
+        if not advapi32.InitializeAcl(new_acl_ptr, buffer_size, 2):
             raise RuntimeError(f"InitializeAcl({path}) 失败")
         for index in range(int(info.AceCount)):
             ace_ptr = c_void_p()
@@ -610,19 +611,20 @@ def _apply_protected_dacl(
             mutable = ctypes.create_string_buffer(raw_ace, ace_size)
             mutable[1] = bytes([mutable.raw[1] & ~0x10])
             if not advapi32.AddAce(
-                new_acl, 2, 0xFFFFFFFF, mutable, ace_size
+                new_acl_ptr, 2, 0xFFFFFFFF,
+                ctypes.cast(mutable, c_void_p), ace_size,
             ):
                 raise RuntimeError(f"AddAce({path}) 失败")
         if read_only_allow:
             inherit_flags = 0x3 if is_dir else 0  # OI|CI
             if not advapi32.AddAccessAllowedAceEx(
-                new_acl, 2, inherit_flags, READ_GRANT_MASK, sid
+                new_acl_ptr, 2, inherit_flags, READ_GRANT_MASK, sid
             ):
                 raise RuntimeError(f"AddAccessAllowedAceEx({path}) 失败")
         rc = advapi32.SetNamedSecurityInfoW(
             _win32_path(path), 1,
             0x00000004 | PROTECTED_DACL_SECURITY_INFORMATION,
-            None, None, ctypes.cast(new_acl, c_void_p), None,
+            None, None, new_acl_ptr, None,
         )
         if rc != 0:
             _raise_win32(rc, f"SetNamedSecurityInfoW(protected {path})")

@@ -82,14 +82,7 @@ def _archive_rows() -> dict[str, dict]:
     return out
 
 
-def check_attempt(aid: str, rec: dict) -> list[tuple[str, bool, str]]:
-    """返回 [(阶段, 是否通过, 说明)]。"""
-    d = ATTEMPTS / aid
-    out: list[tuple[str, bool, str]] = []
-
-    def add(stage: str, ok: bool, why: str = "") -> None:
-        out.append((stage, ok, why))
-
+def _check_attempt_propose(d: Path, add) -> tuple:
     # ① propose -------------------------------------------------------
     prop = _read_json(d / "proposal.json")
     kind = prop.get("kind")
@@ -100,38 +93,48 @@ def check_attempt(aid: str, rec: dict) -> list[tuple[str, bool, str]]:
             add("① propose", bool(tg), "kind=%s 但 targets 为空" % kind)
             bad = [str(t.get("dest") or "") for t in tg
                    if not _looks_like_file(str(t.get("dest") or ""))]
-            add("① propose", not bad, "dest 不是文件路径：%s" % (bad[:3] or ""))
+            add("① propose", not bad,
+                "dest 不是文件路径：%s" % (bad[:3] or ""))
+    return prop, kind
 
+
+def _check_attempt_implement(d: Path, prop: dict, kind, add) -> None:
     # ② implement -----------------------------------------------------
     impl_out = d / "impl_output.txt"
     _rc = ""
     if impl_out.exists():
-        _first = impl_out.read_text(encoding="utf-8", errors="replace").splitlines()[:1]
+        _first = impl_out.read_text(
+            encoding="utf-8", errors="replace").splitlines()[:1]
         _rc = (_first[0].strip() if _first else "")
     # rc 要一起打出来：`rc=-15` 是**被信号杀掉**（换我手动重启推进器就会这样），
     # `rc=124` 是超时，`rc=0` 却没产物才是实现者真的空转了。
     # 三种情况处置完全不同，只写"产物没出现"会让读者以为是同一件事。
     add("② implement", impl_out.exists(),
-        "" if impl_out.exists() else "impl_output.txt 缺失（rc/输出没落盘，失败时查不出原因）")
+        "" if impl_out.exists() else
+        "impl_output.txt 缺失（rc/输出没落盘，失败时查不出原因）")
     add("② implement", bool(_rc), "impl_output.txt 里没有 rc 行")
 
     art = d / "artifact"
     declared = {Path(str(t.get("artifact") or "")).name
                 for t in (prop.get("targets") or []) if t.get("artifact")}
     if kind in ("code", "system") and declared:
-        got = {p.name for p in art.rglob("*") if p.is_file()} if art.is_dir() else set()
+        got = {p.name for p in art.rglob("*")
+               if p.is_file()} if art.is_dir() else set()
         missing = sorted(declared - got)
         add("② implement", not missing,
             "声明的产物没出现：%s（%s，实际有 %s）"
             % (missing, _rc or "rc 未知", sorted(got)[:4]))
 
+
+def _check_attempt_audit(d: Path, add) -> None:
     # ③ audit ---------------------------------------------------------
     vd = _read_json(d / "verdict.json")
     if not isinstance(vd, dict):
         vd = {}
     if vd:
         v = str(vd.get("verdict") or "?")
-        add("③ audit", v in ("pass", "reject"), f"verdict={v}（error 说明裁判没做出判断）")
+        add("③ audit", v in ("pass", "reject"),
+            f"verdict={v}（error 说明裁判没做出判断）")
         if v == "reject":
             add("③ audit", bool(vd.get("reasons") or vd.get("defects")),
                 "reject 但没写理由")
@@ -139,7 +142,8 @@ def check_attempt(aid: str, rec: dict) -> list[tuple[str, bool, str]]:
         aud_f = str(vd.get("auditor_family") or "")
         impl_model = ""
         try:
-            impl_model = (d / "model.txt").read_text(encoding="utf-8").strip()
+            impl_model = (d / "model.txt").read_text(
+                encoding="utf-8").strip()
         except OSError:  # noqa: swallow（没有 model.txt 就是查不出实现者，跳过这条断言）
             pass
         if aud_f and impl_model:
@@ -149,6 +153,8 @@ def check_attempt(aid: str, rec: dict) -> list[tuple[str, bool, str]]:
     else:
         add("③ audit", False, "verdict.json 缺失（裁判没跑或结果没落盘）")
 
+
+def _check_attempt_integrate(rec: dict, add) -> None:
     # ④ integrate -----------------------------------------------------
     if rec:
         integrated = bool(rec.get("integrated"))
@@ -158,6 +164,8 @@ def check_attempt(aid: str, rec: dict) -> list[tuple[str, bool, str]]:
     else:
         add("④ integrate", False, "档案里没有这次尝试（归档环节断了）")
 
+
+def _check_attempt_regression(rec: dict, add) -> None:
     # ⑤ regression ----------------------------------------------------
     if rec and rec.get("integrated"):
         canary = _read_json(LIFE / "canary-last.json")
@@ -168,15 +176,33 @@ def check_attempt(aid: str, rec: dict) -> list[tuple[str, bool, str]]:
     elif rec:
         add("⑤ regression", True, "（没落地，不需要回归）")
 
+
+def _check_attempt_archive(rec: dict, add) -> None:
     # ⑥ archive -------------------------------------------------------
     if rec:
-        add("⑥ archive", bool(rec.get("finding")) or rec.get("kind") == "manual",
+        add("⑥ archive",
+            bool(rec.get("finding")) or rec.get("kind") == "manual",
             "finding id 没记（按 id 退避会失效）")
         add("⑥ archive", bool(rec.get("finding_title")),
             "finding_title 没记（按标题退避会失效）")
         add("⑥ archive", bool(rec.get("verdict")), "verdict 没记")
-    return out
 
+
+def check_attempt(aid: str, rec: dict) -> list[tuple[str, bool, str]]:
+    """返回 [(阶段, 是否通过, 说明)]。"""
+    d = ATTEMPTS / aid
+    out: list[tuple[str, bool, str]] = []
+
+    def add(stage: str, ok: bool, why: str = "") -> None:
+        out.append((stage, ok, why))
+
+    prop, kind = _check_attempt_propose(d, add)
+    _check_attempt_implement(d, prop, kind, add)
+    _check_attempt_audit(d, add)
+    _check_attempt_integrate(rec, add)
+    _check_attempt_regression(rec, add)
+    _check_attempt_archive(rec, add)
+    return out
 
 def main() -> int:
     import argparse

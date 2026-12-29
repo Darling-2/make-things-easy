@@ -716,6 +716,53 @@ def explorer_research(*, metrics: dict | None = None, cursor: int = 0,
 
 
 # ── 管理者：内部指标 → 内部提议 ─────────────────────────────
+def _metric_failures(rows: list) -> Counter:
+    failures = Counter(str(r.get("defect_fingerprint") or r.get("gate") or "")
+                       for r in rows
+                       if str(r.get("verdict") or "").lower() not in
+                       {"pass", "accept", ""} or r.get("verify_ok") is False)
+    failures.pop("", None)
+    return failures
+
+
+def _metric_disagreements(rows: list) -> list:
+    # checker 分歧：verify_ok 与 verdict 不一致，或低置信 pass
+    return [r for r in rows
+            if (r.get("verify_ok") is True
+                and str(r.get("verdict") or "").lower() in {"fail", "reject"})
+            or (r.get("verify_ok") is False
+                and str(r.get("verdict") or "").lower() in {"pass", "accept"})
+            or (isinstance(r.get("confidence"), (int, float))
+                and float(r["confidence"]) < 0.5
+                and str(r.get("verdict") or "").lower() in {"pass", "accept"})]
+
+
+def _metric_window(ws: list) -> dict:
+    judged = [r for r in ws if str(r.get("verdict") or "").lower()
+              in ("pass", "rework", "fail")]
+    n = len(judged)
+    toks = sum(int(r.get("tokens_in") or 0)
+               + int(r.get("tokens_out") or 0) for r in ws)
+    return {"attempts": len(ws), "judged": n,
+            "success_rate": (round(sum(
+                1 for r in judged
+                if str(r["verdict"]).lower() == "pass") / n, 3)
+                if n else None),
+            "tokens_per_attempt": (toks // len(ws)) if ws else None}
+
+
+def _metric_weak_themes(failures: Counter, stall: dict, tokens: int,
+                        rows: list) -> list:
+    weak = []
+    if failures:
+        weak.append("verification")
+    if stall.get("stall"):
+        weak.append("multi-agent-orchestration")
+    if tokens and rows and tokens / max(1, len(rows)) > 20000:
+        weak.append("context-memory")
+    return weak
+
+
 def collect_internal_metrics(store, *, stack_root: Path | str | None = None) -> dict:
     """读自身账本与代码，产出可核对的内部指标（不是模型自述）。"""
     rows: list[dict] = []
@@ -730,20 +777,8 @@ def collect_internal_metrics(store, *, stack_root: Path | str | None = None) -> 
         except Exception:  # noqa: BLE001  # noqa: swallow（单 topic 账坏不拖全表）
             continue
     summary = summarize(rows)
-    failures = Counter(str(r.get("defect_fingerprint") or r.get("gate") or "")
-                       for r in rows
-                       if str(r.get("verdict") or "").lower() not in
-                       {"pass", "accept", ""} or r.get("verify_ok") is False)
-    failures.pop("", None)
-    # checker 分歧：verify_ok 与 verdict 不一致，或低置信 pass
-    disagree = [r for r in rows
-                if (r.get("verify_ok") is True
-                    and str(r.get("verdict") or "").lower() in {"fail", "reject"})
-                or (r.get("verify_ok") is False
-                    and str(r.get("verdict") or "").lower() in {"pass", "accept"})
-                or (isinstance(r.get("confidence"), (int, float))
-                    and float(r["confidence"]) < 0.5
-                    and str(r.get("verdict") or "").lower() in {"pass", "accept"})]
+    failures = _metric_failures(rows)
+    disagree = _metric_disagreements(rows)
     tokens = sum(int(r.get("tokens_in") or 0) + int(r.get("tokens_out") or 0)
                  for r in rows)
     stall = assess([{**r, "outcome": ("pass" if r.get("verify_ok") else "fail"),
@@ -751,13 +786,7 @@ def collect_internal_metrics(store, *, stack_root: Path | str | None = None) -> 
                      + int(r.get("tokens_out") or 0)} for r in rows])
     phases = Counter(str(getattr(t, "phase", "") or "") for t in topics)
     code = _code_signals(Path(stack_root)) if stack_root else {}
-    weak = []
-    if failures:
-        weak.append("verification")
-    if stall.get("stall"):
-        weak.append("multi-agent-orchestration")
-    if tokens and rows and tokens / max(1, len(rows)) > 20000:
-        weak.append("context-memory")
+    weak = _metric_weak_themes(failures, stall, tokens, rows)
     # 时间窗趋势：全历史指标会让三个月前的失败永远触发同一提案。
     # 近 7 天 vs 此前（有 ts 的行）分开算，管理者看的是"在变好
     # 还是变坏"，不是一本永远只增不减的旧账。
@@ -765,20 +794,6 @@ def collect_internal_metrics(store, *, stack_root: Path | str | None = None) -> 
     recent = [r for r in rows if float(r.get("ts") or 0) > now_ts - 7 * 86400]
     prior = [r for r in rows
              if 0 < float(r.get("ts") or 0) <= now_ts - 7 * 86400]
-
-    def _window(ws):
-        judged = [r for r in ws if str(r.get("verdict") or "").lower()
-                  in ("pass", "rework", "fail")]
-        n = len(judged)
-        toks = sum(int(r.get("tokens_in") or 0)
-                   + int(r.get("tokens_out") or 0) for r in ws)
-        return {"attempts": len(ws), "judged": n,
-                "success_rate": (round(sum(
-                    1 for r in judged
-                    if str(r["verdict"]).lower() == "pass") / n, 3)
-                    if n else None),
-                "tokens_per_attempt": (toks // len(ws)) if ws else None}
-
     return {
         "attempts": len(rows), "summary": summary,
         "failure_modes": failures.most_common(5),
@@ -787,10 +802,9 @@ def collect_internal_metrics(store, *, stack_root: Path | str | None = None) -> 
         "tokens_per_attempt": (tokens // len(rows)) if rows else None,
         "stall": stall, "topic_phases": dict(phases),
         "code": code, "weak_themes": weak,
-        "window_recent": _window(recent),
-        "window_prior": _window(prior),
+        "window_recent": _metric_window(recent),
+        "window_prior": _metric_window(prior),
     }
-
 
 def _code_signals(root: Path) -> dict:
     src = root / "src" / "agent_stack"

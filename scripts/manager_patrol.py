@@ -365,6 +365,79 @@ def decide(text: str) -> list[dict]:
             and d.get("topic")]
 
 
+def _patrol_gate(row: dict, act: str, t, name: str, why: str,
+                 exec_ok: bool, used: dict) -> bool:
+    """硬边界 + 本轮上限预检；返回 True 才允许真正执行动作。"""
+    if act not in ("retry", "intervene", "escalate", "watch", "govern"):
+        row["note"] = "非法动作"
+    elif t is None:
+        row["note"] = "topic 不存在"
+    elif t.phase in ("legacy", "quarantined"):
+        row["note"] = f"{t.phase} 不自动碰"
+    elif _is_paused(t):
+        row["note"] = "人工暂停的 topic 不自动碰"
+    elif act == "watch":
+        row["done"] = True
+        row["note"] = "记录在案，不动手"
+    elif act == "govern" and getattr(t, "engine_version", "") != QUAD_ENGINE:
+        row["action"] = "watch"
+        row["done"] = True
+        row["note"] = "非 Quad Topic 不走树外治理，降级 watch"
+    elif act == "escalate" and not _is_auth(why + " " + name):
+        # 授权闸（2026-11-07 口径）：唯一合法的"等人"是等授权。
+        # 非授权类异常交人=把自动能做的事推给人——降级为记录在案。
+        row["action"] = "watch"
+        row["done"] = True
+        row["note"] = "非授权类异常不交人（口径），降级 watch"
+    elif not exec_ok:
+        row["note"] = "观察模式（AGENT_STACK_PATROL_EXEC=0），未执行"
+    elif act in CAPS and used[act] >= CAPS[act]:
+        row["action"] = "watch"
+        row["done"] = True
+        row["note"] = "本轮动作上限已达，保留给下一轮，不生成授权请求"
+    else:
+        used[act] += 1
+        return True
+    return False
+
+
+def _patrol_execute(row: dict, act: str, d: dict, store: TopicStore,
+                    name: str, why: str) -> None:
+    if act == "retry":
+        ok, note = intake.retry(store, name, by="manager-patrol",
+                                note=f"巡检：{why}")
+        row["done"], row["note"] = ok, str(note)[:120]
+    elif act == "intervene":
+        from agent_stack.apps import console as C
+        prompt = str(d.get("prompt") or why
+                     or "巡检发现异常，请检查该工作流")
+        scope = "workstream" if (d.get("ws") or []) else "topic"
+        target = (d.get("ws") or [""])[0]
+        r = C.action({"action": "intervene", "topic": name,
+                      "prompt": prompt, "scope": scope,
+                      "target": target}, who="manager-patrol")
+        row["done"] = bool(r.get("ok"))
+        row["note"] = str(r.get("why") or r.get("error") or "已介入")[:120]
+    elif act == "govern":
+        from agent_stack.flow import quad_governance as QG
+        unit_id = str(d.get("unit_id") or (d.get("ws") or [""])[0] or "")
+        escalation_id = str(d.get("escalation_id") or "")
+        decision = None
+        if isinstance(d.get("governance"), dict):
+            decision = d["governance"]
+        r = QG.handle_escalation(store, name, unit_id, escalation_id,
+                                 decision=decision, who="manager-patrol")
+        row["done"] = bool(r.get("ok"))
+        row["note"] = str(r.get("status") or r.get("error") or "")[:120]
+    elif act == "escalate":
+        from agent_stack.store.outbox import Outbox
+        files = [p for w in store.load_workstreams(name) if w.ok
+                 for p in w.write_set if "*" not in p]
+        entry = Outbox(store).prepare(name, why, files)
+        row["done"] = True
+        row["note"] = f"outbox 待审批：{entry['id']}，未执行外部动作"
+
+
 def execute(decisions: list[dict], store: TopicStore, *,
             exec_ok: bool = True) -> list[dict]:
     """程序执行白名单动作。每类有上限；每动作在对应 topic 留痕。"""
@@ -378,81 +451,15 @@ def execute(decisions: list[dict], store: TopicStore, *,
         why = str(d.get("why") or "")[:160]
         row = {"action": act, "topic": name, "ws": d.get("ws") or [],
                "why": why, "done": False, "note": ""}
-
-        # ── 硬边界（拒绝不计上限）────────────────────────────
-        if act not in ("retry", "intervene", "escalate", "watch", "govern"):
-            row["note"] = "非法动作"
-        elif t is None:
-            row["note"] = "topic 不存在"
-        elif t.phase in ("legacy", "quarantined"):
-            row["note"] = f"{t.phase} 不自动碰"
-        elif _is_paused(t):
-            row["note"] = "人工暂停的 topic 不自动碰"
-        elif act == "watch":
-            row["done"] = True
-            row["note"] = "记录在案，不动手"
-        elif act == "govern" and getattr(t, "engine_version", "") != QUAD_ENGINE:
-            row["action"] = "watch"
-            row["done"] = True
-            row["note"] = "非 Quad Topic 不走树外治理，降级 watch"
-        elif act == "escalate" and not _is_auth(why + " " + name):
-            # 授权闸（2026-11-07 口径）：唯一合法的"等人"是等授权。
-            # 非授权类异常交人=把自动能做的事推给人——降级为记录在案。
-            row["action"] = "watch"
-            row["done"] = True
-            row["note"] = "非授权类异常不交人（口径），降级 watch"
-        elif not exec_ok:
-            row["note"] = "观察模式（AGENT_STACK_PATROL_EXEC=0），未执行"
-        # ── 上限：超了就降级 escalate；升级也满了就只记录 ──
-        elif act in CAPS and used[act] >= CAPS[act]:
-            row["action"] = "watch"
-            row["done"] = True
-            row["note"] = "本轮动作上限已达，保留给下一轮，不生成授权请求"
-        else:
-            used[act] += 1
-
-        # ── 执行（note 非空 = 边界拒绝/watch/观察/上限满，已落行跳过）──
-        if not row["note"]:
-            if act == "retry":
-                ok, note = intake.retry(store, name, by="manager-patrol",
-                                        note=f"巡检：{why}")
-                row["done"], row["note"] = ok, str(note)[:120]
-            elif act == "intervene":
-                from agent_stack.apps import console as C
-                prompt = str(d.get("prompt") or why
-                             or "巡检发现异常，请检查该工作流")
-                scope = "workstream" if (d.get("ws") or []) else "topic"
-                target = (d.get("ws") or [""])[0]
-                r = C.action({"action": "intervene", "topic": name,
-                              "prompt": prompt, "scope": scope,
-                              "target": target}, who="manager-patrol")
-                row["done"] = bool(r.get("ok"))
-                row["note"] = str(r.get("why") or r.get("error") or "已介入")[:120]
-            elif act == "govern":
-                from agent_stack.flow import quad_governance as QG
-                unit_id = str(d.get("unit_id") or (d.get("ws") or [""])[0] or "")
-                escalation_id = str(d.get("escalation_id") or "")
-                decision = None
-                if isinstance(d.get("governance"), dict):
-                    decision = d["governance"]
-                r = QG.handle_escalation(store, name, unit_id, escalation_id,
-                                         decision=decision, who="manager-patrol")
-                row["done"] = bool(r.get("ok"))
-                row["note"] = str(r.get("status") or r.get("error") or "")[:120]
-            elif act == "escalate":
-                from agent_stack.store.outbox import Outbox
-                files = [p for w in store.load_workstreams(name) if w.ok
-                         for p in w.write_set if "*" not in p]
-                entry = Outbox(store).prepare(name, why, files)
-                row["done"] = True
-                row["note"] = f"outbox 待审批：{entry['id']}，未执行外部动作"
+        # ── 硬边界（拒绝不计上限）与上限预检；note 非空 = 已落行跳过 ──
+        if _patrol_gate(row, act, t, name, why, exec_ok, used):
+            _patrol_execute(row, act, d, store, name, why)
         # 留痕：动作本身进 topic 事件账（watch 不留）
         if t is not None and row["done"] and act in CAPS:
             store.append_event(name, {"event": "patrol.action", "action": act,
                                       "ws": row["ws"], "why": why})
         rows.append(row)
     return rows
-
 
 def main() -> int:
     ap = argparse.ArgumentParser()

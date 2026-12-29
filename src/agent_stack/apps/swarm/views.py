@@ -452,6 +452,76 @@ def _panel_int(value) -> int | None:
     return value
 
 
+def _panel_accumulate_votes(votes, vote_words: dict, checkers: dict,
+                            models: dict) -> tuple:
+    bad_votes = vote_entries = empty_checker = 0
+    if votes is not None and not isinstance(votes, list):
+        bad_votes += 1
+        votes = []
+    for vote in votes or []:
+        if not isinstance(vote, dict):
+            bad_votes += 1
+            continue
+        vote_entries += 1
+        vote_words[_panel_bucket(vote.get("word"), _PANEL_WORDS)] += 1
+        cid = str(vote.get("checker_id") or "").strip()
+        if cid:
+            checkers[cid] = checkers.get(cid, 0) + 1
+        else:
+            empty_checker += 1
+        model = str(vote.get("auditor_model") or "").strip()
+        if model:
+            models[model] = models.get(model, 0) + 1
+    return bad_votes, vote_entries, empty_checker
+
+
+def _panel_accumulate_defects(defects, severities: dict) -> tuple:
+    bad_defects = defect_total = supporters_total = 0
+    if defects is not None and not isinstance(defects, list):
+        bad_defects += 1
+        defects = []
+    for defect in defects or []:
+        if not isinstance(defect, dict):
+            bad_defects += 1
+            continue
+        defect_total += 1
+        severities[_panel_bucket(defect.get("severity"),
+                                 _PANEL_SEVERITIES)] += 1
+        sup = _panel_int(defect.get("supporters"))
+        supporters_total += sup if sup is not None and sup > 0 else 0
+    return bad_defects, defect_total, supporters_total
+
+
+def _panel_accumulate_meta(meta, judge_words: dict, debate_skipped: dict,
+                           first_rates: list) -> tuple:
+    bad_meta = tie = tie_known = weighted = downgraded = 0
+    judge_blocked = judge = 0
+    if meta is not None and not isinstance(meta, dict):
+        bad_meta += 1
+        meta = None
+    if isinstance(meta, dict):
+        if isinstance(meta.get("tie"), bool):
+            tie_known += 1
+            tie += meta["tie"]
+        weighted += meta.get("weighted") is True
+        downgraded += meta.get("pass_downgraded_by_defects") is True
+        judge_blocked += meta.get("judge_pass_blocked_by_defects") is True
+        if "judge_word" in meta:
+            judge += 1
+            word = _panel_bucket(meta.get("judge_word"), _PANEL_WORDS)
+            judge_words[word] = judge_words.get(word, 0) + 1
+        skipped = meta.get("debate_skipped")
+        if isinstance(skipped, str) and skipped.strip():
+            key = skipped.strip()[:64]
+            debate_skipped[key] = debate_skipped.get(key, 0) + 1
+        first = meta.get("first_round")
+        if isinstance(first, dict):
+            fr = first.get("disagreement_rate")
+            if isinstance(fr, (int, float)) and not isinstance(fr, bool):
+                first_rates.append(float(fr))
+    return bad_meta, tie, tie_known, weighted, downgraded, judge_blocked, judge
+
+
 def _panel_ledger(panels: list) -> dict:
     """面板结果账本汇总（第六十六批）：投票分布/平票/辩论轮次。
 
@@ -509,65 +579,25 @@ def _panel_ledger(panels: list) -> dict:
         conf = panel.get("confidence")
         if isinstance(conf, (int, float)) and not isinstance(conf, bool):
             confidences.append(float(conf))
-        votes = panel.get("votes")
-        if votes is not None and not isinstance(votes, list):
-            bad_votes += 1
-            votes = []
-        for vote in votes or []:
-            if not isinstance(vote, dict):
-                bad_votes += 1
-                continue
-            vote_entries += 1
-            vote_words[_panel_bucket(vote.get("word"),
-                                     _PANEL_WORDS)] += 1
-            cid = str(vote.get("checker_id") or "").strip()
-            if cid:
-                checkers[cid] = checkers.get(cid, 0) + 1
-            else:
-                empty_checker += 1
-            model = str(vote.get("auditor_model") or "").strip()
-            if model:
-                models[model] = models.get(model, 0) + 1
-        defects = panel.get("defects")
-        if defects is not None and not isinstance(defects, list):
-            bad_defects += 1
-            defects = []
-        for defect in defects or []:
-            if not isinstance(defect, dict):
-                bad_defects += 1
-                continue
-            defect_total += 1
-            severities[_panel_bucket(defect.get("severity"),
-                                     _PANEL_SEVERITIES)] += 1
-            sup = _panel_int(defect.get("supporters"))
-            supporters_total += sup if sup is not None and sup > 0 else 0
-        meta = panel.get("meta")
-        if meta is not None and not isinstance(meta, dict):
-            bad_meta += 1
-            meta = None
-        if isinstance(meta, dict):
-            if isinstance(meta.get("tie"), bool):
-                tie_known += 1
-                tie += meta["tie"]
-            weighted += meta.get("weighted") is True
-            downgraded += meta.get("pass_downgraded_by_defects") is True
-            judge_blocked += \
-                meta.get("judge_pass_blocked_by_defects") is True
-            if "judge_word" in meta:
-                judge += 1
-                word = _panel_bucket(meta.get("judge_word"),
-                                     _PANEL_WORDS)
-                judge_words[word] = judge_words.get(word, 0) + 1
-            skipped = meta.get("debate_skipped")
-            if isinstance(skipped, str) and skipped.strip():
-                key = skipped.strip()[:64]
-                debate_skipped[key] = debate_skipped.get(key, 0) + 1
-            first = meta.get("first_round")
-            if isinstance(first, dict):
-                fr = first.get("disagreement_rate")
-                if isinstance(fr, (int, float)) \
-                        and not isinstance(fr, bool):
-                    first_rates.append(float(fr))
+        bv, ve, ec = _panel_accumulate_votes(
+            panel.get("votes"), vote_words, checkers, models)
+        bad_votes += bv
+        vote_entries += ve
+        empty_checker += ec
+        bd, dt, st = _panel_accumulate_defects(
+            panel.get("defects"), severities)
+        bad_defects += bd
+        defect_total += dt
+        supporters_total += st
+        bm, t, tk, w, dg, jb, j = _panel_accumulate_meta(
+            panel.get("meta"), judge_words, debate_skipped, first_rates)
+        bad_meta += bm
+        tie += t
+        tie_known += tk
+        weighted += w
+        downgraded += dg
+        judge_blocked += jb
+        judge += j
 
     def capped(dist: dict) -> tuple:
         ranked = sorted(dist.items(), key=lambda kv: (-kv[1], kv[0]))

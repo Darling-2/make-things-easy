@@ -81,7 +81,24 @@ integ = ast.get_source_segment(src, funcs["integrate"]) or ""
 check("integrate 里不再有 git status 整仓判定",
       "status\", \"--porcelain\"" not in integ and '"status"' not in integ,
       "仍在用整仓 status")
-check("integrate 用 target_modified 逐目标判", "target_modified(" in integ)
+# 逐目标判定可能留在 integrate 里，也可能随重构下沉到
+# `_integrate_dirty_targets`（如 apps/life_integrate.py）；integrate
+# 委托给它、且它调用 target_modified 同样算通过。
+_dirty_helper = "_integrate_dirty_targets"
+_impl_src = ""
+if _dirty_helper in funcs:
+    _impl_src = ast.get_source_segment(src, funcs[_dirty_helper]) or ""
+_apps_life = STACK / "src" / "agent_stack" / "apps" / "life_integrate.py"
+if not _impl_src and _apps_life.exists():
+    _apps_src = _apps_life.read_text(encoding="utf-8")
+    _apps_funcs = {n.name: n for n in ast.parse(_apps_src).body
+                   if isinstance(n, ast.FunctionDef)}
+    if _dirty_helper in _apps_funcs:
+        _impl_src = ast.get_source_segment(
+            _apps_src, _apps_funcs[_dirty_helper]) or ""
+check("integrate 用 target_modified 逐目标判",
+      "target_modified(" in integ
+      or (_dirty_helper + "(" in integ and "target_modified(" in _impl_src))
 check("拒绝理由说清是「目标文件」而不是「仓库」",
       "目标文件有未提交改动" in integ)
 

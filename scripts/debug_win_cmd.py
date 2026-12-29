@@ -10,10 +10,16 @@ print("CMD=", cmd)
 print("ARGV=", argv)
 print("NOTE=", note)
 pyq = f'"{sys.executable}"'
+import shutil
+shutil.copy2(r"C:\\Windows\\System32\\whoami.exe", wd / "whoami.exe")
 cases = [
     ("echo hi", wd),
     ("whoami.exe", wd),
-    ("C:\\Windows\\System32\\whoami.exe", wd),
+    (".\\whoami.exe", wd),
+    (str(wd / "whoami.exe"), wd),
+    (f'"{sys.executable}" -c "print(2)"', wd),
+    ("python.exe -c \"print(3)\"", wd),
+    (r"cd /d C:\\hostedtoolcache\\windows\\Python\\3.12.10\\x64 && python.exe -c \"print(4)\"", wd),
     (cmd, wd),
 ]
 for c2, wd2 in cases:

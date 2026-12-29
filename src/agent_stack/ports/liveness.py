@@ -80,6 +80,87 @@ def reasoning_floor_for(model: str, *, default: float = DEFAULT_REASONING_FLOOR_
     return default
 
 
+def _classify_choices_frame(obj: dict) -> str:
+    """OpenAI 风格 choices 帧：推理 > 工具 > 正文 > 心跳 > 空。"""
+    choices = obj.get("choices")
+    if not isinstance(choices, list) or not choices:
+        return HEARTBEAT
+    ch = choices[0] if isinstance(choices[0], dict) else {}
+    delta = ch.get("delta") if isinstance(ch.get("delta"), dict) else {}
+    msg = ch.get("message") if isinstance(ch.get("message"), dict) else {}
+    if (delta.get("reasoning_content") or delta.get("reasoning")
+            or delta.get("thinking")):
+        return REASONING
+    if delta.get("tool_calls") or msg.get("tool_calls"):
+        return TOOL
+    if delta.get("content") or ch.get("text") or msg.get("content"):
+        return TEXT
+    if ch.get("finish_reason") or delta.get("role"):
+        return HEARTBEAT
+    return EMPTY
+
+
+def _classify_anthropic_frame(obj: dict) -> str:
+    """content 是分片数组的 Anthropic 事件帧：推理 > 工具 > 正文 > 空。"""
+    kinds = {b.get("type") for b in obj["content"] if isinstance(b, dict)}
+    if "thinking" in kinds:
+        return REASONING
+    if "tool_use" in kinds:
+        return TOOL
+    if "text" in kinds:
+        return TEXT
+    return EMPTY
+
+
+def _classify_delta_frame(obj: dict) -> str:
+    """thinking_delta / reasoning / content_block_delta 帧。"""
+    d = obj.get("delta") if isinstance(obj.get("delta"), dict) else obj
+    if d.get("type") == "thinking_delta" or "thinking" in d:
+        return REASONING
+    if d.get("type") == "text_delta" or d.get("text"):
+        return TEXT
+    if d.get("type") == "input_json_delta":
+        return TOOL
+    return EMPTY
+
+
+def _classify_json_frame(obj: dict) -> str | None:
+    """按 JSON 结构判帧；返回 None 表示不是已知帧类型（交回文本规则）。"""
+    if obj.get("type") in ("ping", "heartbeat"):
+        return HEARTBEAT
+    if "choices" in obj:
+        return _classify_choices_frame(obj)
+    if "content" in obj and isinstance(obj.get("content"), list):
+        return _classify_anthropic_frame(obj)
+    if obj.get("type") in ("thinking_delta", "reasoning",
+                           "content_block_delta"):
+        return _classify_delta_frame(obj)
+    if obj.get("type") == "message_delta" or "usage" in obj:
+        return HEARTBEAT
+    return None
+
+def _classify_text_frame(raw: str, low: str) -> str:
+    """非结构化/SSE 文本帧：按心跳 > 推理 > 工具 > 正文的优先级归类。"""
+    # SSE 注释帧（": keep-alive\n\n"）与纯 ping 帧
+    if any(m in low for m in _HEARTBEAT_MARKS):
+        return HEARTBEAT
+    stripped_lines = [ln.strip() for ln in low.splitlines()
+                      if ln.strip() and not ln.startswith(":")]
+    if stripped_lines and all(ln.startswith(":") for ln in low.splitlines()
+                              if ln.strip()):
+        return HEARTBEAT
+    if "[done]" in low:
+        return HEARTBEAT
+    if any(m in low for m in _REASONING_MARKS):
+        return REASONING
+    if any(m in low for m in _TOOL_MARKS):
+        return TOOL
+    if any(m in low for m in _TEXT_MARKS):
+        return TEXT
+    # 非 JSON 的纯文本增量（CLI 进度除外，仍算活动）
+    return TEXT
+
+
 def classify_chunk(chunk: str | bytes) -> str:
     """把一小段上游输出归类为 text / reasoning / tool / heartbeat / empty。
 
@@ -100,68 +181,10 @@ def classify_chunk(chunk: str | bytes) -> str:
         except ValueError:
             obj = None
         if isinstance(obj, dict):
-            if obj.get("type") in ("ping", "heartbeat"):
-                return HEARTBEAT
-            if "choices" in obj:
-                choices = obj.get("choices")
-                if not isinstance(choices, list) or not choices:
-                    return HEARTBEAT
-                ch = choices[0] if isinstance(choices[0], dict) else {}
-                delta = ch.get("delta") if isinstance(ch.get("delta"), dict) else {}
-                msg = ch.get("message") if isinstance(ch.get("message"), dict) else {}
-                if (delta.get("reasoning_content") or delta.get("reasoning")
-                        or delta.get("thinking")):
-                    return REASONING
-                if delta.get("tool_calls") or msg.get("tool_calls"):
-                    return TOOL
-                if delta.get("content") or ch.get("text") or msg.get("content"):
-                    return TEXT
-                if ch.get("finish_reason") or delta.get("role"):
-                    return HEARTBEAT
-                return EMPTY
-            if "content" in obj and isinstance(obj.get("content"), list):
-                # Anthropic 事件帧
-                kinds = {b.get("type") for b in obj["content"] if isinstance(b, dict)}
-                if "thinking" in kinds:
-                    return REASONING
-                if "tool_use" in kinds:
-                    return TOOL
-                if "text" in kinds:
-                    return TEXT
-                return EMPTY
-            if obj.get("type") in ("thinking_delta", "reasoning",
-                                   "content_block_delta"):
-                d = obj.get("delta") if isinstance(obj.get("delta"), dict) else obj
-                if d.get("type") == "thinking_delta" or "thinking" in d:
-                    return REASONING
-                if d.get("type") == "text_delta" or d.get("text"):
-                    return TEXT
-                if d.get("type") == "input_json_delta":
-                    return TOOL
-                return EMPTY
-            if obj.get("type") == "message_delta" or "usage" in obj:
-                return HEARTBEAT
-    # SSE 注释帧（": keep-alive\n\n"）与纯 ping 帧
-    if any(m in low for m in _HEARTBEAT_MARKS):
-        return HEARTBEAT
-    stripped_lines = [ln.strip() for ln in low.splitlines()
-                      if ln.strip() and not ln.startswith(":")]
-    if stripped_lines and all(ln.startswith(":") for ln in low.splitlines()
-                              if ln.strip()):
-        return HEARTBEAT
-    if "[done]" in low:
-        return HEARTBEAT
-    if any(m in low for m in _REASONING_MARKS):
-        return REASONING
-    if any(m in low for m in _TOOL_MARKS):
-        return TOOL
-    if any(m in low for m in _TEXT_MARKS):
-        return TEXT
-    # 非 JSON 的纯文本增量（CLI 进度除外，仍算活动）
-    if _SSE_DATA.search(raw):
-        return TEXT
-    return TEXT
-
+            verdict = _classify_json_frame(obj)
+            if verdict is not None:
+                return verdict
+    return _classify_text_frame(raw, low)
 
 @dataclass
 class Activity:

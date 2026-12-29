@@ -4,5 +4,5 @@
   "scripts/life.py": {"max_lines": 4732, "reason": "存量自治入口脚本；只许拆小不许增长"},
   "src/agent_stack/apps/swarm/views.py": {"max_lines": 4272, "reason": "存量 Swarm 视图面，已隔离；只许拆小不许增长"},
   "src/agent_stack/apps/console.py": {"max_lines": 3961, "reason": "存量控制台数据层；只许拆小不许增长"},
-  "scripts/eval_paper.py": {"max_lines": 3781, "reason": "存量评估脚本；只许拆小不许增长"}
+  "scripts/eval_paper.py": {"max_lines": 620, "reason": "存量评估脚本；已拆分至 flow/eval_paper_*，只许拆小不许增长"}
 }

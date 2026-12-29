@@ -1,0 +1,273 @@
+diff --git a/src/agent_stack/store/quad.py b/src/agent_stack/store/quad.py
+index 751a470..9b4ddc0 100644
+--- a/src/agent_stack/store/quad.py
++++ b/src/agent_stack/store/quad.py
+@@ -2,6 +2,7 @@
+
+ from __future__ import annotations
+
++import base64
+ import json
+ import os
+ import re
+@@ -16,6 +17,7 @@ from agent_stack.contracts import serde as SERDE
+ from agent_stack.contracts.unit import ControlState, QuadPhase, QuadUnit, ScheduleState
+ from agent_stack.ports import filelock as FILELOCK
+ from agent_stack.ports.state import fsync_dir
++from agent_stack.store.jsonio import atomic_text
+ from agent_stack.store.quad_budget import QuadBudgetMixin
+ from agent_stack.store.quad_children import QuadChildrenMixin
+ from agent_stack.store.quad_common import (
+@@ -33,6 +35,8 @@ from agent_stack.store.quad_contracts import QuadContractsMixin
+ from agent_stack.store.quad_escalation import QuadEscalationMixin
+ from agent_stack.store.topic import TopicStore, now
+
++_BATCH_TX = ".batch-transaction.json"
++
+ class QuadStore(QuadChildrenMixin, QuadBudgetMixin, QuadEscalationMixin,
+                 QuadContractsMixin):
+     def __init__(self, topics: TopicStore, topic: str):
+@@ -56,6 +60,7 @@ class QuadStore(QuadChildrenMixin, QuadBudgetMixin, QuadEscalationMixin,
+         with open(self.lock_path, "a+", encoding="utf-8") as lock:
+             FILELOCK.lock(lock)
+             try:
++                self._recover_batch_transaction_locked()
+                 yield
+             finally:
+                 FILELOCK.unlock(lock)
+@@ -134,14 +139,18 @@ class QuadStore(QuadChildrenMixin, QuadBudgetMixin, QuadEscalationMixin,
+             return rec
+
+     def load(self, unit_id: str) -> QuadUnit:
++        if (self.root / _BATCH_TX).exists():
++            with self._locked():
++                pass
+         d = self._read(self._path(unit_id), UNIT_RECORD)
+         if not d:
+             raise KeyError(f"Unit 不存在：{self.topic}/{unit_id}")
+         return QuadUnit.from_dict(d)
+
+     def list(self) -> list[QuadUnit]:
+-        marker = self.root / ".children-transaction.json"
+-        if marker.exists():
++        markers = (self.root / ".children-transaction.json",
++                   self.root / _BATCH_TX)
++        if any(m.exists() for m in markers):
+             with self._locked():
+                 self._recover_children_transaction_locked()
+         return self._list_unlocked()
+@@ -222,9 +231,122 @@ class QuadStore(QuadChildrenMixin, QuadBudgetMixin, QuadEscalationMixin,
+         marker.unlink(missing_ok=True)
+         fsync_dir(self.root)
+
++    def _quarantine_batch_tx_marker_locked(self, marker: Path,
++                                           reason: str) -> None:
++        """隔离损坏/不可解释的批量事务 marker，避免一个坏文件砖死整棵树。"""
++        target = self.root / (
++            f".batch-transaction.corrupt.{int(time.time() * 1000)}"
++            f"-{os.getpid()}.json")
++        try:
++            marker.replace(target)
++        except OSError as exc:
++            raise RuntimeError(
++                f"批量 Unit 事务标记损坏且无法隔离：{reason[:120]}：{exc}") from exc
++        rows = list(getattr(self, "corrupt_transactions", []) or [])
++        rows.append({"path": str(target), "reason": reason[:240]})
++        self.corrupt_transactions = rows
++
++    def _recover_batch_transaction_locked(self) -> None:
++        """按 marker 幂等回滚中断的批量 Unit 提交（需持有 _locked）。"""
++        marker = self.root / _BATCH_TX
++        if not marker.exists():
++            return
++        try:
++            journal = self._read(marker)
++        except Exception as exc:  # noqa: BLE001（坏 marker 隔离不删数据，不能砖死读取）
++            self._quarantine_batch_tx_marker_locked(
++                marker, f"读不出批量事务标记：{type(exc).__name__}: {exc}")
++            return
++        if (not isinstance(journal, dict) or journal.get("version") != 1
++                or not isinstance(journal.get("entries"), list)
++                or not journal["entries"]):
++            self._quarantine_batch_tx_marker_locked(
++                marker, "批量事务标记形状非法")
++            return
++        decoded: list[tuple[str, bytes | None]] = []
++        try:
++            for entry in journal["entries"]:
++                if not isinstance(entry, dict):
++                    raise ValueError("entry 不是对象")
++                uid = self._safe_id(entry.get("unit_id"))
++                old = entry.get("old")
++                if old is None:
++                    raw = None
++                elif isinstance(old, str):
++                    raw = base64.b64decode(old.encode("ascii"), validate=True)
++                else:
++                    raise ValueError("old 不是 base64 字符串")
++                decoded.append((uid, raw))
++        except Exception as exc:  # noqa: BLE001（字段非法：隔离 marker 留待排查）
++            self._quarantine_batch_tx_marker_locked(
++                marker, f"批量事务标记字段非法：{exc}")
++            return
++        try:
++            for uid, raw in reversed(decoded):
++                path = self._path(uid)
++                current = path.read_bytes() if path.exists() else None
++                if current == raw:
++                    continue
++                if raw is None:
++                    path.unlink(missing_ok=True)
++                    fsync_dir(path.parent)
++                else:
++                    self._atomic_raw(path, raw)
++        except Exception as exc:
++            raise RuntimeError(
++                f"批量 Unit 事务恢复失败：{uid}：{type(exc).__name__}: {exc}"
++            ) from exc
++        marker.unlink(missing_ok=True)
++        fsync_dir(self.root)
++
+     def _write(self, rec: QuadUnit) -> None:
+         self._atomic(self._path(rec.unit_id), rec.to_dict(), UNIT_RECORD)
+
++    def _prepare_batch_entry(self, fresh: QuadUnit):
++        path = self._path(fresh.unit_id)
++        old = path.read_bytes() if path.exists() else None
++        stamped = SERDE.stamp_record(UNIT_RECORD, fresh.to_dict(),
++                                     where=str(path))
++        new = (json.dumps(stamped, ensure_ascii=False, sort_keys=True, indent=2)
++               + "\n").encode("utf-8")
++        return (path, old, new, fresh)
++
++    def _commit_batch_locked(self, prepared) -> None:
++        """跨多个 Unit 文件的全有或全无提交（需持有 _locked）。
++
++        写前先落事务 marker（含各文件旧内容）；进程在逐文件写中途死亡时，
++        下一次 _locked()/load()/list() 会按 marker 幂等回滚到旧状态。
++        """
++        marker = self.root / _BATCH_TX
++        if marker.exists():
++            self._recover_batch_transaction_locked()
++        if not prepared:
++            return
++        entries = [
++            {"unit_id": fresh.unit_id,
++             "old": None if old is None
++             else base64.b64encode(old).decode("ascii")}
++            for _path, old, _new, fresh in prepared
++        ]
++        body = (json.dumps({"version": 1, "entries": entries},
++                           ensure_ascii=False, sort_keys=True, indent=2)
++                + "\n")
++        atomic_text(marker, body)
++        try:
++            for path, _old, new, _fresh in prepared:
++                self._atomic_raw(path, new)
++        except Exception:
++            try:
++                self._recover_batch_transaction_locked()
++            except Exception as rollback_exc:
++                raise RuntimeError(
++                    f"批量 Unit 事务回滚失败（{type(rollback_exc).__name__}: "
++                    f"{rollback_exc}）；事务标记保留在 {marker}，"
++                    "请检查 store 一致性") from rollback_exc
++            raise
++        marker.unlink(missing_ok=True)
++        fsync_dir(self.root)
++
+     def update(self, unit_id: str, *, expected_rev: int | None = None,
+                **fields) -> QuadUnit:
+         uid = self._safe_id(unit_id)
+@@ -359,6 +481,7 @@ class QuadStore(QuadChildrenMixin, QuadBudgetMixin, QuadEscalationMixin,
+                     raise RuntimeError(
+                         f"Unit CAS 冲突：{uid} expected rev={expected_revs[uid]} actual={rec.rev}")
+             out = {}
++            prepared = []
+             for uid, rec in recs.items():
+                 if uid not in pending:
+                     out[uid] = rec
+@@ -367,8 +490,9 @@ class QuadStore(QuadChildrenMixin, QuadBudgetMixin, QuadEscalationMixin,
+                 d.update(updates[uid])
+                 d.update(phase=resume_phases[uid], rev=rec.rev + 1)
+                 fresh = QuadUnit.from_dict(d)
+-                self._write(fresh)
++                prepared.append(self._prepare_batch_entry(fresh))
+                 out[uid] = fresh
++            self._commit_batch_locked(prepared)
+             return out
+
+     def resume_many(self, expected_revs: dict[str, int],
+@@ -403,6 +527,7 @@ class QuadStore(QuadChildrenMixin, QuadBudgetMixin, QuadEscalationMixin,
+                     raise RuntimeError(
+                         f"Unit CAS 冲突：{uid} expected rev={expected_revs[uid]} actual={rec.rev}")
+             out = {}
++            prepared = []
+             for uid, rec in recs.items():
+                 if uid not in pending:
+                     out[uid] = rec
+@@ -411,16 +536,17 @@ class QuadStore(QuadChildrenMixin, QuadBudgetMixin, QuadEscalationMixin,
+                 d.update(updates[uid])
+                 d.update(phase=resume_phases[uid], rev=rec.rev + 1)
+                 fresh = QuadUnit.from_dict(d)
+-                self._write(fresh)
++                prepared.append(self._prepare_batch_entry(fresh))
+                 out[uid] = fresh
++            self._commit_batch_locked(prepared)
+             return out
+
+     def _cas_many(self, expected_revs: dict[str, int],
+                   updates: dict[str, dict], *, replan: bool = False) -> dict[str, QuadUnit]:
+-        """Unit 闭包的批量 CAS：先全体校验/构造/序列化，再提交，失败则逆序回滚。
++        """Unit 闭包的批量 CAS：先全体校验/构造/序列化，再经事务 marker 提交。
+
+-        锁内每个 Unit 仍是各自原子文件，但"全成功或全不变"由预构造 +
+-        补偿回滚保证：中途写失败不会留下半提交（部分 rev 前进）的闭包。
++        写前落 marker（含旧内容）；中途异常或进程死亡后都能幂等回滚，
++        不留下部分 rev 前进的半提交闭包。单文件仍走 tmp+fsync+replace。
+         """
+         ids = {self._safe_id(x) for x in expected_revs}
+         if set(updates) != ids:
+@@ -438,7 +564,7 @@ class QuadStore(QuadChildrenMixin, QuadBudgetMixin, QuadEscalationMixin,
+                 if replan and rec.control_state != "paused":
+                     raise RuntimeError(f"Unit 未暂停，不能重规划：{uid} control={rec.control_state}")
+             # 所有构造/序列化在任何写入之前完成：坏数据零副作用。
+-            prepared: list[tuple[Path, bytes | None, bytes, QuadUnit]] = []
++            prepared = []
+             for uid, rec in recs.items():
+                 d = rec.to_dict()
+                 d.update(updates[uid])
+@@ -446,31 +572,8 @@ class QuadStore(QuadChildrenMixin, QuadBudgetMixin, QuadEscalationMixin,
+                 if replan:
+                     d["phase"] = QuadPhase.MICRO_PLANNING.value
+                 fresh = QuadUnit.from_dict(d)
+-                path = self._path(uid)
+-                old = path.read_bytes() if path.exists() else None
+-                stamped = SERDE.stamp_record(UNIT_RECORD, fresh.to_dict(), where=str(path))
+-                new = (json.dumps(stamped, ensure_ascii=False, sort_keys=True, indent=2)
+-                       + "\n").encode("utf-8")
+-                prepared.append((path, old, new, fresh))
+-            committed: list[tuple[Path, bytes | None]] = []
+-            try:
+-                for path, old, new, _fresh in prepared:
+-                    self._atomic_raw(path, new)
+-                    committed.append((path, old))
+-            except Exception:
+-                for path, old in reversed(committed):
+-                    try:
+-                        if old is None:
+-                            path.unlink(missing_ok=True)
+-                            fsync_dir(path.parent)
+-                        else:
+-                            self._atomic_raw(path, old)
+-                    except OSError as rollback_exc:
+-                        raise RuntimeError(
+-                            f"批量 CAS 回滚失败：{path}（{rollback_exc}）；"
+-                            "部分 Unit 可能已推进 rev，请检查 store 一致性"
+-                        ) from rollback_exc
+-                raise
++                prepared.append(self._prepare_batch_entry(fresh))
++            self._commit_batch_locked(prepared)
+             return {fresh.unit_id: fresh for _, _, _, fresh in prepared}
+
+     def cas_many(self, expected_revs: dict[str, int],

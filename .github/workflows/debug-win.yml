@@ -23,4 +23,15 @@ jobs:
         run: |
           $env:PYTHONPATH = "src"
           $env:AGENT_STACK_LAUNCH_DEBUG = "1"
-          python -u -m unittest -v tests.unit.test_sandbox_windows.WindowsAppContainerRealTests.test_allowed_wd_read_write_and_exit_code_propagated
+          python -u -c @"
+import pathlib, subprocess, tempfile
+from agent_stack.runtime import sandbox_windows as SW
+wd = pathlib.Path(tempfile.mkdtemp())
+argv, note = SW.wrap_shell('echo hi', wd)
+print('ARGV', argv[:2], note, flush=True)
+try:
+    r = subprocess.run(argv, capture_output=True, text=True, timeout=20, cwd=str(wd))
+    print('RC', r.returncode, repr(r.stdout), repr(r.stderr), flush=True)
+except Exception as exc:
+    print('EXC', type(exc).__name__, exc, flush=True)
+"@

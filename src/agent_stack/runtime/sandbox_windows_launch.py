@@ -45,6 +45,7 @@ from .sandbox_windows import (
     CREATE_UNICODE_ENVIRONMENT,
     DENY_ACCESS,
     EXTENDED_STARTUPINFO_PRESENT,
+    FULL_GRANT_MASK,
     GENERIC_ALL,
     GENERIC_READ,
     GENERIC_WRITE,
@@ -524,7 +525,7 @@ def apply_acl(
         mask = int(entry.get("mask", GENERIC_ALL))
         readonly_grant = (
             not entry.get("deny")
-            and (mask & (GENERIC_WRITE | GENERIC_ALL)) == 0
+            and (mask & (GENERIC_WRITE | GENERIC_ALL | WRITE_DENY_MASK)) == 0
         )
         if readonly_grant and _dacl_grants_appcontainer_read(path):
             _debug(f"acl skip existing appcontainer read {path}")
@@ -567,19 +568,11 @@ def apply_acl(
         if sd.value:
             kernel32.LocalFree(sd)
         _debug(f"acl end {path} rc={rc} mask=0x{int(entry.get('mask', 0)):08x}")
-        if rc == 0 and os.environ.get("AGENT_STACK_LAUNCH_DEBUG"):
-            try:
-                proc = subprocess.run(
-                    ["icacls", path], capture_output=True, text=True, timeout=5
-                )
-                print(proc.stdout.strip(), file=sys.stderr)
-            except OSError:  # noqa: swallow（仅调试阶段打印 icacls 诊断，取不到输出不影响 ACL 结果）
-                pass
         if rc != 0:
             mask = int(entry.get("mask", 0))
             readonly_grant = (
                 not entry.get("deny")
-                and (mask & (GENERIC_WRITE | GENERIC_ALL)) == 0
+                and (mask & (GENERIC_WRITE | GENERIC_ALL | WRITE_DENY_MASK)) == 0
             )
             # 系统/Program Files 等只读目录常由 TrustedInstaller/受保护 DACL
             # 持有，非特权进程不能改 ACL；Windows 默认已给 ALL APPLICATION
@@ -790,7 +783,7 @@ def prepare_runtime_paths(spec: dict[str, Any]) -> dict[str, Any]:
             mappings[str(original)] = str(staging)
             extra_grants.append({
                 "path": str(staging),
-                "mask": GENERIC_ALL,
+                "mask": FULL_GRANT_MASK,
                 "inherit": False,
                 "expected_kind": "file",
             })
@@ -808,7 +801,7 @@ def prepare_runtime_paths(spec: dict[str, Any]) -> dict[str, Any]:
         mappings[str(original)] = str(staging)
         extra_grants.append({
             "path": str(staging),
-            "mask": GENERIC_ALL,
+            "mask": FULL_GRANT_MASK,
             "inherit": True,
             "expected_kind": "dir",
         })
@@ -855,7 +848,7 @@ def prepare_runtime_paths(spec: dict[str, Any]) -> dict[str, Any]:
     # 会话根本身需要可遍历/可写（HOME、副本都在其下）。
     extra_grants.append({
         "path": str(root),
-        "mask": GENERIC_ALL,
+        "mask": FULL_GRANT_MASK,
         "inherit": True,
         "expected_kind": "dir",
     })

@@ -215,7 +215,12 @@ class SpecPureTests(unittest.TestCase):
 
         denies = {e["path"].lower(): e for e in plan["denies"]}
         self.assertIn(r"c:\workspace\.secret", denies)
-        self.assertEqual(denies[r"c:\workspace\.secret"]["mask"], SW.GENERIC_ALL)
+        secret_mask = denies[r"c:\workspace\.secret"]["mask"]
+        self.assertTrue(secret_mask & SW.GENERIC_ALL)
+        self.assertEqual(
+            secret_mask & SW.FILE_FULL_ACCESS, SW.FILE_FULL_ACCESS
+        )
+        self.assertTrue(secret_mask & SW.FILE_READ_DATA)
         self.assertIn(r"c:\workspace\task.md", denies)
         self.assertTrue(
             denies[r"c:\workspace\task.md"]["mask"] & SW.GENERIC_WRITE
@@ -557,56 +562,61 @@ time.sleep(30)
             strict=True,
             env={"PYTHONPATH": str(ROOT / "src")},
         )
-        proc = subprocess.Popen(
-            argv,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-            cwd=str(self.wd),
-        )
-        try:
-            deadline = time.time() + 15
-            while time.time() < deadline and not marker.exists():
-                if proc.poll() is not None:
-                    break
-                time.sleep(0.2)
-            if not marker.exists():
+        # launcher 调试/告警写 stderr；必须落盘而不是 PIPE，否则 Windows
+        # 管道缓冲写满后 launcher 会阻塞在 ACL/启动阶段，测试永远等不到标记。
+        stderr_log = self.temp_root / "launcher.stderr"
+        stdout_log = self.temp_root / "launcher.stdout"
+        with open(stderr_log, "w", encoding="utf-8") as err_file, \
+                open(stdout_log, "w", encoding="utf-8") as out_file:
+            proc = subprocess.Popen(
+                argv,
+                stdout=out_file,
+                stderr=err_file,
+                text=True,
+                cwd=str(self.wd),
+            )
+            try:
+                deadline = time.time() + 30
+                while time.time() < deadline and not marker.exists():
+                    if proc.poll() is not None:
+                        break
+                    time.sleep(0.2)
+                if not marker.exists():
+                    if proc.poll() is None:
+                        proc.terminate()
+                        try:
+                            proc.wait(timeout=5)
+                        except subprocess.TimeoutExpired:
+                            proc.kill()
+                            proc.wait(timeout=5)
+                    out = stdout_log.read_text(encoding="utf-8", errors="replace")
+                    err = stderr_log.read_text(encoding="utf-8", errors="replace")
+                    self.fail(
+                        f"孙进程 PID 文件未出现 rc={proc.returncode}\n"
+                        f"stdout={out[-2000:]}\nstderr={err[-4000:]}"
+                    )
+                grandchild_pid = int(marker.read_text().strip())
+
+                proc.terminate()
+                try:
+                    proc.wait(timeout=10)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait(timeout=5)
+
+                # Job KILL_ON_JOB_CLOSE 是异步回收；给内核一点时间。
+                deadline = time.time() + 10
+                still_active = True
+                while time.time() < deadline:
+                    if not self._process_active(grandchild_pid):
+                        still_active = False
+                        break
+                    time.sleep(0.2)
+                self.assertFalse(still_active, "launcher 退出后孙进程仍存活")
+            finally:
                 if proc.poll() is None:
-                    proc.terminate()
-                    try:
-                        proc.wait(timeout=5)
-                    except subprocess.TimeoutExpired:
-                        proc.kill()
-                out, err = proc.communicate(timeout=5)
-                self.fail(
-                    f"孙进程 PID 文件未出现 rc={proc.returncode}\n"
-                    f"stdout={out[-2000:]}\nstderr={err[-4000:]}"
-                )
-            grandchild_pid = int(marker.read_text().strip())
-
-            proc.terminate()
-            try:
-                proc.wait(timeout=10)
-            except subprocess.TimeoutExpired:
-                proc.kill()
-                proc.wait(timeout=5)
-
-            # Job KILL_ON_JOB_CLOSE 是异步回收；给内核一点时间。
-            deadline = time.time() + 10
-            still_active = True
-            while time.time() < deadline:
-                if not self._process_active(grandchild_pid):
-                    still_active = False
-                    break
-                time.sleep(0.2)
-            self.assertFalse(still_active, "launcher 退出后孙进程仍存活")
-        finally:
-            if proc.poll() is None:
-                proc.kill()
-            try:
-                proc.communicate(timeout=5)
-            except Exception:  # noqa: BLE001  # noqa: swallow（清理失败不覆盖断言）
-                pass
+                    proc.kill()
+                    proc.wait(timeout=5)
 
     @staticmethod
     def _process_active(pid: int) -> bool:

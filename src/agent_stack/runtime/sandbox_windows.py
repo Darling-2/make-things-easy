@@ -44,16 +44,53 @@ GENERIC_WRITE = 0x40000000
 GENERIC_EXECUTE = 0x20000000
 GENERIC_ALL = 0x10000000
 
+# NTFS 对象 ACE 里同时写入具体文件访问位，避免只写 GENERIC_* 时被
+# 访问检查按“具体位”比较而漏匹配（例如只给 GENERIC_WRITE 的 deny 挡不住
+# FILE_WRITE_DATA）。通用位保留给既有调用方/测试断言，具体位保证内核生效。
+FILE_READ_DATA = 0x00000001
+FILE_WRITE_DATA = 0x00000002
+FILE_APPEND_DATA = 0x00000004
+FILE_READ_EA = 0x00000008
+FILE_WRITE_EA = 0x00000010
+FILE_EXECUTE = 0x00000020
+FILE_DELETE_CHILD = 0x00000040
+FILE_READ_ATTRIBUTES = 0x00000080
+FILE_WRITE_ATTRIBUTES = 0x00000100
+DELETE = 0x00010000
+READ_CONTROL = 0x00020000
+WRITE_DAC = 0x00040000
+WRITE_OWNER = 0x00080000
+SYNCHRONIZE = 0x00100000
+
+FILE_READ_EXECUTE = (
+    FILE_READ_DATA | FILE_READ_EA | FILE_EXECUTE | FILE_READ_ATTRIBUTES
+    | READ_CONTROL | SYNCHRONIZE
+)
+FILE_WRITE_SPECIFIC = (
+    FILE_WRITE_DATA | FILE_APPEND_DATA | FILE_WRITE_EA | FILE_WRITE_ATTRIBUTES
+)
+FILE_FULL_ACCESS = 0x001F01FF
+FILE_MODIFY_ACCESS = (
+    FILE_READ_EXECUTE | FILE_WRITE_SPECIFIC | FILE_DELETE_CHILD
+    | DELETE
+)
+READ_GRANT_MASK = GENERIC_READ | GENERIC_EXECUTE | FILE_READ_EXECUTE
+WRITE_GRANT_MASK = (
+    GENERIC_READ | GENERIC_WRITE | GENERIC_EXECUTE | FILE_MODIFY_ACCESS
+)
+FULL_GRANT_MASK = GENERIC_ALL | FILE_FULL_ACCESS
+
 #: 拒绝写/删除/改 ACL/改所有者；读与执行位不在该掩码内。
 WRITE_DENY_MASK = (
     GENERIC_WRITE
-    | 0x00010000  # DELETE
-    | 0x00040000  # WRITE_DAC
-    | 0x00080000  # WRITE_OWNER
+    | FILE_WRITE_SPECIFIC
+    | FILE_DELETE_CHILD
+    | DELETE
+    | WRITE_DAC
+    | WRITE_OWNER
 )
 
 FILE_READ_ATTRIBUTES = 0x0080
-SYNCHRONIZE = 0x00100000
 
 SE_FILE_OBJECT = 1
 DACL_SECURITY_INFORMATION = 0x00000004
@@ -362,14 +399,14 @@ def build_path_plan(
             _add_parent_traverse(grants, path)
             _add_grant(
                 grants, path,
-                GENERIC_READ | GENERIC_EXECUTE | SYNCHRONIZE,
+                READ_GRANT_MASK,
                 inherit=False, expected_kind="file",
                 required=required,
             )
         else:
             _add_grant(
                 grants, path,
-                GENERIC_READ | GENERIC_EXECUTE | SYNCHRONIZE,
+                READ_GRANT_MASK,
                 inherit=True, expected_kind="dir",
                 required=required,
             )
@@ -380,13 +417,13 @@ def build_path_plan(
             _add_parent_traverse(grants, path)
             _add_grant(
                 grants, path,
-                GENERIC_READ | GENERIC_WRITE | GENERIC_EXECUTE | SYNCHRONIZE,
+                WRITE_GRANT_MASK,
                 inherit=False, expected_kind="file",
             )
         else:
             _add_grant(
                 grants, path,
-                GENERIC_READ | GENERIC_WRITE | GENERIC_EXECUTE | SYNCHRONIZE,
+                WRITE_GRANT_MASK,
                 inherit=True, expected_kind="dir",
             )
 
@@ -394,7 +431,7 @@ def build_path_plan(
     for root in default_system_read_paths():
         _add_grant(
             grants, root,
-            GENERIC_READ | GENERIC_EXECUTE | SYNCHRONIZE,
+            READ_GRANT_MASK,
             inherit=True, expected_kind="dir",
             required=True,
         )
@@ -445,7 +482,7 @@ def build_path_plan(
         key = path_key(path)
         denies[key] = {
             "path": path,
-            "mask": GENERIC_ALL,
+            "mask": FULL_GRANT_MASK,
             "inherit": True,
             "expected_kind": "auto",
             "deny": True,

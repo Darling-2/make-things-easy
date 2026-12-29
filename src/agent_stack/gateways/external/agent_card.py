@@ -63,6 +63,9 @@ from agent_stack.store.jsonio import atomic_text
 
 #: A2A 发现入口的 well-known 路径（供 gateway 挂载时引用）。
 WELL_KNOWN_PATH = "/.well-known/agent-card.json"
+#: 本投影当前对齐的 A2A Agent Card 版本。旧 v0.2 字段继续保留。
+A2A_PROTOCOL_VERSION = "1.0.1"
+A2A_JSONRPC_BINDING = "JSONRPC"
 
 _PROTOCOL_CAPABILITIES = (
     ("streaming", "streaming"),
@@ -220,6 +223,106 @@ def _protocol_capabilities(descriptor: dict) -> dict:
             if isinstance(descriptor.get(src_key), bool)}
 
 
+def _supported_interfaces(descriptor: dict) -> list[dict]:
+    """归一化 A2A v1.0.1 ``supportedInterfaces``。
+
+    只有描述符显式声明接口（或显式声明 JSON-RPC 任务端点）时才输出；
+    仅有旧 ``url`` 不自动推断 JSONRPC binding，因为任务 JSON-RPC 入口
+    可能尚未实现。空数组仍是合法的 v1.0.1 字段，且不会把 discovery URL
+    冒充成可调用任务端点。
+    """
+    explicit = descriptor.get("supported_interfaces")
+    if explicit is None:
+        explicit = descriptor.get("supportedInterfaces")
+    if explicit is None and descriptor.get("a2a_jsonrpc_endpoint"):
+        explicit = [{
+            "url": descriptor.get("a2a_jsonrpc_endpoint"),
+            "protocolBinding": A2A_JSONRPC_BINDING,
+            "protocolVersion": A2A_PROTOCOL_VERSION,
+        }]
+    if not isinstance(explicit, list):
+        return []
+    interfaces = []
+    for item in explicit:
+        if not isinstance(item, dict):
+            continue
+        url = _first_text(item.get("url"), item.get("endpoint"))
+        binding = _first_text(item.get("protocolBinding"),
+                              item.get("protocol_binding"))
+        version = _first_text(item.get("protocolVersion"),
+                             item.get("protocol_version"))
+        if not url:
+            continue
+        normalized = {"url": url}
+        normalized["protocolBinding"] = binding or A2A_JSONRPC_BINDING
+        normalized["protocolVersion"] = version or A2A_PROTOCOL_VERSION
+        interfaces.append(normalized)
+    return interfaces
+
+
+def card_field_consistency_problems(card: dict) -> list[str]:
+    """检查 v1.0.1 必填字段、接口与安全要求引用是否自洽。
+
+    只做结构一致性，不替部署方判断真实鉴权是否由前置层终止（那部分
+    仍由 security_consistency_problems 负责）。
+    """
+    if not isinstance(card, dict):
+        return ["agent card 不是对象"]
+    problems: list[str] = []
+    for field in ("supportedInterfaces", "capabilities",
+                  "defaultInputModes", "defaultOutputModes", "skills"):
+        if field not in card:
+            problems.append(f"缺少必填字段 {field}")
+    interfaces = card.get("supportedInterfaces")
+    if "supportedInterfaces" in card and not isinstance(interfaces, list):
+        problems.append("supportedInterfaces 必须是数组")
+    elif isinstance(interfaces, list):
+        for i, item in enumerate(interfaces):
+            if not isinstance(item, dict) or not _text(item.get("url")):
+                problems.append(f"supportedInterfaces[{i}] 缺 url")
+            elif not _text(item.get("protocolBinding")):
+                problems.append(
+                    f"supportedInterfaces[{i}] 缺 protocolBinding")
+            elif not _text(item.get("protocolVersion")):
+                problems.append(
+                    f"supportedInterfaces[{i}] 缺 protocolVersion")
+    for field in ("defaultInputModes", "defaultOutputModes"):
+        value = card.get(field)
+        if field in card and (not isinstance(value, list)
+                              or not all(isinstance(x, str) and x for x in value)):
+            problems.append(f"{field} 必须是非空字符串数组")
+    skills = card.get("skills")
+    if "skills" in card and not isinstance(skills, list):
+        problems.append("skills 必须是数组")
+    capabilities = card.get("capabilities")
+    if "capabilities" in card and not isinstance(capabilities, dict):
+        problems.append("capabilities 必须是对象")
+    requirements = card.get("securityRequirements")
+    old_security = card.get("security")
+    if requirements is None and old_security is not None:
+        requirements = old_security
+    if requirements is not None and not isinstance(requirements, list):
+        problems.append("securityRequirements 必须是数组")
+    elif isinstance(requirements, list):
+        schemes = card.get("securitySchemes")
+        scheme_names = set(schemes) if isinstance(schemes, dict) else set()
+        for i, requirement in enumerate(requirements):
+            if not isinstance(requirement, dict):
+                problems.append(f"securityRequirements[{i}] 必须是对象")
+                continue
+            for name in requirement:
+                if scheme_names and name not in scheme_names:
+                    problems.append(
+                        f"securityRequirements[{i}] 引用未声明的 "
+                        f"securityScheme {name!r}")
+    # 旧字段与新字段同时出现时，安全要求必须一致，避免客户端选到另一套。
+    if isinstance(card.get("securityRequirements"), list) \
+            and isinstance(card.get("security"), list) \
+            and card["securityRequirements"] != card["security"]:
+        problems.append("securityRequirements 与旧 security 字段不一致")
+    return problems
+
+
 def _skill_cards(descriptor: dict) -> list[dict]:
     return [{"id": cap, "name": cap, "tags": [cap]}
             for cap in _str_list(descriptor.get("capabilities"))]
@@ -260,23 +363,26 @@ def descriptor_to_card(descriptor: dict, *, url: str = "",
     card_version = _first_text(version, descriptor.get("version"))
     if card_version:
         card["version"] = card_version
+    # v1.0.1 发现契约：协议版本、接口、能力、模态与技能数组都是必填面。
+    # 未知模态不编造：文本是当前系统唯一统一保证的输入/输出形态；
+    # 描述符显式给了模态时以描述符为准。
+    card["protocolVersion"] = A2A_PROTOCOL_VERSION
     provider_block = _provider_card(provider)
     if provider_block is not None:
         card["provider"] = provider_block
-    proto_caps = _protocol_capabilities(descriptor)
-    if proto_caps:
-        card["capabilities"] = proto_caps
+    card["supportedInterfaces"] = _supported_interfaces(descriptor)
+    card["capabilities"] = _protocol_capabilities(descriptor)
     input_modes = _str_list(descriptor.get("input_modes"))
-    if input_modes:
-        card["defaultInputModes"] = input_modes
+    card["defaultInputModes"] = input_modes or ["text"]
     output_modes = _str_list(descriptor.get("output_modes"))
-    if output_modes:
-        card["defaultOutputModes"] = output_modes
-    skills = _skill_cards(descriptor)
-    if skills:
-        card["skills"] = skills
-    # 鉴权声明只在部署方显式给出时发射；未声明两字段都不出现。
+    card["defaultOutputModes"] = output_modes or ["text"]
+    card["skills"] = _skill_cards(descriptor)
+    # 鉴权声明只在部署方显式给出时发射；旧 security 与新
+    # securityRequirements 同时保留，便于 v0.2/v1.0 客户端各取所需。
     schemes, requirements = build_security_schemes(security)
+    # v1.0.1 必填面始终存在；无鉴权声明时为空数组。旧 security 仅在
+    # 确有声明时发射，保持旧客户端“无 security 字段即无鉴权要求”的口径。
+    card["securityRequirements"] = requirements
     if schemes:
         card["securitySchemes"] = schemes
         card["security"] = requirements
@@ -334,8 +440,10 @@ def write_card(card: dict, path: Path | str) -> Path:
     return target
 
 
-__all__ = ["SECURITY_KINDS", "WELL_KNOWN_PATH",
-           "build_security_schemes", "cards_for_registry",
+__all__ = ["A2A_PROTOCOL_VERSION", "A2A_JSONRPC_BINDING",
+           "SECURITY_KINDS", "WELL_KNOWN_PATH",
+           "build_security_schemes", "card_field_consistency_problems",
+           "cards_for_registry",
            "descriptor_to_card", "external_auth_attested",
            "security_consistency_problems",
            "security_declaration_from_env", "system_card", "write_card"]

@@ -7,6 +7,7 @@ import os
 import sys
 import tempfile
 import time
+from email.utils import formatdate
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -292,6 +293,114 @@ def main() -> int:
             delay_fixed = float(fixed["next_attempt_ts"]) - time.time()
             check("显式 backoff_s 不叠加 jitter", 58 <= delay_fixed <= 61,
                   str(delay_fixed))
+
+            # ── 工作流 B：错误分类 / Retry-After / 时钟跳变 / 死信指标 ──
+            check("Retry-After 数字秒解析",
+                  O.parse_retry_after("42") == 42.0
+                  and O.parse_retry_after(42.5) == 42.5)
+            future_http_date = formatdate(time.time() + 120, usegmt=True)
+            parsed_date = O.parse_retry_after(
+                future_http_date, now=time.time())
+            check("Retry-After HTTP-date 解析为非负秒",
+                  parsed_date is not None and 110 <= parsed_date <= 125,
+                  str(parsed_date))
+            check("非法/过去 Retry-After 归一为 None 或 0",
+                  O.parse_retry_after("not-a-date") is None
+                  and O.parse_retry_after("-5", now=time.time()) == 0.0)
+
+            rate = O.classify_delivery_error(
+                status_code=429, headers={"Retry-After": "30"})
+            check("429+Retry-After 分类为 delayed",
+                  rate["category"] == O.ERROR_DELAYED
+                  and rate["retry_after_s"] == 30.0
+                  and rate["status_code"] == 429, str(rate))
+            forbidden = O.classify_delivery_error(status_code=403)
+            check("403 分类为 non_retryable",
+                  forbidden["category"] == O.ERROR_NON_RETRYABLE
+                  and forbidden["retry_after_s"] is None)
+            upstream = O.classify_delivery_error(status_code=503)
+            check("503 分类为 retryable",
+                  upstream["category"] == O.ERROR_RETRYABLE)
+
+            class RateLimitError(RuntimeError):
+                status_code = 429
+                headers = {"Retry-After": "7"}
+
+            from_error = O.classify_delivery_error(RateLimitError("slow"))
+            check("异常对象状态码/头可分类",
+                  from_error["category"] == O.ERROR_DELAYED
+                  and from_error["retry_after_s"] == 7.0, str(from_error))
+
+            O.detect_wall_clock_jump(
+                reset=True, now=1000.0, monotonic_now=100.0)
+            first_jump = O.detect_wall_clock_jump(
+                now=1000.0, monotonic_now=100.0)
+            second_jump = O.detect_wall_clock_jump(
+                now=1600.0, monotonic_now=101.0)
+            check("首次采样不判跳变，第二次墙钟前进 600s/单调 1s 命中",
+                  first_jump["detected"] is False
+                  and second_jump["detected"] is True
+                  and second_jump["drift_s"] == 599.0
+                  and second_jump["count"] == 1, str(second_jump))
+            clock_row = O.enqueue("topic-clock", outcome="failed")
+            claimed_clock = O.claim(clock_row["id"], owner="clock-test")
+            check("时钟跳变只留痕到行，不改变 claim 状态机",
+                  claimed_clock is not None
+                  and claimed_clock["state"] == O.SENDING
+                  and claimed_clock.get("clock_jump_count") == 1
+                  and bool(claimed_clock.get("last_clock_jump_at")),
+                  str(claimed_clock))
+
+            non_retry = O.enqueue("topic-4xx", outcome="failed",
+                                  max_attempts=8)
+            token_4xx = O.claim(non_retry["id"], owner="err-test")
+            non_retry = O.mark_attempt(
+                non_retry["id"], "forbidden",
+                lease_token=token_4xx["delivery_lease"]["token"],
+                status_code=403)
+            check("不可重试错误立即 dead 且记录分类/时间戳",
+                  non_retry["state"] == O.DEAD
+                  and non_retry["last_error_category"]
+                  == O.ERROR_NON_RETRYABLE
+                  and bool(non_retry.get("dead_ts")), str(non_retry))
+
+            delayed = O.enqueue("topic-429", outcome="failed",
+                                max_attempts=8)
+            token_429 = O.claim(delayed["id"], owner="err-test")
+            before_delay = time.time()
+            delayed = O.mark_attempt(
+                delayed["id"], "rate limited",
+                lease_token=token_429["delivery_lease"]["token"],
+                status_code=429, headers={"Retry-After": "45"})
+            check("延迟错误保留 queued、分类和 Retry-After 退避下限",
+                  delayed["state"] == O.QUEUED
+                  and delayed["last_error_category"] == O.ERROR_DELAYED
+                  and delayed["last_retry_after_s"] == 45.0
+                  and float(delayed["next_attempt_ts"])
+                  >= before_delay + 44, str(delayed))
+
+            metrics = O.dead_letter_metrics()
+            check("dead-letter 指标含分类/年龄/时钟",
+                  metrics["dead_letters"] >= 1
+                  and metrics["dead_by_error_category"].get(
+                      O.ERROR_NON_RETRYABLE) >= 1
+                  and metrics["oldest_dead_age_s"] is not None
+                  and metrics["clock_jumps"] >= 1, str(metrics))
+            stats = O.stats()
+            check("stats 合并 dead-letter 与时钟指标",
+                  stats["dead_by_error_category"]
+                  == metrics["dead_by_error_category"]
+                  and "clock_jumps" in stats, str(stats))
+
+            recovered = O.enqueue("topic-recover", outcome="succeeded")
+            token_ok = O.claim(recovered["id"], owner="err-test")
+            recovered = O.mark_delivered(
+                recovered["id"], evidence="ok",
+                lease_token=token_ok["delivery_lease"]["token"])
+            check("成功后清空错误分类和 Retry-After",
+                  recovered["last_error_category"] == ""
+                  and "last_retry_after_s" not in recovered,
+                  str(recovered))
     except AssertionError as exc:
         print(f"\n✗ 断言失败: {exc}")
         return 1

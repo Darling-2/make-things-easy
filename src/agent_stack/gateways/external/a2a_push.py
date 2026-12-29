@@ -35,6 +35,7 @@ gateway 路由 `POST /v1/a2a/push` 把回调归一化进账本
 from __future__ import annotations
 
 import hashlib
+import hmac
 import json
 import os
 import time
@@ -42,8 +43,16 @@ from pathlib import Path
 
 from agent_stack.gateways.external import ledger_rotation as ROT
 from agent_stack.ports.obslog import redact
+from agent_stack.store.jsonio import atomic_json, read_json_object as _read_json_object
 
 LEDGER_ENV = "AGENT_STACK_A2A_PUSH_LEDGER"
+#: 本机已发出 A2A taskId 归属账本（JSON）。默认放在 stack home/life。
+SENT_TASKS_ENV = "AGENT_STACK_A2A_SENT_TASKS"
+#: 显式 taskId 白名单（逗号分隔）；设置后只接受名单内 taskId。
+ALLOWED_TASKS_ENV = "AGENT_STACK_A2A_PUSH_ALLOWED_TASK_IDS"
+#: 网关是否强制 taskId 归属校验。默认只在存在本机发送账本/显式名单时
+#: 强制；测试可设 off 保留旧的纯形状回调语义。
+REQUIRE_OWNERSHIP_ENV = "AGENT_STACK_A2A_PUSH_REQUIRE_TASK_OWNERSHIP"
 #: supervisor 巡检读账本给轮询互斥提示的开关（第十九批，默认关）。
 HINTS_ENV = "AGENT_STACK_A2A_PUSH_HINTS"
 _TERMINAL_STATES = frozenset({
@@ -53,7 +62,11 @@ MAX_TEXT_CHARS = 4000
 
 
 class A2APushError(ValueError):
-    """回调形状非法：gateway 映射 400，不落账。"""
+    """回调形状/鉴权/归属非法：gateway 按 status_code 映射，不落账。"""
+
+    def __init__(self, message: str, *, status_code: int = 400):
+        super().__init__(message)
+        self.status_code = int(status_code)
 
 
 def _text(value) -> str:
@@ -151,11 +164,54 @@ def _extract_push_fields(body: dict, kind: str):
     return kind, state, text, artifact_id, final
 
 
+def _canonical_kind(kind: str, body: dict) -> str:
+    """A2A v1.0 camelCase 事件名归一为历史 hyphen 名；旧名继续接受。"""
+    raw = _text(kind)
+    lowered = raw.lower().replace("_", "-")
+    aliases = {
+        "statusupdate": "status-update",
+        "artifactupdate": "artifact-update",
+        "status-update": "status-update",
+        "artifact-update": "artifact-update",
+        "message": "message",
+        "task": "task",
+    }
+    if lowered in aliases:
+        return aliases[lowered]
+    # 没有 kind 时，v1.0 可能把事件体放在 statusUpdate/artifactUpdate。
+    if isinstance(body.get("statusUpdate"), dict):
+        return "status-update"
+    if isinstance(body.get("artifactUpdate"), dict):
+        return "artifact-update"
+    return raw
+
+
+def _flatten_v1_event(body: dict) -> dict:
+    """展开 A2A v1.0 的 statusUpdate/artifactUpdate 嵌套事件体。
+
+    顶层 taskId/contextId 优先；嵌套对象只补事件负载，不覆盖外层
+    归属字段。旧形状（kind + 顶层 status/artifact）原样通过。
+    """
+    flattened = dict(body)
+    for alias in ("statusUpdate", "artifactUpdate"):
+        nested = body.get(alias)
+        if isinstance(nested, dict):
+            merged = dict(nested)
+            for key in ("taskId", "contextId", "id"):
+                if key in body and key not in merged:
+                    merged[key] = body[key]
+            flattened.update(merged)
+            flattened.setdefault("kind", alias)
+    return flattened
+
+
 def normalize_push_event(payload: dict) -> dict:
     """一条 push 回调 → 归一化账本行（不含 received_at/event_id）。
 
-    认四种形状；JSON-RPC envelope（{jsonrpc,result:{...}}）先剥。
-    缺 task 标识、status 无 state、kind 不认识 → A2APushError。
+    认四种形状（含 A2A v1.0 的 ``statusUpdate``/``artifactUpdate``
+    与旧 ``status-update``/``artifact-update``）；JSON-RPC envelope
+    （{jsonrpc,result:{...}}）先剥。缺 task 标识、status 无 state、
+    kind 不认识 → A2APushError。
     """
     if not isinstance(payload, dict):
         raise A2APushError("push 回调不是 JSON 对象")
@@ -163,7 +219,8 @@ def normalize_push_event(payload: dict) -> dict:
     if isinstance(payload.get("result"), dict) \
             and _text(payload.get("jsonrpc")):
         body = payload["result"]
-    kind = _text(body.get("kind"))
+    body = _flatten_v1_event(body)
+    kind = _canonical_kind(body.get("kind"), body)
     task_id = _text(body.get("taskId")) or _text(body.get("id"))
     context_id = _text(body.get("contextId"))
     kind, state, text, artifact_id, final = _extract_push_fields(body, kind)
@@ -175,6 +232,185 @@ def normalize_push_event(payload: dict) -> dict:
             "final": final}
 
 
+def _credential_digest(value: str) -> str:
+    return hashlib.sha256(str(value or "").encode("utf-8")).hexdigest()
+
+
+def sent_task_registry_path(path: Path | str | None = None) -> Path:
+    if path:
+        return Path(path)
+    env = os.environ.get(SENT_TASKS_ENV, "").strip()
+    if env:
+        return Path(env)
+    home = Path(os.environ.get("AGENT_STACK_HOME") or Path.home())
+    return home / "life" / "a2a-sent-tasks.json"
+
+
+def load_sent_tasks(path: Path | str | None = None) -> dict:
+    """读本机已发 taskId 归属账本；损坏/不存在按空账本处理。
+
+    账本只存 URL、创建时间和凭据哈希，绝不存 push token 明文。
+    """
+    target = sent_task_registry_path(path)
+    data = _read_json_object(target)
+    if not isinstance(data, dict):
+        return {}
+    tasks = data.get("tasks")
+    if isinstance(tasks, dict):
+        data = tasks
+    return {str(k): v for k, v in data.items()
+            if isinstance(k, str) and isinstance(v, dict)}
+
+
+def record_sent_task(task_id: str, *, push_config: dict | None = None,
+                     credential: str = "", path: Path | str | None = None,
+                     created_at: float | None = None) -> dict:
+    """记录一次本机已成功发出的 A2A taskId 归属。
+
+    只在 send_task 拿到远端 task id 后调用；网络失败/无 id 不写。
+    凭据仅以 SHA-256 哈希留存，供回调侧常量时间比对。
+    """
+    task_id = _text(task_id)
+    if not task_id:
+        return {}
+    config = push_config if isinstance(push_config, dict) else {}
+    auth = config.get("authentication")
+    schemes: list[str] = []
+    if isinstance(auth, dict):
+        raw_schemes = auth.get("schemes")
+        if isinstance(raw_schemes, str):
+            schemes = [raw_schemes]
+        elif isinstance(raw_schemes, list):
+            schemes = [_text(x) for x in raw_schemes if _text(x)]
+    digest = _credential_digest(credential) if credential else ""
+    if not digest and isinstance(auth, dict):
+        candidate = auth.get("credentials") or auth.get("token")
+        if isinstance(candidate, str) and candidate:
+            digest = _credential_digest(candidate)
+    target = sent_task_registry_path(path)
+    tasks = load_sent_tasks(target)
+    tasks[task_id] = {
+        "created_at": float(created_at if created_at is not None
+                            else time.time()),
+        "url": _text(config.get("url"))[:500],
+        "credential_sha256": digest,
+        "authentication_schemes": schemes,
+    }
+    # 有界保留：异常情况下也不让归属账本无限增长。
+    if len(tasks) > 5000:
+        for old_id in sorted(
+                tasks, key=lambda x: float(
+                    tasks[x].get("created_at") or 0.0))[:-5000]:
+            tasks.pop(old_id, None)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    atomic_json(target, tasks, indent=1, sort_keys=True,
+                trailing_newline=True)
+    return tasks[task_id]
+
+
+def _env_truthy(name: str, env: dict | None = None) -> bool:
+    values = os.environ if env is None else env
+    return str(values.get(name, "")).strip().lower() in (
+        "1", "true", "on", "yes", "y")
+
+
+def _env_bool(name: str, env: dict | None = None) -> bool | None:
+    values = os.environ if env is None else env
+    raw = values.get(name)
+    if raw is None or not str(raw).strip():
+        return None
+    return str(raw).strip().lower() in ("1", "true", "on", "yes", "y")
+
+
+def allowed_task_ids(*, explicit: list[str] | set[str] | None = None,
+                     path: Path | str | None = None,
+                     env: dict | None = None) -> set[str]:
+    """合并显式白名单、环境变量名单和本机发送账本中的 taskId。"""
+    values = os.environ if env is None else env
+    allowed = {_text(x) for x in (explicit or []) if _text(x)}
+    raw_env = _text(values.get(ALLOWED_TASKS_ENV))
+    if raw_env:
+        allowed.update(x.strip() for x in raw_env.split(",") if x.strip())
+    allowed.update(load_sent_tasks(path).keys())
+    return allowed
+
+
+def _incoming_credentials(body: dict, auth_header: str = "") -> list[str]:
+    candidates: list[str] = []
+    header = str(auth_header or "")
+    if header.lower().startswith("bearer "):
+        token = header[7:].strip()
+        if token:
+            candidates.append(token)
+    auth = body.get("authentication")
+    if isinstance(auth, dict):
+        for key in ("credentials", "token", "credential"):
+            value = auth.get(key)
+            if isinstance(value, str) and value:
+                candidates.append(value)
+    for key in ("token", "pushToken", "credentials"):
+        value = body.get(key)
+        if isinstance(value, str) and value:
+            candidates.append(value)
+    return candidates
+
+
+def verify_push_authentication(body: dict, *, auth_header: str = "",
+                               expected: str | dict | None = None) -> bool:
+    """校验回调凭据。
+
+    ``expected`` 可以是明文 token（仅测试/显式配置）、SHA-256 哈希，
+    或 ``{"credential_sha256": ..., "schemes": [...]}``。没有期望凭据
+    时不在这里拒绝（网关入口的全局 bearer/回环校验仍生效）。
+    """
+    if expected is None or expected == "":
+        return True
+    if isinstance(expected, dict):
+        digest = _text(expected.get("credential_sha256")
+                       or expected.get("sha256"))
+        schemes = expected.get("schemes") or []
+        if isinstance(schemes, str):
+            schemes = [schemes]
+        body_auth = body.get("authentication")
+        if schemes and isinstance(body_auth, dict):
+            provided = body_auth.get("schemes") or []
+            if isinstance(provided, str):
+                provided = [provided]
+            if provided and not any(
+                    str(s).lower() in {str(x).lower() for x in schemes}
+                    for s in provided):
+                return False
+    else:
+        digest = _credential_digest(str(expected))
+    if not digest:
+        return True
+    for candidate in _incoming_credentials(body, auth_header):
+        if hmac.compare_digest(_credential_digest(candidate), digest):
+            return True
+    return False
+
+
+def check_task_ownership(task_id: str, *,
+                         allowed: set[str] | None = None,
+                         require_ownership: bool | None = None,
+                         env: dict | None = None) -> None:
+    """taskId 归属白名单；不满足时抛 A2APushError(403)。
+
+    默认策略：显式要求（env 或参数）时 fail-closed；未要求且没有任何
+    白名单来源时保持旧调用方的形状校验兼容。
+    """
+    if require_ownership is None:
+        require_ownership = _env_truthy(REQUIRE_OWNERSHIP_ENV, env)
+    if not require_ownership:
+        return
+    if allowed is None:
+        allowed = allowed_task_ids(env=env)
+    if not allowed or task_id not in allowed:
+        raise A2APushError(
+            "push taskId 不在本机已发送 taskId 白名单内，拒绝落账",
+            status_code=403)
+
+
 def _event_id(row: dict) -> str:
     basis = json.dumps(
         {k: row[k] for k in ("kind", "task_id", "context_id", "state",
@@ -184,8 +420,13 @@ def _event_id(row: dict) -> str:
 
 
 def record_push_event(payload: dict, *,
-                      path: Path | str | None = None) -> dict:
-    """归一化 + append 账本。重放同事件返回 duplicate 不重复写。
+                      path: Path | str | None = None,
+                      allowed_task_ids: set[str] | list[str] | None = None,
+                      expected_credentials: dict | str | None = None,
+                      auth_header: str = "",
+                      require_task_ownership: bool | None = None,
+                      env: dict | None = None) -> dict:
+    """归一化 + 鉴权/归属校验 + append 账本。重放同事件 duplicate。
 
     返回行含 event_id/received_at/duplicate。账本写不进去抛
     OSError 让 gateway 回 500——回调方据此重试，而不是以为
@@ -193,6 +434,27 @@ def record_push_event(payload: dict, *,
     明确失败比静默丢事件好）。
     """
     row = normalize_push_event(payload)
+    if require_task_ownership is None:
+        env_enabled = _env_bool(REQUIRE_OWNERSHIP_ENV, env)
+        if env_enabled is not None:
+            require_task_ownership = env_enabled
+        else:
+            require_task_ownership = bool(
+                allowed_task_ids) or bool(load_sent_tasks())
+    check_task_ownership(
+        row["task_id"],
+        allowed=set(allowed_task_ids) if allowed_task_ids is not None
+        else None,
+        require_ownership=require_task_ownership, env=env)
+    expected = expected_credentials
+    if isinstance(expected_credentials, dict):
+        expected = expected_credentials.get(row["task_id"])
+    if expected is not None and not verify_push_authentication(
+            payload if isinstance(payload, dict) else {},
+            auth_header=auth_header, expected=expected):
+        raise A2APushError(
+            "push 回调凭据与该 task 登记的 authentication 不一致",
+            status_code=401)
     row["event_id"] = _event_id(row)
     target = ledger_path(path)
     # 跨保留段判重（第三十七批）：事件轮转进归档段后重放
@@ -320,5 +582,9 @@ def poll_exclusion_hints(*, path: Path | str | None = None,
 
 __all__ = ["A2APushError", "normalize_push_event", "record_push_event",
            "read_push_events", "ledger_path", "LEDGER_ENV",
+           "SENT_TASKS_ENV", "ALLOWED_TASKS_ENV",
+           "REQUIRE_OWNERSHIP_ENV", "sent_task_registry_path",
+           "load_sent_tasks", "record_sent_task", "allowed_task_ids",
+           "verify_push_authentication", "check_task_ownership",
            "HINTS_ENV", "hints_enabled", "scan_push_ledger",
            "poll_exclusion_hints", "MAX_TEXT_CHARS"]

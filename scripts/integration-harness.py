@@ -38,6 +38,9 @@ os.environ["AGENT_STACK_HOME"] = str(TMP / "home")
 os.environ["AGENT_STACK_TOPICS"] = str(TMP / "topics")
 os.environ["AGENT_STACK_EXTERNAL_SUBMIT"] = "1"
 os.environ["AGENT_STACK_A2A_PUSH_LEDGER"] = str(TMP / "a2a-push.jsonl")
+os.environ["AGENT_STACK_A2A_SENT_TASKS"] = str(TMP / "a2a-sent-tasks.json")
+# 离线 harness 的回调 URL 是随机回环端口；生产默认 SSRF 拒绝由单测覆盖。
+os.environ["AGENT_STACK_A2A_ALLOW_PRIVATE_PUSH_URLS"] = "1"
 os.environ["AGENT_STACK_TRIGGER_LEDGER"] = str(TMP / "trigger-ledger.jsonl")
 os.environ["AGENT_STACK_LEDGER_ROTATION"] = "off"
 os.environ.pop("AGENT_STACK_A2A_CLIENT", None)
@@ -46,8 +49,10 @@ os.environ["HARNESS_GH_SECRET"] = "gh-test-secret"
 os.environ["HARNESS_GW_TOKEN"] = "gateway-test-token"
 
 from agent_stack import limits as LIM                              # noqa: E402
+from agent_stack.gateways import mcp as MCP                        # noqa: E402
 from agent_stack.gateways.external import a2a_client as A2A        # noqa: E402
 from agent_stack.gateways.external import a2a_push as PUSH         # noqa: E402
+from agent_stack.gateways.external import agent_card as CARD       # noqa: E402
 from agent_stack.store import delivery_outbox as OUTBOX            # noqa: E402
 
 OK = 0
@@ -186,8 +191,20 @@ def run_gateway_checks(gw_url: str, token: str) -> None:
     check("声明 bearer 且 gateway 配 token 时 card 200",
           code == 200 and body.get("securitySchemes", {}).get(
               "bearer", {}).get("scheme") == "bearer", f"{code} {body}")
-    check("card 没有冒充未实现的任务协议能力",
-          isinstance(body, dict) and "capabilities" not in body,
+    check("card 不冒充未实现的 JSON-RPC 任务入口",
+          isinstance(body, dict)
+          and body.get("capabilities") == {}
+          and body.get("supportedInterfaces") == [],
+          str({k: body.get(k) for k in
+               ("capabilities", "supportedInterfaces", "url")}))
+    check("card 含 v1.0.1 必填发现字段并保留旧 url/security",
+          body.get("protocolVersion") == CARD.A2A_PROTOCOL_VERSION
+          and isinstance(body.get("defaultInputModes"), list)
+          and isinstance(body.get("defaultOutputModes"), list)
+          and isinstance(body.get("skills"), list)
+          and body.get("url") == gw_url
+          and isinstance(body.get("securityRequirements"), list)
+          and body.get("securityRequirements") == body.get("security"),
           str(body))
 
     print("[2] Slack Events API / Slash Command")
@@ -312,6 +329,28 @@ def run_a2a_checks(gw_url: str, remote_url: str, token: str) -> None:
           f"{code2} {body2}")
     code3, _, _ = _json_call(push_url, payload=push_body)
     check("push 回调无 token 401", code3 == 401, str(code3))
+    unknown_body = {
+        "statusUpdate": {
+            "taskId": "task-not-sent",
+            "status": {"state": "completed"},
+        }
+    }
+    code4, body4, _ = _json_call(
+        push_url, payload=unknown_body, token=token)
+    check("未归属 taskId 的 v1 回调 403",
+          code4 == 403 and "taskId" in str(body4), f"{code4} {body4}")
+    camel_body = {
+        "statusUpdate": {
+            "taskId": "task-h1",
+            "contextId": "ctx-h1",
+            "status": {"state": "completed"},
+        }
+    }
+    code5, body5, _ = _json_call(
+        push_url, payload=camel_body, token=token)
+    check("v1 statusUpdate 嵌套事件可受理并幂等",
+          code5 == 200 and body5.get("duplicate") is True,
+          f"{code5} {body5}")
     rows = PUSH.read_push_events(limit=10)
     check("push 账本只留一行", len(rows) == 1, str(len(rows)))
 
@@ -351,6 +390,117 @@ def run_outbox_checks() -> None:
           and r3.get("last_error") == "boom3" and r3.get("dead_at"),
           str(r3))
 
+    rate_row = OUTBOX.enqueue(
+        "topic-h-rate", outcome="failed", request_id="r-rate",
+        reply_to="local", summary="rate", max_attempts=5)
+    rate_claim = OUTBOX.claim(rate_row["id"], owner="harness")
+    before_rate = time.time()
+    rate_out = OUTBOX.mark_attempt(
+        rate_row["id"], "rate limited",
+        lease_token=rate_claim["delivery_lease"]["token"],
+        status_code=429, headers={"Retry-After": "30"})
+    check("429 Retry-After 分类为延迟退避",
+          rate_out.get("state") == OUTBOX.QUEUED
+          and rate_out.get("last_error_category")
+          == OUTBOX.ERROR_DELAYED
+          and float(rate_out.get("last_retry_after_s") or 0) == 30.0
+          and float(rate_out.get("next_attempt_ts") or 0)
+          >= before_rate + 29, str(rate_out))
+
+    bad_row = OUTBOX.enqueue(
+        "topic-h-4xx", outcome="failed", request_id="r-4xx",
+        reply_to="local", summary="bad", max_attempts=5)
+    bad_claim = OUTBOX.claim(bad_row["id"], owner="harness")
+    bad_out = OUTBOX.mark_attempt(
+        bad_row["id"], "forbidden",
+        lease_token=bad_claim["delivery_lease"]["token"],
+        status_code=403)
+    check("403 不可重试错误立即 dead",
+          bad_out.get("state") == OUTBOX.DEAD
+          and bad_out.get("last_error_category")
+          == OUTBOX.ERROR_NON_RETRYABLE
+          and bool(bad_out.get("dead_ts")), str(bad_out))
+
+    metrics = OUTBOX.dead_letter_metrics()
+    check("死信指标含分类、年龄与时钟跳变计数",
+          metrics.get("dead_letters") >= 2
+          and metrics["dead_by_error_category"].get(
+              OUTBOX.ERROR_NON_RETRYABLE) >= 1
+          and "oldest_dead_age_s" in metrics
+          and "clock_jumps" in metrics, str(metrics))
+
+    OUTBOX.detect_wall_clock_jump(
+        reset=True, now=1000.0, monotonic_now=100.0)
+    jump = OUTBOX.detect_wall_clock_jump(
+        now=1600.0, monotonic_now=101.0)
+    clock_row = OUTBOX.enqueue(
+        "topic-h-clock", outcome="failed", request_id="r-clock",
+        reply_to="local", summary="clock")
+    clock_claim = OUTBOX.claim(clock_row["id"], owner="harness")
+    check("墙钟大跳变只留痕不改状态机",
+          jump.get("detected") is True
+          and clock_claim is not None
+          and clock_claim.get("state") == OUTBOX.SENDING
+          and clock_claim.get("clock_jump_count") == 1,
+          f"{jump} {clock_claim}")
+
+
+def run_protocol_compat_checks() -> None:
+    print("[6] A2A v1.0.1 / MCP 2026-07-28 离线协议面")
+    v1_card = CARD.descriptor_to_card({
+        "name": "harness-v1",
+        "url": "http://127.0.0.1:1/rpc",
+        "description": "offline",
+        "supported_interfaces": [{
+            "url": "http://127.0.0.1:1/rpc",
+        }],
+    })
+    check("Agent Card 显式接口补全并通过一致性",
+          v1_card["protocolVersion"] == CARD.A2A_PROTOCOL_VERSION
+          and v1_card["supportedInterfaces"][0]["protocolBinding"]
+          == CARD.A2A_JSONRPC_BINDING
+          and CARD.card_field_consistency_problems(v1_card) == [],
+          str(v1_card))
+
+    remote_v1 = A2A.validate_card({
+        "name": "harness-remote-v1",
+        "url": "http://127.0.0.1:1/rpc",
+        "protocolVersion": "1.0.1",
+        "supportedInterfaces": [{
+            "url": "http://127.0.0.1:1/rpc",
+            "protocolBinding": "JSONRPC",
+            "protocolVersion": "1.0.1",
+        }],
+        "skills": [],
+    })
+    check("client v1 方法/版本头协商",
+          A2A._rpc_method(remote_v1, "message/send") == "SendMessage"
+          and A2A._rpc_headers(remote_v1)["A2A-Version"] == "1.0.1",
+          str(remote_v1))
+
+    mode, version = MCP._normalize_protocol(
+        "harness-mcp", {"protocol": "2026-07-28"})
+    check("MCP 2026-07-28 归一为 stateless",
+          mode == MCP.PROTOCOL_MODE_STATELESS
+          and version == MCP.STATELESS_PROTOCOL_VERSION,
+          f"{mode} {version}")
+    cfg = MCP.load_mcp_servers({"mcp_servers": {"harness-http": {
+        "url": "http://127.0.0.1:1/mcp",
+        "protocol": "stateless",
+    }}})["harness-http"]
+    client = MCP.McpHttpClient(cfg)
+    headers = client._request_headers(
+        rpc_method="tools/call", rpc_name="echo")
+    meta = client._request_meta("tools/call", {"name": "echo"})["_meta"]
+    check("stateless 每请求头和 _meta 齐备且无 session",
+          headers["MCP-Protocol-Version"] == MCP.STATELESS_PROTOCOL_VERSION
+          and headers["Mcp-Method"] == "tools/call"
+          and headers["Mcp-Name"] == "echo"
+          and "Mcp-Session-Id" not in headers
+          and meta["io.modelcontextprotocol/protocolVersion"]
+          == MCP.STATELESS_PROTOCOL_VERSION,
+          f"{headers} {meta}")
+
 
 def main() -> int:
     LIM.LIMITS_FILE = TMP / "limits.json"
@@ -383,6 +533,7 @@ def main() -> int:
         run_gateway_checks(gw_url, token)
         run_a2a_checks(gw_url, remote_url, token)
         run_outbox_checks()
+        run_protocol_compat_checks()
     finally:
         remote.shutdown()
         remote.server_close()

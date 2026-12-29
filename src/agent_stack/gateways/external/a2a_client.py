@@ -57,7 +57,8 @@ import urllib.request
 import uuid
 from dataclasses import dataclass, field
 
-from agent_stack.gateways.external.agent_card import WELL_KNOWN_PATH
+from agent_stack.gateways.external.agent_card import (
+    A2A_PROTOCOL_VERSION, WELL_KNOWN_PATH)
 from agent_stack.gateways.external.triggers import NormalizedRequest
 from agent_stack.gateways.message.flows import a2a_subject
 
@@ -78,6 +79,27 @@ OAUTH_CLIENT_ID_ENV = "AGENT_STACK_A2A_OAUTH_CLIENT_ID"
 OAUTH_CLIENT_SECRET_ENV = "AGENT_STACK_A2A_OAUTH_CLIENT_SECRET"
 #: token 响应没给 expires_in 时的保守缓存秒数（不猜长命）。
 _OAUTH_DEFAULT_TTL = 60.0
+#: 私网/回环 push URL 的测试/本机部署开关；默认拒绝 SSRF 面。
+PUSH_PRIVATE_URL_ENV = "AGENT_STACK_A2A_ALLOW_PRIVATE_PUSH_URLS"
+PUSH_PRIVATE_URL_ALIASES = (
+    "AGENT_STACK_A2A_PUSH_ALLOW_PRIVATE",
+    "AGENT_STACK_A2A_PUSH_URL_ALLOW_PRIVATE",
+    "AGENT_STACK_A2A_ALLOW_LOCAL_PUSH_URLS",
+)
+#: A2A v1.0 JSON-RPC 方法名；v0.2 斜杠方法仍作为兼容回退。
+_V1_RPC_METHODS = {
+    "message/send": "SendMessage",
+    "message/stream": "SendStreamingMessage",
+    "tasks/get": "GetTask",
+    "tasks/cancel": "CancelTask",
+    "tasks/resubscribe": "ResubscribeTask",
+    "tasks/pushNotificationConfig/set": "SetTaskPushNotificationConfig",
+    "tasks/pushNotificationConfig/get": "GetTaskPushNotificationConfig",
+    "tasks/pushNotificationConfig/list": "ListTaskPushNotificationConfigs",
+    "tasks/pushNotificationConfig/delete": "DeleteTaskPushNotificationConfig",
+}
+#: 强制协议方言的测试/部署开关：auto（默认，按 card 协商）/v1/v0.2。
+A2A_PROTOCOL_ENV = "AGENT_STACK_A2A_PROTOCOL"
 
 
 class A2AClientError(Exception):
@@ -116,6 +138,10 @@ class RemoteCard:
     # 不猜远端要什么鉴权。
     security_schemes: dict = field(default_factory=dict)
     security: list[dict] = field(default_factory=list)
+    # A2A v1.0.1 发现面；旧字段 url/security 继续保留。
+    protocol_version: str = ""
+    supported_interfaces: list[dict] = field(default_factory=list)
+    security_requirements: list[dict] = field(default_factory=list)
     source_url: str = ""                # card 实际拉取地址（留痕用）
 
     def skill_ids(self) -> list[str]:
@@ -208,6 +234,39 @@ def _is_loopback_host(host: str) -> bool:
         return False
 
 
+def _push_private_allowed(env: dict | None = None) -> bool:
+    values = os.environ if env is None else env
+    names = (PUSH_PRIVATE_URL_ENV,) + PUSH_PRIVATE_URL_ALIASES
+    return any(str(values.get(name, "")).strip().lower() in (
+        "1", "true", "on", "yes", "y") for name in names)
+
+
+def _is_blocked_push_host(host: str) -> bool:
+    """字面 IP/本机名 SSRF 粗筛；不做 DNS 解析，避免离线测试发网络请求。"""
+    lowered = host.lower().rstrip(".")
+    if lowered == "localhost" or lowered.endswith(".localhost") \
+            or lowered.endswith(".local"):
+        return True
+    try:
+        addr = ipaddress.ip_address(host)
+    except ValueError:
+        return False
+    return bool(addr.is_loopback or addr.is_private
+                or addr.is_link_local or addr.is_multicast
+                or addr.is_reserved or addr.is_unspecified)
+
+
+def _validate_push_url(url: str, *, env: dict | None = None) -> str:
+    normalized = _validate_url(url, "push_notification.url")
+    parsed = urllib.parse.urlsplit(normalized)
+    host = _host_of(parsed)
+    if not _push_private_allowed(env) and _is_blocked_push_host(host):
+        raise A2AClientError(
+            "push_url_blocked",
+            "push URL 指向回环/私网/链路本地地址；"
+            "如确为本机测试，请设置 "
+            "AGENT_STACK_A2A_ALLOW_PRIVATE_PUSH_URLS=1")
+    return url
 
 
 def _origin(url: str) -> tuple[str, str, int]:
@@ -501,7 +560,8 @@ def _resolve_oauth(card: "RemoteCard", *, token_env: str,
 def _request_json(url: str, *, method: str = "GET", payload: dict | None = None,
                   timeout: float = DEFAULT_TIMEOUT,
                   token_env: str = "",
-                  oauth_provider: _OAuthTokenProvider | None = None) -> dict:
+                  oauth_provider: _OAuthTokenProvider | None = None,
+                  extra_headers: dict | None = None) -> dict:
     """一次 HTTP JSON 往返。任何失败抛 A2AClientError，不返回半成品。
 
     oauth_provider 在场时 Authorization 用它供给的 token；
@@ -511,7 +571,8 @@ def _request_json(url: str, *, method: str = "GET", payload: dict | None = None,
     try:
         return _request_json_once(
             url, method=method, payload=payload, timeout=timeout,
-            token_env=token_env, oauth_provider=oauth_provider)
+            token_env=token_env, oauth_provider=oauth_provider,
+            extra_headers=extra_headers)
     except A2AClientError as exc:
         if oauth_provider is None or exc.status != 401:
             raise
@@ -519,7 +580,7 @@ def _request_json(url: str, *, method: str = "GET", payload: dict | None = None,
         return _request_json_once(
             url, method=method, payload=payload, timeout=timeout,
             token_env=token_env, oauth_provider=oauth_provider,
-            force_oauth_refresh=True)
+            force_oauth_refresh=True, extra_headers=extra_headers)
 
 
 def _request_json_once(url: str, *, method: str = "GET",
@@ -527,7 +588,8 @@ def _request_json_once(url: str, *, method: str = "GET",
                        timeout: float = DEFAULT_TIMEOUT,
                        token_env: str = "",
                        oauth_provider: _OAuthTokenProvider | None = None,
-                       force_oauth_refresh: bool = False) -> dict:
+                       force_oauth_refresh: bool = False,
+                       extra_headers: dict | None = None) -> dict:
     _check_enabled()
     _validate_url(url, "请求地址")
     if timeout <= 0:
@@ -540,6 +602,9 @@ def _request_json_once(url: str, *, method: str = "GET",
     else:
         auth = _auth_headers(token_env)
     headers = {"Accept": "application/json", **auth}
+    if isinstance(extra_headers, dict):
+        headers.update({str(k): str(v) for k, v in extra_headers.items()
+                        if v is not None})
     data = None
     if payload is not None:
         data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
@@ -683,27 +748,83 @@ def _validate_security_schemes(raw: dict, *,
     return security_schemes
 
 
-def _validate_security(raw: dict, security_schemes: dict) -> list[dict]:
-    security_raw = raw.get("security")
-    security: list[dict] = []
-    if security_raw is not None:
-        if not isinstance(security_raw, list):
-            raise A2AClientError("bad_shape", "card.security 必须是列表")
-        for i, req in enumerate(security_raw):
-            if not isinstance(req, dict):
+def _validate_requirements(raw: dict, field: str,
+                          security_schemes: dict) -> list[dict]:
+    requirements_raw = raw.get(field)
+    requirements: list[dict] = []
+    if requirements_raw is None:
+        return requirements
+    if not isinstance(requirements_raw, list):
+        raise A2AClientError("bad_shape", f"card.{field} 必须是列表")
+    for i, req in enumerate(requirements_raw):
+        if not isinstance(req, dict):
+            raise A2AClientError(
+                "bad_shape", f"card.{field}[{i}] 必须是对象")
+        parsed_req: dict = {}
+        for scheme_name, req_scopes in req.items():
+            if str(scheme_name) not in security_schemes:
                 raise A2AClientError(
-                    "bad_shape", f"card.security[{i}] 必须是对象")
-            parsed_req: dict = {}
-            for scheme_name, req_scopes in req.items():
-                if str(scheme_name) not in security_schemes:
-                    raise A2AClientError(
-                        "bad_shape",
-                        f"card.security[{i}] 引用未声明的 scheme "
-                        f"{scheme_name!r}，拒绝采用")
-                parsed_req[str(scheme_name)] = _str_list(
-                    req_scopes, f"security[{i}].{scheme_name}")
-            security.append(parsed_req)
+                    "bad_shape",
+                    f"card.{field}[{i}] 引用未声明的 scheme "
+                    f"{scheme_name!r}，拒绝采用")
+            parsed_req[str(scheme_name)] = _str_list(
+                req_scopes, f"{field}[{i}].{scheme_name}")
+        requirements.append(parsed_req)
+    return requirements
+
+
+def _validate_security(raw: dict, security_schemes: dict) -> list[dict]:
+    security = _validate_requirements(raw, "security", security_schemes)
+    v1 = _validate_requirements(
+        raw, "securityRequirements", security_schemes)
+    # 两版字段同时存在时必须表达同一组要求；否则拒绝采用，避免客户端
+    # 按旧字段选了与服务端 v1 声明不一致的鉴权方式。
+    if raw.get("securityRequirements") is not None \
+            and raw.get("security") is not None and security != v1:
+        raise A2AClientError(
+            "bad_shape",
+            "card.securityRequirements 与旧 security 字段不一致")
     return security
+
+
+def _validate_supported_interfaces(raw: dict, *,
+                                   reference_url: str = "") -> list[dict]:
+    raw_interfaces = raw.get("supportedInterfaces")
+    if raw_interfaces is None:
+        return []
+    if not isinstance(raw_interfaces, list):
+        raise A2AClientError(
+            "bad_shape", "card.supportedInterfaces 必须是列表")
+    interfaces: list[dict] = []
+    for i, item in enumerate(raw_interfaces):
+        if not isinstance(item, dict):
+            raise A2AClientError(
+                "bad_shape", f"supportedInterfaces[{i}] 必须是对象")
+        url = _text(item.get("url"))
+        if not url:
+            raise A2AClientError(
+                "bad_shape", f"supportedInterfaces[{i}] 缺 url")
+        _validate_url(url, f"supportedInterfaces[{i}].url")
+        if reference_url:
+            _require_same_origin(
+                url, reference_url,
+                f"supportedInterfaces[{i}].url")
+        binding = _text(item.get("protocolBinding"))
+        if not binding:
+            raise A2AClientError(
+                "bad_shape",
+                f"supportedInterfaces[{i}] 缺 protocolBinding")
+        version = _text(item.get("protocolVersion"))
+        if not version:
+            raise A2AClientError(
+                "bad_shape",
+                f"supportedInterfaces[{i}] 缺 protocolVersion")
+        interfaces.append({
+            "url": url,
+            "protocolBinding": binding,
+            "protocolVersion": version,
+        })
+    return interfaces
 
 
 def validate_card(raw: dict, *, source_url: str = "") -> RemoteCard:
@@ -722,6 +843,16 @@ def validate_card(raw: dict, *, source_url: str = "") -> RemoteCard:
     security_schemes = _validate_security_schemes(
         raw, reference_url=source_url or url)
     security = _validate_security(raw, security_schemes)
+    security_requirements = _validate_requirements(
+        raw, "securityRequirements", security_schemes)
+    if not security_requirements:
+        security_requirements = security
+    supported_interfaces = _validate_supported_interfaces(
+        raw, reference_url=source_url or url)
+    protocol_version = _text(raw.get("protocolVersion"))
+    if not protocol_version and supported_interfaces:
+        protocol_version = str(supported_interfaces[0].get(
+            "protocolVersion") or "")
     return RemoteCard(
         name=name, url=url,
         description=_text(raw.get("description")),
@@ -732,6 +863,9 @@ def validate_card(raw: dict, *, source_url: str = "") -> RemoteCard:
         output_modes=_str_list(raw.get("defaultOutputModes"),
                                "defaultOutputModes"),
         security_schemes=security_schemes, security=security,
+        protocol_version=protocol_version,
+        supported_interfaces=supported_interfaces,
+        security_requirements=security_requirements,
         source_url=source_url)
 
 
@@ -745,6 +879,35 @@ def fetch_card(base_url: str, *, timeout: float = DEFAULT_TIMEOUT,
         card_url = base + WELL_KNOWN_PATH
     raw = _request_json(card_url, timeout=timeout, token_env=token_env)
     return validate_card(raw, source_url=card_url)
+
+
+def _protocol_dialect(card: RemoteCard) -> str:
+    """返回 v1 / v0.2；显式环境开关优先，否则按 card 版本/接口协商。"""
+    forced = os.environ.get(A2A_PROTOCOL_ENV, "").strip().lower()
+    if forced in {"v1", "1", "1.0", "1.0.1", "new", "pascal"}:
+        return "v1"
+    if forced in {"v0.2", "0.2", "legacy", "slash"}:
+        return "v0.2"
+    version = str(card.protocol_version or "")
+    if version.startswith("1."):
+        return "v1"
+    for interface in card.supported_interfaces:
+        if str(interface.get("protocolVersion", "")).startswith("1."):
+            return "v1"
+    return "v0.2"
+
+
+def _rpc_method(card: RemoteCard, method: str) -> str:
+    if _protocol_dialect(card) != "v1":
+        return method
+    return _V1_RPC_METHODS.get(method, method)
+
+
+def _rpc_headers(card: RemoteCard) -> dict:
+    if _protocol_dialect(card) != "v1":
+        return {}
+    version = card.protocol_version or A2A_PROTOCOL_VERSION
+    return {"A2A-Version": version}
 
 
 def _rpc(card: RemoteCard, method: str, params: dict, *,
@@ -766,18 +929,20 @@ def _rpc(card: RemoteCard, method: str, params: dict, *,
         oauth_client_secret_env=oauth_client_secret_env,
         oauth_scope=oauth_scope, timeout=timeout)
     rpc_id = uuid.uuid4().hex
+    wire_method = _rpc_method(card, method)
     resp = _request_json(
         card.url, method="POST", timeout=timeout, token_env=token_env,
-        oauth_provider=provider,
+        oauth_provider=provider, extra_headers=_rpc_headers(card),
         payload={"jsonrpc": "2.0", "id": rpc_id,
-                 "method": method, "params": params})
+                 "method": wire_method, "params": params})
     if resp.get("error") is not None:
         err = resp["error"]
         detail = (err.get("message") if isinstance(err, dict) else str(err))
         code = err.get("code") if isinstance(err, dict) else ""
         raise A2AClientError(
             "rpc_error",
-            f"{card.name} {method} 返回 JSON-RPC error {code}: {detail}")
+            f"{card.name} {wire_method} 返回 JSON-RPC error {code}: "
+            f"{detail}")
     result = resp.get("result")
     if not isinstance(result, dict):
         raise A2AClientError(
@@ -855,39 +1020,128 @@ def _message_params(card: RemoteCard, text: str,
     }}
     if skill_id:
         params["metadata"] = {"skillId": skill_id}
+    if _protocol_dialect(card) == "v1":
+        # v1.0 文本 part 用 type；保留 kind 仅为旧服务端兼容。
+        params["message"]["parts"][0]["type"] = "text"
     return params, message_id
+
+
+def _push_credential_env(push_notification: dict,
+                         authentication: dict) -> str:
+    return _text(
+        authentication.get("credentials_env")
+        or authentication.get("credentialsEnv")
+        or authentication.get("token_env")
+        or authentication.get("tokenEnv")
+        or push_notification.get("credentials_env")
+        or push_notification.get("credentialsEnv")
+        or push_notification.get("token_env")
+        or push_notification.get("tokenEnv"))
+
+
+def _push_credential(push_notification: dict,
+                     authentication: dict) -> tuple[str, str, list[str]]:
+    """解析 push 凭据；只返回内存中的值，不写日志/错误消息。"""
+    schemes_raw = authentication.get("schemes")
+    if schemes_raw is None:
+        schemes_raw = authentication.get("scheme")
+    if isinstance(schemes_raw, str):
+        schemes = [schemes_raw]
+    elif isinstance(schemes_raw, list):
+        schemes = [_text(x) for x in schemes_raw if _text(x)]
+    else:
+        schemes = []
+
+    literal = authentication.get("credentials")
+    if literal is None:
+        literal = authentication.get("token")
+    if literal is None:
+        literal = authentication.get("credential")
+    if not isinstance(literal, str) or not literal:
+        literal = push_notification.get("credentials")
+    if not isinstance(literal, str) or not literal:
+        literal = push_notification.get("token")
+    if isinstance(literal, str) and literal:
+        return literal, "", schemes
+
+    env_name = _push_credential_env(push_notification, authentication)
+    if env_name:
+        value = os.environ.get(env_name, "")
+        if not value:
+            raise A2AClientError(
+                "missing_token",
+                f"push 凭据环境变量 {env_name} 未设置，联网前拒绝"
+                "（回调鉴权不能裸奔）")
+        return value, env_name, schemes
+    return "", "", schemes
 
 
 def _push_config(card: RemoteCard, push_notification) -> dict:
     """push_notification 入参 → A2A pushNotificationConfig。
 
-    入参形状 {url, token_env}：url 是远端回调地址（我方 gateway
-    /v1/a2a/push 的公网/内网可达地址），token_env 点名环境变量，
-    值作为 config.token 发给远端、远端回调时带回鉴权——token
-    只从环境读，不进参数明文/错误消息。card 未声明
-    pushNotifications、url 非法、token_env 指向空变量，一律
-    联网前拒绝：发了任务却等不到回调是最难查的静默失效。
+    兼容两种凭据形状：
+
+    * 旧 v0.2：``{url, token_env, token?}`` → 顶层 ``token``；
+    * v1.0：``{url, id?, taskId?, authentication:
+      {schemes:["Bearer"], credentials|credentials_env}}`` →
+      ``authentication`` 对象。显式 authentication 时不再默认带旧
+      token 字段，除非调用方要求 ``include_legacy_token``。
+
+    URL 私网/回环默认拒绝（本机测试用
+    AGENT_STACK_A2A_ALLOW_PRIVATE_PUSH_URLS=1 显式放行）。
     """
     if not isinstance(push_notification, dict):
         raise A2AClientError(
-            "bad_shape", "push_notification 必须是 {url, token_env} 对象")
+            "bad_shape",
+            "push_notification 必须是 {url, token_env} 或 "
+            "{url, authentication} 对象")
     if not card.supports_push:
         raise A2AClientError(
             "unsupported",
             f"card {card.name!r} 未声明 capabilities.pushNotifications"
             "=true，拒绝带 push 配置发送（不假装它会回调）")
-    url = _validate_url(_text(push_notification.get("url")),
-                        "push_notification.url")
+    authentication = push_notification.get("authentication")
+    if authentication is None and push_notification.get("credentials"):
+        authentication = {
+            "schemes": push_notification.get("schemes") or ["Bearer"],
+            "credentials": push_notification.get("credentials"),
+        }
+    if not isinstance(authentication, dict):
+        authentication = {}
+    # 凭据缺失先于 URL 私网策略报错：两者都是联网前拒绝，但旧调用方
+    # 依赖 missing_token 的具体错误类别。
+    credential, _env_name, schemes = _push_credential(
+        push_notification, authentication)
+
+    url = _validate_push_url(
+        _text(push_notification.get("url")),
+        env=push_notification.get("_env")
+        if isinstance(push_notification.get("_env"), dict) else None)
     config: dict = {"url": url}
-    token_env = _text(push_notification.get("token_env"))
-    if token_env:
-        token = os.environ.get(token_env, "")
-        if not token:
-            raise A2AClientError(
-                "missing_token",
-                f"push token 环境变量 {token_env} 未设置，联网前拒绝"
-                "（回调鉴权不能裸奔）")
-        config["token"] = token
+    config_id = _text(push_notification.get("id")
+                      or push_notification.get("configId"))
+    if config_id:
+        config["id"] = config_id
+    task_id = _text(push_notification.get("taskId")
+                    or push_notification.get("task_id"))
+    if task_id:
+        config["taskId"] = task_id
+
+    explicit_auth = bool(authentication)
+    if explicit_auth:
+        auth_wire: dict = {}
+        if schemes:
+            auth_wire["schemes"] = schemes
+        elif credential:
+            auth_wire["schemes"] = ["Bearer"]
+        if credential:
+            auth_wire["credentials"] = credential
+        config["authentication"] = auth_wire
+        if push_notification.get("include_legacy_token") is True:
+            config["token"] = credential
+    elif credential:
+        # 旧形状：token 仍放在顶层，兼容 v0.2 服务端。
+        config["token"] = credential
     return config
 
 
@@ -909,20 +1163,46 @@ def send_task(card: RemoteCard, text: str, *, skill_id: str = "",
     取不到 token 明确报错，不降级匿名。
     """
     params, message_id = _message_params(card, text, skill_id)
-    if push_notification is not None and _text(
-            push_notification.get("token_env")):
-        # push token 会随请求发给远端，同样只走 https/回环。
-        _require_credential_transport(card.url, "card.url（push token）")
+    push_config = None
     if push_notification is not None:
+        auth = push_notification.get("authentication")
+        has_credential = bool(
+            _text(push_notification.get("token_env"))
+            or _text(push_notification.get("credentials"))
+            or (isinstance(auth, dict) and (
+                auth.get("credentials") or auth.get("credentials_env")
+                or auth.get("token") or auth.get("token_env"))))
+        if has_credential:
+            # push 凭据会随请求发给远端，同样只走 https/回环。
+            _require_credential_transport(card.url, "card.url（push token）")
+        push_config = _push_config(card, push_notification)
         params["configuration"] = {
-            "pushNotificationConfig": _push_config(card, push_notification)}
+            "pushNotificationConfig": push_config}
     result = _rpc(card, "message/send", params,
                   timeout=timeout, token_env=token_env,
                   oauth_client_id_env=oauth_client_id_env,
                   oauth_client_secret_env=oauth_client_secret_env,
                   oauth_scope=oauth_scope)
-    return _normalize_result(card, result, skill_id=skill_id,
-                             message_id=message_id)
+    normalized = _normalize_result(card, result, skill_id=skill_id,
+                                  message_id=message_id)
+    if push_config is not None and normalized.task_id:
+        try:
+            from agent_stack.gateways.external.a2a_push import (
+                record_sent_task)
+            credential = ""
+            auth_wire = push_config.get("authentication")
+            if isinstance(auth_wire, dict):
+                credential = _text(auth_wire.get("credentials"))
+            if not credential:
+                credential = _text(push_config.get("token"))
+            record_sent_task(
+                normalized.task_id, push_config=push_config,
+                credential=credential)
+        except OSError:  # noqa: swallow（发送归属账本写失败：任务已发出，网关可走显式白名单兜底）
+            # 归属账本写失败不影响已成功发出的任务；网关仍可通过显式
+            # 白名单/环境变量配置承接回调。
+            pass
+    return normalized
 
 
 def _stream_event(card: RemoteCard, result: dict) -> A2AStreamEvent:
@@ -1355,7 +1635,10 @@ def dispatch_result(result: A2AResult, *, goal: str = "",
 __all__ = ["A2AClientError", "RemoteCard", "A2AResult", "A2AStreamEvent",
            "fetch_card", "validate_card", "send_task", "send_task_stream",
            "get_task", "result_to_intake", "dispatch_result",
-           "clear_oauth_token_cache",
+           "clear_oauth_token_cache", "A2A_PROTOCOL_ENV",
+           "PUSH_PRIVATE_URL_ENV", "A2A_PROTOCOL_VERSION",
+           "_push_config", "_validate_push_url", "_protocol_dialect",
+           "_rpc_method", "_rpc_headers",
            "OAUTH_CLIENT_ID_ENV", "OAUTH_CLIENT_SECRET_ENV",
            "MAX_RESPONSE_BYTES", "MAX_STREAM_BYTES", "MAX_STREAM_EVENTS",
            "DEFAULT_TIMEOUT"]

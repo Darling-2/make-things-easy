@@ -432,6 +432,99 @@ def main() -> int:
               not payload["ok"] and payload["audited"] is False
               and calls3 == [], f"{payload} {calls3}")
 
+        # ── 工作流 B：2026-07-28 stateless 单 endpoint 协商 ─────
+        mode, version = mcp._normalize_protocol(
+            "new-http", {"protocolVersion": "2026-07-28"})
+        check("显式 2026-07-28 归一为 stateless",
+              mode == mcp.PROTOCOL_MODE_STATELESS
+              and version == mcp.STATELESS_PROTOCOL_VERSION,
+              f"{mode} {version}")
+        old_mode, old_version = mcp._normalize_protocol(
+            "old-http", {"protocol": "legacy"})
+        check("legacy 仍归一为 2024-11-05 握手",
+              old_mode == mcp.PROTOCOL_MODE_LEGACY
+              and old_version == mcp.PROTOCOL_VERSION,
+              f"{old_mode} {old_version}")
+
+        stateless_cfg = mcp.load_mcp_servers({"mcp_servers": {
+            "new-http": {
+                "url": "http://127.0.0.1:9/mcp",
+                "protocol": "stateless",
+                "headers": {"X-Test": "yes"},
+            }}})["new-http"]
+        with mcp.McpHttpClient(stateless_cfg) as http_client:
+            check("stateless start 不依赖 initialize/session",
+                  http_client.protocol_mode
+                  == mcp.PROTOCOL_MODE_STATELESS
+                  and http_client.protocol_version
+                  == mcp.STATELESS_PROTOCOL_VERSION
+                  and http_client._meta_enabled is True)
+            http_client._session_id = "must-not-send"
+            headers = http_client._request_headers(
+                rpc_method="tools/call", rpc_name="echo")
+            check("每请求协议头、Mcp-Method/Name 且不回带 session",
+                  headers["MCP-Protocol-Version"]
+                  == mcp.STATELESS_PROTOCOL_VERSION
+                  and headers["Mcp-Method"] == "tools/call"
+                  and headers["Mcp-Name"] == "echo"
+                  and "Mcp-Session-Id" not in headers
+                  and headers["X-Test"] == "yes", str(headers))
+            meta_params = http_client._request_meta(
+                "tools/call", {"name": "echo", "arguments": {}})
+            meta = meta_params["_meta"]
+            check("每请求 _meta 带规范命名空间键与兼容别名",
+                  meta["io.modelcontextprotocol/protocolVersion"]
+                  == mcp.STATELESS_PROTOCOL_VERSION
+                  and meta["protocolVersion"]
+                  == mcp.STATELESS_PROTOCOL_VERSION
+                  and isinstance(
+                      meta["io.modelcontextprotocol/clientCapabilities"], dict)
+                  and meta["clientInfo"]["name"] == "agent-stack",
+                  str(meta))
+
+        legacy_http_cfg = mcp.load_mcp_servers({"mcp_servers": {
+            "old-http": {
+                "url": "http://127.0.0.1:9/mcp",
+                "protocol": "legacy",
+            }}})["old-http"]
+        legacy_client = mcp.McpHttpClient(legacy_http_cfg)
+        legacy_client._session_id = "old-session"
+        legacy_headers = legacy_client._request_headers(
+            rpc_method="tools/list")
+        check("legacy 保留 session 头且不注入新版 _meta",
+              legacy_headers["MCP-Protocol-Version"]
+              == mcp.PROTOCOL_VERSION
+              and legacy_headers["Mcp-Session-Id"] == "old-session"
+              and legacy_client._meta_enabled is False,
+              str(legacy_headers))
+
+        auto_http_cfg = mcp.load_mcp_servers({"mcp_servers": {
+            "auto-http": {
+                "url": "http://127.0.0.1:9/mcp",
+                "protocol": "auto",
+            }}})["auto-http"]
+        auto_client = mcp.McpHttpClient(auto_http_cfg)
+        with _patch.object(auto_client, "_request", return_value={
+                "protocolVersion": mcp.STATELESS_PROTOCOL_VERSION,
+                "serverInfo": {"name": "new-server", "version": "1"},
+                "capabilities": {"tools": {}}}), \
+                _patch.object(auto_client, "_notify"):
+            auto_client._initialize()
+        check("auto 握手协商到 2026-07-28 后切换 stateless",
+              auto_client.protocol_mode
+              == mcp.PROTOCOL_MODE_STATELESS
+              and auto_client.protocol_version
+              == mcp.STATELESS_PROTOCOL_VERSION
+              and auto_client._meta_enabled is True,
+              f"{auto_client.protocol_mode} {auto_client.protocol_version}")
+        negotiated_headers = auto_client._request_headers(
+            rpc_method="tools/call", rpc_name="echo")
+        check("协商后请求头使用新版且不依赖旧 session",
+              negotiated_headers["MCP-Protocol-Version"]
+              == mcp.STATELESS_PROTOCOL_VERSION
+              and "Mcp-Session-Id" not in negotiated_headers,
+              str(negotiated_headers))
+
         print("全部通过")
         return 0
     except AssertionError as exc:

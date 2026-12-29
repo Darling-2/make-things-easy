@@ -58,6 +58,10 @@ TMP = Path(tempfile.mkdtemp(prefix="stack-a2a-push-"))
 os.environ.pop("AGENT_STACK_A2A_CLIENT", None)
 LEDGER = TMP / "a2a-push-events.jsonl"
 os.environ[PUSH.LEDGER_ENV] = str(LEDGER)
+os.environ["AGENT_STACK_A2A_ALLOW_PRIVATE_PUSH_URLS"] = "1"
+os.environ[PUSH.SENT_TASKS_ENV] = str(TMP / "a2a-sent-tasks.json")
+# 本文件先钉旧回调形状；归属白名单的强制拒绝在新增专项用例中验证。
+os.environ[PUSH.REQUIRE_OWNERSHIP_ENV] = "off"
 PUSH_TOKEN = "push-" + "tok" * 4          # 动态构造避 privacy-scan 字面
 os.environ["TEST_A2A_PUSH_TOKEN"] = PUSH_TOKEN
 os.environ.pop("TEST_A2A_PUSH_MISSING", None)
@@ -217,6 +221,110 @@ for name, bad in (
     check(f"非法回调 400：{name}", code == 400, str(code))
 check("非法回调一律不落账",
       len(PUSH.read_push_events(limit=1000)) == before)
+
+# ── 工作流 B：v1 camelCase、taskId 归属、per-task 凭据、SSRF 开关 ──
+owned_path = TMP / "owned-sent-tasks.json"
+owned_secret = "owned-" + "sec" * 5
+PUSH.record_sent_task(
+    "task-owned",
+    push_config={
+        "url": PUSH_URL,
+        "authentication": {"schemes": ["Bearer"]},
+    },
+    credential=owned_secret,
+    path=owned_path)
+registry_raw = owned_path.read_text(encoding="utf-8")
+check("发送账本只存凭据哈希不存明文",
+      owned_secret not in registry_raw
+      and PUSH._credential_digest(owned_secret) in registry_raw,
+      registry_raw)
+
+camel_payload = {
+    "statusUpdate": {
+        "taskId": "task-owned",
+        "status": {"state": "completed"},
+        "final": True,
+    }
+}
+camel_row = PUSH.normalize_push_event(camel_payload)
+check("v1 statusUpdate 嵌套事件归一为 status-update",
+      camel_row["kind"] == "status-update"
+      and camel_row["task_id"] == "task-owned"
+      and camel_row["state"] == "completed", str(camel_row))
+owned_event = PUSH.record_push_event(
+    camel_payload,
+    path=TMP / "owned-events.jsonl",
+    require_task_ownership=True,
+    allowed_task_ids={"task-owned"},
+    expected_credentials={
+        "task-owned": {
+            "credential_sha256": PUSH._credential_digest(owned_secret),
+            "schemes": ["Bearer"],
+        }},
+    auth_header=f"Bearer {owned_secret}")
+check("归属+凭据正确的 v1 回调落账",
+      owned_event.get("duplicate") is False
+      and owned_event["task_id"] == "task-owned", str(owned_event))
+
+try:
+    PUSH.record_push_event(
+        {"statusUpdate": {"taskId": "unknown-task",
+                           "status": {"state": "completed"}}},
+        path=TMP / "owned-events.jsonl",
+        require_task_ownership=True,
+        allowed_task_ids={"task-owned"},
+        expected_credentials={
+            "task-owned": {
+                "credential_sha256": PUSH._credential_digest(owned_secret)}},
+        auth_header=f"Bearer {owned_secret}")
+    raise AssertionError("未知 taskId 应被归属白名单拒绝")
+except PUSH.A2APushError as exc:
+    check("未知 taskId 归属失败 → 403", exc.status_code == 403, str(exc))
+
+try:
+    PUSH.record_push_event(
+        camel_payload,
+        path=TMP / "owned-events.jsonl",
+        require_task_ownership=True,
+        allowed_task_ids={"task-owned"},
+        expected_credentials={
+            "task-owned": {
+                "credential_sha256": PUSH._credential_digest(owned_secret)}},
+        auth_header="Bearer wrong-secret")
+    raise AssertionError("错误凭据应被拒绝")
+except PUSH.A2APushError as exc:
+    check("per-task 凭据失败 → 401", exc.status_code == 401, str(exc))
+
+v1_config = A2A._push_config(card(True), {
+    "id": "push-config-1",
+    "taskId": "task-owned",
+    "url": PUSH_URL,
+    "authentication": {
+        "schemes": ["Bearer"],
+        "credentials_env": "TEST_A2A_PUSH_TOKEN",
+    },
+})
+check("客户端 v1 push 配置带 id/taskId/authentication",
+      v1_config["id"] == "push-config-1"
+      and v1_config["taskId"] == "task-owned"
+      and v1_config["authentication"]["schemes"] == ["Bearer"]
+      and v1_config["authentication"]["credentials"] == PUSH_TOKEN
+      and "token" not in v1_config, str(v1_config))
+legacy_config = A2A._push_config(card(True), {
+    "url": PUSH_URL, "token_env": "TEST_A2A_PUSH_TOKEN"})
+check("旧 push 形状仍输出顶层 token",
+      legacy_config.get("token") == PUSH_TOKEN
+      and "authentication" not in legacy_config, str(legacy_config))
+
+os.environ["AGENT_STACK_A2A_ALLOW_PRIVATE_PUSH_URLS"] = "0"
+try:
+    A2A._validate_push_url("http://127.0.0.1:8080/push")
+    raise AssertionError("默认拒绝 loopback push URL")
+except A2A.A2AClientError as exc:
+    check("loopback push URL 默认 SSRF 拒绝",
+          exc.kind == "push_url_blocked", str(exc))
+finally:
+    os.environ["AGENT_STACK_A2A_ALLOW_PRIVATE_PUSH_URLS"] = "1"
 
 remote.shutdown()
 gateway.shutdown()

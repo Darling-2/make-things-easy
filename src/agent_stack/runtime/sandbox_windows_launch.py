@@ -321,6 +321,11 @@ def _api():
     return userenv, advapi32, kernel32
 
 
+def _debug(message: str) -> None:
+    if os.environ.get("AGENT_STACK_LAUNCH_DEBUG"):
+        print(f"[agent-stack-windows:debug] {message}", file=sys.stderr, flush=True)
+
+
 def _win32_path(path: str) -> str:
     """给超长路径加 \\?\\ 前缀；UNC 使用 \\?\\UNC\\。"""
     if path.startswith("\\\\?\\"):
@@ -905,8 +910,11 @@ def spawn_child(
     try:
         if not kernel32.AssignProcessToJobObject(job, process_info.hProcess):
             raise RuntimeError("AssignProcessToJobObject 失败")
+        _debug(f"process created pid={process_info.dwProcessId}; resuming")
         kernel32.ResumeThread(process_info.hThread)
+        _debug("waiting child")
         kernel32.WaitForSingleObject(process_info.hProcess, 0xFFFFFFFF)
+        _debug("child exited")
         exit_code = DWORD(0)
         if not kernel32.GetExitCodeProcess(
             process_info.hProcess, ctypes.byref(exit_code)
@@ -947,7 +955,9 @@ def run(spec: dict[str, Any], inner: list[str]) -> int:
         cwd = map_cwd(spec["cwd"], mappings)
         inner = rewrite_argv_for_mappings(inner, mappings)
 
+        _debug(f"prepared session_root={spec['session_root']} cwd={cwd}")
         sid = create_profile(profile_name)
+        _debug(f"profile created sid={sid.value}")
 
         grants = list(spec.get("grants", ())) + prepared["extra_grants"]
         denies = list(spec.get("denies", ())) + prepared["extra_denies"]
@@ -956,6 +966,7 @@ def run(spec: dict[str, Any], inner: list[str]) -> int:
                 original_paths.append(entry["path"])
 
         apply_acl(sid, grants + denies, applied_paths)
+        _debug(f"acl applied paths={len(applied_paths)} grants={len(grants)} denies={len(denies)}")
 
         # Low Integrity 标签：只处理宿主侧、确实需要写且没有被显式 deny 的
         # 路径。会话临时根会整体删除，不需要改标签。
@@ -1002,8 +1013,10 @@ def run(spec: dict[str, Any], inner: list[str]) -> int:
                     (path, original_level, is_dir)
                 )
 
+        _debug("integrity tags applied")
         env = build_child_env(spec, home=prepared["home"])
         job = create_job(spec)
+        _debug(f"job created; spawning {inner!r}")
         return spawn_child(
             spec, inner, cwd=cwd, env=env, sid=sid, job=job
         )

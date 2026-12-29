@@ -22,4 +22,5 @@ jobs:
         timeout-minutes: 4
         run: |
           $env:PYTHONPATH = "src"
-          python -u tests/unit/test_sandbox_windows.py -v
+          $env:AGENT_STACK_LAUNCH_DEBUG = "1"
+          python -u -m unittest -v tests.unit.test_sandbox_windows.WindowsAppContainerRealTests.test_allowed_wd_read_write_and_exit_code_propagated

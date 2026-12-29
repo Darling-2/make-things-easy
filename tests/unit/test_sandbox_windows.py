@@ -394,14 +394,25 @@ class WindowsAppContainerRealTests(unittest.TestCase):
             env=merged_env,
             strict=True,
         )
-        proc = subprocess.run(
+        proc = subprocess.Popen(
             argv,
-            capture_output=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
             text=True,
-            timeout=timeout,
             cwd=str(self.wd),
         )
-        return proc, note
+        try:
+            out, err = proc.communicate(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            try:
+                out, err = proc.communicate(timeout=5)
+            except subprocess.TimeoutExpired:
+                out, err = "", "<stdout/stderr 管道仍被占用>"
+            raise AssertionError(
+                f"沙箱命令超时（{timeout}s）\nstdout={out[-2000:]}\nstderr={err[-4000:]}"
+            ) from None
+        return subprocess.CompletedProcess(argv, proc.returncode, out, err), note
 
     def test_allowed_wd_read_write_and_exit_code_propagated(self):
         code = r'''

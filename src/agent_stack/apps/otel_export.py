@@ -312,42 +312,26 @@ def _read_events(path: Path) -> list:
     return events
 
 
-def spans_from_topic(topic_dir: Path | str, *, topic: str = "") -> list[dict]:
-    """一个 Topic 的账本 → spans（attempt + 事件 + unit 终态）。
-
-    来源（第二十八批补齐生产面，此前 metrics 派生认的形状账本不产）：
-    * attempts.jsonl → attempt span；
-    * nodes/<unit>/events.jsonl（QuadStore 真实目录；旧 units/ 兼容）
-      → unit 事件 span，含 unit.completed/failed 与
-      unit.checker.panel（带 disagreement_rate 属性）；
-    * topic 根 events.jsonl 里带 panel 的审查事件 → checker span
-      （其余 topic 事件不展开，避免 trace 面无界膨胀）；
-    * nodes/<unit>/unit.json 终态补产：phase 已 COMPLETED/FAILED
-      但事件账没有对应 unit.completed/failed 时补一条终态 span
-      （失败路径不都落终态事件，记录才是终态权威）；按
-      (unit, outcome) 去重，事件与记录不双计，事件 span 用记录
-      补 execution_mode 与真耗时（phase 与事件结局一致时）。
-    """
-    from agent_stack.flow.attempt_ledger import read_attempts
-    root = Path(topic_dir)
-    name = topic or root.name
-    attempts = read_attempts(root)
-    spans = [attempt_to_span(r, topic=name, index=i)
-             for i, r in enumerate(attempts)]
+def _collect_unit_parents(attempts: list, records: dict) -> dict:
     unit_parents: dict[str, str] = {}
     for r in attempts:
         if r.get("unit_id"):
             unit_parents[str(r["unit_id"])] = str(r.get("parent_id") or "")
         if r.get("parent_id"):
             unit_parents.setdefault(str(r["parent_id"]), "")
-    records = _unit_records(root)
     for unit, record in records.items():
         parent = str(record.get("parent_id") or "")
         if unit not in unit_parents or parent:
             unit_parents[unit] = parent
         if parent:
             unit_parents.setdefault(parent, "")
+    return unit_parents
+
+
+def _unit_event_spans(root: Path, name: str, records: dict,
+                      unit_parents: dict) -> tuple:
     seen_terminal: set = set()
+    spans: list[dict] = []
     event_paths = sorted(set(root.glob("nodes/*/events.jsonl"))
                          | set(root.glob("units/*/events.jsonl")))
     for events_path in event_paths:
@@ -371,6 +355,12 @@ def spans_from_topic(topic_dir: Path | str, *, topic: str = "") -> list[dict]:
                         span["duration_s"] = float(active)
                 span["attributes"]["agent_stack.terminal_source"] = "event"
             spans.append(span)
+    return spans, seen_terminal
+
+
+def _panel_event_spans(root: Path, name: str,
+                       unit_parents: dict) -> list[dict]:
+    spans: list[dict] = []
     for i, event in enumerate(_read_events(root / "events.jsonl")):
         if not isinstance(event.get("panel"), dict):
             continue
@@ -379,11 +369,11 @@ def spans_from_topic(topic_dir: Path | str, *, topic: str = "") -> list[dict]:
             unit_parents.setdefault(target, "")
         spans.append(event_to_span(
             event, topic=name, unit_id=target, index=i))
-    for unit, record in sorted(records.items()):
-        outcome = _TERMINAL_PHASES.get(str(record.get("phase") or ""))
-        if outcome and (unit, outcome) not in seen_terminal:
-            spans.append(_terminal_span(record, topic=name,
-                                        outcome=outcome))
+    return spans
+
+
+def _unit_container_spans(name: str, unit_parents: dict,
+                          spans: list[dict]) -> list[dict]:
     # 补 unit 容器 span：attempt/event/终态的 parent_span_id 指向
     # 这里，不悬空。时间取子 span 的真实 min/max，无子时间则
     # null 不伪造；duration_s 写 None 防 metrics 把容器跨度
@@ -417,6 +407,43 @@ def spans_from_topic(topic_dir: Path | str, *, topic: str = "") -> list[dict]:
                            "agent_stack.unit_container": True},
             "events": [],
         })
+    return containers
+
+
+def spans_from_topic(topic_dir: Path | str, *, topic: str = "") -> list[dict]:
+    """一个 Topic 的账本 → spans（attempt + 事件 + unit 终态）。
+
+    来源（第二十八批补齐生产面，此前 metrics 派生认的形状账本不产）：
+    * attempts.jsonl → attempt span；
+    * nodes/<unit>/events.jsonl（QuadStore 真实目录；旧 units/ 兼容）
+      → unit 事件 span，含 unit.completed/failed 与
+      unit.checker.panel（带 disagreement_rate 属性）；
+    * topic 根 events.jsonl 里带 panel 的审查事件 → checker span
+      （其余 topic 事件不展开，避免 trace 面无界膨胀）；
+    * nodes/<unit>/unit.json 终态补产：phase 已 COMPLETED/FAILED
+      但事件账没有对应 unit.completed/failed 时补一条终态 span
+      （失败路径不都落终态事件，记录才是终态权威）；按
+      (unit, outcome) 去重，事件与记录不双计，事件 span 用记录
+      补 execution_mode 与真耗时（phase 与事件结局一致时）。
+    """
+    from agent_stack.flow.attempt_ledger import read_attempts
+    root = Path(topic_dir)
+    name = topic or root.name
+    attempts = read_attempts(root)
+    spans = [attempt_to_span(r, topic=name, index=i)
+             for i, r in enumerate(attempts)]
+    records = _unit_records(root)
+    unit_parents = _collect_unit_parents(attempts, records)
+    event_spans, seen_terminal = _unit_event_spans(
+        root, name, records, unit_parents)
+    spans.extend(event_spans)
+    spans.extend(_panel_event_spans(root, name, unit_parents))
+    for unit, record in sorted(records.items()):
+        outcome = _TERMINAL_PHASES.get(str(record.get("phase") or ""))
+        if outcome and (unit, outcome) not in seen_terminal:
+            spans.append(_terminal_span(record, topic=name,
+                                        outcome=outcome))
+    containers = _unit_container_spans(name, unit_parents, spans)
     return containers + spans
 
 

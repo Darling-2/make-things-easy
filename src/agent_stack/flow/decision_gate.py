@@ -766,16 +766,7 @@ def _tool_approval_wait_s(explicit: float | None) -> float:
         return _TOOL_APPROVAL_DEFAULT_WAIT_S
 
 
-def gate_for_tool_approval(request: dict, *,
-                           life: Path | None = None,
-                           wait_s: float | None = None,
-                           poll_s: float = 0.2) -> dict:
-    """工具审批请求 → permission gate + 等裁决。返回 sink 结论 dict。
-
-    decision: allow|deny|timeout|cancelled|error。建 gate 失败是
-    error（调用方 fail-closed 不执行）；等待期间 gate 被取消是
-    cancelled；到期仍 pending 是 timeout 且 gate 留账。
-    """
+def _tool_approval_fields(request: dict) -> tuple:
     tool = str(request.get("tool") or "")
     category = str(request.get("category") or "")
     summary = str(request.get("arguments_summary") or "")
@@ -786,26 +777,29 @@ def gate_for_tool_approval(request: dict, *,
     if not unit_id and key:
         parts = key.split(":")
         unit_id = parts[1] if len(parts) >= 3 and parts[0] else ""
-    wait = _tool_approval_wait_s(wait_s)
-    # asked_by 走 flows 主体构造器（flow→gateways 向下合法，局部
-    # import 免 decision_gate 常规加载拉起 message 队列面）：标注与
-    # 手拼逐字节一致；role 拼不出合法主体时按建 gate 失败口径
-    # 返回 error，调用方 fail-closed 不执行，不产不可解析标注。
-    from agent_stack.gateways.message.flows import tool_approval_subject
-    try:
-        asked_by = tool_approval_subject(request.get("role") or "agent")
-    except ValueError as exc:
-        return {"decision": "error", "gate_id": "",
-                "detail": f"工具审批主体标注非法，未执行：{exc}"}
+    return tool, category, summary, topic, unit_id, key, fp
+
+
+def _tool_approval_question(request: dict, tool: str, category: str,
+                            summary: str, topic: str, unit_id: str,
+                            fp: str) -> str:
     fp_line = f"内容指纹：{fp}\n" if fp else ""
-    question = (f"工具审批：{tool}（{category}）"
-                f"{'，' + str(request.get('reason')) if request.get('reason') else ''}\n"
-                f"参数：{summary}\n"
-                f"{fp_line}"
-                f"来源 role={request.get('role') or '-'} "
-                f"topic={topic or '-'} unit={unit_id or '-'}。"
-                "allow 只批准这一次调用；deny 后模型换路继续。")
-    out = create_gate(
+    return (f"工具审批：{tool}（{category}）"
+            f"{'，' + str(request.get('reason')) if request.get('reason') else ''}\n"
+            f"参数：{summary}\n"
+            f"{fp_line}"
+            f"来源 role={request.get('role') or '-'} "
+            f"topic={topic or '-'} unit={unit_id or '-'}。"
+            "allow 只批准这一次调用；deny 后模型换路继续。")
+
+
+def _create_tool_approval_gate(request: dict, *, tool: str, category: str,
+                               summary: str, topic: str, unit_id: str,
+                               key: str, fp: str, asked_by: str,
+                               wait: float, life: Path | None):
+    question = _tool_approval_question(
+        request, tool, category, summary, topic, unit_id, fp)
+    return create_gate(
         question, kind="permission",
         topic=topic, unit_id=unit_id,
         task_id="" if (topic or unit_id) else (key or "tool-approval"),
@@ -821,6 +815,64 @@ def gate_for_tool_approval(request: dict, *,
                   "arguments_summary": summary[:500],
                   "content_fingerprint": fp},
         life=life)
+
+
+def _tool_approval_row_result(row: dict, gate_id: str, fp: str):
+    """已收口 gate → sink 结论；pending 返回 None。"""
+    if row.get("status") == "resolved":
+        option = str((row.get("resolution") or {}).get("option") or "")
+        if option == "allow":
+            row_ext = (row.get("external")
+                       if isinstance(row.get("external"), dict) else {})
+            row_fp = str(row_ext.get("content_fingerprint") or "")
+            if fp and row_fp and row_fp != fp:
+                return {"decision": "deny", "gate_id": gate_id,
+                        "detail": ("批准的对象内容指纹与当前调用不一致"
+                                   "（被审对象已变化），原批准不适用；"
+                                   "请重新发起审批")}
+            return {"decision": "allow", "gate_id": gate_id,
+                    "detail": "裁决人已批准这一次调用",
+                    "content_fingerprint": fp}
+        return {"decision": "deny", "gate_id": gate_id,
+                "detail": f"裁决人拒绝（{option or 'deny'}），"
+                          "未执行，换路继续"}
+    if row.get("status") == "cancelled":
+        return {"decision": "cancelled", "gate_id": gate_id,
+                "detail": "审批 gate 已取消，未执行"}
+    if row.get("status") == "expired":
+        return {"decision": "cancelled", "gate_id": gate_id,
+                "detail": "审批 gate 已因账本轮转清理过期，未执行；"
+                          "重试同一调用将建新 gate 重新审批"}
+    return None
+
+
+def gate_for_tool_approval(request: dict, *,
+                           life: Path | None = None,
+                           wait_s: float | None = None,
+                           poll_s: float = 0.2) -> dict:
+    """工具审批请求 → permission gate + 等裁决。返回 sink 结论 dict。
+
+    decision: allow|deny|timeout|cancelled|error。建 gate 失败是
+    error（调用方 fail-closed 不执行）；等待期间 gate 被取消是
+    cancelled；到期仍 pending 是 timeout 且 gate 留账。
+    """
+    tool, category, summary, topic, unit_id, key, fp = \
+        _tool_approval_fields(request)
+    wait = _tool_approval_wait_s(wait_s)
+    # asked_by 走 flows 主体构造器（flow→gateways 向下合法，局部
+    # import 免 decision_gate 常规加载拉起 message 队列面）：标注与
+    # 手拼逐字节一致；role 拼不出合法主体时按建 gate 失败口径
+    # 返回 error，调用方 fail-closed 不执行，不产不可解析标注。
+    from agent_stack.gateways.message.flows import tool_approval_subject
+    try:
+        asked_by = tool_approval_subject(request.get("role") or "agent")
+    except ValueError as exc:
+        return {"decision": "error", "gate_id": "",
+                "detail": f"工具审批主体标注非法，未执行：{exc}"}
+    out = _create_tool_approval_gate(
+        request, tool=tool, category=category, summary=summary,
+        topic=topic, unit_id=unit_id, key=key, fp=fp,
+        asked_by=asked_by, wait=wait, life=life)
     if not out.get("ok"):
         return {"decision": "error", "gate_id": "",
                 "detail": f"decision gate 创建失败："
@@ -841,31 +893,9 @@ def gate_for_tool_approval(request: dict, *,
         if row is None:
             return {"decision": "error", "gate_id": gate_id,
                     "detail": "gate 账本读不到已建 gate，fail-closed"}
-        if row.get("status") == "resolved":
-            option = str((row.get("resolution") or {}).get("option")
-                         or "")
-            if option == "allow":
-                row_ext = (row.get("external")
-                           if isinstance(row.get("external"), dict) else {})
-                row_fp = str(row_ext.get("content_fingerprint") or "")
-                if fp and row_fp and row_fp != fp:
-                    return {"decision": "deny", "gate_id": gate_id,
-                            "detail": ("批准的对象内容指纹与当前调用不一致"
-                                       "（被审对象已变化），原批准不适用；"
-                                       "请重新发起审批")}
-                return {"decision": "allow", "gate_id": gate_id,
-                        "detail": "裁决人已批准这一次调用",
-                        "content_fingerprint": fp}
-            return {"decision": "deny", "gate_id": gate_id,
-                    "detail": f"裁决人拒绝（{option or 'deny'}），"
-                              "未执行，换路继续"}
-        if row.get("status") == "cancelled":
-            return {"decision": "cancelled", "gate_id": gate_id,
-                    "detail": "审批 gate 已取消，未执行"}
-        if row.get("status") == "expired":
-            return {"decision": "cancelled", "gate_id": gate_id,
-                    "detail": "审批 gate 已因账本轮转清理过期，未执行；"
-                              "重试同一调用将建新 gate 重新审批"}
+        result = _tool_approval_row_result(row, gate_id, fp)
+        if result is not None:
+            return result
         if time.monotonic() >= deadline:
             return {"decision": "timeout", "gate_id": gate_id,
                     "detail": f"等待审批 {wait:g}s 超时未裁决，未执行；"

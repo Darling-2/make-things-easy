@@ -934,40 +934,39 @@ def _store_checks(checks: list[dict], topics: list[dict], scope: dict) -> None:
     _store_stale_check(checks, topics)
 
 
-def _dag_checks(checks: list[dict], topics: list[dict]) -> None:
-    scanned = [t for t in topics if (t.get("units") or {}).get("present")]
-    if not scanned:
-        _check(checks, "dag.tree", "dag", "Unit 依赖树", "ok",
-               "当前扫描范围内没有 Quad Unit 账本", source="~/topics/*/nodes")
-        return
-    complete = [t for t in scanned if (t.get("units") or {}).get("complete") is not False]
-    partial_n = len(scanned) - len(complete)
-    scope_note = f"（另有 {partial_n} 个主题超出深扫预算，未对这些结论下判断）" if partial_n else ""
-    if not complete:
-        _check(checks, "dag.tree", "dag", "Unit 依赖树", "unknown",
-               f"{len(scanned)} 个主题都超出深扫预算，本次不判定树结构{scope_note}",
-               remedy="缩小 scope（只保留在跑主题）或调大 MAX_UNITS 后重检",
-               source="~/topics/*/nodes/*/unit.json")
-        _check(checks, "dag.dependencies", "dag", "依赖合法性", "unknown",
-               f"Unit 未全部读取，无法判定依赖是否合法{scope_note}",
-               remedy="同上：先缩小扫描范围再判定", source="QuadUnit.depends_on")
-        _check(checks, "dag.reachable", "dag", "Unit 可达性", "unknown",
-               f"Unit 未全部读取，无法判定可达性{scope_note}",
-               remedy="同上：先缩小扫描范围再判定", source="nodes/<root>/children_ids")
-        _check_dag_cycles(checks, scanned)
-        return
+def _dag_scope_unknown_checks(checks: list[dict], scanned: list,
+                              scope_note: str) -> None:
+    _check(checks, "dag.tree", "dag", "Unit 依赖树", "unknown",
+           f"{len(scanned)} 个主题都超出深扫预算，本次不判定树结构{scope_note}",
+           remedy="缩小 scope（只保留在跑主题）或调大 MAX_UNITS 后重检",
+           source="~/topics/*/nodes/*/unit.json")
+    _check(checks, "dag.dependencies", "dag", "依赖合法性", "unknown",
+           f"Unit 未全部读取，无法判定依赖是否合法{scope_note}",
+           remedy="同上：先缩小扫描范围再判定", source="QuadUnit.depends_on")
+    _check(checks, "dag.reachable", "dag", "Unit 可达性", "unknown",
+           f"Unit 未全部读取，无法判定可达性{scope_note}",
+           remedy="同上：先缩小扫描范围再判定", source="nodes/<root>/children_ids")
+    _check_dag_cycles(checks, scanned)
+
+
+def _dag_tree_check(checks: list[dict], complete: list,
+                    scope_note: str) -> None:
     problems = []
     problem_count = 0
     for t in complete:
         u = t["units"]
         cnt = u.get("counts") or {}
-        for key, label in (("bad", "unit.json 坏"), ("missing_unit_json", "缺 unit.json"),
+        for key, label in (("bad", "unit.json 坏"),
+                           ("missing_unit_json", "缺 unit.json"),
                            ("id_mismatch", "unit_id 与目录不一致"),
-                           ("children_missing", "子节点缺失"), ("parents_missing", "父节点缺失")):
+                           ("children_missing", "子节点缺失"),
+                           ("parents_missing", "父节点缺失")):
             problem_count += int(cnt.get(key) or len(u.get(key) or []))
             for item in u.get(key) or []:
-                problems.append(_ev(f"{t['name']} {label}", item if isinstance(item, str)
-                                    else json.dumps(item, ensure_ascii=False)))
+                problems.append(_ev(
+                    f"{t['name']} {label}",
+                    item if isinstance(item, str)
+                    else json.dumps(item, ensure_ascii=False)))
     if problem_count:
         _check(checks, "dag.tree", "dag", "Unit 依赖树", "error",
                f"{problem_count} 处 Unit 树结构不一致{scope_note}",
@@ -981,13 +980,17 @@ def _dag_checks(checks: list[dict], topics: list[dict]) -> None:
                + scope_note,
                source="~/topics/*/nodes/*/unit.json")
 
+
+def _dag_dependency_check(checks: list[dict], complete: list,
+                          scope_note: str) -> None:
     unknown = []
     selfdeps = []
     unknown_n = selfdep_n = 0
     for t in complete:
         u = t["units"]
         cnt = u.get("counts") or {}
-        unknown_n += int(cnt.get("unknown_deps") or len(u.get("unknown_deps") or []))
+        unknown_n += int(cnt.get("unknown_deps")
+                         or len(u.get("unknown_deps") or []))
         selfdep_n += int(cnt.get("self_deps") or len(u.get("self_deps") or []))
         for item in u.get("unknown_deps") or []:
             unknown.append(f"{t['name']}: {item}")
@@ -1003,10 +1006,11 @@ def _dag_checks(checks: list[dict], topics: list[dict]) -> None:
         _check(checks, "dag.dependencies", "dag", "依赖合法性", "ok",
                "没有未知 ID、自依赖" + scope_note, source="QuadUnit.depends_on")
 
-    _check_dag_cycles(checks, scanned)
 
-    unreachable = [(t["name"], t["units"].get("unreachable") or []) for t in complete
-                   if t["units"].get("unreachable")]
+def _dag_reachable_check(checks: list[dict], complete: list,
+                         scope_note: str) -> None:
+    unreachable = [(t["name"], t["units"].get("unreachable") or [])
+                   for t in complete if t["units"].get("unreachable")]
     if unreachable:
         n = sum(int((t["units"].get("counts") or {}).get("unreachable")
                     or len(t["units"].get("unreachable") or []))
@@ -1019,8 +1023,28 @@ def _dag_checks(checks: list[dict], topics: list[dict]) -> None:
                source="nodes/<root>/children_ids")
     else:
         _check(checks, "dag.reachable", "dag", "Unit 可达性", "ok",
-               "所有 Unit 都能从根节点到达" + scope_note, source="nodes/<root>/children_ids")
+               "所有 Unit 都能从根节点到达" + scope_note,
+               source="nodes/<root>/children_ids")
 
+
+def _dag_checks(checks: list[dict], topics: list[dict]) -> None:
+    scanned = [t for t in topics if (t.get("units") or {}).get("present")]
+    if not scanned:
+        _check(checks, "dag.tree", "dag", "Unit 依赖树", "ok",
+               "当前扫描范围内没有 Quad Unit 账本", source="~/topics/*/nodes")
+        return
+    complete = [t for t in scanned
+                if (t.get("units") or {}).get("complete") is not False]
+    partial_n = len(scanned) - len(complete)
+    scope_note = (f"（另有 {partial_n} 个主题超出深扫预算，"
+                  "未对这些结论下判断）") if partial_n else ""
+    if not complete:
+        _dag_scope_unknown_checks(checks, scanned, scope_note)
+        return
+    _dag_tree_check(checks, complete, scope_note)
+    _dag_dependency_check(checks, complete, scope_note)
+    _check_dag_cycles(checks, scanned)
+    _dag_reachable_check(checks, complete, scope_note)
 
 def _check_dag_cycles(checks: list[dict], scanned: list[dict]) -> None:
     """显式环与隐式等待环。环是**已读到的边**构成的，截断也不会造假。"""

@@ -209,6 +209,130 @@ def record_verify(task_id: str, evidence: str) -> tuple[int, str]:
     return 0, f"已记验证证据（{len(str(evidence))} 字符）"
 
 
+def _cmd_list() -> int:
+    if not ROOT.is_dir():
+        print("还没有任何检查点")
+        return 0
+    for f in sorted(ROOT.glob("*.json")):
+        try:
+            d = json.loads(f.read_text(encoding="utf-8"))
+        except Exception:  # noqa: BLE001  # noqa: swallow（检查点文件坏了跳过，列表里少这一条）
+            continue
+        ck = d.get("latest") or {}
+        print(f"  {f.stem:<24} seq={d.get('seq')} "
+              f"state={ck.get('current_state')} at={ck.get('created_at')}")
+    return 0
+
+
+def _cmd_pkg(task: str) -> int:
+    rc, ck, _ = load(task)
+    if not ck:
+        print(f"任务 {task} 没有检查点"); return 1
+    d = _load_raw(task)
+    print(_render_md(task, int(d.get("seq") or 1), ck))
+    return 0
+
+
+def _cmd_validate(path: str, workspace: str) -> int:
+    ok, probs = validate_pkg(Path(path), Path(workspace))
+    if ok:
+        print(f"✓ {path} 合格")
+        return 0
+    print(f"✗ {path} 不合格：")
+    for x in probs[:8]:
+        print(f"  · {x}")
+    return 1
+
+
+def _cmd_scribe(task: str, topic: str) -> int:
+    ws = HOME / "topics" / topic / "workspace"
+    prog = HOME / "topics" / topic / "progress.jsonl"
+    lt = {}
+    try:
+        sys.path.insert(0, str(Path(__file__).resolve().parent))
+        import topic as _tp
+        lt = (_tp.ledger_load(topic).get("tasks") or {}).get(task) or {}
+    except Exception:  # noqa: BLE001  # noqa: swallow（读不到任务账本就用空 dict：交接包少一格任务状态，交接本身照写）
+        pass
+    rc, msg = scribe(task, topic, prog, ws, lt)
+    print(msg)
+    return rc
+
+
+def _cmd_save(args) -> int:
+    fields: dict = {
+        "original_goal": args.goal,
+        "current_state": args.state,
+        "next_action": args.next_action,
+        "handoff_reason": args.reason,
+        "files": args.file,
+        "failed_attempts": args.failed,
+        "remaining_work": args.remaining,
+        "artifacts": args.artifact,
+        "constraints": args.constraint,
+    }
+    if args.from_json:
+        try:
+            if args.from_json == "-":
+                extra = json.load(sys.stdin)
+            else:
+                extra = json.loads(
+                    Path(args.from_json).read_text(encoding="utf-8"))
+            for k, v in extra.items():
+                if k == "files":
+                    fields["files"] = list(v or [])
+                elif k in fields:
+                    fields[k] = v
+        except Exception as exc:  # noqa: BLE001
+            print(f"读 --from-json 失败：{type(exc).__name__}: {exc}",
+                  file=sys.stderr)
+            return 1
+    rc, msg = save(args.task, fields)
+    print(msg)
+    return rc
+
+
+def _cmd_load(args) -> int:
+    rc, ck, drift = load(args.task)
+    if args.json:
+        print(json.dumps({"checkpoint": ck, "drift": drift},
+                         ensure_ascii=False, indent=2))
+        return rc
+    if not ck:
+        print(drift[0])
+        return rc
+    print(f"任务 {ck.get('task_id')} · 状态 {ck.get('current_state')} · "
+          f"{ck.get('created_at')}")
+    print(f"  原始目标：{ck.get('original_goal') or '（未填）'}")
+    print(f"  下一步：  {ck.get('next_action') or '（未填）'}")
+    print(f"  交接原因：{ck.get('handoff_reason') or '（未填）'}")
+    print(f"  改过的文件：{len(ck.get('changed_files') or [])} 个")
+    for f in ck.get("changed_files") or []:
+        print(f"    · {Path(f['path']).name}  {f['sha256'][:8]}")
+    for label, key in (("已完成", "completed_work"),
+                       ("失败过", "failed_attempts"),
+                       ("待完成", "remaining_work"), ("约束", "constraints"),
+                       ("产物", "artifacts")):
+        vals = ck.get(key) or []
+        if vals:
+            print(f"  {label}：")
+            for x in vals[:6]:
+                print(f"    - {str(x)[:100]}")
+    if ck.get("verify_evidence"):
+        print(f"  验证证据：{ck['verify_evidence'][:120]}")
+    if drift:
+        print("  ⚠ 状态漂移（以实际为准）：")
+        for d in drift:
+            print(f"    ! {d}")
+    return rc
+
+
+def _cmd_verify(task: str, evidence: str) -> int:
+    rc, msg = record_verify(task, evidence)
+    print(msg)
+    return rc
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(prog="handoff")
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -245,122 +369,24 @@ def main() -> int:
     args = ap.parse_args()
 
     if args.cmd == "list":
-        if not ROOT.is_dir():
-            print("还没有任何检查点")
-            return 0
-        for f in sorted(ROOT.glob("*.json")):
-            try:
-                d = json.loads(f.read_text(encoding="utf-8"))
-            except Exception:  # noqa: BLE001  # noqa: swallow（检查点文件坏了跳过，列表里少这一条）
-                continue
-            ck = d.get("latest") or {}
-            print(f"  {f.stem:<24} seq={d.get('seq')} "
-                  f"state={ck.get('current_state')} at={ck.get('created_at')}")
-        return 0
-
+        return _cmd_list()
     if args.cmd == "pkg":
-        rc, ck, _ = load(args.task)
-        if not ck:
-            print(f"任务 {args.task} 没有检查点"); return 1
-        d = _load_raw(args.task)
-        print(_render_md(args.task, int(d.get("seq") or 1), ck))
-        return 0
+        return _cmd_pkg(args.task)
     if args.cmd == "validate":
-        ok, probs = validate_pkg(Path(args.path), Path(args.workspace))
-        if ok:
-            print(f"✓ {args.path} 合格")
-            return 0
-        print(f"✗ {args.path} 不合格：")
-        for x in probs[:8]:
-            print(f"  · {x}")
-        return 1
+        return _cmd_validate(args.path, args.workspace)
     if args.cmd == "scribe":
-        ws = HOME / "topics" / args.topic / "workspace"
-        prog = HOME / "topics" / args.topic / "progress.jsonl"
-        lt = {}
-        try:
-            sys.path.insert(0, str(Path(__file__).resolve().parent))
-            import topic as _tp
-            lt = (_tp.ledger_load(args.topic).get("tasks") or {}).get(args.task) or {}
-        except Exception:  # noqa: BLE001  # noqa: swallow（读不到任务账本就用空 dict：交接包少一格任务状态，交接本身照写）
-            pass
-        rc, msg = scribe(args.task, args.topic, prog, ws, lt)
-        print(msg)
-        return rc
+        return _cmd_scribe(args.task, args.topic)
     if args.cmd == "triggers":
         need, why = triggers(args.session)
         print(("需要交接：" if need else "不需要交接") + "；".join(why))
         return 0 if need else 1
-
     if args.cmd == "save":
-        fields: dict = {
-            "original_goal": args.goal,
-            "current_state": args.state,
-            "next_action": args.next_action,
-            "handoff_reason": args.reason,
-            "files": args.file,
-            "failed_attempts": args.failed,
-            "remaining_work": args.remaining,
-            "artifacts": args.artifact,
-            "constraints": args.constraint,
-        }
-        if args.from_json:
-            try:
-                if args.from_json == "-":
-                    extra = json.load(sys.stdin)
-                else:
-                    extra = json.loads(Path(args.from_json).read_text(encoding="utf-8"))
-                for k, v in extra.items():
-                    if k == "files":
-                        fields["files"] = list(v or [])
-                    elif k in fields:
-                        fields[k] = v
-            except Exception as exc:  # noqa: BLE001
-                print(f"读 --from-json 失败：{type(exc).__name__}: {exc}", file=sys.stderr)
-                return 1
-        rc, msg = save(args.task, fields)
-        print(msg)
-        return rc
-
+        return _cmd_save(args)
     if args.cmd == "load":
-        rc, ck, drift = load(args.task)
-        if args.json:
-            print(json.dumps({"checkpoint": ck, "drift": drift}, ensure_ascii=False, indent=2))
-            return rc
-        if not ck:
-            print(drift[0])
-            return rc
-        print(f"任务 {ck.get('task_id')} · 状态 {ck.get('current_state')} · "
-              f"{ck.get('created_at')}")
-        print(f"  原始目标：{ck.get('original_goal') or '（未填）'}")
-        print(f"  下一步：  {ck.get('next_action') or '（未填）'}")
-        print(f"  交接原因：{ck.get('handoff_reason') or '（未填）'}")
-        print(f"  改过的文件：{len(ck.get('changed_files') or [])} 个")
-        for f in ck.get("changed_files") or []:
-            print(f"    · {Path(f['path']).name}  {f['sha256'][:8]}")
-        for label, key in (("已完成", "completed_work"), ("失败过", "failed_attempts"),
-                           ("待完成", "remaining_work"), ("约束", "constraints"),
-                           ("产物", "artifacts")):
-            vals = ck.get(key) or []
-            if vals:
-                print(f"  {label}：")
-                for x in vals[:6]:
-                    print(f"    - {str(x)[:100]}")
-        if ck.get("verify_evidence"):
-            print(f"  验证证据：{ck['verify_evidence'][:120]}")
-        if drift:
-            print("  ⚠ 状态漂移（以实际为准）：")
-            for d in drift:
-                print(f"    ! {d}")
-        return rc
-
+        return _cmd_load(args)
     if args.cmd == "verify":
-        rc, msg = record_verify(args.task, args.evidence)
-        print(msg)
-        return rc
-
+        return _cmd_verify(args.task, args.evidence)
     return 1
-
 
 # ── 交接包（markdown 形态，规格 §2.8）───────────────────────
 # 为什么同时有 JSON 和 md：

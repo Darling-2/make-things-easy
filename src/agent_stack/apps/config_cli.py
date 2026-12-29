@@ -317,14 +317,8 @@ def _validate_life(life, problems: list[str]) -> None:
                         "必须是字符串数组")
 
 
-def _validate_agents(agents, problems: list[str]) -> None:
-    if not isinstance(agents, dict):
-        problems.append("config/agents.json: 顶层必须是对象")
-        return
-    drivers = agents.get("drivers") or {}
-    if not isinstance(drivers, dict) or not drivers:
-        problems.append("config/agents.json: drivers 缺失或为空")
-        drivers = {}
+def _validate_agent_refs(agents: dict, drivers: dict,
+                         problems: list[str]) -> None:
     roles = agents.get("roles") or {}
     if not isinstance(roles, dict):
         problems.append("config/agents.json: roles 必须是对象")
@@ -338,52 +332,62 @@ def _validate_agents(agents, problems: list[str]) -> None:
     if isinstance(default, str) and default and default not in drivers:
         problems.append(
             f"config/agents.json: default 指向未声明驱动 {default!r}")
-    for name, raw in drivers.items():
-        where = f"config/agents.json: drivers.{name}"
-        opts = {"type": raw} if isinstance(raw, str) else raw
-        if not isinstance(opts, dict):
-            problems.append(f"{where} 必须是对象或类型字符串")
+
+
+def _validate_driver_headers(where: str, opts: dict,
+                             problems: list[str]) -> None:
+    headers = opts.get("headers")
+    if headers is None:
+        return
+    if not isinstance(headers, dict):
+        problems.append(f"{where}.headers 必须是对象")
+        return
+    for hkey, hval in headers.items():
+        if not isinstance(hval, str):
+            problems.append(f"{where}.headers.{hkey} 必须是字符串")
             continue
-        typ = str(opts.get("type") or name).strip().lower()
-        if typ not in ("cli", "hermes", "command", "http", "mailbox",
-                       "api", "shell"):
-            problems.append(f"{where}.type 未知：{typ!r}")
-        if typ in ("http", "api"):
-            why = _url_problem(opts.get("endpoint"))
-            if why:
-                problems.append(f"{where}.endpoint {why}")
-        if typ == "shell":
-            for ref_key in ("agent", "api"):
-                ref = opts.get(ref_key)
-                if ref and ref not in drivers:
-                    problems.append(
-                        f"{where}.{ref_key} 指向未声明驱动 {ref!r}")
-        key_env = opts.get("api_key_env")
-        if key_env and not (isinstance(key_env, str)
-                            and _ENV_NAME.match(key_env)):
-            problems.append(
-                f"{where}.api_key_env 必须是环境变量名（实际 {key_env!r}）")
-        for field in ("api_key", "key", "token", "password", "secret"):
-            why = _secret_literal_problem(where, field, opts.get(field))
-            if why:
-                problems.append(why)
-        headers = opts.get("headers")
-        if headers is not None:
-            if not isinstance(headers, dict):
-                problems.append(f"{where}.headers 必须是对象")
-            else:
-                for hkey, hval in headers.items():
-                    if not isinstance(hval, str):
-                        problems.append(
-                            f"{where}.headers.{hkey} 必须是字符串")
-                        continue
-                    why = _secret_literal_problem(
-                        f"{where}.headers", str(hkey), hval)
-                    if why:
-                        problems.append(why)
-        for key in ("timeout_s", "poll_s"):
-            if key in opts and (not _is_num(opts[key]) or opts[key] <= 0):
-                problems.append(f"{where}.{key} 必须是正数")
+        why = _secret_literal_problem(f"{where}.headers", str(hkey), hval)
+        if why:
+            problems.append(why)
+
+
+def _validate_driver_options(name: str, raw, drivers: dict,
+                             problems: list[str]) -> None:
+    where = f"config/agents.json: drivers.{name}"
+    opts = {"type": raw} if isinstance(raw, str) else raw
+    if not isinstance(opts, dict):
+        problems.append(f"{where} 必须是对象或类型字符串")
+        return
+    typ = str(opts.get("type") or name).strip().lower()
+    if typ not in ("cli", "hermes", "command", "http", "mailbox",
+                   "api", "shell"):
+        problems.append(f"{where}.type 未知：{typ!r}")
+    if typ in ("http", "api"):
+        why = _url_problem(opts.get("endpoint"))
+        if why:
+            problems.append(f"{where}.endpoint {why}")
+    if typ == "shell":
+        for ref_key in ("agent", "api"):
+            ref = opts.get(ref_key)
+            if ref and ref not in drivers:
+                problems.append(
+                    f"{where}.{ref_key} 指向未声明驱动 {ref!r}")
+    key_env = opts.get("api_key_env")
+    if key_env and not (isinstance(key_env, str)
+                        and _ENV_NAME.match(key_env)):
+        problems.append(
+            f"{where}.api_key_env 必须是环境变量名（实际 {key_env!r}）")
+    for field in ("api_key", "key", "token", "password", "secret"):
+        why = _secret_literal_problem(where, field, opts.get(field))
+        if why:
+            problems.append(why)
+    _validate_driver_headers(where, opts, problems)
+    for key in ("timeout_s", "poll_s"):
+        if key in opts and (not _is_num(opts[key]) or opts[key] <= 0):
+            problems.append(f"{where}.{key} 必须是正数")
+
+
+def _validate_mcp_servers(agents: dict, problems: list[str]) -> None:
     # MCP 明文密钥：含 disabled 条目（明文在文件里就是明文）。
     servers = agents.get("mcp_servers") or {}
     if isinstance(servers, dict):
@@ -404,6 +408,19 @@ def _validate_agents(agents, problems: list[str]) -> None:
     except Exception as exc:  # noqa: BLE001  # noqa: swallow（MCP 声明非法即问题本身，收集报告）
         problems.append(f"config/agents.json: mcp_servers 非法：{exc}")
 
+
+def _validate_agents(agents, problems: list[str]) -> None:
+    if not isinstance(agents, dict):
+        problems.append("config/agents.json: 顶层必须是对象")
+        return
+    drivers = agents.get("drivers") or {}
+    if not isinstance(drivers, dict) or not drivers:
+        problems.append("config/agents.json: drivers 缺失或为空")
+        drivers = {}
+    _validate_agent_refs(agents, drivers, problems)
+    for name, raw in drivers.items():
+        _validate_driver_options(name, raw, drivers, problems)
+    _validate_mcp_servers(agents, problems)
 
 def validate(root: Path | None = None) -> list[str]:
     """返回问题列表（空 = 通过）。每条点名文件与原因。

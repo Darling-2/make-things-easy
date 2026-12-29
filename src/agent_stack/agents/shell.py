@@ -143,98 +143,88 @@ def _resolve_named(name: str, opts: dict, shell_label: str,
     return ShellDecision("driver", driver, meta)
 
 
-def resolve(role: str, agent: str = "") -> ShellDecision:
-    """按角色解析壳；agent 非空时按名选驱动（每 Unit 指定 agent）。
-
-    每 Unit 路由经注册表（``registry.route``）：Unit 指定 > 角色 >
-    配置 ``fallbacks`` > 默认。指定者未声明但本机已发现（manifest
-    清单内且二进制在 PATH）时零配置可用——装了 claude 就能让某个
-    Unit 用 claude，不必先手写 agents.json。指定者不可用且配了
-    fallbacks 时显式降级（meta.degraded=True + tried 链进转录）；
-    无 fallback 时 fail-closed 点名，绝不静默换人。
-
-    开启 `supply_pool.enabled` 且角色/Unit 未点名时，改从多路并发供应池
-    按有效权重抽样（所有可用 agent / Magpie / API 同时在工作，429 只短暂
-    降权），决策证据写进 `meta.supply_pool`；池不可用则退回上面的路由。
-    """
-    cfg = load_agents_config()
-    if not agent and not str((cfg.get("roles") or {}).get(str(role)) or "").strip():
-        try:
-            from agent_stack.agents import supply_pool as _SP
-            if _SP.enabled(cfg):
-                alloc = _SP.pick(role=role, cfg=cfg)
-                if alloc.supply is not None:
-                    name = str(alloc.supply.name)
-                    drivers_cfg = dict(cfg.get("drivers") or {})
-                    extra = {"supply_pool": {
-                        "chosen": name, "kind": alloc.supply.kind,
-                        "weight": round(alloc.supply.weight, 3),
-                        "reason": alloc.reason,
-                        "candidates": alloc.candidates,
-                        "panic": alloc.panic}}
-                    if name in drivers_cfg:
-                        _n, _opts = _ref(name, drivers_cfg, f"pool:{role}")
-                        return _resolve_named(_n, _opts, "pool", extra)
-                    # 本机发现的 CLI agent 或 Magpie 虚拟路：走 CLI manifest
-                    if name == "magpie":
-                        from agent_stack.gateways.model import magpie as _MAGPIE
-                        from agent_stack.gateways.model import external_gateway as _EG
-                        ep = _EG.chat_endpoint(_MAGPIE.base_url())
-                        from agent_stack.agents.drivers.api_agent import ApiAgent
-                        return ShellDecision(
-                            "driver", ApiAgent("magpie", {
-                                "type": "api", "mode": "openai",
-                                "endpoint": ep, "api_key_env": "MAGPIE_KEY"}),
-                            {"shell": "pool", "backend": "api-default-agent",
-                             "agent": "magpie", **extra})
-                    return _cli_decision(name.lower(), {}, "pool", extra)
-        except Exception:  # noqa: BLE001  # noqa: swallow（并发池异常不砸掉会话，退回原路由）
-            pass
-    if agent:
+def _resolve_supply_pool(role: str, cfg: dict):
+    try:
+        from agent_stack.agents import supply_pool as _SP
+        if not _SP.enabled(cfg):
+            return None
+        alloc = _SP.pick(role=role, cfg=cfg)
+        if alloc.supply is None:
+            return None
+        name = str(alloc.supply.name)
         drivers_cfg = dict(cfg.get("drivers") or {})
-        from agent_stack.agents import registry as REGISTRY
-        reg = REGISTRY.build_registry(drivers_cfg)
-        by_name = {d["name"]: d for d in reg}
-        want = str(agent).strip()
-        if want == "magpie" and "magpie" not in drivers_cfg:
-            # 并发行池的聚合网关虚拟路：无需在 agents.json 里重复声明
+        extra = {"supply_pool": {
+            "chosen": name, "kind": alloc.supply.kind,
+            "weight": round(alloc.supply.weight, 3),
+            "reason": alloc.reason,
+            "candidates": alloc.candidates,
+            "panic": alloc.panic}}
+        if name in drivers_cfg:
+            _n, _opts = _ref(name, drivers_cfg, f"pool:{role}")
+            return _resolve_named(_n, _opts, "pool", extra)
+        # 本机发现的 CLI agent 或 Magpie 虚拟路：走 CLI manifest
+        if name == "magpie":
             from agent_stack.gateways.model import magpie as _MAGPIE
             from agent_stack.gateways.model import external_gateway as _EG
+            ep = _EG.chat_endpoint(_MAGPIE.base_url())
             from agent_stack.agents.drivers.api_agent import ApiAgent
             return ShellDecision(
                 "driver", ApiAgent("magpie", {
                     "type": "api", "mode": "openai",
-                    "endpoint": _EG.chat_endpoint(_MAGPIE.base_url()),
-                    "api_key_env": "MAGPIE_KEY"}),
-                {"shell": "unit", "backend": "api-default-agent",
-                 "agent": "magpie"})
-        fallbacks = [str(f) for f in (cfg.get("fallbacks") or [])]
-        known = want in drivers_cfg or want.lower() in by_name \
-            or want.lower() in _CLI_NAMES
-        if not known and not fallbacks:
-            avail = sorted(n for n, d in by_name.items()
-                           if d.get("available"))
-            raise DRIVERS.DriverConfigError(
-                f"Unit 指定 agent {agent!r} 未声明且本机未发现；"
-                f"当前可用：{avail or '（无）'}；"
-                "在 config/agents.json 声明驱动，或 config/agents.d/ "
-                "放 manifest，或配置 fallbacks 显式降级")
-        routed = REGISTRY.route(unit_agent=want, registry=reg,
-                                fallbacks=fallbacks,
-                                default_agent=str(
-                                    cfg.get("default") or "cli"))
-        chosen = routed["agent"]
-        extra = {"route_source": routed["source"],
-                 "degraded": routed["degraded"],
-                 "tried": routed["tried"]}
-        if routed["degraded"]:
-            extra["degraded_from"] = want
-        if chosen == want and want not in drivers_cfg \
-                and want.lower() not in _CLI_NAMES:
-            # 零配置发现路径：manifest 决定启动形状。
-            return _cli_decision(want.lower(), {}, "unit", extra)
-        name, opts = _ref(chosen, drivers_cfg, f"unit-agent:{role}")
-        return _resolve_named(name, opts, "unit", extra)
+                    "endpoint": ep, "api_key_env": "MAGPIE_KEY"}),
+                {"shell": "pool", "backend": "api-default-agent",
+                 "agent": "magpie", **extra})
+        return _cli_decision(name.lower(), {}, "pool", extra)
+    except Exception:  # noqa: BLE001  # noqa: swallow（并发池异常不砸掉会话，退回原路由）
+        return None
+
+
+def _resolve_unit_agent(role: str, agent: str, cfg: dict) -> ShellDecision:
+    drivers_cfg = dict(cfg.get("drivers") or {})
+    from agent_stack.agents import registry as REGISTRY
+    reg = REGISTRY.build_registry(drivers_cfg)
+    by_name = {d["name"]: d for d in reg}
+    want = str(agent).strip()
+    if want == "magpie" and "magpie" not in drivers_cfg:
+        # 并发行池的聚合网关虚拟路：无需在 agents.json 里重复声明
+        from agent_stack.gateways.model import magpie as _MAGPIE
+        from agent_stack.gateways.model import external_gateway as _EG
+        from agent_stack.agents.drivers.api_agent import ApiAgent
+        return ShellDecision(
+            "driver", ApiAgent("magpie", {
+                "type": "api", "mode": "openai",
+                "endpoint": _EG.chat_endpoint(_MAGPIE.base_url()),
+                "api_key_env": "MAGPIE_KEY"}),
+            {"shell": "unit", "backend": "api-default-agent",
+             "agent": "magpie"})
+    fallbacks = [str(f) for f in (cfg.get("fallbacks") or [])]
+    known = want in drivers_cfg or want.lower() in by_name \
+        or want.lower() in _CLI_NAMES
+    if not known and not fallbacks:
+        avail = sorted(n for n, d in by_name.items() if d.get("available"))
+        raise DRIVERS.DriverConfigError(
+            f"Unit 指定 agent {agent!r} 未声明且本机未发现；"
+            f"当前可用：{avail or '（无）'}；"
+            "在 config/agents.json 声明驱动，或 config/agents.d/ "
+            "放 manifest，或配置 fallbacks 显式降级")
+    routed = REGISTRY.route(unit_agent=want, registry=reg,
+                            fallbacks=fallbacks,
+                            default_agent=str(cfg.get("default") or "cli"))
+    chosen = routed["agent"]
+    extra = {"route_source": routed["source"],
+             "degraded": routed["degraded"],
+             "tried": routed["tried"]}
+    if routed["degraded"]:
+        extra["degraded_from"] = want
+    if chosen == want and want not in drivers_cfg \
+            and want.lower() not in _CLI_NAMES:
+        # 零配置发现路径：manifest 决定启动形状。
+        return _cli_decision(want.lower(), {}, "unit", extra)
+    name, opts = _ref(chosen, drivers_cfg, f"unit-agent:{role}")
+    return _resolve_named(name, opts, "unit", extra)
+
+
+def _resolve_default(role: str, cfg: dict) -> ShellDecision:
     name, opts = DRIVERS.select(role)
     typ = str(opts.get("type") or name).strip().lower()
     if typ != "shell":
@@ -250,9 +240,7 @@ def resolve(role: str, agent: str = "") -> ShellDecision:
                 "cli", None,
                 {"shell": "default", "backend": "cli", "agent": name})
         return ShellDecision(
-            "driver", driver,
-            {"shell": "", "backend": typ, "agent": name})
-
+            "driver", driver, {"shell": "", "backend": typ, "agent": name})
     drivers_cfg = dict(cfg.get("drivers") or {})
     agent_ref = opts.get("agent")
     api_ref = opts.get("api")
@@ -269,7 +257,6 @@ def resolve(role: str, agent: str = "") -> ShellDecision:
             "driver", driver,
             {"shell": name, "backend": "agent", "agent": agent_name,
              "agent_type": agent_type})
-
     if api_ref:
         api_name, api_opts = _ref(api_ref, drivers_cfg, name)
         from agent_stack.agents.drivers.api_agent import ApiAgent
@@ -278,10 +265,32 @@ def resolve(role: str, agent: str = "") -> ShellDecision:
             "driver", ApiAgent(api_name or name, api_opts),
             {"shell": name, "backend": "api-default-agent",
              "api": api_name})
-
     raise DRIVERS.DriverConfigError(
         f"壳 {name!r} 既没有 agent 也没有 api：拒绝起会话")
 
+
+def resolve(role: str, agent: str = "") -> ShellDecision:
+    """按角色解析壳；agent 非空时按名选驱动（每 Unit 指定 agent）。
+
+    每 Unit 路由经注册表（``registry.route``）：Unit 指定 > 角色 >
+    配置 ``fallbacks`` > 默认。指定者未声明但本机已发现（manifest
+    清单内且二进制在 PATH）时零配置可用——装了 claude 就能让某个
+    Unit 用 claude，不必先手写 agents.json。指定者不可用且配了
+    fallbacks 时显式降级（meta.degraded=True + tried 链进转录）；
+    无 fallback 时 fail-closed 点名，绝不静默换人。
+
+    开启 `supply_pool.enabled` 且角色/Unit 未点名时，改从多路并发供应池
+    按有效权重抽样（所有可用 agent / Magpie / API 同时在工作，429 只短暂
+    降权），决策证据写进 `meta.supply_pool`；池不可用则退回上面的路由。
+    """
+    cfg = load_agents_config()
+    if not agent and not str((cfg.get("roles") or {}).get(str(role)) or "").strip():
+        decision = _resolve_supply_pool(role, cfg)
+        if decision is not None:
+            return decision
+    if agent:
+        return _resolve_unit_agent(role, agent, cfg)
+    return _resolve_default(role, cfg)
 
 def backend_status(role: str = "executor") -> dict:
     """首次使用闭环的后端可用性判定：现在派发一轮会话，有没有 agent 能跑？

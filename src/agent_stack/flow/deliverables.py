@@ -880,7 +880,7 @@ def _audit_line(audit: dict | None) -> str:
     return " · ".join(bits)
 
 
-def _render_readme(m: dict) -> str:
+def _readme_overview_lines(m: dict) -> list[str]:
     lines = [
         f"# {m.get('topic', '')} · 交付包",
         "",
@@ -923,7 +923,11 @@ def _render_readme(m: dict) -> str:
                      + "，".join(f"{k}（{v}）" for k, v in sorted(_acc.items())
                                  if v in ("existence", "none", "mixed"))
                      + "——「能用」未被执行级验收证明")
-    lines += [
+    return lines
+
+
+def _readme_nav_lines(m: dict) -> list[str]:
+    return [
         "",
         "## 从这里看",
         "",
@@ -940,28 +944,39 @@ def _render_readme(m: dict) -> str:
         "- `manifest.json` —— 机器清单：每个文件的字节数、sha256、来源工作流",
         "",
     ]
-    files = m.get("files") or []
-    if files:
-        lines += ["## 产物清单", "",
-                  "| 文件 | 大小 | 来源 | 工作流 |",
-                  "|---|---|---|---|"]
-        for f in files:
-            lines.append(
-                f"| `{_cell(f.get('source') or f.get('path'), 80)}` "
-                f"| {_human_bytes(int(f.get('bytes') or 0))} "
-                f"| `{_cell(f.get('path'), 80)}` "
-                f"| {_cell(f.get('workstream') or '—', 24)} |")
-        lines.append("")
-    missing = m.get("missing") or []
-    if missing:
-        lines += ["## 未收集", ""]
-        for x in missing:
-            if isinstance(x, dict):
-                lines.append(f"- `{_cell(x.get('path'), 100)}` — {_cell(x.get('why'), 120)}")
-            else:
-                lines.append(f"- `{_cell(x, 100)}`")
-        lines.append("")
-    lines += [
+
+
+def _readme_file_table_lines(files: list) -> list[str]:
+    if not files:
+        return []
+    lines = ["## 产物清单", "",
+             "| 文件 | 大小 | 来源 | 工作流 |",
+             "|---|---|---|---|"]
+    for f in files:
+        lines.append(
+            f"| `{_cell(f.get('source') or f.get('path'), 80)}` "
+            f"| {_human_bytes(int(f.get('bytes') or 0))} "
+            f"| `{_cell(f.get('path'), 80)}` "
+            f"| {_cell(f.get('workstream') or '—', 24)} |")
+    lines.append("")
+    return lines
+
+
+def _readme_missing_lines(missing: list) -> list[str]:
+    if not missing:
+        return []
+    lines = ["## 未收集", ""]
+    for x in missing:
+        if isinstance(x, dict):
+            lines.append(f"- `{_cell(x.get('path'), 100)}` — {_cell(x.get('why'), 120)}")
+        else:
+            lines.append(f"- `{_cell(x, 100)}`")
+    lines.append("")
+    return lines
+
+
+def _readme_verify_lines(m: dict) -> list[str]:
+    return [
         "## 校验",
         "",
         "```bash",
@@ -980,8 +995,15 @@ def _render_readme(m: dict) -> str:
         f"`topics/{m.get('topic')}/workspace`（git 历史可回滚）。_",
         "",
     ]
-    return "\n".join(lines)
 
+
+def _render_readme(m: dict) -> str:
+    lines = _readme_overview_lines(m)
+    lines += _readme_nav_lines(m)
+    lines += _readme_file_table_lines(m.get("files") or [])
+    lines += _readme_missing_lines(m.get("missing") or [])
+    lines += _readme_verify_lines(m)
+    return "\n".join(lines)
 
 def rebuild_index() -> dict:
     """扫全部 manifest 重建 INDEX.md + index.json（幂等，几秒内）。"""

@@ -345,7 +345,7 @@ def _add_ancestor_traverse(
     可读可执行）。ACE 不继承，不暴露兄弟目录内容。
     """
     current = ntpath.dirname(path)
-    while current and not is_drive_root(current):
+    while current:
         _add_grant(
             grants, current, ANCESTOR_TRAVERSE_MASK,
             inherit=False, expected_kind="dir", no_propagate=True,

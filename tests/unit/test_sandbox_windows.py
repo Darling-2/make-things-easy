@@ -567,8 +567,21 @@ time.sleep(30)
         try:
             deadline = time.time() + 15
             while time.time() < deadline and not marker.exists():
+                if proc.poll() is not None:
+                    break
                 time.sleep(0.2)
-            self.assertTrue(marker.exists(), "孙进程 PID 文件未出现")
+            if not marker.exists():
+                if proc.poll() is None:
+                    proc.terminate()
+                    try:
+                        proc.wait(timeout=5)
+                    except subprocess.TimeoutExpired:
+                        proc.kill()
+                out, err = proc.communicate(timeout=5)
+                self.fail(
+                    f"孙进程 PID 文件未出现 rc={proc.returncode}\n"
+                    f"stdout={out[-2000:]}\nstderr={err[-4000:]}"
+                )
             grandchild_pid = int(marker.read_text().strip())
 
             proc.terminate()

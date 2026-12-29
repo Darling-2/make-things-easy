@@ -566,7 +566,15 @@ def apply_acl(
             kernel32.LocalFree(new_acl)
         if sd.value:
             kernel32.LocalFree(sd)
-        _debug(f"acl end {path} rc={rc}")
+        _debug(f"acl end {path} rc={rc} mask=0x{int(entry.get('mask', 0)):08x}")
+        if rc == 0 and os.environ.get("AGENT_STACK_LAUNCH_DEBUG"):
+            try:
+                proc = subprocess.run(
+                    ["icacls", path], capture_output=True, text=True, timeout=5
+                )
+                print(proc.stdout.strip(), file=sys.stderr)
+            except OSError:  # noqa: swallow（仅调试阶段打印 icacls 诊断，取不到输出不影响 ACL 结果）
+                pass
         if rc != 0:
             mask = int(entry.get("mask", 0))
             readonly_grant = (

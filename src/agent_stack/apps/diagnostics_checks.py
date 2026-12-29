@@ -14,6 +14,35 @@ from agent_stack.apps.diagnostics_common import (
 )
 
 
+def _bus_phrase() -> str:
+    """当前平台的用户服务管理器称呼（文案里不再写死 systemd）。"""
+    try:
+        from agent_stack.ops import services
+        backend = services.backend_name()
+    except Exception:  # noqa: BLE001  # noqa: swallow（S3a 未就绪时的 Linux 兜底）
+        backend = "systemd"
+    return {
+        "systemd": "systemd 用户总线",
+        "launchd": "launchd 用户服务管理器",
+        "taskscheduler": "Windows 任务计划程序",
+    }.get(backend, "本机用户服务管理器")
+
+
+def _svc(action: str, unit: str = "", *, log: bool = False) -> str:
+    """平台感知的人工处置/日志命令（只拼提示字符串，不执行）。"""
+    try:
+        from agent_stack.ops.loopd import service_remedy
+        return service_remedy(action, unit, log=log)
+    except Exception:  # noqa: BLE001  # noqa: swallow（helper 缺失时的 Linux 兜底文案）
+        if log:
+            return f"journalctl --user -u {unit} -n 120".strip()
+        return f"systemctl --user {action} {unit}".strip()
+
+
+def _svc_multi(action: str, units: list[str]) -> str:
+    return "；".join(_svc(action, u) for u in units if u)
+
+
 # ── 各组检查 ────────────────────────────────────────────────
 def _engine_driver_check(checks: list[dict], EN, open_topics: list[dict]):
     resolved = {}
@@ -22,7 +51,7 @@ def _engine_driver_check(checks: list[dict], EN, open_topics: list[dict]):
     except Exception as exc:  # noqa: BLE001  # noqa: swallow（引擎判定读不到：检查项记 unknown，不猜是谁在开车）
         _check(checks, "engine.driver", "engine", "推进器判定", "unknown",
                f"读不到引擎判定：{type(exc).__name__}: {exc}",
-               remedy="在目标机器执行 `agent-stack doctor`，确认 systemd 用户总线可用",
+               remedy=f"在目标机器执行 `agent-stack doctor`，确认{_bus_phrase()}可用",
                source="ops/engine.resolve()")
         return None
     level = "error" if resolved.get("degraded") and "同时在跑" in str(resolved.get("why")) else (
@@ -34,7 +63,7 @@ def _engine_driver_check(checks: list[dict], EN, open_topics: list[dict]):
            f"engine={resolved.get('engine')} unit={resolved.get('unit')} "
            f"running={resolved.get('running')}",
            evidence=[_ev("理由", resolved.get("why") or "无异常")],
-           remedy="只保留一个启用的推进器：`systemctl --user disable --now` 另一个",
+           remedy=f"只保留一个启用的推进器：`{_svc('disable --now')}` 另一个",
            source="ops/engine.resolve()")
     return resolved
 
@@ -98,7 +127,7 @@ def _engine_heartbeat_check(checks: list[dict], EN,
         _check(checks, "engine.progress", "engine", "推进器心跳", "unknown",
                "还没读到状态文件或心跳文件（可能从未启动过一轮）",
                paths=[_rel(state_file)],
-               remedy="启动 `systemctl --user start agent-flow` 后观察该文件是否出现",
+               remedy=f"启动 `{_svc('start', 'agent-flow')}` 后观察该文件是否出现",
                source="ops/engine.state_file()")
     elif not open_topics:
         _check(checks, "engine.progress", "engine", "推进器心跳", "ok",
@@ -113,7 +142,7 @@ def _engine_heartbeat_check(checks: list[dict], EN,
                evidence=[_ev("state_file_age_s", None if age is None else int(age)),
                          _ev("heartbeat_age_s", None if heartbeat_age is None else int(heartbeat_age))],
                paths=[_rel(state_file)],
-               remedy="看 `journalctl --user -u agent-flow -n 120` 是否在推进；"
+               remedy=f"看 `{_svc('', 'agent-flow', log=True)}` 是否在推进；"
                       "若进程已死先看退出码，不要直接重启掩盖原因",
                source="ops/engine.state_file() + ~/life/heartbeat.json")
 
@@ -154,10 +183,10 @@ def _deploy_check(checks: list[dict], EN, resolved: dict) -> None:
     _check(checks, "engine.deploy", "engine", "部署新鲜度", worst,
            "运行中的进程与磁盘代码一致" if worst == "ok" else
            ("磁盘代码比进程新，跑的是旧代码" if worst == "warn" else
-            ("没有可作为 systemd 服务比较的进程（不等于部署是新的）" if not compared
+            (f"没有可作为{_bus_phrase()}比较的进程（不等于部署是新的）" if not compared
              else "无法判定进程代码新旧")),
            evidence=rows,
-           remedy="`systemctl --user restart agent-flow agent-dashboard` 后复查 doctor 的 running_stale",
+           remedy=f"`{_svc_multi('restart', ['agent-flow', 'agent-dashboard'])}` 后复查 doctor 的 running_stale",
            source="ops/engine.running_stale()")
 
 
@@ -171,7 +200,7 @@ def _service_loop_check(checks: list[dict], EN, open_topics: list[dict],
            f"{expected} = {'active' if want is True else 'inactive' if want is False else 'unknown'}"
            + (f"（{len(open_topics)} 个在跑主题）" if open_topics else ""),
            evidence=[_ev(u.removesuffix(".service"), s) for u, s in states.items()],
-           remedy=f"`systemctl --user start {expected}`；先看 journalctl 的退出原因",
+           remedy=f"`{_svc('start', expected)}`；先看 `{_svc('', expected, log=True)}` 的退出原因",
            source="ops/engine.is_active()")
 
 
@@ -183,7 +212,8 @@ def _service_support_check(checks: list[dict], states: dict) -> None:
     _check(checks, "services.support", "services", "看门狗与控制台", level,
            ("全部在跑" if not bad else "未运行：" + "、".join(u.removesuffix('.service') for u in bad)),
            evidence=[_ev(u.removesuffix(".service"), v) for u, v in support.items()],
-           remedy="`systemctl --user restart agent-supervisor`（看门狗）或 `agent-dashboard`（本页）",
+           remedy=f"`{_svc_multi('restart', ['agent-supervisor', 'agent-dashboard'])}`"
+                  "（看门狗 / 本页）",
            source="ops/engine.is_active()")
 
 
@@ -192,9 +222,10 @@ def _service_checks(checks: list[dict], topics: list[dict]) -> None:
 
     if not EN.has_bus():
         _check(checks, "services.loop", "services", "推进器服务", "unknown",
-               "没有 systemd 用户总线：无法判定服务存活（不代表没在跑）",
-               remedy="在目标机（Linux/Pi）上执行 `systemctl --user is-active agent-flow`",
-               source="systemctl --user")
+               f"{_bus_phrase()}不可用：无法判定服务存活（不代表没在跑）",
+               remedy=f"在目标机执行 `{_svc('status', 'agent-flow')}`；"
+                      "或先运行 `agent-stack doctor` 确认服务后端",
+               source="ops/engine.has_bus()")
         return
     open_topics = [t for t in topics if t.get("open")]
     states = {}

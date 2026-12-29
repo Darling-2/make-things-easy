@@ -15,15 +15,31 @@ from agent_stack.runtime import sandbox as SB  # noqa: E402
 
 class SystemTests(unittest.TestCase):
     def test_verify_wrap_no_network_by_default(self):
-        if not SB.BWRAP:
-            self.skipTest("no bwrap")
+        backend = SB.backend_name()
+        if backend == "bwrap" and not SB.BWRAP:
+            self.skipTest("Linux 未安装 bwrap")
         argv, _ = SB.wrap("true", ROOT)
-        if SB._netns_ok():
-            self.assertIn("--unshare-net", argv)
-        else:
-            self.assertNotIn("--unshare-net", argv)
         argv2, _ = SB.wrap("true", ROOT, allow_network=True)
-        self.assertNotIn("--unshare-net", argv2)
+        if backend == "bwrap":
+            if SB._netns_ok():
+                self.assertIn("--unshare-net", argv)
+            else:
+                self.assertNotIn("--unshare-net", argv)
+            self.assertNotIn("--unshare-net", argv2)
+        elif backend == "seatbelt":
+            # 默认 deny network*；显式 allow_network 才出现 allow network*。
+            p1 = next(a for a in argv if "(deny default)" in a)
+            p2 = next(a for a in argv2 if "(deny default)" in a)
+            self.assertIn("(deny network*)", p1)
+            self.assertNotIn("(allow network*)", p1)
+            self.assertIn("(allow network*)", p2)
+            self.assertNotIn("(deny network*)", p2)
+        elif backend == "windows":
+            from agent_stack.runtime import sandbox_windows as W
+            self.assertEqual(W.decode_spec(argv[3])["allow_network"], False)
+            self.assertEqual(W.decode_spec(argv2[3])["allow_network"], True)
+        else:
+            self.fail(f"未知沙箱后端：{backend}")
 
     def test_port_fingerprint_change_bumps_version(self):
         import os

@@ -3,6 +3,8 @@
 
 *.sh   text eol=lf
 *.py   text eol=lf
+*.cmd  text eol=crlf
+*.ps1  text eol=crlf
 *.yaml text eol=lf
 *.yml  text eol=lf
 *.md   text eol=lf

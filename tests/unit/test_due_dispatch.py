@@ -36,6 +36,7 @@ import os
 import shutil
 import sys
 import tempfile
+import types
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent.parent
@@ -43,6 +44,7 @@ sys.path.insert(0, str(ROOT / "src"))
 sys.path.insert(0, str(ROOT / "scripts"))
 
 from agent_stack.ops import loopd as LOOPD          # noqa: E402
+from agent_stack.ops import services as SVC        # noqa: E402
 from agent_stack.ports import exec as PEXEC         # noqa: E402
 
 import due as DUE                                    # noqa: E402
@@ -178,15 +180,33 @@ try:
           r == "" and any("派不出去" in x and "bus" in x for x in lines),
           " | ".join(lines))
 
-    print("\n[2] systemd 形状：状态解析与 argv")
+    print("\n[2] 服务层状态解析（S3b：services.status，不再伪造 systemctl 输出）")
+    _orig_status = SVC.status
+
+    def _fake_status(out: str):
+        def _status(unit):
+            if out in ("active", "activating", "reloading"):
+                return types.SimpleNamespace(
+                    active=True, installed=True, substate=out, detail="")
+            if out in ("inactive", "failed", "deactivating"):
+                # S3a 的 Linux 后端在非运行态不回填 substate；failed 由
+                # failed_units() 单独补，这里 due_busy 只关心是否在跑。
+                return types.SimpleNamespace(
+                    active=False, installed=True, substate="", detail="installed")
+            # 总线不可达/输出无法识别：active 与 installed 都是 None。
+            return types.SimpleNamespace(
+                active=None, installed=None, substate="",
+                detail="systemd bus unavailable")
+        return _status
+
     for out, expect in (("active", True), ("activating", True),
                         ("inactive", False), ("failed", False),
                         ("unknown", False)):
-        PEXEC.set_default(FakeExec(0 if out == "active" else 4, out))
-        check(f"is-active={out} → busy={expect}",
+        SVC.status = _fake_status(out)
+        check(f"state={out} → busy={expect}",
               LOOPD.due_busy() is expect, str(LOOPD.due_busy()))
-    PEXEC.set_default(FakeExec(4, ""))
-    check("空输出（总线不可达）解析成 unknown——把'查不到'读成'没在跑'会每秒再派一件",
+    SVC.status = _fake_status("unknown")
+    check("总线不可达（active=None）解析成 unknown——把'查不到'读成'没在跑'会每秒再派一件",
           LOOPD.due_state() == "unknown", LOOPD.due_state())
 
     fe = FakeExec(0, "")
@@ -232,6 +252,8 @@ finally:
     # 跑的真测试都会把命令"跑"进一个空列表——本文件第一版就因此让 [3] 的
     # fixture 任务拿到 rc=127（假的"命令不存在"），而断言看起来像业务失败。
     PEXEC.set_default(_old_exec)
+    if "_orig_status" in globals():
+        SVC.status = _orig_status
 
 print("\n[3] 到期表的口径（doctor 的新闸门靠这些字段判红）")
 # 账本、事件目录和工作目录都换成临时目录：这一节会真写 due.json、真起一个

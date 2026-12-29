@@ -185,7 +185,10 @@ def now() -> str:
 
 
 def _run(cmd: list[str], timeout: float = 8) -> tuple[int, str]:
-    """只读查询（systemctl）。走 ExecPort：超时杀整组、永不抛异常。"""
+    """只读查询的通用执行口。走 ExecPort：超时杀整组、永不抛异常。
+
+    服务状态请走 agent_stack.ops.services（S3b），不要用本函数拼 systemctl。
+    """
     r = PEXEC.run(cmd, timeout=timeout)
     return r.rc, r.all
 
@@ -221,9 +224,21 @@ def _services() -> dict:
     # 双跑（最贵的那种故障）在这份快照里长得和正常状态一模一样：
     # 老引擎 inactive 是不可见的，而它其实应该既不跑也不被期待跑。
     want = EN.loop_unit()
+    # S3b：逐个走统一服务层；问不到显式 unknown（旧实现空输出也归 unknown）。
+    try:
+        from agent_stack.ops import services
+        from agent_stack.ops.loopd import service_state_text
+    except Exception:  # noqa: BLE001  # noqa: swallow（服务层未就绪：全部 unknown）
+        services = None
+        service_state_text = None
     for unit in (*EN.LOOP_UNITS, *SERVICES):
-        rc, txt = _run(["systemctl", "--user", "is-active", unit], 4)
-        out[unit] = txt.splitlines()[0].strip() if txt else "unknown"
+        if services is None:
+            out[unit] = "unknown"
+            continue
+        try:
+            out[unit] = service_state_text(services.status(unit))
+        except Exception:  # noqa: BLE001  # noqa: swallow（单单元异常=unknown）
+            out[unit] = "unknown"
     out["loop_expected"] = want
     out["HALTED"] = (LIFE / "HALTED").exists()
     return out

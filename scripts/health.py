@@ -29,10 +29,8 @@ from __future__ import annotations
 
 import argparse
 import json
-import os
 import re
 import shutil
-import subprocess
 import sys
 import time
 import urllib.request
@@ -66,30 +64,16 @@ SERVICES = ["hermes-gateway", "hermes-dashboard", "agent-dashboard",
             "agent-bridge.path", "bot-desktop", "bot-novnc"]
 
 
-def _user_env() -> dict:
-    """给 systemctl --user 用的环境。
-
-    为什么需要：cron 里跑的时候没有登录会话，`systemctl --user` 连不上
-    user bus，所有服务都返回空 → 被记成"掉线"。实测 67 条采样全是
-    "7 个服务掉线"，而实际全是 active——这种假告警会让自愈去做无意义的重启。
-
-    XDG_RUNTIME_DIR 和 DBUS_SESSION_BUS_ADDRESS 用 uid 推出来，不需要登录会话。
-    """
-    env = dict(os.environ)
-    uid = os.getuid()
-    rt = f"/run/user/{uid}"
-    if os.path.isdir(rt):
-        env.setdefault("XDG_RUNTIME_DIR", rt)
-        env.setdefault("DBUS_SESSION_BUS_ADDRESS", f"unix:path={rt}/bus")
-    return env
-
-
 def _sh(cmd: list[str], timeout: int = 10) -> str:
+    """通用只读执行口（docker stats 等非服务查询）。
+
+    服务状态不再走这里（S3b）：统一用 agent_stack.ops.services，
+    并由 services 内部处理 user bus 环境与跨平台差异。
+    """
     try:
-        r = PEXEC.run(cmd, capture_output=True, text=True, timeout=timeout,
-                           env=_user_env())
+        r = PEXEC.run(cmd, capture_output=True, text=True, timeout=timeout)
         return (r.stdout or "").strip()
-    except Exception:  # noqa: BLE001
+    except Exception:  # noqa: BLE001  # noqa: swallow（读不出就当空输出）
         return ""
 
 
@@ -118,27 +102,80 @@ def _mem_sample() -> tuple[int, int, int]:
 
 
 def _service_fields() -> dict:
-    # 服务：一次 systemctl 查全部
-    raw = _sh(["systemctl", "--user", "is-active", *SERVICES]).split()
-    if len(raw) == len(SERVICES):
-        down = [n for n, st in zip(SERVICES, raw) if st != "active"]
-    else:
-        down = [n for n in SERVICES
-                if _sh(["systemctl", "--user", "is-active", n]) != "active"]
+    """逐单元经统一服务层取态（S3b）。
+
+    - 确认掉线（inactive/failed/deactivating 等已知非 active 态）进
+      services_down；
+    - unknown（后端/总线不可达、输出无法识别）单独计数，**不冒充掉线**；
+    - not-installed（本机确实没装该单元）单列，不算需要重启的掉线；
+    - 全部 unknown，或"全部已知掉线且无失败单元"时标 collector_suspect，
+      沿用旧启发式，避免 digest/自愈被采集失败带偏。
+    """
+    try:
+        from agent_stack.ops import services
+        from agent_stack.ops.loopd import service_state_text, _service_base
+    except Exception:  # noqa: BLE001  # noqa: swallow（服务层缺失：整批 unknown）
+        return {
+            "services_down": [], "services_down_n": 0,
+            "services_unknown": list(SERVICES),
+            "services_unknown_n": len(SERVICES),
+            "services_not_installed": [],
+            "services_not_installed_n": 0,
+            "collector_suspect": True,
+            "services_state": {n: "unknown" for n in SERVICES},
+        }
+
+    # failed 单元在非运行态不回填 substate，需用 failed_units 成员判定补。
+    failed_bases: set[str] = set()
+    try:
+        if services.has_bus():
+            failed_bases = {_service_base(u)
+                            for u in (services.failed_units() or [])}
+    except Exception:  # noqa: BLE001  # noqa: swallow（问不到失败列表就不补）
+        failed_bases = set()
+
+    states: dict[str, str] = {}
+    for n in SERVICES:
+        try:
+            st = services.status(n)
+            states[n] = service_state_text(
+                st, failed=_service_base(n) in failed_bases)
+        except Exception:  # noqa: BLE001  # noqa: swallow（单单元异常=unknown）
+            states[n] = "unknown"
+
+    # 与旧实现一致：除 active / unknown / 明确未安装外，都算"不在跑"。
+    down = [n for n, s in states.items()
+            if s not in ("active", "unknown", "not-installed")]
+    unknown = [n for n, s in states.items() if s == "unknown"]
+    not_installed = [n for n, s in states.items() if s == "not-installed"]
     n_down = len(down)
+    collector_suspect = (
+        len(unknown) == len(SERVICES)
+        or (not unknown and n_down == len(SERVICES))
+    )
     return {
         "services_down": down,
         "services_down_n": n_down,
+        "services_unknown": unknown,
+        "services_unknown_n": len(unknown),
+        "services_not_installed": not_installed,
+        "services_not_installed_n": len(not_installed),
+        "services_state": states,
         # 所有服务都报掉线、但没有失败单元 —— 这只可能是采集失败（没有 user bus），
         # 不是真的全挂了。标记出来，避免 digest 和自愈被假数据带偏。
-        "collector_suspect": n_down == len(SERVICES),
+        "collector_suspect": collector_suspect,
     }
 
 
-def _failed_units_n() -> int:
-    failed = _sh(["systemctl", "--user", "list-units", "--state=failed",
-                  "--no-legend", "--plain"])
-    return len([l for l in failed.splitlines() if l.strip()])
+def _failed_units_n():
+    """失败单元数；问不到（总线/后端不可用）返回 None，不写 0。"""
+    try:
+        from agent_stack.ops import services
+        if not services.has_bus():
+            return None
+        return len(services.failed_units() or [])
+    except Exception:  # noqa: BLE001  # noqa: swallow
+        return None
 
 
 def _containers_mem_mb() -> int:

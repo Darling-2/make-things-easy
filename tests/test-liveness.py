@@ -42,6 +42,15 @@ def check(name: str, cond: bool, detail: str = "") -> None:
         print(f"  ✗ {name}" + (f"\n      {detail}" if detail else ""))
 
 
+def _sleep_cmd(secs) -> list[str]:
+    """跨平台睡眠子进程（不依赖 /bin/sh、/bin/sleep；Windows 也能跑）。"""
+    return [sys.executable, "-c", f"import time; time.sleep({secs})"]
+
+
+# 真实存在的临时目录：POSIX 的 /tmp 在 Windows 上不存在。
+_TMP_CWD = Path(tempfile.gettempdir())
+
+
 def _db(root: Path, profile: str, *, ended: float | None = None,
         holder: str = "", expires: float = 0.0,
         session_id: str = "s1") -> None:
@@ -113,7 +122,7 @@ try:
         expires=time.time() + 300)
     t0 = time.time()
     rc, out = LIVE.wait_session(
-        ["/bin/sh", "-c", "sleep 2"], Path("/tmp"),
+        _sleep_cmd(2), _TMP_CWD,
         profile="p-long", since=t0, session_cwd=str(_root),
         operator_timeout=0)
     dt = time.time() - t0
@@ -136,7 +145,7 @@ def _fake(state: dict):
 t0 = time.time()
 _fake({"phase": "orphaned", "reason": "租约持有进程已死（测试）", "lease": {}})
 try:
-    rc, out = LIVE.wait_session(["/bin/sh", "-c", "sleep 30"], Path("/tmp"),
+    rc, out = LIVE.wait_session(_sleep_cmd(30), _TMP_CWD,
                                 profile="fake", since=t0, operator_timeout=0)
 finally:
     LIVE.session_state = _real_state
@@ -147,7 +156,7 @@ t0 = time.time()
 _fake({"phase": "ended", "end_reason": "agent_close",
        "reason": "会话已结束（测试）", "lease": {}})
 try:
-    rc, out = LIVE.wait_session(["/bin/sh", "-c", "sleep 30"], Path("/tmp"),
+    rc, out = LIVE.wait_session(_sleep_cmd(30), _TMP_CWD,
                                 profile="fake", since=t0, operator_timeout=0)
 finally:
     LIVE.session_state = _real_state
@@ -159,7 +168,7 @@ t0 = time.time()
 _fake({"phase": "ended", "end_reason": "upstream_error",
        "reason": "会话已结束（upstream_error）", "lease": {}})
 try:
-    rc, out = LIVE.wait_session(["/bin/sh", "-c", "sleep 30"], Path("/tmp"),
+    rc, out = LIVE.wait_session(_sleep_cmd(30), _TMP_CWD,
                                 profile="fake", since=t0, operator_timeout=0)
 finally:
     LIVE.session_state = _real_state
@@ -167,7 +176,7 @@ check("ended 但 end_reason 是错误 → rc=1（不伪装成功）",
       rc == 1 and "upstream_error" in out, f"rc={rc} out={out[:120]}")
 
 t0 = time.time()
-rc, out = LIVE.wait_session(["/bin/sh", "-c", "sleep 30"], Path("/tmp"),
+rc, out = LIVE.wait_session(_sleep_cmd(30), _TMP_CWD,
                             profile="", since=t0, operator_timeout=0.5)
 check("显式运维上限 → 杀并写明是运维指定",
       rc == 124 and "来源=caller" in out, f"rc={rc} out={out[:120]}")
@@ -230,8 +239,8 @@ else:
         _th = __import__("threading").Thread(target=_flood, args=(_dur + 0.5,))
         _th.start()
         _t0 = time.time()
-        _rc, _ = LIVE.wait_session(["/bin/sh", "-c", f"sleep {_dur}"],
-                                   Path("/tmp"), profile="flood", since=_t0,
+        _rc, _ = LIVE.wait_session(_sleep_cmd(_dur),
+                                   _TMP_CWD, profile="flood", since=_t0,
                                    operator_timeout=0)
         _n_floor = _reads["n"]
         check("下限在起作用：1 秒事件风暴里的重读次数被压到个位数",
@@ -246,8 +255,8 @@ else:
             _reads["n"] = 0
             _th2 = __import__("threading").Thread(target=_flood, args=(_dur + 0.5,))
             _th2.start()
-            _rc2, _ = LIVE.wait_session(["/bin/sh", "-c", f"sleep {_dur}"],
-                                        Path("/tmp"), profile="flood",
+            _rc2, _ = LIVE.wait_session(_sleep_cmd(_dur),
+                                        _TMP_CWD, profile="flood",
                                         since=time.time(), operator_timeout=0)
             _n_raw = _reads["n"]
             LIVE.STATE_POLL_MIN_S = _old_min
@@ -282,8 +291,8 @@ else:
     # pid_counter 就从 max 附近往上走）。而自己回收过的子进程 pid 落在
     # counter **身后**，要等整个 pid_max 绕一圈才可能被复用。
     # 写死 999999 也不行：那个号可能还在增长区间里被取走。
-    _kid = subprocess.Popen(["/bin/true"])
-    _kid.wait()                     # 回收干净：留一个僵尸，pid_alive 会判它活着
+    _kid = subprocess.Popen([sys.executable, "-c", "pass"])
+    _kid.wait()                     # 已回收：pid 确定不存在
     _dead = _kid.pid
     check("挑到的 pid 确实是死的（本进程起并回收过的子进程）",
           not LIVE.pid_alive(_dead), f"pid={_dead}")

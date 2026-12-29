@@ -68,11 +68,13 @@ env 由调用方 Popen 决定，note 明示未隔离。
 from __future__ import annotations
 
 import hashlib
+import importlib
 import os
 import re
 import shlex
 import shutil
 import subprocess
+import sys
 from pathlib import Path
 
 from agent_stack.runtime import paths as PATHS
@@ -84,6 +86,7 @@ from .sandbox_env import (
     _ENV_KEY_OK,
     _clean_path,
     _env_args,
+    safe_env_dict,
     PYDEPS_ENV,
     _PYDEPS_BOOTSTRAP,
 )
@@ -648,11 +651,16 @@ def _overlay_ok() -> bool:
     return _OVERLAY_OK
 
 
-def wrap(cmd: str, wd: Path, writable_wd: bool = True, *,
-         read_only_paths: tuple[Path, ...] = (),
-         allow_network: bool = False,
-         pydeps_key: str = "") -> tuple[list[str], str]:
-    """把一条 shell 命令包成 bwrap argv。
+def wrap_shell_bwrap(cmd: str, wd: Path, writable_wd: bool = True, *,
+                     read_only_paths: tuple[Path, ...] = (),
+                     allow_network: bool = False,
+                     pydeps_key: str = "",
+                     env: dict[str, str] | None = None
+                     ) -> tuple[list[str], str]:
+    """bwrap 后端的 shell 包装（Linux 现役实现）。
+
+    平台分发见公共 :func:`wrap`；本函数与平台解耦，纯 argv 构造测试可在
+    任意平台 mock ``BWRAP`` 后直接调用。
 
     返回 (argv, 说明)。说明用于日志：沙箱生效 / 未装 bwrap 已降级。
     wd 是否可写由 writable_wd 决定：
@@ -713,7 +721,7 @@ def wrap(cmd: str, wd: Path, writable_wd: bool = True, *,
 
     # env 契约：--clearenv + 安全白名单（PATH 已清洗）；宿主 HOME
     # 不可见，HOME 指向 tmpfs 里的空目录，工具写 ~/.cache 落 tmpfs。
-    argv = [BWRAP, *_env_args(None, home=SANDBOX_HOME), *egress_args,
+    argv = [BWRAP, *_env_args(env, home=SANDBOX_HOME), *egress_args,
             *_minimal_system_args(),
             "--unshare-pid", "--new-session", "--die-with-parent",
             "--chdir", str(wd), *net_args]
@@ -749,7 +757,7 @@ def wrap(cmd: str, wd: Path, writable_wd: bool = True, *,
 _USERNS_OK: bool | None = None
 
 
-def require_quad_sandbox() -> None:
+def require_quad_sandbox_bwrap() -> None:
     """Fail closed unless bwrap can create the namespaces Quad requires."""
     global _USERNS_OK
     if not BWRAP:
@@ -1082,7 +1090,7 @@ def _overlay_final_note(warnings: list[str], net_warn: str,
     return _note(note, _join_warn(net_warn, egress_warn))
 
 
-def wrap_overlay_session(
+def wrap_overlay_bwrap(
         argv: list[str], *, wd: Path,
         overlay_paths: tuple[Path, ...] = (),
         read_only_paths: tuple[Path, ...] = (),
@@ -1282,7 +1290,7 @@ def _argv_mount_args(*, wd: Path, closure: list[tuple[Path, Path]],
     return out
 
 
-def wrap_argv(argv: list[str], wd: Path, *, writable_wd: bool = True,
+def wrap_argv_bwrap(argv: list[str], wd: Path, *, writable_wd: bool = True,
               read_only_paths: tuple[Path, ...] = (),
               writable_files: tuple[Path, ...] = (),
               tmpfs_paths: tuple[Path, ...] = (),
@@ -1322,7 +1330,7 @@ def wrap_argv(argv: list[str], wd: Path, *, writable_wd: bool = True,
     if not wd.is_dir():
         raise ValueError(f"沙箱工作目录不存在：{wd}")
     if strict:
-        require_quad_sandbox()
+        require_quad_sandbox_bwrap()
     passthrough = _sandbox_passthrough(argv, strict, allow_network)
     if passthrough is not None:
         return passthrough
@@ -1448,20 +1456,12 @@ def _quad_extra_paths(extra_read_only: tuple[Path, ...]) -> tuple[Path, ...]:
     return extra
 
 
-def wrap_quad(argv: list[str], wd: Path, *, profile: str,
-              env: dict[str, str] | None = None,
-              pydeps_key: str = "",
-              extra_read_only: tuple[Path, ...] = ()) -> tuple[list[str], str]:
-    """Strict minimal-visibility Quad sandbox for a Hermes profile.
+def _quad_path_kwargs(wd: Path, profile: str,
+                      extra_read_only: tuple[Path, ...] = ()) -> dict:
+    """Quad profile 的只读/可写/tmpfs/工具链路径计算（平台无关）。
 
-    可见面只有：系统必需路径 + Python 前缀 + agent 二进制工具链闭包 +
-    Hermes installs（只读，leases tmpfs 与锁文件覆盖其上）+ 本 profile
-    分区（运行时 tmpfs、配置只读、state.db 等可写文件）+ workspace
-    （.git 只读）。宿主其余路径（含其他 profile、~/.ssh）不存在。
-
-    ``extra_read_only`` 供控制面显式点名本任务文件包（TASK.md /
-    FEEDBACK.md 等）与 BRIEF.md：它们在 worktree 之外，Linux strict
-    沙箱中默认不可见；只读挂载这些精确路径，不放开整个 topics 目录。
+    返回可直接展开给各后端 ``wrap_argv`` 的路径关键字。profile 名非法、
+    符号链接目录/state.db 等仍由 :func:`_quad_validate_profile` fail-closed。
     """
     home, pdir, db = _quad_validate_profile(profile)
     profile_ro, writable, leases = _quad_profile_mounts(home, pdir, db)
@@ -1478,7 +1478,303 @@ def wrap_quad(argv: list[str], wd: Path, *, profile: str,
     # 作为工具链闭包只读挂入；leases tmpfs 与锁的可写绑定后挂覆盖。
     installs = home / ".hermes" / "installs"
     toolchain = (installs,) if installs.is_dir() else ()
-    return wrap_argv(argv, wd, read_only_paths=ro, writable_files=writable,
-                     tmpfs_paths=(pdir, *leases), toolchain_paths=toolchain,
-                     strict=True, writable_pydeps=False, env=env,
-                     pydeps_key=pydeps_key)
+    return {
+        "read_only_paths": ro,
+        "writable_files": writable,
+        "tmpfs_paths": (pdir, *leases),
+        "toolchain_paths": toolchain,
+        "strict": True,
+        "writable_pydeps": False,
+    }
+
+
+def wrap_quad_bwrap(argv: list[str], wd: Path, *, profile: str,
+                    env: dict[str, str] | None = None,
+                    pydeps_key: str = "",
+                    extra_read_only: tuple[Path, ...] = ()
+                    ) -> tuple[list[str], str]:
+    """bwrap 后端的 strict Quad 包装（Linux 现役实现）。
+
+    与平台分发解耦：非 Linux 上的纯 argv 构造测试可 mock ``BWRAP`` 后
+    直接调用，断言与历史完全一致。
+    """
+    kw = _quad_path_kwargs(wd, profile, extra_read_only)
+    return wrap_argv_bwrap(argv, wd, env=env, pydeps_key=pydeps_key, **kw)
+
+
+# ---------------------------------------------------------------------------
+# 平台分发（S1：Linux bwrap / macOS Seatbelt / Windows AppContainer）
+#
+# 公共 API 签名与历史一致；Linux 实现原样保留在 ``*_bwrap`` 函数里，
+# 纯 argv 构造测试可在任意平台 mock ``BWRAP`` 后直接调用。macOS 走
+# ``sandbox_seatbelt``，Windows 由 S2 的 ``sandbox_windows`` 延迟导入。
+# 后端不可用 / profile 建不起来时，strict 与 macOS 调用一律
+# ``SandboxUnavailable`` fail-closed，绝不返回未隔离 argv（显式
+# ``enabled=False`` 的运维关闭除外，仍走降级留痕）。
+# ---------------------------------------------------------------------------
+
+def backend_name(platform: str | None = None) -> str:
+    """当前平台的沙箱后端名：bwrap / seatbelt / windows / unknown。"""
+    plat = platform or sys.platform
+    if plat.startswith("linux"):
+        return "bwrap"
+    if plat == "darwin":
+        return "seatbelt"
+    if plat == "win32":
+        return "windows"
+    return "unknown"
+
+
+_WINDOWS_MODULE = None
+_WINDOWS_IMPORT_ERROR = ""
+
+
+def _windows_backend():
+    """延迟导入 S2 的 Windows AppContainer 后端（仅 win32 实际调用）。
+
+    导入失败（模块尚未落地 / 语法错误）返回 None 并把原因存下，由
+    ``probe`` / ``require_quad_sandbox`` 转成可读的 fail-closed 错误。
+    """
+    global _WINDOWS_MODULE, _WINDOWS_IMPORT_ERROR
+    if _WINDOWS_MODULE is not None:
+        return _WINDOWS_MODULE
+    try:
+        mod = importlib.import_module("agent_stack.runtime.sandbox_windows")
+    except Exception as exc:  # noqa: BLE001（后端缺失/损坏都要可读原因）
+        _WINDOWS_IMPORT_ERROR = f"{type(exc).__name__}: {exc}"
+        return None
+    _WINDOWS_MODULE = mod
+    return mod
+
+
+def _seatbelt_backend():
+    from . import sandbox_seatbelt as _SEAT
+    return _SEAT
+
+
+def probe() -> tuple[bool, str]:
+    """统一后端可用性探测：返回 ``(可用?, 原因)``。
+
+    不可用时原因必须非空、可读、含平台与缺失项。Linux 只探 bwrap
+    二进制；user/PID namespace 的真实验证在 :func:`require_quad_sandbox`
+    里（可能需要起一次探针进程）。macOS 做一次真实 Seatbelt 冒烟。
+    Windows 委托 S2 后端的 ``probe``（AppContainer/Job Object）。
+    """
+    name = backend_name()
+    if name == "bwrap":
+        if BWRAP:
+            return True, ""
+        return (False, "Linux 沙箱不可用：未安装 bwrap（命令不存在）")
+    if name == "seatbelt":
+        try:
+            return _seatbelt_backend().probe()
+        except Exception as exc:  # noqa: BLE001（探测本身异常也算不可用）
+            return False, f"macOS Seatbelt 探测失败：{type(exc).__name__}: {exc}"
+    if name == "windows":
+        mod = _windows_backend()
+        if mod is None:
+            return False, (
+                "Windows 沙箱后端不可用：runtime.sandbox_windows 无法导入"
+                f"（{_WINDOWS_IMPORT_ERROR or '模块缺失'}）")
+        try:
+            return mod.probe()
+        except Exception as exc:  # noqa: BLE001
+            return False, f"Windows AppContainer 探测失败：{exc}"
+    return False, f"未知平台 {sys.platform}：无原生沙箱后端（fail-closed）"
+
+
+def available() -> bool:
+    """当前平台沙箱后端是否可用（不抛异常）。"""
+    return probe()[0]
+
+
+#: 成功进入原生隔离的 note 稳定标记（跨 bwrap / Seatbelt / Windows）。
+#: 显式关闭、无后端裸跑、网络无法核验等降级文案用的是「未隔离 / 降级 /
+#: 裸跑」，不含这些子串，因此不会被误判为已隔离。
+ISOLATED_NOTE_MARKERS = ("已隔离", "已在沙箱内")
+
+
+def is_isolated_note(note: object) -> bool:
+    """判断一次 ``wrap*`` 返回的 note 是否表示命令确实在原生隔离内。
+
+    旧调用方（如 ``flow/workspace.py`` 的 verify 准入）只认
+    ``startswith(("bwrap 已隔离", "已在沙箱内"))``，macOS Seatbelt 的
+    ``"Seatbelt 已隔离（…）"`` 与 Windows AppContainer 同理，会被误判成
+    沙箱不可用。这里放宽为跨后端的**子串**匹配：
+
+    - 命中 ``已隔离`` / ``已在沙箱内``：隔离确实生效（即使附带个别挂载
+      降级警告，bwrap/Seatbelt 仍已起作用，与旧 startswith 口径一致）；
+    - ``未隔离`` / ``降级`` / ``裸跑`` / ``unsandboxed`` 等不算。
+    """
+    text = str(note or "")
+    return any(marker in text for marker in ISOLATED_NOTE_MARKERS)
+
+
+def require_quad_sandbox() -> None:
+    """三平台统一的 Quad strict 沙箱准入：不可用即 raise。
+
+    - 已在内层可核验沙箱中（Linux PID ns + 只读根）→ 不重复套娃；
+    - Linux：保留原 bwrap user/PID namespace 预检；
+    - macOS：Seatbelt 真实探测（sandbox-exec 可执行 + 最小 profile 冒烟）；
+    - Windows：委托 S2 AppContainer 后端 ``probe``；
+    - 未知平台：fail-closed。
+    """
+    if _quad_boundary_verified():
+        return
+    name = backend_name()
+    if name == "bwrap":
+        require_quad_sandbox_bwrap()
+        return
+    if name == "seatbelt":
+        ok, reason = _seatbelt_backend().probe()
+        if not ok:
+            raise SandboxUnavailable(
+                f"Quad 隔离不可用（macOS Seatbelt）：{reason}")
+        return
+    if name == "windows":
+        mod = _windows_backend()
+        if mod is None:
+            raise SandboxUnavailable(
+                "Quad 隔离不可用（Windows AppContainer）："
+                f"{_WINDOWS_IMPORT_ERROR or 'sandbox_windows 后端缺失'}")
+        ok, reason = mod.probe()
+        if not ok:
+            raise SandboxUnavailable(
+                f"Quad 隔离不可用（Windows AppContainer）：{reason}")
+        return
+    raise SandboxUnavailable(
+        f"Quad 隔离不可用：未知平台 {sys.platform}，无原生沙箱后端")
+
+
+def wrap(cmd: str, wd: Path, writable_wd: bool = True, *,
+         read_only_paths: tuple[Path, ...] = (),
+         allow_network: bool = False,
+         pydeps_key: str = "",
+         env: dict[str, str] | None = None
+         ) -> tuple[list[str], str]:
+    """把一条 shell 命令包进当前平台的原生沙箱（平台分发）。
+
+    Linux 保留 bwrap 行为（无 bwrap 时的词表降级见
+    :func:`wrap_shell_bwrap`）；macOS 走 Seatbelt，后端不可用或 profile
+    建立失败直接 ``SandboxUnavailable``，不返回未隔离 argv；Windows 由
+    S2 后端处理。
+    """
+    name = backend_name()
+    if name == "seatbelt":
+        return _seatbelt_backend().wrap_shell(
+            cmd, wd, writable_wd=writable_wd,
+            read_only_paths=read_only_paths, allow_network=allow_network,
+            env=env, pydeps_key=pydeps_key)
+    if name == "windows":
+        mod = _windows_backend()
+        if mod is None:
+            raise SandboxUnavailable(
+                f"Windows 沙箱后端不可用：{_WINDOWS_IMPORT_ERROR or '缺失'}")
+        return mod.wrap_shell(
+            cmd, wd, writable_wd=writable_wd,
+            read_only_paths=read_only_paths, allow_network=allow_network,
+            env=env, pydeps_key=pydeps_key)
+    return wrap_shell_bwrap(
+        cmd, wd, writable_wd, read_only_paths=read_only_paths,
+        allow_network=allow_network, pydeps_key=pydeps_key, env=env)
+
+
+def wrap_argv(argv: list[str], wd: Path, *, writable_wd: bool = True,
+              read_only_paths: tuple[Path, ...] = (),
+              writable_files: tuple[Path, ...] = (),
+              tmpfs_paths: tuple[Path, ...] = (),
+              toolchain_paths: tuple[Path, ...] = (),
+              strict: bool = False, writable_pydeps: bool = False,
+              allow_network: bool = True,
+              env: dict[str, str] | None = None,
+              pydeps_key: str = ""
+              ) -> tuple[list[str], str]:
+    """把一个进程 argv 包进当前平台的默认拒绝最小可见沙箱。"""
+    name = backend_name()
+    if name == "seatbelt":
+        return _seatbelt_backend().wrap_argv(
+            argv, wd, writable_wd=writable_wd,
+            read_only_paths=read_only_paths,
+            writable_files=writable_files, tmpfs_paths=tmpfs_paths,
+            toolchain_paths=toolchain_paths, strict=strict,
+            writable_pydeps=writable_pydeps, allow_network=allow_network,
+            env=env, pydeps_key=pydeps_key)
+    if name == "windows":
+        mod = _windows_backend()
+        if mod is None:
+            raise SandboxUnavailable(
+                f"Windows 沙箱后端不可用：{_WINDOWS_IMPORT_ERROR or '缺失'}")
+        return mod.wrap_argv(
+            argv, wd, writable_wd=writable_wd,
+            read_only_paths=read_only_paths,
+            writable_files=writable_files, tmpfs_paths=tmpfs_paths,
+            toolchain_paths=toolchain_paths, strict=strict,
+            writable_pydeps=writable_pydeps, allow_network=allow_network,
+            env=env, pydeps_key=pydeps_key)
+    return wrap_argv_bwrap(
+        argv, wd, writable_wd=writable_wd,
+        read_only_paths=read_only_paths, writable_files=writable_files,
+        tmpfs_paths=tmpfs_paths, toolchain_paths=toolchain_paths,
+        strict=strict, writable_pydeps=writable_pydeps,
+        allow_network=allow_network, env=env, pydeps_key=pydeps_key)
+
+
+def wrap_overlay_session(
+        argv: list[str], *, wd: Path,
+        overlay_paths: tuple[Path, ...] = (),
+        read_only_paths: tuple[Path, ...] = (),
+        writable_paths: tuple[Path, ...] = (),
+        hide_paths: tuple[Path, ...] = (),
+        env: dict[str, str] | None = None,
+        enabled: bool = True,
+        allow_network: bool = True,
+        pydeps: bool = False,
+        pydeps_key: str = "",
+        writable_pydeps: bool = True,
+        label: str = "overlay") -> tuple[list[str], str]:
+    """overlay agent 会话包装（平台分发）。
+
+    macOS Seatbelt 无 overlayfs/绑定挂载，写后丢弃语义无法透明实现：
+    显式 ``overlay_paths`` 降级为**只读**（写入被拒），并走
+    ``sandbox.overlay.degraded`` 留痕；真正需要持久化的子树必须放进
+    ``writable_paths``。这与 Linux bwrap 不支持 overlay 时的只读降级同一
+    口径，绝不直接放行写原目录却声称"已丢弃"。
+    """
+    name = backend_name()
+    if name == "seatbelt":
+        return _seatbelt_backend().wrap_overlay(
+            argv, wd=wd, overlay_paths=overlay_paths,
+            read_only_paths=read_only_paths, writable_paths=writable_paths,
+            hide_paths=hide_paths, env=env, enabled=enabled,
+            allow_network=allow_network, pydeps=pydeps,
+            pydeps_key=pydeps_key, writable_pydeps=writable_pydeps,
+            label=label)
+    if name == "windows":
+        mod = _windows_backend()
+        if mod is None:
+            raise SandboxUnavailable(
+                f"Windows 沙箱后端不可用：{_WINDOWS_IMPORT_ERROR or '缺失'}")
+        return mod.wrap_overlay(
+            argv, wd=wd, overlay_paths=overlay_paths,
+            read_only_paths=read_only_paths, writable_paths=writable_paths,
+            hide_paths=hide_paths, env=env, enabled=enabled,
+            allow_network=allow_network, pydeps=pydeps,
+            pydeps_key=pydeps_key, writable_pydeps=writable_pydeps,
+            label=label)
+    return wrap_overlay_bwrap(
+        argv, wd=wd, overlay_paths=overlay_paths,
+        read_only_paths=read_only_paths, writable_paths=writable_paths,
+        hide_paths=hide_paths, env=env, enabled=enabled,
+        allow_network=allow_network, pydeps=pydeps,
+        pydeps_key=pydeps_key, writable_pydeps=writable_pydeps, label=label)
+
+
+def wrap_quad(argv: list[str], wd: Path, *, profile: str,
+              env: dict[str, str] | None = None,
+              pydeps_key: str = "",
+              extra_read_only: tuple[Path, ...] = ()
+              ) -> tuple[list[str], str]:
+    """Strict Quad 会话包装（平台分发）：profile 校验/路径计算平台无关，
+    最终 argv 构造按当前平台委托 bwrap / Seatbelt / Windows。"""
+    kw = _quad_path_kwargs(wd, profile, extra_read_only)
+    return wrap_argv(argv, wd, env=env, pydeps_key=pydeps_key, **kw)

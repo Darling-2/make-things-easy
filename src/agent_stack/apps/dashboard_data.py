@@ -284,8 +284,11 @@ def bridge_tail(n: int = 40) -> list[str]:
 
 # ── 服务与资源 ────────────────────────────────────────────────
 def services() -> list[dict]:
-    """服务状态。一次 systemctl 查一批，而不是每个服务 fork 一次；
-    用户级和系统级分开查（xrdp 属于系统级）。
+    """服务状态。用户级和系统级分开查（xrdp 属于系统级）。
+
+    S3b 迁移后查询统一走 obs_snapshot.query_states → agent_stack.ops.services；
+    查不到（后端/总线不可用、系统级 scope 待 S3a 支持）返回 ``unknown``，
+    不再把缺省态伪装成 ``inactive``。
 
     批量查询用 obs_snapshot.query_states（唯一出处，2026-11-15 收编——
     这里那份逐字重复的 `_query_states` 已删）。走 `OBS.` 属性查找而不是
@@ -296,7 +299,7 @@ def services() -> list[dict]:
         **_G.OBS.query_states(_G.SYSTEM_SERVICES, user_scope=False),
     }
     return [
-        {"name": n, "state": states.get(n, "inactive")}
+        {"name": n, "state": states.get(n, "unknown")}
         for n in [*_G.SERVICES, *_G.SYSTEM_SERVICES]
     ]
 
@@ -551,7 +554,14 @@ def _flow_names(summ: dict, sess: dict, msgs: list[dict]) -> set[str]:
     # agent-selfdev，后两个 2026-11-01 就退役卸载了（永远 inactive，纯摆设），
     # 而第一个在切到 v3 之后会把一个没在跑的 conductor 画进图里。
     for _u in _G.EN.LOOP_UNITS:
-        if _G.sh(["systemctl", "--user", "is-active", _u]).strip() == "active":
+        # 走统一服务层；未知/不可用按"未确认运行"处理（与旧 is-active != active
+        # 一致：不把查不到当成 active 画进流程图）。
+        try:
+            from agent_stack.ops import services
+            is_up = services.is_active(_u)
+        except Exception:  # noqa: BLE001  # noqa: swallow（服务层不可用：不进节点集合）
+            is_up = False
+        if is_up:
             names.add(_G.EN.persona_for(_u))
     names.discard("")
     return names

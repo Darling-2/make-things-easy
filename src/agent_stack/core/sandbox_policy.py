@@ -3,25 +3,38 @@
 为什么要有它
 ------------
 Quad 链在 `flow/quad_runner.py` 里要求"必须有 OS 隔离"，检查者在
-`agents/checker.py` 里固定 `sandbox=True`。两处都把"Linux + bwrap"
-写成了默认前提，于是系统在 Windows / macOS 上不是"能力弱"，而是
-**根本起不了会话**。跨平台运行要求把"沙箱是一个可按平台降级的能力"
-显式化，而不是散落在每个调用点各判一次。
+`agents/checker.py` 里固定 `sandbox=True`。历史上只有 Linux+bwrap 是
+真隔离，于是 macOS/Windows 的 auto 被显式判成 off（"没有 bwrap 就裸跑"）。
+跨平台改造后三平台都有**原生**后端：
+
+    Linux   → bubblewrap（``runtime/sandbox.py`` 的 bwrap 实现）
+    macOS   → Seatbelt / sandbox-exec（``runtime/sandbox_seatbelt.py``）
+    Windows → AppContainer + Job Object（``runtime/sandbox_windows.py``，
+              由 S2 提供，延迟导入）
 
 策略来源：`config/runtime.json` 的 `"sandbox"`（字符串，或 `{"mode": ...}`）：
 
-    "auto"（默认）  Linux → 必须隔离（fail-closed）；其他平台 → 显式降级
-    "required"      任何平台都要求 bwrap，缺了就拒绝起会话
-    "off"           明确关闭（自担风险，日志与转录里必须留痕）
+    "auto"（默认）  三平台都要求原生 OS 沙箱；后端不可用 / profile 建不
+                    起来时，调用方 `require_quad_sandbox()` 抛
+                    `SandboxUnavailable`，会话 fail-closed 拒绝，**不返回
+                    off、不静默裸跑**。
+    "required"      任何平台都要求 OS 隔离，缺了就拒绝起会话（语义不变）。
+    "off"           显式关闭（自担风险，日志与转录里必须留痕）。
+
+未知平台（非 linux/darwin/win32）按 fail-closed 处理：auto 也返回
+"要求沙箱"，由后端 probe 拒绝，而不是当成"无沙箱降级"。
 
 降级不是静默的：调用方拿到 `reason` 要写日志，转录账本会把本次会话的
-`sandbox` 记成 `off`。Linux 上的默认行为与引入本模块之前逐字节等价。
+`sandbox` 记成 `off`（仅在显式 `off` 或后端明确的只读/降级分支）。
 """
 from __future__ import annotations
 
 import sys
 
 _VALID = ("auto", "required", "off")
+
+#: 已接入原生沙箱后端的平台。
+_NATIVE_PLATFORMS = ("linux", "darwin", "win32")
 
 
 def _raw() -> str:
@@ -33,7 +46,7 @@ def _raw() -> str:
         if isinstance(value, dict):
             value = value.get("mode")
         return str(value or "auto").strip().lower()
-    except Exception:  # noqa: BLE001  # noqa: swallow（配置层坏了按出厂 auto：Linux 上仍 fail-closed）
+    except Exception:  # noqa: BLE001  # noqa: swallow（配置层坏了按出厂 auto：fail-closed）
         return "auto"
 
 
@@ -47,9 +60,14 @@ def decision(platform: str | None = None) -> tuple[bool, bool, str]:
     """返回 `(是否启用沙箱, 是否缺了就拒绝, 原因)`。
 
     调用方的用法只有两种：
-      · 把 enabled 传给会话（False = 不套 bwrap）；
-      · 在 required 时调用 `runtime.sandbox.require_quad_sandbox()`，
-        失败就拒绝起会话（fail-closed）。
+      · 把 enabled 传给会话（False = 不套沙箱）；
+      · 在 required/auto 且后端不可用时调用
+        `runtime.sandbox.require_quad_sandbox()`，失败就拒绝起会话
+        （fail-closed）。
+
+    注意：auto 现在在三平台都返回 `required=True`。是否真能起沙箱由
+    后端 `probe()` / `require_quad_sandbox()` 决定；策略层不替后端
+    假装可用。
     """
     plat = platform or sys.platform
     m = mode()
@@ -57,10 +75,21 @@ def decision(platform: str | None = None) -> tuple[bool, bool, str]:
         return True, True, "required：任何平台都要求 OS 隔离"
     if m == "off":
         return False, False, "off：配置显式关闭沙箱（自担风险）"
+    # auto：已知三平台都要求各自的原生沙箱；未知平台同样 fail-closed。
     if plat.startswith("linux"):
-        return True, True, "auto：Linux 默认要求 bwrap 隔离"
-    return (False, False,
-            f"auto：{plat} 没有 bwrap，显式降级为无沙箱（sandbox=off）")
+        backend = "bwrap"
+    elif plat == "darwin":
+        backend = "macOS Seatbelt"
+    elif plat == "win32":
+        backend = "Windows AppContainer"
+    else:
+        backend = "未知平台无原生后端"
+    if plat in _NATIVE_PLATFORMS or plat.startswith("linux"):
+        return (True, True,
+                f"auto：{plat} 要求原生 OS 沙箱（{backend}），"
+                "不可用即拒绝（不降级为 off）")
+    return (True, True,
+            f"auto：未知平台 {plat} 无沙箱后端，fail-closed 要求隔离")
 
 
 __all__ = ["decision", "mode"]

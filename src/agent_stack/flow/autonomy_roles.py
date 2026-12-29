@@ -1237,10 +1237,13 @@ def _digest_device() -> str:
 
 def _digest_services() -> str:
     # 服务状态：管理者的职责第一条就是"确认查过服务"，但它只有只读工具，
-    # 跑不了 systemctl。控制面把结果采集进来，它才能核对"某个服务是不是
+    # 跑不了服务命令。控制面把结果采集进来，它才能核对"某个服务是不是
     # 真的挂了"，而不是凭感觉报正常/异常。
+    # S3b：统一走 agent_stack.ops.services（Linux systemd / macOS launchd /
+    # Windows Task Scheduler），不再直调 systemctl；问不到显式 unknown。
     try:
-        from agent_stack.ports import exec as _PEXEC
+        from agent_stack.ops import services
+        from agent_stack.ops.loopd import service_state_text
         units = ["agent-autonomy.service", "agent-dashboard.service",
                  "agent-supervisor.service", "agent-bridge.service"]
         try:
@@ -1252,24 +1255,34 @@ def _digest_services() -> str:
                                         *units, *_EN.LOOP_UNITS]))
         except Exception:  # noqa: BLE001  # noqa: swallow（引擎模块读不到：用固定清单，少几个别名）
             pass
-        r = _PEXEC.run(["systemctl", "--user", "is-active", *units],
-                       timeout=8)
-        states = (r.out or "").split()
+
+        def _base(u: str) -> str:
+            b = str(u or "")
+            for pre in ("com.agent-stack.", "AgentStack\\"):
+                if b.startswith(pre):
+                    b = b[len(pre):]
+            return b.removesuffix(".service")
+
         # 事件触发型单元 inactive 是**正常**：bridge 由消息队列的 path 单元
         # 拉起，一轮处理完就退出。不标注的话，每次体检都会把它报成
         # "服务挂了"，真正的异常反而被这条噪音淹没。
         expect_inactive = {
-            "agent-bridge.service": "事件触发，inactive 正常",
+            "agent-bridge": "事件触发，inactive 正常",
         }
-        if r.rc == 0 and len(states) == len(units):
-            return "# 服务（systemctl --user）\n" + "\n".join(
-                f"- {u}：{s}"
-                + (f"（{expect_inactive[u]}）"
-                   if u in expect_inactive and s != "active" else "")
-                for u, s in zip(units, states))
-        return f"# 服务（systemctl --user）\n- 读不到：rc={r.rc}"
-    except Exception as exc:  # noqa: BLE001  # noqa: swallow（读不到服务状态：明确写读不到，不写"正常"）
-        return (f"# 服务（systemctl --user）\n- 读不到："
+        backend = services.backend_name()
+        lines = []
+        for u in units:
+            try:
+                s = service_state_text(services.status(u))
+            except Exception:  # noqa: BLE001  # noqa: swallow（单个单元异常=unknown）
+                s = "unknown"
+            note = ""
+            if _base(u) in expect_inactive and s not in ("active", "unknown"):
+                note = f"（{expect_inactive[_base(u)]}）"
+            lines.append(f"- {u}：{s}{note}")
+        return f"# 服务（{backend}）\n" + "\n".join(lines)
+    except Exception as exc:  # noqa: BLE001  # noqa: swallow（服务层不可用：明确写读不到，不写"正常"）
+        return (f"# 服务\n- 读不到："
                 f"{type(exc).__name__}: {exc}")
 
 

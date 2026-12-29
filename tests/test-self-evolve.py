@@ -20,10 +20,8 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "src"))
 sys.path.insert(0, str(ROOT / "scripts"))
 
-if not sys.platform.startswith("linux"):
-    print("跳过 test-self-evolve：需要 fcntl.flock。真判定在设备上跑。")
-    sys.exit(0)
-
+# fcntl.flock is POSIX and is available on macOS as well.  The regression
+# runner is stubbed, so this file does not require a Linux sandbox.
 from agent_stack.ports import exec as PEXEC  # noqa: E402
 from agent_stack.ports import state as PSTATE  # noqa: E402
 import freeze_benchmark as FB                 # noqa: E402

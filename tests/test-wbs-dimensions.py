@@ -19,10 +19,8 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "src"))
 
-if not sys.platform.startswith("linux"):
-    print("跳过 test-wbs-dimensions：需要 fcntl.flock。真判定在设备上跑。")
-    sys.exit(0)
-
+# 跨平台：TopicStore 的锁经 ports.filelock（POSIX flock / Windows
+# LockFileEx），不再要求 Linux，三平台直接运行。
 sys.path.insert(0, str(ROOT / "tests"))
 from _fixtures import offline_model_config  # noqa: E402
 

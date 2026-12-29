@@ -65,10 +65,27 @@ class SandboxClaimTests(unittest.TestCase):
         self.assertEqual(argv[0], SB.BWRAP)
 
 
+def _rp(p):
+    """macOS 的 /var、/tmp 是指向 /private/var、/private/tmp 的符号链接；
+    bwrap 构造时源路径可能已 resolve、目标保留原始拼写。比较挂载点时统一
+    归一到 realpath，避免把同一目录的两种拼写误判成不同挂载（Linux 上
+    realpath 基本是恒等，不改变既有断言）。"""
+    try:
+        return str(Path(p).resolve())
+    except OSError:
+        return str(p)
+
+
 def _mounts(argv, flag):
-    """argv 里 flag 的 (src, dst) 对。"""
-    return [(argv[i + 1], argv[i + 2]) for i, a in enumerate(argv)
+    """argv 里 flag 的 (src, dst) 对（两侧均 realpath 归一）。"""
+    return [(_rp(argv[i + 1]), _rp(argv[i + 2])) for i, a in enumerate(argv)
             if a == flag and i + 2 < len(argv)]
+
+
+def _flag_values(argv, flag):
+    """单值 flag（如 --tmpfs/--tmp-overlay）的参数列表，realpath 归一。"""
+    return [_rp(argv[i + 1]) for i, a in enumerate(argv)
+            if a == flag and i + 1 < len(argv)]
 
 
 def _setenvs(argv):
@@ -91,11 +108,22 @@ class MinimalVisibilityTests(unittest.TestCase):
         self._old = {k: os.environ.pop(k, None)
                      for k in (SB.SANDBOXED_ENV, SB.REQUIRE_NETNS_ENV)}
         self._tmp = tempfile.TemporaryDirectory()
+        # macOS 临时根在 /var（符号链接到 /private/var）；统一用 resolve
+        # 后的真实路径构造期望，与 bwrap 源路径解析口径一致。
+        self._root = Path(self._tmp.name).resolve()
         self._old_life = os.environ.get("AGENT_STACK_LIFE_DIR")
         os.environ["AGENT_STACK_LIFE_DIR"] = str(
-            Path(self._tmp.name) / "life")
-        self.wd = Path(self._tmp.name) / "wd"
+            self._root / "life")
+        self.wd = self._root / "wd"
         self.wd.mkdir()
+        # 本类断言的是 Linux bwrap 的 argv 契约（--bind/--tmpfs/--setenv…）。
+        # 构造逻辑已与平台分发解耦：在 macOS/Windows 上也强制走 bwrap 纯
+        # 构造函数（BWRAP/_netns 由各用例自行 mock）。真实 bwrap 执行用例
+        # 仍由 skipUnless(SB.BWRAP) 跳过，不在非 Linux 真机跑。
+        self._backend_patch = patch.object(
+            SB, "backend_name", return_value="bwrap")
+        self._backend_patch.start()
+        self.addCleanup(self._backend_patch.stop)
 
     def tearDown(self):
         self._tmp.cleanup()
@@ -124,7 +152,9 @@ class MinimalVisibilityTests(unittest.TestCase):
         for path in ("/usr", "/lib", "/lib64", "/bin", "/sbin",
                      "/etc/ssl", "/etc/resolv.conf", "/etc/passwd",
                      "/etc/group"):
-            self.assertIn((path, path), _mounts(argv, "--ro-bind-try"), path)
+            # macOS 的 /etc 是 /private/etc 的符号链接，统一 realpath 比较。
+            rp = _rp(path)
+            self.assertIn((rp, rp), _mounts(argv, "--ro-bind-try"), path)
         self.assertIn(("/",), [(argv[i + 1],) for i, a in enumerate(argv)
                                 if a == "--remount-ro"])
         # HOME 是 tmpfs 里的空目录，宿主 HOME 不进 argv
@@ -141,8 +171,8 @@ class MinimalVisibilityTests(unittest.TestCase):
         # 不同 topic/workspace 的 pydeps 互不相同；旧共享目录不挂入；
         # pydeps 本身不进 PYTHONPATH（bootstrap 插到 stdlib 之后），
         # 顺序 bootstrap > wd > 可见条目，投毒 json.py 遮蔽不了 stdlib。
-        wd_a = Path(self._tmp.name) / "topics" / "alpha" / "workspace"
-        wd_b = Path(self._tmp.name) / "topics" / "beta" / "workspace"
+        wd_a = self._root / "topics" / "alpha" / "workspace"
+        wd_b = self._root / "topics" / "beta" / "workspace"
         wd_a.mkdir(parents=True)
         wd_b.mkdir(parents=True)
         with patch.object(SB, "BWRAP", "/usr/bin/bwrap"), \
@@ -203,7 +233,7 @@ class MinimalVisibilityTests(unittest.TestCase):
         self.assertIn("/usr/lib/extra", pythonpath)
 
     def test_verify_read_only_paths_still_mounted(self):
-        extra = Path(self._tmp.name) / "material"
+        extra = self._root / "material"
         extra.mkdir()
         argv, _ = self._wrap(read_only_paths=(extra,))
         self.assertIn((str(extra), str(extra)), _mounts(argv, "--ro-bind"))
@@ -279,13 +309,13 @@ class MinimalVisibilityTests(unittest.TestCase):
 
     def test_strict_mounts_toolchain_closure(self):
         # agent 二进制目录 + 符号链接目标目录 + venv 根都进闭包只读挂载。
-        venv = Path(self._tmp.name) / "venv"
+        venv = self._root / "venv"
         (venv / "bin").mkdir(parents=True)
         (venv / "pyvenv.cfg").write_text("home = /usr\n", encoding="utf-8")
         exe = venv / "bin" / "myagent"
         exe.write_text("#!/bin/sh\n", encoding="utf-8")
         exe.chmod(0o755)
-        linkbin = Path(self._tmp.name) / "linkbin"
+        linkbin = self._root / "linkbin"
         linkbin.mkdir()
         (linkbin / "myagent").symlink_to(exe)
         with patch.object(SB, "BWRAP", "/usr/bin/bwrap"), \
@@ -320,10 +350,10 @@ class MinimalVisibilityTests(unittest.TestCase):
 
     def test_strict_env_ro_paths_named_only(self):
         # 显式点名路径挂入；点名根目录/不存在路径拒绝并降级明示。
-        extra = Path(self._tmp.name) / "runtime"
+        extra = self._root / "runtime"
         extra.mkdir()
         env_val = os.pathsep.join(
-            ["/", str(Path(self._tmp.name) / "missing"), str(extra)])
+            ["/", str(self._root / "missing"), str(extra)])
         with patch.object(SB, "BWRAP", "/usr/bin/bwrap"), \
                 patch.object(SB, "_USERNS_OK", True), \
                 patch.dict(os.environ, {SB.TOOLCHAIN_RO_ENV: env_val}):
@@ -358,7 +388,7 @@ class MinimalVisibilityTests(unittest.TestCase):
     def test_wrap_argv_symlink_to_root_and_home_rejected(self):
         # 负向：symlink 指向 / 与直接点名 HOME 本身都拒绝（resolve
         # 后判定，字面检查挡不住 symlink）。
-        link = Path(self._tmp.name) / "root-link"
+        link = self._root / "root-link"
         try:
             link.symlink_to("/", target_is_directory=True)
         except OSError:
@@ -373,7 +403,7 @@ class MinimalVisibilityTests(unittest.TestCase):
 
     def test_closure_agent_in_home_itself_not_mounted(self):
         # 负向：agent 直接放在 HOME 下时闭包不挂整个 HOME，降级明示。
-        fake_home = Path(self._tmp.name) / "fakehome"
+        fake_home = self._root / "fakehome"
         fake_home.mkdir()
         exe = fake_home / "myagent"
         exe.write_text("#!/bin/sh\n", encoding="utf-8")
@@ -389,7 +419,7 @@ class MinimalVisibilityTests(unittest.TestCase):
 
     @unittest.skipUnless(SB.BWRAP, "bwrap 未安装（非目标机）")
     def test_real_minimal_execution(self):
-        secret = Path(self._tmp.name) / "secret.txt"
+        secret = self._root / "secret.txt"
         secret.write_text("must-not-be-visible\n", encoding="utf-8")
         probe_argv, _ = SB.wrap("true", self.wd)
         probe = subprocess.run(probe_argv, capture_output=True, text=True,
@@ -421,11 +451,14 @@ class OverlaySessionTests(unittest.TestCase):
                                SB.EGRESS_PROXY_ENV,
                                SB.REQUIRE_EGRESS_GUARD_ENV)}
         self._tmp = tempfile.TemporaryDirectory()
+        # macOS 临时根在 /var（符号链接到 /private/var）；统一用 resolve
+        # 后的真实路径构造期望，与 bwrap 源路径解析口径一致。
+        self._root = Path(self._tmp.name).resolve()
         self._old["AGENT_STACK_LIFE_DIR"] = os.environ.get(
             "AGENT_STACK_LIFE_DIR")
         os.environ["AGENT_STACK_LIFE_DIR"] = str(
-            Path(self._tmp.name) / "life")
-        base = Path(self._tmp.name)
+            self._root / "life")
+        base = self._root
         self.repo = base / "repo"
         (self.repo / "config" / "private").mkdir(parents=True)
         (self.repo / "config" / "private" / "secrets.env").write_text(
@@ -450,6 +483,12 @@ class OverlaySessionTests(unittest.TestCase):
         self.exe.chmod(0o755)
         self.hide = (*SB.secret_partition_paths(self.repo),
                      self.other_profile)
+        # 同 MinimalVisibilityTests：overlay argv 契约是 Linux bwrap 形态，
+        # 非 Linux 上强制走 bwrap 纯构造；真实执行用例 skipUnless(BWRAP)。
+        self._backend_patch = patch.object(
+            SB, "backend_name", return_value="bwrap")
+        self._backend_patch.start()
+        self.addCleanup(self._backend_patch.stop)
 
     def tearDown(self):
         self._tmp.cleanup()
@@ -516,7 +555,7 @@ class OverlaySessionTests(unittest.TestCase):
 
     def test_overlay_missing_and_root_paths_degrade(self):
         argv, note = self._wrap(
-            read_only_paths=(Path("/"), Path(self._tmp.name) / "missing"))
+            read_only_paths=(Path("/"), self._root / "missing"))
         self._assert_no_full_host(argv)
         self.assertIn("降级", note)
         self.assertIn("根目录被拒绝", note)
@@ -552,7 +591,7 @@ class OverlaySessionTests(unittest.TestCase):
     def test_overlay_symlink_to_root_rejected_all_kinds(self):
         # 负向：symlink->/ 在 overlay/只读/可写三种点名下都被拒绝，
         # 宿主根不以任何 bind 形状进 argv，降级明示。
-        link = Path(self._tmp.name) / "root-link"
+        link = self._root / "root-link"
         try:
             link.symlink_to("/", target_is_directory=True)
         except OSError:
@@ -572,10 +611,10 @@ class OverlaySessionTests(unittest.TestCase):
     def test_overlay_writable_symlink_and_home_rejected(self):
         # 负向：可写 symlink（哪怕指向合法目录）拒绝；HOME 本身拒绝，
         # HOME 下子树（hermes/profile）仍可挂（_wrap 默认即是）。
-        target = Path(self._tmp.name) / "real-writable"
+        target = self._root / "real-writable"
         target.mkdir()
-        link = Path(self._tmp.name) / "writable-link"
-        fake_home = Path(self._tmp.name) / "fakehome"
+        link = self._root / "writable-link"
+        fake_home = self._root / "fakehome"
         fake_home.mkdir()
         try:
             link.symlink_to(target, target_is_directory=True)
@@ -688,7 +727,7 @@ class OverlaySessionTests(unittest.TestCase):
         import life as LIFE_MOD
         import manager as MGR_MOD
         import topic as TOPIC_MOD
-        base = Path(self._tmp.name)
+        base = self._root
         home = base / "home"
         (home / ".local" / "bin").mkdir(parents=True)
         exe = home / ".local" / "bin" / "hermes"

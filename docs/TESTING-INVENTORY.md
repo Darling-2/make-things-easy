@@ -4,9 +4,9 @@
 
 ## 规模
 
-- `tests/unit/`：**280 个** `test_*.py` 单元/集成脚本（含 1 个在无 Node.js 时明确跳过的前端 JS 行为测试；2026-12-30 新增 `test_console_outbox_view.py`、`test_packaging_smoke.py`；2026-12-29 新增 `test_prompt_eval.py`、`test_benchmark_contracts.py`、`test_trajectory_annotation.py`；2026-12-28/29 新增 `test_prompt_pack.py`、`test_proposal_fidelity.py`、`test_security_interaction_closure.py`，批F 删除 5 个纯 legacy 单测）
+- `tests/unit/`：**290 个** `test_*.py` 单元/集成脚本（含 1 个在无 Node.js 时明确跳过的前端 JS 行为测试；2026-12-30 新增 `test_console_outbox_view.py`、`test_packaging_smoke.py`，跨平台沙箱新增 `test_sandbox_macos.py`、`test_sandbox_policy.py` 及 Windows/跨平台适配若干；2026-12-29 新增 `test_prompt_eval.py`、`test_benchmark_contracts.py`、`test_trajectory_annotation.py`；2026-12-28/29 新增 `test_prompt_pack.py`、`test_proposal_fidelity.py`、`test_security_interaction_closure.py`，批F 删除 5 个纯 legacy 单测）
 - `tests/`：**75 个**顶层 `test*.py` 回归脚本
-- lint 覆盖：**487 个文件**（`scripts/lint.py` 默认路径实测口径；与跟踪文件数、unit 数一起由 `scripts/docscheck.py` 计数闸核对，漂移即红）
+- lint 覆盖：**493 个文件**（`scripts/lint.py` 默认路径实测口径；与跟踪文件数、unit 数一起由 `scripts/docscheck.py` 计数闸核对，漂移即红）
 - 离线跨组件联调 harness：`scripts/integration-harness.py`（标准库起临时 gateway + 假 A2A 对端，覆盖 Agent Card v1.0.1、Slack/GitHub 验签与重放、A2A 拉卡→send→get→push 与 v1 push 回调归属/SSRF、gateway A2A 服务端 JSON-RPC 入口（SendMessage/GetTask/CancelTask/ListTasks）自环、MCP 2026-07-28 stateless 协商、outbox 幂等/退避/死信/错误分类与时钟跳变，43 项断言；离线、无外网、不写仓库文件）
 - 另有 `tests/run-local.py` 汇总器、`tests/functest.sh`、`tests/_fixtures.py`
 - 单测文件名与磁盘的逐一对应由 `tests/test-architecture.py` A14 核对；
@@ -20,8 +20,9 @@
 - 假定"出厂默认 agents 配置"的用例显式用 `tests/_fixtures.py::isolated_agents_config()` 隔离本机
   `config/agents.json`（同一用例带/不带本地配置结果一致）。
 - 跨进程租约测试用 `AGENT_STACK_CAPACITY_LEASE_DIR` 指临时目录，不读真实 `~/life/capacity-leases`。
-- 需要 Linux 专属运行时（bwrap / `~/.hermes/autonomous/agent_communication.py`）的用例在 run-local
-  的 EXTERNAL_DEPS 中如实跳过，不算失败。
+- 仅依赖仓库外 Hermes 运行时（`~/.hermes/autonomous/agent_communication.py`）的用例在 run-local
+  的 EXTERNAL_DEPS 中带缺失路径如实跳过；平台能力（沙箱/服务/锁/进程/资源/入口）不再有平台跳过，
+  测试内部的 `skipUnless` 只用于验证"另一平台专属机制"的段落（由该平台 CI 真机执行）。
 
 ## 分组（按主要钉住的对象）
 
@@ -72,33 +73,39 @@ python3 scripts/arch-map.py --check
 
 ## 平台边界
 
-- 纯 Python 单测与静态闸可以在 Windows 跑（6.54.0 起数据层文件锁跨平台，
-  6.55.0 起会话层在非 Linux 平台走可移植执行器）。
-- `test_agent_drivers.py` / `test_agent_shell.py` / `test_agent_gateway.py` /
-  `test_transcripts.py` 在 Windows 上真跑（本地 HTTP / 文件信箱 / API 假服务 /
-  进程执行），不依赖 Linux 接口。
-- `tests/run-local.py` 会在所有平台执行可移植用例，并明确跳过真实依赖
-  Linux 内核/服务的用例。Windows 上的 Quad 与验收流程可以运行，但
-  `sandbox: auto` 会显式降级为无 OS 隔离；日志、转录与验收账本会留痕，
-  只能用于可信任务，不能据此声称 OS 隔离已验证。
-- git worktree 的行为测试可在有 Git 的 Windows/macOS 上执行；bwrap 沙箱、
-  systemd 与 Hermes/Gateway 生产联调仍须在 Linux / Pi 上验证。
-- 联网探针（e2e-agent-loop / smoke-agents / smoke-checker）会花真实模型额度，
-  不在默认回归内，改到相关链路后手工跑。
+三平台（Linux / macOS / Windows）都具备原生实现与真实行为测试，不再把某个平台整体当"可跑但缺能力"：
+
+- **OS 沙箱**：Linux `bubblewrap`；macOS Seatbelt `sandbox-exec`（默认 deny、系统/Python 只读白名单、
+  仅工作区/显式路径可写、`deny network*` 真禁网、清环境、fail-closed）；Windows AppContainer + Job Object
+  （纯 ctypes、按 AppContainer SID 精确 ACL、默认无网络 capability、`KILL_ON_JOB_CLOSE`）。`sandbox: auto`
+  三平台都要求原生沙箱，后端不可用即拒绝起会话。
+- **用户服务**：Linux systemd `--user`；macOS launchd LaunchAgent；Windows Task Scheduler 用户任务
+  （统一封装在 `ops.services`，含 install/status/start/stop/restart/reload/failed_units/diagnose）。
+- **原语**：`ports.filelock` POSIX `flock` / Windows `LockFileEx` 真共享/独占锁；`ports.process` 与
+  `runtime.liveness` 平台原生判活/启动令牌/进程树终止；`runtime.platform_resources` 用
+  `host_statistics`/`sysctl`/`proc_pid_rusage`（macOS）与 `GlobalMemoryStatusEx`/`GetSystemTimes`（Windows），
+  无原生等价物（如 Windows 无 loadavg）如实返回 `None`；入口在 Linux/macOS 用 `bin/agent-stack`，
+  Windows 用 `bin\agent-stack.cmd` / `.ps1`（`bin/agent-stack.py` 跨平台 launcher）。
+- **诚实边界**：macOS Seatbelt 无原生 overlay 挂载，overlay 会话显式只读降级并记
+  `sandbox.overlay.degraded`（`AGENT_STACK_REQUIRE_OVERLAY_DISCARD=1` 可改硬失败）；Windows AppContainer
+  的 overlay 用每会话临时副本 + 静态路径改写（动态拼路径不保证被重定向）；`priv-exec` 特权 helper 仅 Linux，
+  其他平台显式 `PrivilegeUnavailable` fail-closed；Windows 进程树用 `taskkill /T` + 启动令牌身份校验。
+- CI（`.github/workflows/ci.yml`）在 ubuntu（3.10/3.11/3.12）、macOS 3.12、Windows 3.12 跑同一套
+  `run-local.py` 与静态闸门，另有 `cross-platform-smoke`（windows-latest + macos-latest）按 family 真跑
+  文件锁/进程/资源/入口/服务/沙箱用例，并校验 Windows 入口 `cmd /c bin\agent-stack.cmd --help` 与
+  POSIX `bin/agent-stack --help`。
+- 联网探针（e2e-agent-loop / smoke-agents / smoke-checker）会花真实模型额度，不在默认回归内。
 - 通过闸门只证明它声明检查的内容；不能据此推断"任意大型任务可靠"。
 
-### 跳过的四种来源（`run-local.py` 汇总里的"跳过"）
+### 跳过来源（`run-local.py` 汇总里的"跳过"）
 
-跳过必须打印原因；静默跳过会让"全绿"变成一句谎话。只有下面四种情况会跳过：
+跳过必须打印原因；静默跳过会让"全绿"变成一句谎话。**文件级跳过只剩一类**：
 
 | 机制 | 触发条件 | 例子 |
 |---|---|---|
-| `LINUX_ONLY` | 源码里出现 `/proc`、`bwrap`、`systemctl`、`/bin/sh` 等 Linux 接口，且当前不是 Linux | 沙箱、systemd、热区探针 |
-| `POSIX_MODULE_MISSING` | 运行期报 `No module named 'fcntl'` 一类 POSIX 标准库缺失（测试本身没写死 Linux 符号，但它 import 的脚本用了） | 数据层脚本在 Windows 上被间接拉起 |
-| `EXTERNAL_DEPS` | 依赖仓库外运行时文件 `~/.hermes/autonomous/agent_communication.py`，且该文件不存在（bridge 纯逻辑已可在缺外部库时导入，相关测试不再依赖） | `test-bus` / `test-core` / `test-delivery-wiring` |
-| `PLATFORM_SKIP` | 夹具本身就是 POSIX 命令（test/grep/sleep）或跑 git worktree 合并链路，非 Linux 无法用同一套验收命令复现 | `test_react_baseline` / `test_eval_paper` / `test_depth3_bench` |
+| `EXTERNAL_DEPS` | 依赖仓库外运行时文件 `~/.hermes/autonomous/agent_communication.py`，且该文件不存在 | `test-bus` / `test-core` / `test-delivery-wiring` / `test-limits-knobs-real` |
 
-这些文件在 Linux / Pi 上会照常执行；跳过只在"当前平台跑不动"时发生，
-不代表那里已经验证过。`run-local.py` 的 `PORTABLE_TESTS` 会显式豁免
-源码里只把 Linux 字样当夹具的跨平台测试（如 `test_platform_resources.py`
-的三平台解析样例、`test_external_intake.py` 假 ExecPort 文案）。
+旧的 `LINUX_ONLY` / `POSIX_MODULE_MISSING` / `PLATFORM_SKIP` / `PORTABLE_TESTS` 文件级跳过已移除：
+测试必须跨平台可跑（平台专属机制段落用 `unittest.skipUnless(平台)` 在文件内显式限定，并由该平台
+CI 真机执行；例如 Windows-only 的 `LockFileEx`/Task Scheduler 真机段、macOS-only 的 Seatbelt 真机段）。
+测试内部 skip 不等于"该平台已验证"——以对应平台 CI 或本机真实执行输出为准。

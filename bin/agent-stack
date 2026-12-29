@@ -123,46 +123,73 @@ PY
 # 原来写的是 `systemctl --user is-active "$1" 2>/dev/null || echo inactive`：
 # 连不上 → 报 "inactive" → doctor 在六个单元全活的时候报红。
 # 自检说假话比没有自检更糟，它训练人去忽略红叉。现在分不清就说"查不到"。
+_svc_q() {
+  python3 - "$@" <<'PY'
+import sys
+from agent_stack.ops import services
+
+cmd = sys.argv[1] if len(sys.argv) > 1 else "state"
+unit = sys.argv[2] if len(sys.argv) > 2 else ""
+
+if cmd == "backend":
+    print(services.backend_name())
+elif cmd == "list":
+    print("\n".join(services.list_installed()))
+elif cmd == "state":
+    st = services.status(unit)
+    raw = (st.substate or "").strip().lower()
+    if st.active is True:
+        print("active" if raw in ("", "running", "active") else raw)
+    elif raw == "failed":
+        print("failed")
+    elif st.installed is False:
+        print("not-installed")
+    elif st.active is False:
+        print("inactive")
+    else:
+        print("unknown")
+elif cmd == "enabled":
+    st = services.status(unit)
+    if st.enabled is True:
+        print("enabled")
+    elif st.enabled is False:
+        print("disabled")
+    else:
+        print("unknown")
+elif cmd in ("start", "stop", "restart", "uninstall", "reset-failed"):
+    ok, message = getattr(services, cmd.replace("-", "_"))(unit)
+    if not ok:
+        print(message, file=sys.stderr)
+        sys.exit(1)
+    if message:
+        print(message)
+else:
+    print(f"unknown service command: {cmd}", file=sys.stderr)
+    sys.exit(2)
+PY
+}
+
+svc_enabled() {
+  _svc_q enabled "$1" 2>/dev/null || printf 'unknown\n'
+}
+
+svc_ctl() {
+  local op="$1" u="$2"
+  shift 2
+  _svc_q "$op" "$u" "$@"
+}
+
 svc_state() {
   local u="$1" s=""
-  # macOS 没有 systemd：按 launchd 模板（launchd/README.md）的标签映射
-  # 查 gui/<uid> 域；没装的标签返回 inactive，查不了的单元仍返回 unknown。
-  if [ "$(uname -s 2>/dev/null)" = "Darwin" ] \
-     && ! command -v systemctl >/dev/null 2>&1; then
-    local lbl="" unit="${u%.service}"
-    # 不写死推进器单元名：engine 之后可能换单元；macOS 上只分 dashboard
-    # 与"其它非服务单元→unknown、其余按 flow 标签"（标签名本身是 launchd
-    # 标识符，不是 systemd 单元名）。
-    case "$unit" in
-      agent-dashboard)
-        lbl="com.agent-stack.dashboard" ;;
-      agent-supervisor|agent-bridge|agent-bridge.path|agent-rsi-loop|agent-due)
-        printf 'unknown\n'; return 0 ;;
-      *)
-        lbl="com.agent-stack.flow" ;;
-    esac
-    if launchctl print "gui/$(id -u)/$lbl" >/dev/null 2>&1; then
-      if launchctl print "gui/$(id -u)/$lbl" 2>/dev/null | grep -q "state = running"; then
-        printf 'active\n'
-      else
-        printf 'inactive\n'
-      fi
-    else
-      printf 'inactive\n'
-    fi
-    return 0
-  fi
-  [ -n "${XDG_RUNTIME_DIR:-}" ] || export XDG_RUNTIME_DIR="/run/user/$(id -u)"
-  [ -n "${DBUS_SESSION_BUS_ADDRESS:-}" ] ||
-    export DBUS_SESSION_BUS_ADDRESS="unix:path=${XDG_RUNTIME_DIR}/bus"
-  s="$(systemctl --user is-active "$u" 2>/dev/null)"
+  s="$(_svc_q state "$u" 2>/dev/null || true)"
   case "$s" in
-    active|inactive|activating|deactivating|failed) printf '%s\n' "$s" ;;
+    active|inactive|activating|deactivating|failed|not-installed|unknown)
+      printf '%s\n' "$s" ;;
     "") printf 'unknown\n' ;;
     *) printf '%s\n' "$s" ;;
   esac
 }
-sys_state() { systemctl is-active "$1" 2>/dev/null || echo inactive; }
+sys_state() { svc_state "$1" 2>/dev/null || echo unknown; }
 # 急停标记：自主循环的 conductor 启动时会看它，有就立刻正常退出（不工作）。
 # 所有"服务没起来"的判断都必须先问这一句，否则急停期间 status/doctor 会
 # 把**按设计停着**的服务报成红叉——那会让人以为系统坏了，从而去"修"它。
@@ -778,11 +805,14 @@ PY
   # 推进器：问"该谁开"，不问"conductor 在不在"。切到 v3 之后按老名字检查，
   # doctor 会报"推进器未启用"而系统跑得好好的——假红叉比没检查更糟，
   # 因为它教人忽略这一行。
-  local _want="$(loop_unit)" _why
-  if systemctl --user is-enabled "$_want" >/dev/null 2>&1; then
+  local _want="$(loop_unit)" _why _enabled
+  _enabled="$(svc_enabled "$_want")"
+  if [ "$_enabled" = "enabled" ]; then
     ok "自主推进器已启用（${_want}，常驻会话，不是定时器）"
+  elif [ "$_enabled" = "unknown" ]; then
+    warn "$_want 启用状态未知（原生服务后端不可达或查询失败）"
   else
-    warn "$_want 未启用（自主循环不会自己跑；恢复：systemctl --user enable --now agent-flow）"
+    warn "$_want 未启用（自主循环不会自己跑；可用 agent_stack.ops.services.install/enable 对应后端恢复）"
   fi
   _why="$(loop_why)"
   [ -n "$_why" ] && { warn "推进器判定降级：$_why"; fail=1; }
@@ -966,12 +996,16 @@ PYEOF
   #      "网关连续不可达 / conductor 心跳超龄"时调 recover.py。
   #      所以这里查的是 supervisor 在不在，不是 agent-recover.timer。
   if [ -f "$STACK/scripts/recover.py" ]; then
-    if [ "$(svc_state agent-supervisor.service)" = "active" ]; then
+    local _sup_state
+    _sup_state="$(svc_state agent-supervisor.service)"
+    if [ "$_sup_state" = "active" ]; then
       ok "独立恢复路径在跑（agent-supervisor 事件驱动 → recover.py）"
-    elif [ "$(uname -s 2>/dev/null)" = "Darwin" ]; then
-      warn "macOS 无 agent-supervisor（它绑 systemd --user）：进程崩溃由 launchd KeepAlive 兜底，心跳看门狗缺位"
+    elif [ "$_sup_state" = "not-installed" ]; then
+      warn "agent-supervisor 未安装：当前服务后端不会自动拉起它；需要崩溃重启/事件恢复时可用 services.install 注册"
+    elif [ "$_sup_state" = "unknown" ]; then
+      warn "agent-supervisor 状态未知（原生服务后端不可达或查询失败）"
     else
-      warn "agent-supervisor 未运行：主执行器卡死/配置改坏时没人兜底"
+      warn "agent-supervisor 未运行（$_sup_state）：主执行器卡死/配置改坏时没人兜底"
     fi
   else
     bad "缺 scripts/recover.py → 没有独立恢复路径"; fail=1
@@ -990,39 +1024,47 @@ PYEOF
   #      推进器那一项取 `loop_unit()`（当前该开车的那个），不写死 conductor：
   #      写死之后切到 v3 的第二天这一行就永远红了，而"永远红的一行"教会人的
   #      是忽略 doctor 的输出——和上面那些退役 timer 造成的后果一模一样。
-  local down="" unseen="" st _want="$(loop_unit)"
-  if [ "$(uname -s 2>/dev/null)" = "Darwin" ] && ! command -v systemctl >/dev/null 2>&1; then
-    # macOS 没有 systemd / Hermes 的 user 总线单元：只查 launchd 模板
-    # （launchd/com.agent-stack.*.plist.template）覆盖的两个常驻进程，
-    # 不把"user 总线不可达"这种误导性红叉印给 macOS 用户。
-    for u in agent-dashboard "$_want"; do
-      st="$(svc_state "$u")"
-      [ "$st" = "active" ] || down="$down $u"
-    done
-    if halted; then
-      warn "急停中，按设计停着：$down"
-    elif [ -z "$down" ]; then
-      ok "macOS launchd 常驻运行中（agent-dashboard + ${_want}）"
-    else
-      warn "macOS 常驻未安装/未运行：${down}（装法见 launchd/README.md；hermes-gateway/agent-bridge/agent-supervisor 仅 Linux）"
-    fi
+  local down="" missing="" unseen="" active_n=0 total_n=0 st _want="$(loop_unit)"
+  local svc_backend units="" u
+  svc_backend="$(_svc_q backend 2>/dev/null || echo unknown)"
+  local -a expected_units=()
+  if [ "$svc_backend" = "systemd" ]; then
+    expected_units=(hermes-gateway hermes-dashboard agent-dashboard \
+           agent-bridge.path "$_want" agent-supervisor.service)
   else
-    for u in hermes-gateway hermes-dashboard agent-dashboard \
-             agent-bridge.path "$_want" agent-supervisor.service; do
-      st="$(svc_state "$u")"
-      [ "$st" = "active" ] || down="$down $u"
-      [ "$st" = "unknown" ] && unseen="$unseen $u"
-    done
-    if [ -n "$unseen" ]; then
-      # 连状态都取不到，就没有资格说人家没跑
-      bad "查不到这些常驻单元的状态（user 总线不可达？）：$unseen"; fail=1
-    elif [ -z "$down" ]; then
-      ok "6 个常驻单元全部 active"
-    elif halted; then
+    # launchd/Task Scheduler 没有 systemd 的 .path 单元；只检查已安装的
+    # agent-stack 任务和当前推进器，避免把 Linux 专属单元误报成平台缺位。
+    expected_units=(agent-dashboard "$_want" agent-supervisor.service)
+  fi
+  for u in "${expected_units[@]}"; do
+    case " $units " in *" $u "*) continue;; esac
+    units="$units $u"
+    total_n=$((total_n + 1))
+    st="$(svc_state "$u")"
+    case "$st" in
+      active) active_n=$((active_n + 1)) ;;
+      not-installed) missing="$missing $u" ;;
+      unknown) unseen="$unseen $u" ;;
+      *) down="$down $u" ;;
+    esac
+  done
+  if [ -n "$unseen" ]; then
+    # 连状态都取不到，就没有资格说人家没跑
+    bad "查不到这些服务的状态（$svc_backend 后端不可达？）：$unseen"; fail=1
+  fi
+  if [ -n "$missing" ]; then
+    warn "未安装：$missing（$svc_backend；用 services.install 生成并注册）"
+    [ -n "$down" ] && bad "未运行：$down"; fail=1
+  elif [ -n "$down" ]; then
+    if halted; then
       warn "急停中，按设计停着：$down"
     else
       bad "未运行：$down"; fail=1
     fi
+  elif [ "$active_n" -eq "$total_n" ] && [ "$total_n" -gt 0 ]; then
+    ok "$total_n 个常驻服务全部 active（$svc_backend）"
+  else
+    warn "常驻服务状态不完整：active=$active_n/$total_n"
   fi
 
   # 3a2. 到期维护真的有人做吗
@@ -1677,7 +1719,7 @@ cmd_dash() {
       local st; st="$(svc_state agent-dashboard)"
       if [ "$st" != "active" ]; then
         warn "看板未运行，正在拉起…"
-        systemctl --user start agent-dashboard 2>/dev/null; sleep 2
+        svc_ctl start agent-dashboard >/dev/null 2>&1 || true; sleep 2
       fi
       hdr "Agent 活动看板"
       local ip; ip="$(_primary_ip)"
@@ -1717,7 +1759,7 @@ cmd_console() {
       local st; st="$(svc_state agent-dashboard)"
       if [ "$st" != "active" ]; then
         warn "控制台服务未运行，正在拉起…"
-        systemctl --user start agent-dashboard 2>/dev/null; sleep 2
+        svc_ctl start agent-dashboard >/dev/null 2>&1 || true; sleep 2
       fi
       hdr "控制台 v4（Lancer）"
       local ip; ip="$(_primary_ip)"
@@ -1748,7 +1790,7 @@ cmd_enter() {
   done
   if [ "$dead" = "1" ]; then
     warn "有服务未启动，正在拉起…"
-    systemctl --user start hermes-gateway 2>/dev/null
+    svc_ctl start hermes-gateway >/dev/null 2>&1 || true
     sleep 3
   fi
 
@@ -1928,8 +1970,8 @@ PY
     # KillMode=control-group：停服务会连同它拉起的 hermes 会话一起杀掉
     local _n=0
     for u in $(loop_units_all); do
-      if systemctl --user is-active "$u" >/dev/null 2>&1; then
-        systemctl --user stop "$u" 2>/dev/null && { ok "已强停 ${u}（连同正在跑的会话）"; _n=$((_n+1)); }
+      if [ "$(svc_state "$u")" = "active" ]; then
+        svc_ctl stop "$u" >/dev/null 2>&1 && { ok "已强停 ${u}（连同正在跑的会话）"; _n=$((_n+1)); }
       fi
     done
     [ "$_n" = 0 ] && ok "没有推进器在跑（无需强停）"
@@ -1940,8 +1982,8 @@ PY
   # 4. 停监督者。**这一步不能省**：它会在推进器退出后把它拉起来——
   # 急停期间那就是在和人对干。业务定时器已全部退役
   # （systemd/retired/README.md），这里停的是**常驻监督者**。
-  if systemctl --user is-active agent-supervisor.service >/dev/null 2>&1; then
-    systemctl --user stop agent-supervisor.service 2>/dev/null \
+  if [ "$(svc_state agent-supervisor.service)" = "active" ]; then
+    svc_ctl stop agent-supervisor.service >/dev/null 2>&1 \
       && ok "已停 agent-supervisor（监督者）"
   else
     ok "监督者本来就没在跑"
@@ -1951,15 +1993,15 @@ PY
   for t in agent-recover.timer agent-daily-review.timer \
            agent-model-refresh.timer agent-model-sweep.timer \
            agent-maintenance.timer; do
-    if systemctl --user is-active "$t" >/dev/null 2>&1; then
-      systemctl --user stop "$t" 2>/dev/null && { ok "已停残留定时器 $t"; stopped=$((stopped+1)); }
+    if [ "$(svc_state "$t")" = "active" ]; then
+      svc_ctl stop "$t" >/dev/null 2>&1 && { ok "已停残留定时器 $t"; stopped=$((stopped+1)); }
     fi
   done
 
   # 5. 停消息桥（队列里再来的消息不会被处理）
-  systemctl --user stop agent-bridge.path 2>/dev/null
-  systemctl --user is-active agent-bridge.path >/dev/null 2>&1 \
-    || ok "已停 agent-bridge.path"
+  svc_ctl stop agent-bridge.path >/dev/null 2>&1 || true
+  [ "$(svc_state agent-bridge.path)" != "active" ] \
+    && ok "已停 agent-bridge.path"
 
   # 5.5 Hermes 侧的闸（免费能力，原来没用上）。
   # `hermes pause` 会停 cron / kanban dispatch / 新 gateway 回合。
@@ -1976,8 +2018,8 @@ PY
   # 6. 复查：正在收尾的 recover 可能在上面的间隙把服务拉回来
   sleep 2
   for u in $(loop_units_all) agent-bridge.path; do
-    if systemctl --user is-active "$u" >/dev/null 2>&1; then
-      systemctl --user stop "$u" 2>/dev/null \
+    if [ "$(svc_state "$u")" = "active" ]; then
+      svc_ctl stop "$u" >/dev/null 2>&1 \
         && warn "$u 被 recover 拉回来过，已再次停止"
     fi
   done
@@ -2007,9 +2049,9 @@ cmd_resume() {
   # 切到 v3 之后 `resume` 若还去 start conductor，等于在急停恢复这一步
   # 把系统悄悄切回 v2——而这正是没人会注意到的那种回退。
   local _want="$(loop_unit)"
-  systemctl --user start agent-bridge.path 2>/dev/null && ok "已恢复 agent-bridge.path（inotify 监听）"
-  systemctl --user start "$_want" 2>/dev/null && ok "已恢复 $_want"
-  systemctl --user start agent-supervisor.service 2>/dev/null \
+  svc_ctl start agent-bridge.path >/dev/null 2>&1 && ok "已恢复 agent-bridge.path（inotify 监听）"
+  svc_ctl start "$_want" >/dev/null 2>&1 && ok "已恢复 $_want"
+  svc_ctl start agent-supervisor.service >/dev/null 2>&1 \
     && ok "已恢复 agent-supervisor（事件驱动监督）"
 
   # Hermes 侧最后解除（和 halt 的顺序相反：先让 agent-stack 起来，
@@ -2021,8 +2063,8 @@ cmd_resume() {
 
   sleep 2
   echo
-  local a; a="$(systemctl --user is-active "$_want" 2>/dev/null)"
-  local p; p="$(systemctl --user is-active agent-bridge.path 2>/dev/null)"
+  local a; a="$(svc_state "$_want")"
+  local p; p="$(svc_state agent-bridge.path)"
   if [ "$a" = "active" ] && [ "$p" = "active" ]; then
     ok "系统已恢复运行（$_want=$a bridge=${p}）"
   else
@@ -2067,7 +2109,7 @@ PY
 
 cmd_supervisor() {
   hdr "监督者"
-  local s; s="$(systemctl --user is-active agent-supervisor.service 2>/dev/null)"
+  local s; s="$(svc_state agent-supervisor.service)"
   if [ "$s" = "active" ]; then ok "agent-supervisor  $s"; else bad "agent-supervisor  $s"; fi
   python3 - <<'PY' 2>/dev/null
 import json, pathlib
@@ -2199,14 +2241,14 @@ case "${1:-enter}" in
     case "${1:-status}" in
       start)
         rm -f "$HOME/life/HALTED"  # stop 写下的旗，start 时清掉
-        systemctl --user start "$_cu"
+        svc_ctl start "$_cu"
         echo "已启动推进器（${_cu}）：一个会话，做完一件审查通过才开下一件"
         ;;
       stop)
         touch "$HOME/life/HALTED"
         # 光写文件不够：喊一声让推进器立刻重查停止标记（否则要等睡满）。
         python3 "$STACK/scripts/wake.py" halt >/dev/null 2>&1 || true
-        echo "已请求停止：做完当前这件就退（也可以 systemctl --user stop $(basename "$_cu" .service)）"
+        echo "已请求停止：做完当前这件就退（也可以用 services.stop 或对应平台服务命令停止 $(basename "$_cu" .service)）"
         echo "  v3 的 flow 认的是急停旗：agent-stack halt（写 ~/life/HALTED，下一轮不再接活）"
         ;;
       status)

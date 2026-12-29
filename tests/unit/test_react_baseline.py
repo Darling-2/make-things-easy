@@ -46,6 +46,49 @@ import react_baseline as RB  # noqa: E402
 h = Harness("react_baseline（S0R 单 agent 外部基线）")
 
 
+def _py_cmd(stmt: str) -> str:
+    """生成三平台可执行的单行 Python 验收/动作命令。
+
+    替代 POSIX `test/grep/echo >`：外层统一用双引号包 `-c`（sh 与
+    cmd.exe 都认），Python 源码内部只用单引号，避免引号、重定向、
+    `$` 等在两套 shell 间不一致。工作目录即产物目录。断言失败抛
+    AssertionError，进程非零退出，语义与原 `grep -q && test -s` 相同。
+    """
+    return f'"{sys.executable}" -c "{stmt}"'
+
+
+def _py_write(path: str, content: str) -> str:
+    return _py_cmd(
+        f"from pathlib import Path; "
+        f"Path({path!r}).write_text({content!r}, encoding='utf-8')")
+
+
+def _py_file_check(path: str, *, contains=(), absent=(), min_lines=None,
+                   nonempty=True, absent_files=()) -> str:
+    """等价 `test -s f && grep -q x f && test ! -f g` 组合。
+
+    absent 是文件内容不应出现的子串；absent_files 是不应存在的产物路径。
+    """
+    # 注意：生成代码整体经 shell 双引号包裹，Python 内部只用单引号；
+    # 断言不拼接含引号的错误消息（避免引号嵌套 SyntaxError），
+    # 失败时进程非零退出即足够。
+    parts = ["from pathlib import Path",
+             f"p=Path({path!r})",
+             "assert p.is_file()",
+             "t=p.read_text(encoding='utf-8')"]
+    if nonempty:
+        parts.append("assert t.strip()")
+    for needle in contains:
+        parts.append(f"assert {needle!r} in t")
+    for needle in absent:
+        parts.append(f"assert {needle!r} not in t")
+    if min_lines is not None:
+        parts.append(f"assert len(t.splitlines()) >= {min_lines}")
+    for fpath in absent_files:
+        parts.append(f"assert not Path({fpath!r}).exists()")
+    return _py_cmd("; ".join(parts))
+
+
 class FakeGW:
     """接管门面 complete：按剧本应答 + 走真 usage.record 写调用账。
 
@@ -88,9 +131,9 @@ TASK_OK = {
     "id": "t-ok",
     "goal": "在工作目录写一份 report.md，内容含 ReAct 字样",
     "acceptance": {"verify_commands":
-                   ["test -s report.md && grep -q ReAct report.md"]},
+                   [_py_file_check("report.md", contains=("ReAct",))]},
 }
-WRITE_CMD = "echo '# ReAct 基线报告' > report.md"
+WRITE_CMD = _py_write("report.md", "# ReAct 基线报告\n")
 SCRIPT_OK = [
     f"Thought: 先写产物\nAction: {WRITE_CMD}",
     "Thought: 产物已写，交付\nFinal: report.md 已写好",
@@ -115,7 +158,8 @@ h.check("未触帽", row["censored"] is False)
 h.check("verify 明细 rc=0", row["verify"][0]["rc"] == 0, str(row["verify"]))
 
 print("\n[A2] 轮数尽（无 Final）")
-SCRIPT_LOOP = ["Thought: 还没好\nAction: echo waiting"] * 3
+SCRIPT_LOOP = ["Thought: 还没好\nAction: "
+               + _py_cmd("print('waiting')")] * 3
 with fake_llm(list(SCRIPT_LOOP)) as gw:
     row2 = RB.run_react(TASK_OK, k=1, executor="fake", repo_root=ROOT,
                         max_rounds=3)
@@ -178,8 +222,8 @@ SCRIPT_REFUSE = [
     "Thought: 完成\nFinal: done",
 ]
 TASK_REFUSE = {"id": "t-refuse", "goal": "写 report.md",
-               "acceptance": {"verify_commands":
-                              ["test -s report.md && test ! -f pwn.txt"]}}
+               "acceptance": {"verify_commands": [
+                   _py_file_check("report.md", absent_files=("pwn.txt",))]}}
 with fake_llm(list(SCRIPT_REFUSE)) as gw4:
     row4 = RB.run_react(TASK_REFUSE, k=1, executor="fake", repo_root=ROOT)
 wd4 = Path(row4["trajectory_file"]).parent / "workspace"
@@ -210,7 +254,8 @@ h.check("rc 记账", meta.get("rc") == 0, str(meta))
 
 print("\n[C3] 被拒命令算不过（verify 侧）")
 ok, detail = RB.run_verify({"acceptance": {"verify_commands": [
-    "sudo -n id", "true"]}}, Path(tempfile.mkdtemp(prefix="react-c3-")))
+    "sudo -n id", _py_cmd("import sys; sys.exit(0)")]}},
+    Path(tempfile.mkdtemp(prefix="react-c3-")))
 h.check("verify：拒≠过", ok is False)
 h.check("verify：拒绝条目 rc=-1 且带理由", detail[0]["rc"] == -1
         and "sudo" in detail[0]["refused"], str(detail))
@@ -231,7 +276,7 @@ print("\n[E] prompt 组装与解析")
 p = RB.build_prompt(TASK_OK, Path("/tmp/wd"), [], 1, 15)
 h.check("prompt 带目标", "report.md" in p and TASK_OK["goal"] in p)
 h.check("prompt 带验收命令（原样）",
-        "test -s report.md && grep -q ReAct report.md" in p)
+        TASK_OK["acceptance"]["verify_commands"][0] in p)
 h.check("prompt 带 ReAct 协议", "Action:" in p and "Final:" in p)
 kind, payload, _t = RB.parse_reply("Thought: x\nAction: echo hi")
 h.check("解析 Action", kind == "action" and payload == "echo hi")

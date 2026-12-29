@@ -27,7 +27,9 @@ topic。而"别让两个同时跑"原先只写在 `systemd/agent-flow.service` �
      退化成 current**——2026-11-04 那次切换就是被一个跑着旧代码的看门狗在
      1 秒内撤销的，而当时 `git diff` 干净、md5 一致、全量测试全绿。
 
-需要 `fcntl`，只能在 Linux 上跑真判定；非 Linux 打印原因后以 0 退出。
+租约使用 POSIX `fcntl.flock`，因此在 Linux 与 macOS 上都可真实运行；
+Windows 仍由文件锁端口的平台实现决定。systemd 命令全部通过注入的假
+runner 验证，不依赖本机用户总线。
 """
 
 from __future__ import annotations
@@ -41,11 +43,6 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent.parent
 sys.path.insert(0, str(ROOT / "src"))
-
-if not sys.platform.startswith("linux"):
-    print("跳过 test_engine：租约用 fcntl.flock，Windows/mac 上只能验一半。"
-          "真判定在设备上跑。")
-    sys.exit(0)
 
 from agent_stack.ops import engine as EN                                # noqa: E402
 

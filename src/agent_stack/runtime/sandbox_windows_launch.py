@@ -1,0 +1,1035 @@
+"""Windows AppContainer 启动器。
+
+由父进程以普通 Python 进程启动：
+
+    python -m agent_stack.runtime.sandbox_windows_launch <base64-spec> -- <argv>
+
+启动器负责：
+
+1. 创建一次性 AppContainer profile；
+2. 准备 overlay/tmpfs 副本与每会话 HOME；
+3. 按 AppContainer SID 写精确 DACL；
+4. 创建 Job Object 并以 ``CREATE_SUSPENDED`` 启动子进程；
+5. 转发标准句柄、等待退出、传播退出码；
+6. 清理 ACL、profile、临时副本。
+
+任何启动期异常都写 stderr 并返回非 0；不会静默回退到裸执行。
+"""
+
+from __future__ import annotations
+
+import ctypes
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import traceback
+from ctypes import c_char_p, c_int, c_size_t, c_uint32, c_void_p
+from pathlib import Path
+from typing import Any
+
+from .sandbox_windows import (
+    CREATE_SUSPENDED,
+    CREATE_UNICODE_ENVIRONMENT,
+    DENY_ACCESS,
+    EXTENDED_STARTUPINFO_PRESENT,
+    GENERIC_ALL,
+    GENERIC_READ,
+    GENERIC_WRITE,
+    GRANT_ACCESS,
+    INTERNET_CLIENT_SID,
+    JOB_OBJECT_LIMIT_ACTIVE_PROCESS,
+    JOB_OBJECT_LIMIT_JOB_MEMORY,
+    JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+    JOB_OBJECT_LIMIT_PROCESS_MEMORY,
+    OBJECT_INHERIT_ACE,
+    CONTAINER_INHERIT_ACE,
+    PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES,
+    PRIVATE_NETWORK_CLIENT_SERVER_SID,
+    WRITE_DENY_MASK,
+    build_child_env,
+    decode_spec,
+    map_cwd,
+    normalize_windows_path,
+    path_key,
+    rewrite_argv_for_mappings,
+)
+
+# ---------------------------------------------------------------------------
+# ctypes 类型
+# ---------------------------------------------------------------------------
+
+DWORD = c_uint32
+BOOL = c_int
+HANDLE = c_void_p
+LPCWSTR = ctypes.c_wchar_p
+LPVOID = c_void_p
+
+
+class _LARGE_INTEGER(ctypes.Union):
+    _fields_ = [
+        ("LowPart", DWORD),
+        ("HighPart", c_int),
+        ("QuadPart", ctypes.c_longlong),
+    ]
+
+
+class _JOBOBJECT_BASIC_LIMIT_INFORMATION(ctypes.Structure):
+    _fields_ = [
+        ("PerProcessUserTimeLimit", _LARGE_INTEGER),
+        ("PerJobUserTimeLimit", _LARGE_INTEGER),
+        ("LimitFlags", DWORD),
+        ("MinimumWorkingSetSize", c_size_t),
+        ("MaximumWorkingSetSize", c_size_t),
+        ("ActiveProcessLimit", DWORD),
+        ("Affinity", c_size_t),
+        ("PriorityClass", DWORD),
+        ("SchedulingClass", DWORD),
+    ]
+
+
+class _IO_COUNTERS(ctypes.Structure):
+    _fields_ = [
+        ("ReadOperationCount", ctypes.c_ulonglong),
+        ("WriteOperationCount", ctypes.c_ulonglong),
+        ("OtherOperationCount", ctypes.c_ulonglong),
+        ("ReadTransferCount", ctypes.c_ulonglong),
+        ("WriteTransferCount", ctypes.c_ulonglong),
+        ("OtherTransferCount", ctypes.c_ulonglong),
+    ]
+
+
+class _JOBOBJECT_EXTENDED_LIMIT_INFORMATION(ctypes.Structure):
+    _fields_ = [
+        ("BasicLimitInformation", _JOBOBJECT_BASIC_LIMIT_INFORMATION),
+        ("IoInfo", _IO_COUNTERS),
+        ("ProcessMemoryLimit", c_size_t),
+        ("JobMemoryLimit", c_size_t),
+        ("PeakProcessMemoryUsed", c_size_t),
+        ("PeakJobMemoryUsed", c_size_t),
+    ]
+
+
+class _SID_AND_ATTRIBUTES(ctypes.Structure):
+    _fields_ = [("Sid", c_void_p), ("Attributes", DWORD)]
+
+
+class _SECURITY_CAPABILITIES(ctypes.Structure):
+    _fields_ = [
+        ("AppContainerSid", c_void_p),
+        ("Capabilities", ctypes.POINTER(_SID_AND_ATTRIBUTES)),
+        ("CapabilityCount", DWORD),
+        ("Reserved", DWORD),
+    ]
+
+
+class _STARTUPINFOW(ctypes.Structure):
+    _fields_ = [
+        ("cb", DWORD),
+        ("lpReserved", LPCWSTR),
+        ("lpDesktop", LPCWSTR),
+        ("lpTitle", LPCWSTR),
+        ("dwX", DWORD),
+        ("dwY", DWORD),
+        ("dwXSize", DWORD),
+        ("dwYSize", DWORD),
+        ("dwXCountChars", DWORD),
+        ("dwYCountChars", DWORD),
+        ("dwFillAttribute", DWORD),
+        ("dwFlags", DWORD),
+        ("wShowWindow", ctypes.c_ushort),
+        ("cbReserved2", ctypes.c_ushort),
+        ("lpReserved2", c_void_p),
+        ("hStdInput", HANDLE),
+        ("hStdOutput", HANDLE),
+        ("hStdError", HANDLE),
+    ]
+
+
+class _PROCESS_INFORMATION(ctypes.Structure):
+    _fields_ = [
+        ("hProcess", HANDLE),
+        ("hThread", HANDLE),
+        ("dwProcessId", DWORD),
+        ("dwThreadId", DWORD),
+    ]
+
+
+class _STARTUPINFOEXW(ctypes.Structure):
+    _fields_ = [
+        ("StartupInfo", _STARTUPINFOW),
+        ("lpAttributeList", c_void_p),
+    ]
+
+
+class _TRUSTEE(ctypes.Structure):
+    _fields_ = [
+        ("pMultipleTrustee", c_void_p),
+        ("MultipleTrusteeOperation", DWORD),
+        ("TrusteeForm", DWORD),
+        ("TrusteeType", DWORD),
+        ("ptstrName", c_void_p),
+    ]
+
+
+class _EXPLICIT_ACCESS(ctypes.Structure):
+    _fields_ = [
+        ("grfAccessPermissions", DWORD),
+        ("grfAccessMode", DWORD),
+        ("grfInheritance", DWORD),
+        ("Trustee", _TRUSTEE),
+    ]
+
+
+class _ACL_SIZE_INFORMATION(ctypes.Structure):
+    _fields_ = [
+        ("AclBytesInUse", DWORD),
+        ("AclBytesFree", DWORD),
+        ("AceCount", DWORD),
+    ]
+
+
+class _ACE_HEADER(ctypes.Structure):
+    _fields_ = [
+        ("AceType", ctypes.c_ubyte),
+        ("AceFlags", ctypes.c_ubyte),
+        ("AceSize", ctypes.c_ushort),
+    ]
+
+
+class _ACCESS_ALLOWED_ACE(ctypes.Structure):
+    _fields_ = [
+        ("Header", _ACE_HEADER),
+        ("Mask", DWORD),
+        ("SidStart", DWORD),
+    ]
+
+
+# ---------------------------------------------------------------------------
+# Win32 API 绑定（仅 Windows 启动器实际运行时加载）
+# ---------------------------------------------------------------------------
+
+_API_CACHE: dict[str, ctypes.WinDLL] = {}
+
+
+def _dll(name: str) -> ctypes.WinDLL:
+    if name not in _API_CACHE:
+        _API_CACHE[name] = ctypes.WinDLL(name, use_last_error=True)
+    return _API_CACHE[name]
+
+
+def _api():
+    userenv = _dll("userenv.dll")
+    advapi32 = _dll("advapi32.dll")
+    kernel32 = _dll("kernel32.dll")
+
+    userenv.CreateAppContainerProfileW.restype = ctypes.c_long
+    userenv.CreateAppContainerProfileW.argtypes = [
+        LPCWSTR, LPCWSTR, LPCWSTR, c_void_p, DWORD, ctypes.POINTER(c_void_p)
+    ]
+    userenv.DeleteAppContainerProfileW.restype = ctypes.c_long
+    userenv.DeleteAppContainerProfileW.argtypes = [LPCWSTR]
+    userenv.DeriveAppContainerSidFromAppContainerNameW.restype = ctypes.c_long
+    userenv.DeriveAppContainerSidFromAppContainerNameW.argtypes = [
+        LPCWSTR, ctypes.POINTER(c_void_p)
+    ]
+
+    advapi32.GetNamedSecurityInfoW.restype = DWORD
+    advapi32.GetNamedSecurityInfoW.argtypes = [
+        LPCWSTR, DWORD, DWORD,
+        ctypes.POINTER(c_void_p), ctypes.POINTER(c_void_p),
+        ctypes.POINTER(c_void_p), ctypes.POINTER(c_void_p),
+        ctypes.POINTER(c_void_p),
+    ]
+    advapi32.SetNamedSecurityInfoW.restype = DWORD
+    advapi32.SetNamedSecurityInfoW.argtypes = [
+        LPCWSTR, DWORD, DWORD, c_void_p, c_void_p, c_void_p, c_void_p
+    ]
+    advapi32.SetEntriesInAclW.restype = DWORD
+    advapi32.SetEntriesInAclW.argtypes = [
+        DWORD, ctypes.POINTER(_EXPLICIT_ACCESS), c_void_p,
+        ctypes.POINTER(c_void_p),
+    ]
+    advapi32.GetAce.restype = BOOL
+    advapi32.GetAce.argtypes = [c_void_p, DWORD, ctypes.POINTER(c_void_p)]
+    advapi32.GetAclInformation.restype = BOOL
+    advapi32.GetAclInformation.argtypes = [
+        c_void_p, c_void_p, DWORD, DWORD
+    ]
+    advapi32.DeleteAce.restype = BOOL
+    advapi32.DeleteAce.argtypes = [c_void_p, DWORD]
+    advapi32.EqualSid.restype = BOOL
+    advapi32.EqualSid.argtypes = [c_void_p, c_void_p]
+    advapi32.ConvertStringSidToSidW.restype = BOOL
+    advapi32.ConvertStringSidToSidW.argtypes = [LPCWSTR, ctypes.POINTER(c_void_p)]
+    advapi32.FreeSid.restype = c_void_p
+    advapi32.FreeSid.argtypes = [c_void_p]
+
+    kernel32.CreateJobObjectW.restype = HANDLE
+    kernel32.CreateJobObjectW.argtypes = [c_void_p, LPCWSTR]
+    kernel32.SetInformationJobObject.restype = BOOL
+    kernel32.SetInformationJobObject.argtypes = [
+        HANDLE, DWORD, c_void_p, DWORD
+    ]
+    kernel32.AssignProcessToJobObject.restype = BOOL
+    kernel32.AssignProcessToJobObject.argtypes = [HANDLE, HANDLE]
+    kernel32.CreateProcessW.restype = BOOL
+    kernel32.CreateProcessW.argtypes = [
+        LPCWSTR, LPCWSTR, c_void_p, c_void_p, BOOL, DWORD,
+        c_void_p, LPCWSTR, c_void_p, c_void_p,
+    ]
+    kernel32.InitializeProcThreadAttributeList.restype = BOOL
+    kernel32.InitializeProcThreadAttributeList.argtypes = [
+        c_void_p, DWORD, DWORD, ctypes.POINTER(c_size_t)
+    ]
+    kernel32.UpdateProcThreadAttribute.restype = BOOL
+    kernel32.UpdateProcThreadAttribute.argtypes = [
+        c_void_p, DWORD, DWORD, c_void_p, c_size_t, c_void_p, c_void_p
+    ]
+    kernel32.ResumeThread.restype = DWORD
+    kernel32.ResumeThread.argtypes = [HANDLE]
+    kernel32.WaitForSingleObject.restype = DWORD
+    kernel32.WaitForSingleObject.argtypes = [HANDLE, DWORD]
+    kernel32.GetExitCodeProcess.restype = BOOL
+    kernel32.GetExitCodeProcess.argtypes = [HANDLE, ctypes.POINTER(DWORD)]
+    kernel32.GetStdHandle.restype = HANDLE
+    kernel32.GetStdHandle.argtypes = [DWORD]
+    kernel32.DuplicateHandle.restype = BOOL
+    kernel32.DuplicateHandle.argtypes = [
+        HANDLE, HANDLE, HANDLE, ctypes.POINTER(HANDLE),
+        DWORD, BOOL, DWORD
+    ]
+    kernel32.CloseHandle.restype = BOOL
+    kernel32.CloseHandle.argtypes = [HANDLE]
+    kernel32.LocalFree.restype = HANDLE
+    kernel32.LocalFree.argtypes = [HANDLE]
+
+    return userenv, advapi32, kernel32
+
+
+def _win32_path(path: str) -> str:
+    """给超长路径加 \\?\\ 前缀；UNC 使用 \\?\\UNC\\。"""
+    if path.startswith("\\\\?\\"):
+        return path
+    if path.startswith("\\\\"):
+        return "\\\\?\\UNC\\" + path[2:]
+    return "\\\\?\\" + path
+
+
+def _raise_win32(error: int, what: str) -> None:
+    message = ctypes.WinError(error)
+    raise RuntimeError(f"{what} 失败（Win32 {error}）：{message}")
+
+
+# ---------------------------------------------------------------------------
+# Profile / SID
+# ---------------------------------------------------------------------------
+
+def create_profile(profile_name: str) -> c_void_p:
+    userenv, _, _ = _api()
+    sid = c_void_p()
+    hr = userenv.CreateAppContainerProfileW(
+        profile_name, profile_name, "Agent Stack sandbox",
+        None, 0, ctypes.byref(sid),
+    )
+    if hr == 0:
+        return sid
+    # ERROR_ALREADY_EXISTS = 0x800700B7。uuid 碰撞概率极低；若发生则派生
+    # 已有 SID，清理时删除该一次性 profile。
+    if hr == 0x800700B7:
+        derived = c_void_p()
+        hr2 = userenv.DeriveAppContainerSidFromAppContainerNameW(
+            profile_name, ctypes.byref(derived)
+        )
+        if hr2 == 0:
+            return derived
+        _raise_win32(hr2, "DeriveAppContainerSidFromAppContainerName")
+    raise RuntimeError(
+        f"CreateAppContainerProfileW({profile_name}) 失败 HRESULT=0x{hr & 0xFFFFFFFF:08X}"
+    )
+
+
+def delete_profile(profile_name: str, *, strict: bool = False) -> None:
+    userenv, _, _ = _api()
+    hr = userenv.DeleteAppContainerProfileW(profile_name)
+    if hr != 0:
+        message = (
+            f"清理 AppContainer profile {profile_name} 失败 "
+            f"HRESULT=0x{hr & 0xFFFFFFFF:08X}"
+        )
+        if strict:
+            raise RuntimeError(message)
+        print(f"[agent-stack-windows] 警告：{message}", file=sys.stderr)
+
+
+# ---------------------------------------------------------------------------
+# ACL
+# ---------------------------------------------------------------------------
+
+def _get_dacl(path: str):
+    _, advapi32, _ = _api()
+    old_acl = c_void_p()
+    sd = c_void_p()
+    rc = advapi32.GetNamedSecurityInfoW(
+        _win32_path(path), 1, 0x00000004,
+        None, None, ctypes.byref(old_acl), None, ctypes.byref(sd),
+    )
+    if rc != 0:
+        _raise_win32(rc, f"GetNamedSecurityInfoW({path})")
+    return old_acl, sd
+
+
+def _explicit_access(sid: c_void_p, mask: int, mode: int,
+                     inheritance: int) -> _EXPLICIT_ACCESS:
+    entry = _EXPLICIT_ACCESS()
+    entry.grfAccessPermissions = mask
+    entry.grfAccessMode = mode
+    entry.grfInheritance = inheritance
+    entry.Trustee.pMultipleTrustee = None
+    entry.Trustee.MultipleTrusteeOperation = 0
+    entry.Trustee.TrusteeForm = 0  # TRUSTEE_IS_SID
+    entry.Trustee.TrusteeType = 0  # TRUSTEE_IS_UNKNOWN
+    entry.Trustee.ptstrName = sid.value or 0
+    return entry
+
+
+def apply_acl(
+    sid: c_void_p,
+    entries: list[dict[str, Any]],
+    applied: list[str] | None = None,
+) -> list[str]:
+    """按 SID 合并 allow/deny ACE；成功处理的路径实时写入 ``applied``。"""
+    _, advapi32, _ = _api()
+    if applied is None:
+        applied = []
+
+    # Deny 先写，保证同一对象上的拒绝优先于继承/已有允许。
+    ordered = sorted(entries, key=lambda e: 0 if e.get("deny") else 1)
+    for entry in ordered:
+        path = entry["path"]
+        if not Path(path).exists():
+            # 缺失路径没有 DACL 可写；调用方应在 prepare 阶段创建显式可写
+            # 文件/目录。只读/隐藏路径缺失时子进程本来也会得到“不存在”。
+            print(
+                f"[agent-stack-windows] 跳过不存在路径的 ACL：{path}",
+                file=sys.stderr,
+            )
+            continue
+        try:
+            is_dir = Path(path).is_dir()
+        except OSError:  # noqa: swallow（无法判断类型时按计划继承标志处理）
+            is_dir = entry.get("expected_kind") == "dir"
+        inheritance = (
+            OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE
+            if is_dir and entry.get("inherit", True)
+            else 0
+        )
+        access = _explicit_access(
+            sid,
+            int(entry.get("mask", GENERIC_ALL)),
+            DENY_ACCESS if entry.get("deny") else GRANT_ACCESS,
+            inheritance,
+        )
+        old_acl, sd = _get_dacl(path)
+        new_acl = c_void_p()
+        rc = advapi32.SetEntriesInAclW(
+            1, ctypes.byref(access), old_acl, ctypes.byref(new_acl)
+        )
+        if rc != 0:
+            if sd.value:
+                advapi32.LocalFree(sd)
+            _raise_win32(rc, f"SetEntriesInAclW({path})")
+        rc = advapi32.SetNamedSecurityInfoW(
+            _win32_path(path), 1, 0x00000004,
+            None, None, new_acl, None,
+        )
+        if new_acl.value:
+            advapi32.LocalFree(new_acl)
+        if sd.value:
+            advapi32.LocalFree(sd)
+        if rc != 0:
+            _raise_win32(rc, f"SetNamedSecurityInfoW({path})")
+        applied.append(path)
+    return applied
+
+
+def parse_integrity_level(icacls_output: str) -> str:
+    """从 ``icacls`` 输出解析 Mandatory Label 级别；缺省按 Medium 处理。"""
+    match = re.search(
+        r"Mandatory Label\\([A-Za-z]+) Mandatory Level",
+        icacls_output or "",
+        flags=re.IGNORECASE,
+    )
+    if not match:
+        return "m"
+    level = match.group(1).lower()
+    return {
+        "low": "l",
+        "medium": "m",
+        "high": "h",
+    }.get(level, "m")
+
+
+def _icacls(path: str, *args: str, timeout: int = 300) -> subprocess.CompletedProcess:
+    return subprocess.run(
+        ["icacls.exe", str(path), *args],
+        capture_output=True,
+        text=True,
+        timeout=timeout,
+        check=False,
+    )
+
+
+def detect_integrity_level(path: str) -> str:
+    try:
+        proc = _icacls(path)
+        if proc.returncode == 0:
+            return parse_integrity_level(proc.stdout)
+    except (OSError, subprocess.SubprocessError):  # noqa: swallow（查询失败时按默认 Medium 恢复）
+        pass
+    return "m"
+
+
+def set_integrity_level(
+    path: str, level: str, *, is_dir: bool, recursive: bool = False
+) -> None:
+    """用系统 icacls 设置/恢复 Mandatory Label。
+
+    AppContainer 是 Low Integrity；仅给 DACL 写权限不足以写 Medium 标签对象。
+    目录使用 CI/OI 继承，递归只用于需要修改既有文件的宿主可写树。
+    """
+    level = level.lower()
+    if level not in {"l", "m", "h"}:
+        raise ValueError(f"非法完整性级别：{level}")
+    if is_dir:
+        args = ["/setintegritylevel", f"(CI)(OI){level.upper()}"]
+        if recursive:
+            args.extend(["/T", "/C", "/Q"])
+    else:
+        args = ["/setintegritylevel", level.upper()]
+    proc = _icacls(path, *args)
+    if proc.returncode != 0:
+        # 不把标签失败伪装成成功；但调用方决定是中止还是告警。
+        raise RuntimeError(
+            f"icacls 设置完整性级别失败 {path}: {proc.stderr.strip()}"
+            or f"rc={proc.returncode}"
+        )
+
+
+def revoke_sid_aces(path: str, sid: c_void_p) -> None:
+    """删除该 AppContainer SID 在一个对象上的全部 ACE；失败只告警。"""
+    _, advapi32, _ = _api()
+    try:
+        old_acl, sd = _get_dacl(path)
+        if not old_acl.value:
+            if sd.value:
+                advapi32.LocalFree(sd)
+            return
+
+        info = _ACL_SIZE_INFORMATION()
+        if not advapi32.GetAclInformation(
+            old_acl, ctypes.byref(info), ctypes.sizeof(info), 2
+        ):
+            if sd.value:
+                advapi32.LocalFree(sd)
+            return
+
+        for index in range(int(info.AceCount) - 1, -1, -1):
+            ace_ptr = c_void_p()
+            if not advapi32.GetAce(old_acl, index, ctypes.byref(ace_ptr)):
+                continue
+            if not ace_ptr.value:
+                continue
+            header = ctypes.cast(ace_ptr, ctypes.POINTER(_ACE_HEADER)).contents
+            if header.AceType not in (0, 1):  # ACCESS_ALLOWED/DENIED_ACE_TYPE
+                continue
+            ace = ctypes.cast(
+                ace_ptr, ctypes.POINTER(_ACCESS_ALLOWED_ACE)
+            ).contents
+            sid_start = ctypes.addressof(ace) + 8
+            if advapi32.EqualSid(sid, ctypes.c_void_p(sid_start)):
+                advapi32.DeleteAce(old_acl, index)
+
+        rc = advapi32.SetNamedSecurityInfoW(
+            _win32_path(path), 1, 0x00000004,
+            None, None, old_acl, None,
+        )
+        if sd.value:
+            advapi32.LocalFree(sd)
+        if rc != 0:
+            print(
+                f"[agent-stack-windows] 警告：清理 ACL 失败 {path} "
+                f"Win32 {rc}", file=sys.stderr,
+            )
+    except Exception as exc:  # noqa: swallow（清理失败不能覆盖子进程退出码）
+        print(
+            f"[agent-stack-windows] 警告：清理 ACL 异常 {path}: "
+            f"{type(exc).__name__}: {exc}", file=sys.stderr,
+        )
+
+
+# ---------------------------------------------------------------------------
+# 临时副本 / tmpfs 映射
+# ---------------------------------------------------------------------------
+
+def _safe_name(path: str) -> str:
+    name = Path(path).name or "root"
+    return re.sub(r"[^A-Za-z0-9_.-]+", "-", name)[:80] or "root"
+
+
+def _external_symlink_targets(dest_root: Path, source_root: Path) -> list[str]:
+    targets: list[str] = []
+    source_norm = os.path.normcase(os.path.abspath(source_root))
+    for root, dirs, files in os.walk(dest_root):
+        for name in (*dirs, *files):
+            link = Path(root) / name
+            if not link.is_symlink():
+                continue
+            target = os.readlink(link)
+            if not os.path.isabs(target):
+                target = str((link.parent / target).resolve())
+            target = os.path.normpath(target)
+            target_case = os.path.normcase(target)
+            if target_case != source_norm and not target_case.startswith(
+                source_norm + os.sep
+            ):
+                if target not in targets:
+                    targets.append(target)
+    return targets
+
+
+def prepare_runtime_paths(spec: dict[str, Any]) -> dict[str, Any]:
+    root = Path(spec["session_root"])
+    root.mkdir(parents=True, exist_ok=True)
+    home = root / "home"
+    (home / "AppData" / "Local").mkdir(parents=True, exist_ok=True)
+    (home / "AppData" / "Roaming").mkdir(parents=True, exist_ok=True)
+
+    mappings: dict[str, str] = {}
+    extra_grants: list[dict[str, Any]] = []
+    extra_denies: list[dict[str, Any]] = []
+
+    # 显式声明的可写文件/目录必须在写 DACL 前存在；缺失父目录不递归创建，
+    # 避免把调用方误写的多层路径悄悄变成宿主目录。
+    for raw in spec.get("writable_files", ()):
+        target = Path(raw)
+        if target.exists():
+            if target.is_dir():
+                raise RuntimeError(f"writable_files 指向目录：{target}")
+            continue
+        if not target.parent.is_dir():
+            raise RuntimeError(
+                f"writable_files 的父目录不存在，拒绝递归创建：{target.parent}"
+            )
+        target.touch(exist_ok=True)
+
+    for raw in spec.get("writable_paths", ()):
+        target = Path(raw)
+        if target.exists():
+            if not target.is_dir():
+                raise RuntimeError(f"writable_paths 不是目录：{target}")
+            continue
+        if not target.parent.is_dir():
+            raise RuntimeError(
+                f"writable_paths 的父目录不存在，拒绝递归创建：{target.parent}"
+            )
+        target.mkdir(exist_ok=True)
+
+    # tmpfs：Windows 没有挂载点，统一用每会话空暂存目录/文件实现“写后丢弃”。
+    # 已存在的宿主路径不删除、不重命名；对原路径加写拒绝 ACE，静态 argv/cwd
+    # 改写指向暂存副本。动态拼接且未被改写的路径仍可能落到原目录并被拒。
+    for index, raw in enumerate(spec.get("tmpfs_paths", ())):
+        original = Path(raw)
+        staging = root / "tmpfs" / f"{index:02d}"
+        if original.is_file():
+            staging.parent.mkdir(parents=True, exist_ok=True)
+            staging.write_bytes(b"")
+            mappings[str(original)] = str(staging)
+            extra_grants.append({
+                "path": str(staging),
+                "mask": GENERIC_ALL,
+                "inherit": False,
+                "expected_kind": "file",
+            })
+            extra_denies.append({
+                "path": str(original),
+                "mask": WRITE_DENY_MASK,
+                "inherit": False,
+                "expected_kind": "file",
+            })
+            continue
+
+        # 目录或尚不存在的路径都映射到空暂存目录。
+        staging.mkdir(parents=True, exist_ok=True)
+        mappings[str(original)] = str(staging)
+        extra_grants.append({
+            "path": str(staging),
+            "mask": GENERIC_ALL,
+            "inherit": True,
+            "expected_kind": "dir",
+        })
+        if original.exists():
+            extra_denies.append({
+                "path": str(original),
+                "mask": WRITE_DENY_MASK,
+                "inherit": True,
+                "expected_kind": "dir",
+            })
+
+    # overlay：完整复制源树，写入只落在副本。
+    overlay_root = root / "overlay"
+    overlay_sources = spec.get("overlay_paths", ())
+    for index, raw in enumerate(overlay_sources):
+        source = Path(raw)
+        if not source.is_dir():
+            raise RuntimeError(f"overlay 源路径不是目录：{source}")
+        destination = overlay_root / f"{index:02d}-{_safe_name(str(source))}"
+        if destination.exists():
+            shutil.rmtree(destination)
+        shutil.copytree(source, destination, symlinks=True)
+        mappings[str(source)] = str(destination)
+        extra_grants.append({
+            "path": str(destination),
+            "mask": GENERIC_ALL,
+            "inherit": True,
+            "expected_kind": "dir",
+        })
+        for target in _external_symlink_targets(destination, source):
+            if Path(target).exists():
+                extra_grants.append({
+                    "path": target,
+                    "mask": GENERIC_READ | 0x20000000,
+                    "inherit": Path(target).is_dir(),
+                    "expected_kind": "dir" if Path(target).is_dir() else "file",
+                })
+
+    spec["mappings"] = mappings
+    if overlay_sources:
+        spec["overlay_root"] = str(overlay_root)
+
+    # 会话根本身需要可遍历/可写（HOME、副本都在其下）。
+    extra_grants.append({
+        "path": str(root),
+        "mask": GENERIC_ALL,
+        "inherit": True,
+        "expected_kind": "dir",
+    })
+
+    return {
+        "root": str(root),
+        "home": str(home),
+        "mappings": mappings,
+        "extra_grants": extra_grants,
+        "extra_denies": extra_denies,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Job / 进程
+# ---------------------------------------------------------------------------
+
+def create_job(spec: dict[str, Any]) -> c_void_p:
+    kernel32 = _api()[2]
+    job = kernel32.CreateJobObjectW(None, None)
+    if not job:
+        raise RuntimeError("CreateJobObjectW 失败")
+
+    limits = spec.get("job") or {}
+    info = _JOBOBJECT_EXTENDED_LIMIT_INFORMATION()
+    flags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+
+    active = int(limits.get("active_process_limit", 128) or 0)
+    if active > 0:
+        flags |= JOB_OBJECT_LIMIT_ACTIVE_PROCESS
+        info.BasicLimitInformation.ActiveProcessLimit = active
+
+    process_memory = int(limits.get("process_memory_limit", 0) or 0)
+    job_memory = int(limits.get("job_memory_limit", 0) or 0)
+    if process_memory > 0:
+        flags |= JOB_OBJECT_LIMIT_PROCESS_MEMORY
+        info.ProcessMemoryLimit = process_memory
+    if job_memory > 0:
+        flags |= JOB_OBJECT_LIMIT_JOB_MEMORY
+        info.JobMemoryLimit = job_memory
+
+    info.BasicLimitInformation.LimitFlags = flags
+    rc = kernel32.SetInformationJobObject(
+        job, 9, ctypes.byref(info), ctypes.sizeof(info)
+    )
+    if not rc:
+        raise RuntimeError("SetInformationJobObjectW 失败")
+    return job
+
+
+def _capability_sids(allow_network: bool):
+    advapi32 = _api()[1]
+    sids: list[c_void_p] = []
+    if not allow_network:
+        return None, sids
+
+    strings = [INTERNET_CLIENT_SID]
+    # privateNetworkClientServer 允许访问家庭/办公内网；它不包含 loopback
+    # 豁免。若未来需要本机回环，必须显式 CheckNetIsolation 并在退出时删除，
+    # 不能把 loopback 当成默认网络能力。
+    strings.append(PRIVATE_NETWORK_CLIENT_SERVER_SID)
+    for value in strings:
+        sid = c_void_p()
+        if not advapi32.ConvertStringSidToSidW(value, ctypes.byref(sid)):
+            raise RuntimeError(f"ConvertStringSidToSidW({value}) 失败")
+        sids.append(sid)
+
+    array = (_SID_AND_ATTRIBUTES * len(sids))()
+    for index, sid in enumerate(sids):
+        array[index].Sid = sid
+        array[index].Attributes = 0
+    return array, sids
+
+
+def _inheritable_std_handle(handle: HANDLE) -> HANDLE:
+    kernel32 = _api()[2]
+    duplicated = HANDLE()
+    current = kernel32.GetCurrentProcess()
+    rc = kernel32.DuplicateHandle(
+        current, handle, current, ctypes.byref(duplicated),
+        0, True, 0x00000002,  # DUPLICATE_SAME_ACCESS
+    )
+    if not rc:
+        raise RuntimeError("DuplicateHandle(stdio) 失败")
+    return duplicated
+
+
+def spawn_child(
+    spec: dict[str, Any],
+    inner: list[str],
+    *,
+    cwd: str,
+    env: dict[str, str],
+    sid: c_void_p,
+    job: HANDLE,
+) -> int:
+    kernel32 = _api()[2]
+
+    command_line = subprocess.list2cmdline([str(x) for x in inner])
+    command_buffer = ctypes.create_unicode_buffer(command_line)
+
+    env_text = "".join(f"{key}={value}\0" for key, value in env.items()) + "\0"
+    env_buffer = ctypes.create_unicode_buffer(env_text)
+
+    capabilities, capability_sids = _capability_sids(bool(spec.get("allow_network")))
+    security = _SECURITY_CAPABILITIES()
+    security.AppContainerSid = sid
+    security.Capabilities = capabilities
+    security.CapabilityCount = len(capability_sids)
+    security.Reserved = 0
+
+    attribute_size = c_size_t(0)
+    kernel32.InitializeProcThreadAttributeList(
+        None, 1, 0, ctypes.byref(attribute_size)
+    )
+    attribute_buffer = ctypes.create_string_buffer(attribute_size.value)
+    if not kernel32.InitializeProcThreadAttributeList(
+        attribute_buffer, 1, 0, ctypes.byref(attribute_size)
+    ):
+        raise RuntimeError("InitializeProcThreadAttributeList 失败")
+    if not kernel32.UpdateProcThreadAttribute(
+        attribute_buffer, 0,
+        PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES,
+        ctypes.byref(security), ctypes.sizeof(security), None, None,
+    ):
+        raise RuntimeError("UpdateProcThreadAttribute(SECURITY_CAPABILITIES) 失败")
+
+    startup = _STARTUPINFOEXW()
+    startup.StartupInfo.cb = ctypes.sizeof(_STARTUPINFOEXW)
+    startup.StartupInfo.dwFlags = 0x00000100  # STARTF_USESTDHANDLES
+    std_handles = [
+        _inheritable_std_handle(kernel32.GetStdHandle(-10)),
+        _inheritable_std_handle(kernel32.GetStdHandle(-11)),
+        _inheritable_std_handle(kernel32.GetStdHandle(-12)),
+    ]
+    startup.StartupInfo.hStdInput = std_handles[0]
+    startup.StartupInfo.hStdOutput = std_handles[1]
+    startup.StartupInfo.hStdError = std_handles[2]
+    startup.lpAttributeList = ctypes.cast(attribute_buffer, c_void_p)
+
+    process_info = _PROCESS_INFORMATION()
+    flags = (
+        CREATE_UNICODE_ENVIRONMENT
+        | EXTENDED_STARTUPINFO_PRESENT
+        | CREATE_SUSPENDED
+    )
+    created = kernel32.CreateProcessW(
+        None,
+        command_buffer,
+        None,
+        None,
+        True,
+        flags,
+        env_buffer,
+        cwd,
+        ctypes.byref(startup),
+        ctypes.byref(process_info),
+    )
+    if not created:
+        error = ctypes.get_last_error()
+        raise RuntimeError(f"CreateProcessW 失败：{ctypes.WinError(error)}")
+
+    try:
+        if not kernel32.AssignProcessToJobObject(job, process_info.hProcess):
+            raise RuntimeError("AssignProcessToJobObject 失败")
+        kernel32.ResumeThread(process_info.hThread)
+        kernel32.WaitForSingleObject(process_info.hProcess, 0xFFFFFFFF)
+        exit_code = DWORD(0)
+        if not kernel32.GetExitCodeProcess(
+            process_info.hProcess, ctypes.byref(exit_code)
+        ):
+            raise RuntimeError("GetExitCodeProcess 失败")
+        return int(exit_code.value)
+    finally:
+        for handle in (
+            process_info.hThread,
+            process_info.hProcess,
+            *std_handles,
+        ):
+            if handle:
+                kernel32.CloseHandle(handle)
+        for capability_sid in capability_sids:
+            if capability_sid.value:
+                _api()[1].FreeSid(capability_sid)
+
+
+# ---------------------------------------------------------------------------
+# 生命周期
+# ---------------------------------------------------------------------------
+
+def run(spec: dict[str, Any], inner: list[str]) -> int:
+    profile_name = spec["profile_name"]
+    sid: c_void_p | None = None
+    job: HANDLE | None = None
+    applied_paths: list[str] = []
+    original_paths: list[str] = []
+    integrity_restores: list[tuple[str, str, bool]] = []
+
+    try:
+        prepared = prepare_runtime_paths(spec)
+        spec["home"] = prepared["home"]
+
+        # cwd/argv 改写在副本准备完成后进行。
+        mappings = prepared["mappings"]
+        cwd = map_cwd(spec["cwd"], mappings)
+        inner = rewrite_argv_for_mappings(inner, mappings)
+
+        sid = create_profile(profile_name)
+
+        grants = list(spec.get("grants", ())) + prepared["extra_grants"]
+        denies = list(spec.get("denies", ())) + prepared["extra_denies"]
+        for entry in grants + denies:
+            if entry.get("path") not in original_paths:
+                original_paths.append(entry["path"])
+
+        apply_acl(sid, grants + denies, applied_paths)
+
+        # Low Integrity 标签：只处理宿主侧、确实需要写且没有被显式 deny 的
+        # 路径。会话临时根会整体删除，不需要改标签。
+        denied_paths = {
+            str(e.get("path", "")).lower()
+            for e in denies
+            if e.get("path")
+        }
+        session_root = Path(spec["session_root"])
+        try:
+            session_root_resolved = session_root.resolve()
+        except OSError:  # noqa: swallow（路径不存在时用字符串前缀兜底）
+            session_root_resolved = session_root
+
+        for entry in grants:
+            path = str(entry.get("path", ""))
+            if not path or not (int(entry.get("mask", 0)) & GENERIC_WRITE):
+                continue
+            if path.lower() in denied_paths:
+                continue
+            target = Path(path)
+            if not target.exists():
+                continue
+            try:
+                under_session_root = target.resolve().is_relative_to(
+                    session_root_resolved
+                )
+            except OSError:  # noqa: swallow（无法解析时用字符串前缀兜底）
+                under_session_root = path.lower().startswith(
+                    str(session_root).lower()
+                )
+
+            is_dir = target.is_dir()
+            original_level = (
+                detect_integrity_level(path)
+                if not under_session_root else "m"
+            )
+            set_integrity_level(
+                path, "l", is_dir=is_dir, recursive=is_dir
+            )
+            if not under_session_root:
+                # 会话根会整体删除；宿主可写树退出后恢复原标签。
+                integrity_restores.append(
+                    (path, original_level, is_dir)
+                )
+
+        env = build_child_env(spec, home=prepared["home"])
+        job = create_job(spec)
+        return spawn_child(
+            spec, inner, cwd=cwd, env=env, sid=sid, job=job
+        )
+    finally:
+        # 恢复宿主可写路径的原始完整性标签；失败只告警，不覆盖子进程退出码。
+        for path, level, is_dir in reversed(integrity_restores):
+            try:
+                set_integrity_level(
+                    path, level, is_dir=is_dir, recursive=is_dir
+                )
+            except Exception as exc:  # noqa: BLE001（清理失败不能改变退出码）
+                print(
+                    f"[agent-stack-windows] 警告：恢复完整性标签失败 "
+                    f"{path}: {type(exc).__name__}: {exc}",
+                    file=sys.stderr,
+                )
+
+        # 先撤销宿主原始路径上的 ACE，再删 profile；临时副本随目录删除。
+        if sid is not None:
+            for path in original_paths:
+                if path in applied_paths:
+                    revoke_sid_aces(path, sid)
+            _api()[1].FreeSid(sid)
+        if job is not None:
+            _api()[2].CloseHandle(job)
+        delete_profile(profile_name)
+        root = spec.get("session_root")
+        if root:
+            shutil.rmtree(root, ignore_errors=True)
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = list(sys.argv[1:] if argv is None else argv)
+    if "--" not in args:
+        print(
+            "usage: sandbox_windows_launch <base64-json-spec> -- <argv...>",
+            file=sys.stderr,
+        )
+        return 2
+    separator = args.index("--")
+    if separator == 0 or separator + 1 >= len(args):
+        print("sandbox_windows_launch: 缺少 spec 或 inner argv", file=sys.stderr)
+        return 2
+
+    encoded = args[0]
+    inner = args[separator + 1:]
+    try:
+        spec = decode_spec(encoded)
+        return run(spec, inner)
+    except Exception:  # noqa: BLE001（启动器必须把任何失败变成非 0，不裸跑）
+        traceback.print_exc(file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

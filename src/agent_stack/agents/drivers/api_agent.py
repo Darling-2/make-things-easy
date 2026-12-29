@@ -990,8 +990,7 @@ class ApiAgent:
                 [f"run_command 沙箱拒绝执行：{exc}"],
                 fallback="refused")
             return f"ERROR: 沙箱不可用，命令未执行：{exc}"
-        degraded = not note.startswith(
-            ("bwrap 已隔离", "已在沙箱内")) or "警告" in note
+        degraded = not SANDBOX.is_isolated_note(note) or "警告" in note
         if degraded and not _unsandboxed_opt_in():
             # fail-closed：无沙箱/网络未隔离时模型命令默认
             # 不执行。标注后照跑不是边界——裸跑宿主等于把

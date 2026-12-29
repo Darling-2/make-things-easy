@@ -1090,10 +1090,12 @@ def verify(task: dict, wd: Path, *, timeout: int = 120) -> tuple[bool, str]:
             details.append(_verify_neutralize(f"✗ {str(c)[:60]} {why}"))
             return False, "; ".join(details)
         argv, note = SANDBOX.wrap(c, wd)
-        # 策略要求 OS 隔离（Linux 默认 fail-closed）却没有真正隔离：拒绝
-        # 无隔离执行模型产出的命令。按环境问题上交（不烧产物轮数），等
-        # 运维修好 bwrap 再跑。非 Linux 的 auto 策略显式降级，required=False。
-        isolated = str(note).startswith(("bwrap 已隔离", "已在沙箱内"))
+        # 策略要求 OS 隔离（三平台 auto/required 都 fail-closed）却没有真正
+        # 隔离：拒绝无隔离执行模型产出的命令。按环境问题上交（不烧产物轮数），
+        # 等运维修好对应后端再跑。隔离判定跨 bwrap/Seatbelt/AppContainer，
+        # 统一走 SANDBOX.is_isolated_note（旧实现只认 bwrap 前缀，会把
+        # macOS Seatbelt 误判为不可用）。
+        isolated = SANDBOX.is_isolated_note(note)
         if required and not isolated:
             details.append(_verify_neutralize(
                 f"✗ {str(c)[:60]} 沙箱不可用（{policy_why}）：{note}"))

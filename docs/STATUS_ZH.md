@@ -2,7 +2,7 @@
 
 > 更新：2026-12-30 · 当前版本 **6.86.0**（`pyproject.toml` / `src/agent_stack/__init__.py` / `CHANGELOG.md` 三处一致）。
 > 本文件是**当前口径**；带日期的批次流水已归档到 [docs/archive/STATUS_BATCH_LOG_ZH.md](archive/STATUS_BATCH_LOG_ZH.md)，不代表当前状态。版本历史见 [CHANGELOG.md](../CHANGELOG.md)。
-> 验收范围：macOS 本机为当前唯一实际运行验收平台；新增/修改功能保持跨平台可移植与测试可跑，其他平台不作为阻塞缺口。
+> 验收范围：Linux / macOS / Windows 三平台均用原生机制实现（bwrap / Seatbelt / AppContainer+Job Object、systemd / launchd / Task Scheduler、flock / LockFileEx、libproc / GetProcessTimes）；macOS 本机跑全量回归与静态闸门，Linux/Windows 由 GitHub Actions 三平台矩阵 + `cross-platform-smoke` 真机验证（CI run 以 Actions 实际结果为准）。
 > 测试阶段路由：`config/agents.json` 当前将各角色统一路由到 `doubao`；同模型独立上下文检查沿用单家族降级机制（阈值 0.75），跨家族检查能力保留在配置/代码中。
 
 ## 当前状态速览（2026-12-30）
@@ -12,18 +12,18 @@
 **已落地（以代码与闸门为准）**：
 - **引擎**：递归 Quad Unit 树，Unit 九态状态机、C1/C2/E1/C3/C4/F1 独立闸门、自适应委派与探索后重规划、typed spec/handoff/port、子树预算信封与硬预算闸、合并前验绿与失败局部化。
 - **legacy 收口**：legacy unit 引擎与经典 pipeline 的退役模块已物理删除（清单 `scripts/arch-map.py::RETIRED_LEGACY_MODULES` 共 10 项：`unit_runner` / `decompose` / `microfix` / `turnaround` / `budget` / `assembly` / `delivery_gate` / `escalation` / `slots` / `workstream`，其中 v6.86 删除 6 个共 2461 行），arch-map 退役闸防复活；`flow/runner.py` 是推进器入口、`flow/final_review.py` 是现役 F1 终审实现，均非 legacy 模块；legacy Topic 由 intake 显式拒绝，`scripts/legacy-drain.py` 只读观测遗留记录。
-- **安全与外部接入**：默认拒绝最小可见沙箱（Linux bwrap；verify 默认无网络）、冻结区 fail-closed、工具执行审批、决策闸门、护栏裁决、账本轮转、A2A 客户端/服务端与 Agent Card、多触发源（GitHub/Slack/Linear）、MCP client 与工具面审计、OTel 导出/metrics。
+- **安全与外部接入**：三平台原生默认拒绝最小可见沙箱（Linux bwrap / macOS Seatbelt / Windows AppContainer + Job Object；verify 默认无网络；`sandbox: auto` 缺后端即 fail-closed）、冻结区 fail-closed、工具执行审批、决策闸门、护栏裁决、账本轮转、A2A 客户端/服务端与 Agent Card、多触发源（GitHub/Slack/Linear）、MCP client 与工具面审计、OTel 导出/metrics。
 - **交付与观测**：任务书 `BRIEF.md`、转录与脱敏捕获、attempt 账本与策略阶梯、交付评分卡/RESULT.md、交付 outbox 幂等回执、控制台 `/console` 与只读驾驶舱（含 delivery-outbox 回执页）。
 
 **验证口径**：
-- 测试清单：`tests/unit/` **280** 个 `test_*.py` + `tests/` **75** 个顶层 `test*.py`（2026-12-30 实测，与 [TESTING-INVENTORY.md](TESTING-INVENTORY.md) 及 docscheck 计数闸一致）。
-- 最新已提交基线（2026-12-30 质量优化批）本地 macOS 全量回归：**329 通过 / 0 失败 / 30 跳过**；PR/CI 以 GitHub Actions 实际结果为准。
-- 本轮（2026-12-30）复跑静态闸：`lint` 487 文件、`docscheck`、`privacy-scan` 1046 文件 0 命中、`arch-map.py --check` 0 失败、`entrypoint-check`、`test-architecture` 50/0 全绿（证据见 §7）。
+- 测试清单：`tests/unit/` **290** 个 `test_*.py` + `tests/` **75** 个顶层 `test*.py`（2026-12-30 实测，与 [TESTING-INVENTORY.md](TESTING-INVENTORY.md) 及 docscheck 计数闸一致）。
+- 跨平台批次（2026-12-30，branch `feat/cross-platform`）本地 macOS 全量回归：**365 通过 / 0 失败 / 4 跳过（EXIT=0）**；仅 4 个依赖仓库外 Hermes 运行时的文件跳过并打印路径，平台能力用例全部真跑（含 Seatbelt 负向、launchd 解析、`services.reload` 等）。三平台 CI 以 GitHub Actions 实际结果为准。
+- 本轮（2026-12-30）静态闸：`lint` 493 文件、`docscheck`、`arch-map.py --check` 0 失败、`entrypoint-check`、`test-architecture` 50/0 全绿；`privacy-scan` 在 `git add` 后按最新跟踪文件数（见 PUBLICATION_MANIFEST）复跑 0 命中。
 
 **未做项（摘要，详见 §8 / §9）**：
 - 真实 equal-budget 单 agent 对照 pilot 尚未运行（Quad 优于单 agent **未证明**；目前只有 fake executor harness 证据）。
 - 真网关 HTTP / 真 Orca 桌面端 / 真远端 A2A / 真 OAuth IdP / 真 GitHub/Slack/Linear / 真 OTel collector 等联调未完成。
-- Linux / Pi 真机全量验收本轮不做；三平台 CI 绿证据以 Actions 为准。
+- Linux/Windows 真机 CI 绿证据以 Actions 为准（Pi 真机联调按条件保留）；三平台诚实边界见 AGENTS §9 与 TESTING-INVENTORY「平台边界」。
 - 覆盖率门槛未建立；产品面收敛（Python CLI 替代 bash、dashboard 体量、配置合并、生成模型数据出 git）未完成。
 - 真实运行数据积累前，委派/调度/校准阈值未经实证校准；探索者/管理者提议质量未实证。
 
@@ -67,7 +67,7 @@ contracts → ports → runtime → gateways → agents → flow → apps
 |---|---|
 | `contracts/` | 零依赖数据形状：Unit 九态、typed spec/handoff/port、brief、proposal、serde 白名单 |
 | `ports/` | IO 边界：exec、filelock、state、event、obslog、process、clock |
-| `runtime/` | bwrap 沙箱、容量准入、liveness、路径推导、AST 执行降级层 |
+| `runtime/` | 三平台原生沙箱（bwrap/Seatbelt/AppContainer+Job Object）、容量准入、liveness、平台资源指标、路径推导、AST 执行降级层 |
 | `gateways/` | 模型供给、消息队列+通信矩阵、外部接入（A2A/triggers/账本轮转）、MCP client 与工具面 |
 | `agents/` | 角色适配、执行壳、驱动（CLI/HTTP/mailbox/API/Orca/Agents SDK）、guardrails、工具审批、注册表发现 |
 | `flow/` | 控制面主体：Quad 引擎、委派、预算、自治双角色、校准、人工干预、decision gate、A2A 委派、交付 |
@@ -450,22 +450,21 @@ driver/extras，缺失明确失败不伪造、不静默回退）。逐项：
 
 ## 7. 验证证据
 
-- 测试清单：`tests/unit/` **280** 个 `test_*.py` + `tests/` **75** 个顶层 `test*.py`
+- 测试清单：`tests/unit/` **290** 个 `test_*.py` + `tests/` **75** 个顶层 `test*.py`
   （2026-12-30 实测，与 [TESTING-INVENTORY.md](TESTING-INVENTORY.md) 及 docscheck 计数闸一致）。
-- 最新已提交基线（2026-12-30 质量优化批）本地 macOS 全量回归：`run-local`
-  **329 通过 / 0 失败 / 30 跳过**；lint 487 文件、docscheck、privacy-scan
-  （Git 跟踪口径 **1046** 文件 0 命中）、arch-map `--check` 0 失败、
-  entrypoint-check、test-architecture **50/0**、`bash -n bin/agent-stack` 全绿。
-- 2026-12-30 质量批复跑静态闸：`lint`（487 文件）、`docscheck`（含跟踪文件计数闸）、
-  `privacy-scan`（1046 文件 0 命中）、`arch-map.py --check`（0 失败）、
-  `entrypoint-check`、`test-architecture`（50/0）全部通过；本批含 Archify 热点
-  复杂度优化、控制台 delivery-outbox 回执页与打包/CI 冒烟（`packaging-smoke` +
-  `.github/workflows/security.yml`）；并修复 `bin/agent-stack` 可执行位与非 POSIX
-  平台保留期死 pid 断言的兼容性。
-- CI：`.github/workflows/ci.yml` 三平台（Ubuntu/Windows/macOS）跑全量回归 +
-  静态闸门 + Python 3.10–3.12 矩阵 + `packaging-smoke` 打包安装冒烟；
-  `.github/workflows/security.yml` 跑 CodeQL 与咨询式 pip-audit；
-  绿证据以 GitHub Actions 实际运行结果为准。
+- 跨平台批次（2026-12-30，branch `feat/cross-platform`）本地 macOS 全量回归：`run-local`
+  **365 通过 / 0 失败 / 4 跳过（EXIT=0）**；4 个跳过全部是 `EXTERNAL_DEPS`（外部 Hermes
+  运行时缺失，打印路径），无平台能力跳过。静态闸：`lint`（493 文件）、`docscheck`、
+  `arch-map.py --check`（0 失败）、`entrypoint-check`、`test-architecture`（50/0）、
+  `privacy-scan`（见 PUBLICATION_MANIFEST 跟踪文件数，0 命中）全绿。
+- 本轮新增/加强的真实负向行为：macOS Seatbelt 越界读/写拒绝、HOME 兄弟目录/宿主 `/tmp`
+  邻居不可见、root/HOME wd 拒绝、`deny network*` 外连/回环拒绝、env 秘密不泄漏、overlay
+  只读降级与 hide 拒绝、文件锁跨进程共享/独占、launchd plist/`launchctl` 解析、Windows
+  AppContainer 规格/ACL/Job 纯函数测试（Windows CI 真机跑 Win32 分支）、三平台入口 smoke。
+- CI：`.github/workflows/ci.yml` 三平台（Ubuntu 3.10–3.12 / Windows 3.12 / macOS 3.12）跑
+  全量回归 + 静态闸门 + `packaging-smoke` + `cross-platform-smoke`（windows/macos 真跑
+  锁/进程/资源/入口/服务/沙箱 family）；`.github/workflows/security.yml` 跑 CodeQL 与
+  咨询式 pip-audit；绿证据以 GitHub Actions 实际运行结果为准。
 - 新闸门带负向测试：沙箱最小可见、checker 独立降级、硬预算并行拒绝、
   校准门槛/封顶/回滚、提议无来源拒绝、人工动作 fail-closed、
   config validate 负向、docscheck 计数闸、retired 防复活等均有专门用例。

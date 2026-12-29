@@ -31,11 +31,14 @@ def _clean_path(value: str) -> str:
     return os.pathsep.join(seen) or "/usr/local/bin:/usr/bin:/bin"
 
 
-def _env_args(env: dict[str, str] | None, *, home: str) -> list[str]:
-    """bwrap env 参数：--clearenv + 安全白名单 + 调用方显式声明。
+def safe_env_dict(env: dict[str, str] | None, *, home: str) -> dict[str, str]:
+    """清洗后的白名单环境（dict 形态），三平台共用。
 
-    `home` 由沙箱语义决定（strict/overlay 保留宿主 HOME、非 strict
-    /tmp/home），显式 env 里的 HOME/SANDBOXED_ENV 不得覆盖。
+    顺序与 ``_env_args`` 的 ``--setenv`` 输出一致：SANDBOXED/HOME 在前，
+    然后是 ``_SAFE_ENV_KEYS`` 中实际有值的键（PATH 经清洗），最后是
+    调用方显式声明的其余键（字典序）。显式 env 里的
+    HOME/SANDBOXED_ENV 被忽略（由沙箱层决定）。宿主其它密钥不进入。
+
     显式变量名非法直接报错（fail-closed，不拼半条 argv）。
     """
     declared: dict[str, str] = {}
@@ -46,9 +49,7 @@ def _env_args(env: dict[str, str] | None, *, home: str) -> list[str]:
         if key in ("HOME", SANDBOXED_ENV):
             continue
         declared[key] = str(value)
-    out = ["--clearenv",
-           "--setenv", SANDBOXED_ENV, "1",
-           "--setenv", "HOME", home]
+    out: dict[str, str] = {SANDBOXED_ENV: "1", "HOME": home}
     for key in _SAFE_ENV_KEYS:
         value = declared.pop(key, None)
         if value is None:
@@ -57,11 +58,29 @@ def _env_args(env: dict[str, str] | None, *, home: str) -> list[str]:
             continue
         if key == "PATH":
             value = _clean_path(value)
-        out += ["--setenv", key, value]
-    if not any(out[i] == "PATH" for i in range(len(out))):
-        out += ["--setenv", "PATH", _clean_path("")]
+        out[key] = value
+    if "PATH" not in out:
+        out["PATH"] = _clean_path("")
     for key in sorted(declared):
-        value = declared[key]
+        out[key] = declared[key]
+    return out
+
+
+def _env_args(env: dict[str, str] | None, *, home: str) -> list[str]:
+    """bwrap env 参数：--clearenv + 安全白名单 + 调用方显式声明。
+
+    `home` 由沙箱语义决定（strict/overlay 保留宿主 HOME、非 strict
+    /tmp/home），显式 env 里的 HOME/SANDBOXED_ENV 不得覆盖。
+    显式变量名非法直接报错（fail-closed，不拼半条 argv）。
+    """
+    cleaned = safe_env_dict(env, home=home)
+    out = ["--clearenv"]
+    # 保持历史输出顺序：SANDBOXED/HOME 固定在最前，其余按插入顺序。
+    for key in (SANDBOXED_ENV, "HOME"):
+        out += ["--setenv", key, cleaned[key]]
+    for key, value in cleaned.items():
+        if key in (SANDBOXED_ENV, "HOME"):
+            continue
         out += ["--setenv", key, value]
     return out
 

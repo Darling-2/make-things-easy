@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""权限边界不变量（P1–P6）。
+"""权限边界不变量（P1–P10）。
 
 为什么要单独一组
 ----------------
@@ -70,8 +70,8 @@ for c in MUST_ALLOW:
 
 
 # ── P2 沙箱 argv 结构 ──────────────────────────────────────────
-argv, _note = SBX.wrap("echo hi", STACK, writable_wd=False)
 if SBX.BWRAP:
+    argv, _note = SBX.wrap("echo hi", STACK, writable_wd=False)
     check("P2 bwrap 生效时 argv 以 bwrap 开头", Path(argv[0]).name == "bwrap")
     # 默认拒绝/最小可见：tmpfs 根 + 系统必需路径只读，绝不全盘只读绑定
     _root_binds = [(argv[i + 1], argv[i + 2]) for i, a in enumerate(argv)
@@ -86,7 +86,34 @@ if SBX.BWRAP:
           "--unshare-pid" in argv and "--die-with-parent" in argv)
     check("P2 只读模式下不 bind 工作目录", "--bind" not in argv)
 else:
-    check("P2 未装 bwrap 时明确降级（不静默）", "未隔离" in _note)
+    # 无 bwrap 时按真实平台区分，不允许把 macOS Seatbelt / Windows AppContainer
+    # 误判成“未隔离”，也不允许静默退化成裸 shell。
+    if sys.platform == "darwin":
+        try:
+            argv, _note = SBX.wrap("echo hi", STACK, writable_wd=False)
+            _argv_joined = " ".join(str(a) for a in argv)
+            _seatbelt = ("sandbox-exec" in _argv_joined
+                         and ("Seatbelt" in _note or "隔离" in _note)
+                         and "未隔离" not in _note)
+            check("P2 macOS Seatbelt 真实隔离（或显式 SandboxUnavailable）",
+                  _seatbelt, _note)
+        except SBX.SandboxUnavailable as _e:
+            check("P2 macOS Seatbelt 不可用时显式 fail-closed",
+                  True, str(_e))
+    elif sys.platform == "win32":
+        try:
+            argv, _note = SBX.wrap("echo hi", STACK, writable_wd=False)
+            # Windows 后端要么给出隔离 argv，要么必须留下明确说明；
+            # 不接受无 note 的静默裸跑。
+            check("P2 Windows 沙箱返回 argv 且有明确隔离/降级说明",
+                  isinstance(argv, list) and bool(argv) and bool(_note),
+                  _note)
+        except SBX.SandboxUnavailable as _e:
+            check("P2 Windows 沙箱不可用时显式 fail-closed",
+                  True, str(_e))
+    else:
+        argv, _note = SBX.wrap("echo hi", STACK, writable_wd=False)
+        check("P2 未装 bwrap 时明确降级（不静默）", "未隔离" in _note, _note)
 
 
 # ── P3 workspace.verify 与 life.run_checks 都经过沙箱 ───────────
@@ -292,6 +319,71 @@ for _name in ("life.py", "handoff.py"):
     check(f"P9 {_name} 走 SANDBOX.wrap", "SANDBOX.wrap(" in _src)
     check(f"P9 {_name} 先过 refuse_reason", "SANDBOX.refuse_reason(" in _src)
 
+
+# ── P10 三平台能力边界：非 Linux 诚实 fail-closed，不误报可用 ─────────
+# 历史上本文件在 macOS 被整文件跳过（bwrap/systemctl 字样）。现在让它在
+# 任意平台都能跑：Linux 保持 P1–P9 的安全断言；macOS/Windows 必须明确
+# “没有受控 helper、不因 sudo/runas 存在而假装可用”，且执行前闸门拒绝。
+import sys as _sys  # noqa: E402
+
+for _nonlinux in ("darwin", "win32"):
+    check(f"P10 {_nonlinux} 不报告特权可用",
+          PRV.available(_nonlinux) is False)
+    _reason = PRV.explain(_nonlinux)
+    check(f"P10 {_nonlinux} 给出非空不可用原因",
+          isinstance(_reason, str) and bool(_reason.strip()), _reason)
+    _cap = PRV.capability(_nonlinux)
+    check(f"P10 {_nonlinux} capability 结构诚实（helper=None）",
+          _cap["available"] is False and _cap["helper"] is None
+          and bool(_cap["reason"]) and _cap["actions"] == [],
+          str(_cap))
+    try:
+        PRV.require_available(_nonlinux)
+        check(f"P10 {_nonlinux} require_available 抛 PrivilegeUnavailable",
+              False, "未抛异常")
+    except PRV.PrivilegeUnavailable:
+        check(f"P10 {_nonlinux} require_available 抛 PrivilegeUnavailable",
+              True)
+    except Exception as _e:  # noqa: BLE001
+        check(f"P10 {_nonlinux} require_available 抛正确异常类型",
+              False, f"{type(_e).__name__}: {_e}")
+    # enforce 闸门：结构合法但平台不支持，也不得返回特权 argv。
+    try:
+        PRV.docker(["docker", "stats"], enforce=True, platform=_nonlinux)
+        check(f"P10 {_nonlinux} docker(enforce) 被拒绝", False)
+    except PRV.PrivilegeUnavailable:
+        check(f"P10 {_nonlinux} docker(enforce) 被拒绝", True)
+    try:
+        PRV.sudo_priv("docker-ps", enforce=True, platform=_nonlinux)
+        check(f"P10 {_nonlinux} sudo_priv(enforce) 被拒绝", False)
+    except PRV.PrivilegeUnavailable:
+        check(f"P10 {_nonlinux} sudo_priv(enforce) 被拒绝", True)
+
+# 当前宿主若为 Linux，按真实 helper 状态断言：就绪则闸门放行且 argv 受控；
+# 未就绪则原因非空、闸门拒绝。两种分支都必须成立，不允许静默跳过。
+if _sys.platform.startswith("linux"):
+    _ready = PRV.available("linux")
+    if _ready:
+        check("P10 Linux 就绪时 require_available 放行",
+              PRV.require_available("linux") is None)
+        _argv = PRV.docker(["docker", "stats"], enforce=True,
+                           platform="linux")
+        check("P10 Linux 就绪时 docker(enforce) 走受控 helper",
+              _argv[-1] == "docker-stats" and _argv[0] == "sudo",
+              str(_argv))
+    else:
+        _why = PRV.explain("linux")
+        check("P10 Linux 未就绪时给出原因", bool(_why.strip()), _why)
+        try:
+            PRV.require_available("linux")
+            check("P10 Linux 未就绪时 require_available 拒绝", False)
+        except PRV.PrivilegeUnavailable:
+            check("P10 Linux 未就绪时 require_available 拒绝", True)
+else:
+    # 非 Linux 宿主：默认（不 enforce）仍保持纯翻译 list 契约，便于静态校验。
+    _argv = PRV.docker(["docker", "ps"])
+    check("P10 非 Linux 默认 docker 翻译仍返回 list（不执行）",
+          isinstance(_argv, list) and _argv[-1] == "docker-ps", str(_argv))
 
 print("\n" + "=" * 50)
 print(f"最终：通过 {P} / 失败 {F}")

@@ -27,11 +27,8 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent.parent
 sys.path.insert(0, str(ROOT / "src"))
 
-if not sys.platform.startswith("linux"):
-    print("跳过 test_explorer_recall：需要 fcntl.flock（agents 导入链拉到"
-          " store/topic）。真判定在设备上跑。")
-    sys.exit(0)
-
+# 跨平台：store/topic 的文件锁走 ports.filelock（POSIX flock / Windows
+# LockFileEx），agents 导入链不再依赖 fcntl，三平台均可直接运行。
 sys.path.insert(0, str(ROOT / "tests"))
 from _fixtures import offline_model_config  # noqa: E402
 

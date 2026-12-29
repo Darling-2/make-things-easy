@@ -18,10 +18,10 @@
   [J] 并发双提交：两 subprocess 竞态同 key，同 payload / 异 payload 各 5 轮
       → index 完整、版本严格单调、无撕裂文件、同 payload 双方同版本（单列小节）
 
-崩溃注入用 os._exit(9)：不跑任何 finally/清理，flock 由内核释放，磁盘停留
+崩溃注入用 os._exit(9)：不跑任何 finally/清理，内核释放文件锁，磁盘停留
 在崩溃当时的确切形状——比 mock 更接近真 kill -9。锁语义：blackboard/.lock
-由 fcntl.flock 持有（依赖 Linux；非 Linux 平台由 run-local.py 的 LINUX_ONLY
-规则跳过本文件）。
+由产品层 ports.filelock 持有（POSIX flock / Windows LockFileEx），
+三平台均可直接运行。
 
 全部断言可离线复现；驱动脚本由本文件生成写进 tempfile 目录再执行，
 避免 shell 转义。

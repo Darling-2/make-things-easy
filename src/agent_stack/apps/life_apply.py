@@ -246,6 +246,23 @@ def rollback(cp_id: str, applied: list[str]) -> str:
             + (f"，并删掉新建的 {', '.join(gone)}" if gone else ""))
 
 
+def _daemon_reload() -> tuple[bool, str]:
+    """重载服务定义（走统一服务层）。
+
+    systemd 调 ``systemctl --user daemon-reload``；launchd/Task Scheduler
+    没有全局 daemon-reload，``services.reload()`` 按各自真实语义返回
+    documented no-op，不再直接调用 Linux 命令或伪造失败。
+    """
+    try:
+        from agent_stack.ops import services
+    except Exception as exc:  # noqa: BLE001  # noqa: swallow
+        return False, f"服务层不可用：{type(exc).__name__}: {exc}"
+    try:
+        return services.reload()
+    except Exception as exc:  # noqa: BLE001  # noqa: swallow
+        return False, f"服务 reload 异常：{type(exc).__name__}: {exc}"
+
+
 def post_apply_check(applied: list[str]) -> tuple[bool, str]:
     """落地后的冒烟检查：改了什么就查什么。
 
@@ -261,10 +278,9 @@ def post_apply_check(applied: list[str]) -> tuple[bool, str]:
         except Exception as exc:  # noqa: BLE001
             return False, f"hermes 冒烟异常：{type(exc).__name__}: {exc}"
     if any(a.startswith("systemd/") for a in applied):
-        r = _H().PEXEC.run(["systemctl", "--user", "daemon-reload"],
-                           capture_output=True, text=True)
-        if r.returncode != 0:
-            return False, f"systemd daemon-reload 失败：{(r.stderr or '')[:100]}"
+        ok, msg = _daemon_reload()
+        if not ok:
+            return False, msg
     if any(a.endswith("bin/agent-stack") or a == "bin/agent-stack" for a in applied):
         r = _H().PEXEC.run([str(_H().STACK / "bin" / "agent-stack"), "--help"],
                            capture_output=True, text=True, timeout=30)

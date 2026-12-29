@@ -222,20 +222,26 @@ def _proc_stat(pid: int) -> tuple[str, int]:
 
 
 def pid_alive(pid: int) -> bool:
-    """进程存在且不是僵尸。"""
+    """进程存在且不是僵尸。
+
+    三平台统一走 :func:`agent_stack.ports.process.alive`：Windows 用
+    OpenProcess+GetExitCodeProcess（绝不用 kill(pid,0)，那在 Windows 是
+    TerminateProcess）；Linux 读 /proc 状态、macOS 用 libproc/ps 识别僵尸，
+    避免仅靠 kill(pid,0) 把"已退出未回收"的僵尸误判成活着。
+
+    端口自身异常（理论上不应发生）时退回 kill(pid,0) 兜底；连探活都无法
+    判定时返回 False 会让上层以 proc.wait/退出码为准，不假装会话活着。
+    """
     if pid <= 0:
         return False
-    if os.name == "nt":
-        # Windows 没有 /proc：走跨平台端口（OpenProcess + GetExitCodeProcess）
+    try:
         from agent_stack.ports import process as PPROC
         return PPROC.alive(pid)
-    state, _ = _proc_stat(pid)
-    if state:
-        return state != "Z"
-    # macOS/BSD 没有 /proc：读不到 stat 时退回 kill(pid, 0) 探活。
-    # 不做这一步的话 pid_alive 在 macOS 上恒为 False——_kill_group 发完
-    # SIGTERM 立刻误判"已退出"、不再升级 SIGKILL，wait_session 只能干等
-    # 15s 兜底强杀（2026-12-27 本机实测超时测试 elapsed=16s）。
+    except Exception:  # noqa: BLE001  # noqa: swallow（端口意外失败：退回最朴素的 POSIX 探活）
+        pass
+    if os.name == "nt":
+        # 端口在 Windows 上不应该抛；取不到确定结论时不伪造"活着"。
+        return False
     try:
         os.kill(pid, 0)
     except ProcessLookupError:
@@ -326,6 +332,11 @@ def resolve_holder(holder: str) -> int:
     if pid <= 0:
         return 0
     if pid_alive(pid):
+        if not sys.platform.startswith("linux"):
+            # macOS/Windows 没有 Linux pid namespace：holder 里的 pid 就是
+            # 本机 pid（pidns 字段在这些平台不会有真实值）。不能因为
+            # _ns_inode 读不到 /proc 就把活进程误判成"已死、需要扫命名空间"。
+            return pid
         if not pidns or _ns_inode(pid) == pidns:
             return pid
     return _ns_pid_lookup(pid, pidns)
@@ -847,10 +858,19 @@ def wait_session(cmd: list[str], cwd: Path, env: dict | None = None, *,
 
     _last_rss = [0.0]
     with tempfile.TemporaryFile() as fo, tempfile.TemporaryFile() as fe:
+        # 跨平台独立进程组：POSIX 用 setsid（killpg 收树）；Windows 用
+        # CREATE_NEW_PROCESS_GROUP，taskkill /T 才能定位整棵树。
+        # start_new_session 是 POSIX 专有参数，Windows 传入会被拒绝。
+        popen_kwargs: dict = dict(
+            stdout=fo, stderr=fe, cwd=str(cwd), env=env)
+        if os.name == "nt":
+            popen_kwargs["creationflags"] = getattr(
+                subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+        else:
+            popen_kwargs["start_new_session"] = True
         try:
             proc = subprocess.Popen(
-                [str(x) for x in cmd], stdout=fo, stderr=fe,
-                cwd=str(cwd), env=env, start_new_session=True)
+                [str(x) for x in cmd], **popen_kwargs)
         except (OSError, ValueError) as exc:
             return 127, f"{type(exc).__name__}: {exc}"
         pidfd = _open_pidfd(proc)

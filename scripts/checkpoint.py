@@ -334,8 +334,19 @@ def restore(cid: str, dry_run: bool = False) -> int:
             print("  未提交改动已重新应用")
 
     if not dry_run:
-        PEXEC.run(["systemctl", "--user", "daemon-reload"], capture_output=True)
-        print("  systemd 已 reload")
+        # S3b：daemon-reload 走统一服务层；非 systemd 后端无此概念。
+        # 旧实现不看返回码就打印"已 reload"，失败也会谎报成功，这里如实输出。
+        try:
+            from agent_stack.ops import services
+            backend = services.backend_name()
+            if backend != "systemd":
+                print(f"  {backend} 后端无需 daemon-reload")
+            else:
+                ok, msg = services.reload()
+                print("  systemd 已 reload" if ok
+                      else f"  ! daemon-reload 失败：{msg}")
+        except Exception as exc:  # noqa: BLE001  # noqa: swallow（reload 不阻断还原结果）
+            print(f"  ! 服务 reload 异常：{type(exc).__name__}: {exc}")
     return 0
 
 

@@ -58,26 +58,27 @@ hermes --profile <p> -t <tools> -z <prompt> [-m <model> --provider <p>] [--resum
 
 契约：rc=0 视为会话成功，stdout 全文视为产物；与 Hermes 通路同口径。
 
-## 4. 非 Linux 平台
+## 4. 平台执行器与原生能力
 
-`engine=command` 在 Windows / macOS 上走可移植执行器：
+三平台都使用各自原生机制，不再存在"非 Linux 降级为无沙箱/无服务"的路径：
 
-- 不依赖 `/proc`、inotify、pidfd 或 Hermes 的 state.db；
-- 超时先杀进程树（Windows 用 `taskkill /T /F`，POSIX 用进程组），
-  返回 rc=124，不伪装成正常退出；
-- 判活与"会话是否结束"退化为"进程是否退出"；这是平台能力边界，
-  不是会话假装还活着。
+- **Linux**：bubblewrap 沙箱（默认拒绝最小可见、`--unshare-net`、`--clearenv`、strict 工具链闭包、overlay）、systemd `--user` 服务（`agent_stack.ops.services`）、`/proc` 判活/资源指标、POSIX `flock`、`priv-exec` 特权 helper。
+- **macOS**：Seatbelt `/usr/bin/sandbox-exec` 沙箱（默认 deny、系统/Python/工具链只读白名单、只写工作区/显式可写路径、`allow_network=False` 用 `deny network*` 真禁网、`/usr/bin/env -i` 清环境、后端不可用 fail-closed）、launchd LaunchAgent 服务（`plistlib` 生成 plist + `launchctl bootstrap/bootout/kickstart/print`）、`libproc`/`ps` 判活与启动令牌、`flock` 共享/独占锁、`host_statistics*`/`sysctl`/`proc_pid_rusage` 资源指标、`bin/agent-stack`。
+- **Windows**：纯 ctypes AppContainer + Job Object 沙箱（`CreateAppContainerProfile`、`SECURITY_CAPABILITIES`/`STARTUPINFOEXW`、按 AppContainer SID 精确授权目录、默认无网络 capability SID、`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`、不可用 fail-closed）、Task Scheduler 用户任务服务（`schtasks` + 生成 XML + `service_runner` PID/日志包装）、`GetProcessTimes` 启动令牌、`LockFileEx`/`UnlockFileEx` 真共享/独占锁、`GlobalMemoryStatusEx`/`GetSystemTimes`/`GetProcessTimes` 指标（Windows 无 `loadavg` 原生等价物，如实返回 `None` 而不是伪 0）、Windows 原生入口 `bin\agent-stack.cmd` / `bin\agent-stack.ps1` / `bin/agent-stack.py`。
+
+`engine=command` 在 Windows / macOS 上走可移植执行器 `agents/drivers/local.py`：POSIX 用独立进程组（`start_new_session` + `killpg`），Windows 用带身份校验的进程树终止（`taskkill /T /F` 兜底 + 句柄级 kill）；超时统一 rc=124，不伪装成正常退出。判活/会话结束使用各平台原生进程判活（Linux `/proc`、macOS libproc、Windows `OpenProcess`+`GetExitCodeProcess`/`GetProcessTimes`），取不到返回 unknown/None。
 
 ## 5. 沙箱策略
 
-`runtime/sandbox.py` 仍然只实现 bwrap。是否要求它由 `sandbox` 决定：
+`runtime/sandbox.py` 对三平台统一分发：Linux → bubblewrap，macOS → `runtime/sandbox_seatbelt.py`（Seatbelt），Windows → `runtime/sandbox_windows.py`（AppContainer + Job Object）。是否要求沙箱由 `core/sandbox_policy.py::decision` 决定：
 
-- `auto`：Linux 要求 bwrap（缺了就拒绝起会话）；其他平台显式降级；
-- `required`：任何平台都要求，缺了就拒绝；
-- `off`：明确关闭（日志与转录里记 `sandbox=off`）。
+- `auto`：**三平台都要求各自原生沙箱**；后端不可用、profile/AppContainer/命名空间建不起来时 `require_quad_sandbox()` / `wrap*` 抛 `SandboxUnavailable` fail-closed，不返回 off、不静默裸跑；未知平台同样 fail-closed。
+- `required`：任何平台都要求 OS 隔离，缺了就拒绝起会话。
+- `off`：显式关闭（仅运维显式配置，日志与转录里记录 `sandbox=off` 留痕）。
 
-降级不是静默的：会话日志会打印原因，转录 `meta.sandbox` 记录本次状态。
-Quad 的合并验收在策略要求 bwrap 时仍 fail-closed；策略因非 Linux 平台的
-`auto` 关闭隔离时，验收命令走该平台的 shell 执行，并在事件/聚合事务记录
-中写明未隔离原因。仅应对可信任务启用这类降级；Windows/macOS 的文件系统
-写边界不等价于 Linux bwrap。
+契约一致：`wrap` / `wrap_argv` / `wrap_quad` / `wrap_overlay_session` 返回 `(argv, note)`；`note` 命中 `is_isolated_note()`（`已隔离`/`已在沙箱内`）才表示隔离生效；降级/未隔离路径必须带明确 note 与 `sandbox.*.degraded` 事件。Seatbelt/AppContainer 的 env 都只导出安全白名单 + 调用方显式 `env`，并设置 `AGENT_STACK_SANDBOXED=1`；宿主密钥不进子进程。
+
+诚实边界：
+- macOS Seatbelt 对 overlay 会话（`overlay_paths`）在无原生 overlay 挂载能力时采用**显式只读降级**（清楚记录 `sandbox.overlay.degraded` + note；设置 `AGENT_STACK_REQUIRE_OVERLAY_DISCARD=1` 时硬失败）；它仍保持默认拒绝最小可见，不会静默全盘只读。Windows AppContainer 无原生 overlayfs/bind mount，采用每会话临时副本 + 静态 argv/cwd/env 路径改写，动态拼接路径不保证重定向（失败/大目录复制失败即 fail-closed）。
+- `scripts/priv-exec` 的特权 helper 是 Linux 专属；macOS/Windows 的 `runtime/priv.py::available()` 显式返回 False 并给出原因，特权动作 fail-closed 不假装可用，需要管理员操作时走人工授权流程。
+- 服务层在 macOS/Windows 的 `failed_units` 等概念按各平台真实语义返回（无失败状态概念时为空列表，不可达/未安装与查询失败区分 `unknown`/`not-installed`，不伪 0/active）。

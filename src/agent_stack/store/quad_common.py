@@ -50,23 +50,27 @@ _SETTLED_KEEP = 512
 
 
 def _pid_alive(pid: object) -> bool:
-    """owner pid 是否还活着。判不了（非 POSIX/形状坏）按活着处理，
-    只靠 TTL 回收——宁可晚回收，不误杀在飞派发的预留。"""
+    """owner pid 是否还活着（真实进程判活，三平台统一走 ports.process）。
+
+    历史 bug：旧实现对 ``os.name != "posix"``（Windows）直接返回 True，
+    owner 已死也永远判活，预留只能等满 TTL。现在：
+
+    - 合法正整数 pid：交给 :func:`agent_stack.ports.process.alive`，
+      Windows 用 OpenProcess+GetExitCodeProcess、POSIX 用 kill0 并识别僵尸；
+    - pid 形状坏/None/<=0：**无法判活（unknown）**，保守按"仍可能在飞"
+      处理（返回 True），只靠 TTL 回收——这不是"确定活着"，而是"不提前
+      误杀无法确认的预留"，与令牌取不到时的 fail-open 口径一致。
+    """
     try:
         pid_i = int(pid)  # type: ignore[arg-type]
     except (TypeError, ValueError):
         return True
-    if pid_i <= 0 or pid_i == os.getpid() or os.name != "posix":
+    if pid_i <= 0:
         return True
-    try:
-        os.kill(pid_i, 0)
-    except ProcessLookupError:
-        return False
-    except PermissionError:
+    if pid_i == os.getpid():
         return True
-    except OSError:
-        return True
-    return True
+    from agent_stack.ports import process as PPROC
+    return PPROC.alive(pid_i)
 
 
 #: Linux 启动时间令牌里的内核启动时刻（/proc/stat btime）缓存；
@@ -126,28 +130,55 @@ def _ps_start_token(pid_i: int) -> str | None:
 
 
 def _pid_start_token(pid: object) -> str | None:
-    """返回指定 pid 的进程启动时间令牌；取不到时返回 ``None``。
+    """返回指定 pid 的进程启动时间令牌；取不到时返回 ``None``（未知）。
 
-    令牌只在**同一台主机、同一次内核启动**上用于识别 PID 复用：Linux 走
-    ``/proc/<pid>/stat``（starttime + btime），macOS/其他 POSIX 用
-    ``ps -o lstart=`` 兜底。以下情况一律 fail-open 返回 None，调用方不得
-    据此判死：非 POSIX、pid 形状非法/<=0、无权限读 /proc 或 ps、ps 缺失或
-    超时、进程已退出（退出由 :func:`_pid_alive` 的 ProcessLookupError 处理）。
+    令牌只在**同一台主机、同一次内核启动**上用于识别 PID 复用：
 
-    令牌不是跨机器/跨重启的全局身份，也不保证时钟单调；它只用于把
-    "pid 还活着但已是另一个进程" 与 "旧 owner 仍在飞" 区分开。
+    - Linux：``/proc/<pid>/stat`` 的 starttime + /proc/stat btime；
+    - macOS/其他 POSIX：``ps -o lstart=`` 绝对启动时间；
+    - Windows：``GetProcessTimes`` 的创建时间 FILETIME（经
+      :func:`agent_stack.ports.process.identity`）。
+
+    以下情况返回 None（未知，不伪造令牌）：pid 形状非法/<=0、进程已退出、
+    无权限、ps/WinAPI 不可用或超时。调用方必须把 None 当作"无法确认是否
+    复用"，**不能当成令牌相同（同进程）**，也不能据此直接判死。
     """
     try:
         pid_i = int(pid)  # type: ignore[arg-type]
     except (TypeError, ValueError):
         return None
-    if pid_i <= 0 or os.name != "posix":
+    if pid_i <= 0:
         return None
     if sys.platform.startswith("linux"):
         token = _linux_start_token(pid_i)
         if token is not None:
             return token
+    if sys.platform == "win32":
+        from agent_stack.ports import process as PPROC
+        return PPROC.identity(pid_i)
+    # macOS/其他 POSIX：保留 ps lstart 通道（既有令牌格式与 2s 超时）。
     return _ps_start_token(pid_i)
+
+
+def _start_token_reuse_detected(stored_token: object,
+                                current_token: str | None) -> bool:
+    """当前启动令牌能否**确定地**证明 PID 已被复用。
+
+    保守三态口径（明确区分"相同/不同/未知"）：
+
+    - 记录里没有令牌（旧版本预留）：不做复用判定，返回 False；
+    - 当前令牌为 None（读不到）：**未知**。既不能当成与 stored 相同
+      （否则会漏掉真复用），也不能据此提前回收在飞预留；返回 False，
+      由 TTL 与 pid 存活兜底；
+    - 当前令牌可得且与记录不同：确定复用，返回 True；
+    - 相同：返回 False。
+    """
+    stored = str(stored_token or "")
+    if not stored:
+        return False
+    if current_token is None:
+        return False
+    return current_token != stored
 
 
 def _reservation_expired(entry: dict, now_ts: float) -> bool:
@@ -161,8 +192,9 @@ def _reservation_expired(entry: dict, now_ts: float) -> bool:
     PID 复用：记录创建时写入 ``owner_start`` 启动令牌（见
     :func:`_pid_start_token`）。若 owner pid 仍存活但当前启动令牌与记录
     不一致，说明该 pid 已被新进程复用、旧 owner 实际已死，可立即回收，
-    不必等满 TTL。取不到当前令牌（权限/ps 不可用等）时 fail-open：不据此
-    判死，仍由 TTL 与 pid 存活判定兜底。
+    不必等满 TTL。取不到当前令牌（``current_token is None``，权限/ps/
+    WinAPI 不可用等）是**未知**而非"令牌相同"：不据此提前回收，仍由 TTL
+    与 pid 存活判定兜底（见 :func:`_start_token_reuse_detected`）。
 
     旧版本预留没有 ``owner_start`` 字段：完全保持原行为（只看 TTL 与
     ``_pid_alive``），不做令牌比对。
@@ -180,8 +212,9 @@ def _reservation_expired(entry: dict, now_ts: float) -> bool:
     stored_token = entry.get("owner_start")
     if stored_token:
         current_token = _pid_start_token(owner_pid)
-        # current_token is None：无法确认是否复用，fail-open 不回收。
-        if current_token is not None and current_token != str(stored_token):
+        # None = 令牌未知，不能当"相同"也不能当"不同"：仅在确定不一致时
+        # 提前回收（见 _start_token_reuse_detected）。
+        if _start_token_reuse_detected(stored_token, current_token):
             return True
     return False
 

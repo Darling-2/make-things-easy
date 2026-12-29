@@ -82,9 +82,35 @@ def _read_temperature():
         return None
 
 
-def _failed_unit_names(cmd: list[str]) -> list[str]:
-    """list-units 失败单元，取每行第一列单元名，跳过空行。"""
-    return [l.split()[0] for l in _H().sh(cmd).splitlines() if l.strip()]
+def _service_states(units: list[str]) -> dict[str, str]:
+    """逐个查服务状态；查不到显式 unknown（不默认 inactive）。
+
+    走统一服务层 services.status（S3b），Linux 后端等价旧
+    `systemctl --user is-active`；服务层缺失/异常时全部 unknown。
+    """
+    try:
+        from agent_stack.ops import services
+        from agent_stack.ops.loopd import service_state_text
+    except Exception:  # noqa: BLE001  # noqa: swallow（S3a 未就绪：unknown）
+        return {u: "unknown" for u in units}
+    out: dict[str, str] = {}
+    for u in units:
+        try:
+            out[u] = service_state_text(services.status(u))
+        except Exception:  # noqa: BLE001  # noqa: swallow（单个单元失败不拖垮采集）
+            out[u] = "unknown"
+    return out
+
+
+def _failed_user_units() -> list[str] | None:
+    """用户总线失败单元；总线不可达/服务层不支持时返回 None（未知）。"""
+    try:
+        from agent_stack.ops import services
+        if not services.has_bus():
+            return None
+        return list(services.failed_units() or [])
+    except Exception:  # noqa: BLE001  # noqa: swallow（问不到≠没有失败单元）
+        return None
 
 
 def _task_status_counts(tdir: Path) -> dict:
@@ -121,11 +147,12 @@ def observe() -> dict:
 
     units = ["hermes-gateway", "hermes-dashboard",
              "agent-bridge.path", "agent-dashboard", "bot-desktop", "bot-novnc"]
-    facts["services"] = {u: (_H().sh(["systemctl", "--user", "is-active", u]) or "inactive") for u in units}
-    facts["failed_user"] = _failed_unit_names(
-        ["systemctl", "--user", "list-units", "--state=failed", "--no-legend", "--plain"])
-    facts["failed_system"] = _failed_unit_names(
-        ["systemctl", "list-units", "--state=failed", "--no-legend", "--plain"])
+    facts["services"] = _service_states(units)
+    # 用户总线失败单元；问不到时 None（区别于"确认没有失败单元"的 []）。
+    facts["failed_user"] = _failed_user_units()
+    # 系统总线（如 xrdp）需要 S3a 给 services 增加 system scope；
+    # 在那之前不伪造系统级 failed 列表，显式 None（未知）。
+    facts["failed_system"] = None
 
     facts["containers"] = _H()._docker_stats()
     facts["upstreams"] = _H()._upstream_usage()
@@ -186,21 +213,25 @@ def _finding_failed_units(facts: dict) -> dict | None:
         "severity": "low",
         "title": f"{len(bad)} 个单元处于 failed 状态",
         "evidence": ", ".join(bad[:6]),
-        "measurable": "处理后可 `systemctl list-units --state=failed` 为空或只剩已知无害项",
+        "measurable": "处理后失败单元列表为空或只剩已知无害项（Linux 可用 "
+                      "`systemctl --user list-units --state=failed` 复核）",
     }
 
 
 def _finding_services_down(facts: dict) -> dict | None:
-    """服务掉线。"""
+    """服务掉线。unknown（总线/后端问不到）与 not-installed（本机未安装）
+    都不算掉线：前者是采集故障，后者本来就没有东西在跑/可重启。"""
     services = facts.get("services") or {}
-    down = [k for k, v in services.items() if v != "active"]
+    excluded = ("active", "unknown", "not-installed")
+    down = [k for k, v in services.items() if v not in excluded]
     if not down:
         return None
     return {
         "id": "services-down",
         "severity": "high",
         "title": f"{len(down)} 个服务不在 active",
-        "evidence": ", ".join(f"{k}={v}" for k, v in services.items() if v != "active"),
+        "evidence": ", ".join(f"{k}={v}" for k, v in services.items()
+                              if v not in excluded),
         "measurable": "全部恢复 active，且 dashboard /api/state 能正常返回",
     }
 

@@ -58,7 +58,7 @@ Most agent frameworks are either chat loops or fixed DAGs where the model decide
 | Unit of work | Typed **Unit contract** (goal, deliverable, acceptance, write set, budget share) | Message / prompt / graph node | Session / turn |
 | Who decides "done" | Deterministic `verify_commands` + independent checker gates (C1/C2/E1/C3/C4/F1) | Model self-report or human | Model self-report |
 | Decomposition | Adaptive: solo by default, split only when parallel/context/risk benefit beats coordination cost | Often fixed roles or static graph | Implicit / manual |
-| Execution boundary | Project-level workspace, verified-before-merge branches, bwrap sandbox on Linux | Varies / often host-only | Host-only |
+| Execution boundary | Project-level workspace, verified-before-merge branches, native OS sandbox on Linux (bubblewrap), macOS (Seatbelt) and Windows (AppContainer + Job Object) | Varies / often host-only | Host-only |
 | Auditability | Task brief, transcripts, attempt ledger, delivery scorecard, `RESULT.md` | Usually logs only | Session history |
 | Runtime footprint | **Python stdlib only**, runs on a 4 GB Raspberry Pi | Often many dependencies | Native binary + cloud service |
 
@@ -128,7 +128,7 @@ Unit phases: `INIT → MICRO_PLANNING → EXPLORING → AGGREGATING → MACRO_PL
 
 ## Safety boundaries
 
-- Verify/hypothesis commands run in bwrap on Linux: read-only root, writable workspace only, `.git` read-only, cleared environment, secret paths masked, **no network by default** (kernel support probed; explicit opt-in only). Agent sessions keep network for model APIs.
+- Verify/hypothesis commands and agent sessions run inside the platform-native OS sandbox: bubblewrap on Linux, Seatbelt (`sandbox-exec`) on macOS, and AppContainer + Job Object on Windows. All three use default-deny minimal visibility, read-only system/toolchain allowlists, writes only to the workspace/explicit writable paths, cleared environment with an explicit allowlist, and **no network by default** (Seatbelt `deny network*`; AppContainer starts with no network capability SID; bwrap uses a network namespace when available, else explicit fail-closed/opt-in semantics). Missing or unbuildable backend fails closed — `sandbox: auto` does not silently degrade to unsandboxed execution on any platform. Agent sessions that need model APIs opt in to network explicitly.
 - Frozen-zone manifest is fail-closed; delegation cannot bypass policy rejection; budget/depth/cycle/acceptance checks fail closed.
 - Gateway/dashboard enforce Host/Origin/Sec-Fetch/Content-Type checks; transcript capture refuses sensitive paths and redacts secret shapes before writing; captured copies are `0600`.
 - Secrets live only in gitignored `config/private/` (0700/0600) or environment variables. Nothing secret ships in this repo.
@@ -150,8 +150,8 @@ python3 scripts/arch-map.py --check
 python3 tests/test-architecture.py
 ```
 
-> On Windows use `python` instead of `python3`. Linux-only (bwrap/systemd/`/proc`) and external-Hermes cases are skipped with reasons; CI runs the same suite on Linux, macOS and Windows.
-> The `bin/agent-stack` wrapper exposes the same entry points (`demo`, `setup`, `submit`, `brief`, `result`, `doctor`); it can be invoked as `bash bin/agent-stack <cmd>` on any platform.
+> On Windows use `python` instead of `python3`. Platform capabilities are native on all three OSes: bubblewrap / systemd --user on Linux, Seatbelt / launchd LaunchAgent on macOS, AppContainer+Job Object / Task Scheduler on Windows; only tests that require the external Hermes runtime (`~/.hermes/autonomous/agent_communication.py`) are skipped, with the missing path printed. CI runs the same suite on Linux, macOS and Windows.
+> The `bin/agent-stack` wrapper exposes the same entry points (`demo`, `setup`, `submit`, `brief`, `result`, `doctor`). Use `bin/agent-stack` (bash) on Linux/macOS, and the native `bin\agent-stack.cmd` or `bin\agent-stack.ps1` (backed by `bin/agent-stack.py`) on Windows; the Windows entry delegates to the same Python CLIs and preserves arguments/exit codes.
 
 ```bash
 python3 scripts/flow.py submit "Build a tool that organizes my desktop files, must be cross-platform" --origin human --name my-task
@@ -180,8 +180,11 @@ See [config/README.md](config/README.md). Optional role backends: `config/agents
 
 | Platform | What works |
 |---|---|
-| **Linux** | Full capability: bwrap sandbox (fail-closed), systemd user units, `install.sh`, worktree/commit gates. |
-| **macOS / Windows** | Control plane, Quad orchestration, data layer, external drivers. `sandbox: "auto"` degrades explicitly (logged) because bwrap is Linux-only; use trusted tasks only, or `sandbox: "required"` on Linux. macOS has no systemd: use the `launchd/` plist templates (`launchd/README.md`) for the flow loop and dashboard; `agent-supervisor` is systemd-only and stays absent on macOS (launchd `KeepAlive` covers crash restart). |
+| **Linux** | Full capability: bubblewrap OS sandbox (fail-closed, minimal visibility), systemd `--user` services via `agent_stack.ops.services`, `install.sh`, worktree/commit gates, Linux `priv-exec` helper with allow/deny lists. |
+| **macOS** | Full capability with native mechanisms: Seatbelt `sandbox-exec` sandbox (default deny, read-only allowlist, writes only to workspace/explicit paths, real `deny network*`, cleared env, fail-closed; overlay sessions explicitly log read-only fallback and can be made hard-fail with `AGENT_STACK_REQUIRE_OVERLAY_DISCARD=1`), launchd LaunchAgent services (auto-generated plist, `launchctl bootstrap/bootout/kickstart`, real status/MainPID via `services`), native liveness/process tokens, `LockFileEx`-equivalent POSIX `flock` shared/exclusive locks, real resource metrics (`proc_pid_rusage`/host_statistics), `bin/agent-stack`. Privileged `priv-exec` helper is explicitly unavailable (fail-closed) on macOS without a separately installed admin helper. |
+| **Windows** | Full capability with native mechanisms: AppContainer + Job Object sandbox via pure-ctypes (`CreateAppContainerProfile`, per-SID ACL grants, no network capability unless `allow_network`, `KILL_ON_JOB_CLOSE`, fail-closed), Task Scheduler user-task services (`schtasks` + generated XML + `service_runner` PID/log wrapper), `LockFileEx`/`UnlockFileEx` true shared/exclusive file locks, `GetProcessTimes` start tokens and process-tree termination, GlobalMemoryStatusEx/GetSystemTimes metrics with honest `None` where no native equivalent exists, native entry `bin\agent-stack.cmd` / `.ps1` / `bin/agent-stack.py`. Privileged `priv-exec` helper is explicitly unavailable (fail-closed) on Windows. |
+
+The shared service abstraction (`agent_stack.ops.services`) exposes `install/uninstall/start/stop/restart/status/is_active/is_enabled/main_pid/list_installed/failed_units/diagnose` on all three platforms; `bin/agent-stack`, `doctor`, diagnostics and console use it instead of calling `systemctl` directly. Tests run natively on all three platforms; only tests requiring the out-of-repo Hermes runtime are skipped with an explicit reason. Detailed runtime contracts are in [docs/RUNTIME-ADAPTER.md](docs/RUNTIME-ADAPTER.md) and [docs/ARCHITECTURE_ZH.md](docs/ARCHITECTURE_ZH.md).
 
 ## Repository map
 

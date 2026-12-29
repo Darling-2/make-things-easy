@@ -75,7 +75,7 @@ class QuadSandboxTests(unittest.TestCase):
     def test_missing_bwrap_fails_closed(self):
         with patch.object(SB, "BWRAP", None):
             with self.assertRaises(SB.SandboxUnavailable):
-                SB.wrap_quad(["/bin/true"], self.wt, profile="worker")
+                SB.wrap_quad_bwrap(["/bin/true"], self.wt, profile="worker")
 
     def test_unavailable_userns_fails_closed(self):
         failed = subprocess.CompletedProcess([], 1, "", "userns disabled")
@@ -83,14 +83,14 @@ class QuadSandboxTests(unittest.TestCase):
                 patch.object(SB, "_USERNS_OK", None), \
                 patch.object(SB.subprocess, "run", return_value=failed):
             with self.assertRaisesRegex(SB.SandboxUnavailable, "userns disabled"):
-                SB.wrap_quad(["/bin/true"], self.wt, profile="worker")
+                SB.wrap_quad_bwrap(["/bin/true"], self.wt, profile="worker")
 
     def test_forged_claim_and_policy_flags(self):
         os.environ[SB.SANDBOXED_ENV] = "1"
         with patch.object(SB, "BWRAP", "/usr/bin/bwrap"), \
                 patch.object(SB, "_USERNS_OK", True), \
                 patch.object(SB, "_in_pid_namespace", return_value=False):
-            argv, note = SB.wrap_quad(["/bin/true"], self.wt, profile="worker")
+            argv, note = SB.wrap_quad_bwrap(["/bin/true"], self.wt, profile="worker")
         self.assertEqual(argv[0], "/usr/bin/bwrap")
         for flag in ("--unshare-user", "--unshare-pid", "--unshare-ipc",
                      "--unshare-uts", "--cap-drop", "--die-with-parent"):
@@ -110,7 +110,7 @@ class QuadSandboxTests(unittest.TestCase):
         # 显式 env 声明的 provider key 带入。
         with patch.object(SB, "BWRAP", "/usr/bin/bwrap"), \
                 patch.object(SB, "_USERNS_OK", True):
-            argv, _ = SB.wrap_quad(
+            argv, _ = SB.wrap_quad_bwrap(
                 ["/bin/true"], self.wt, profile="worker",
                 env={"GATEWAY_KEY": "provider-secret"})
         self.assertIn("--clearenv", argv)
@@ -126,7 +126,7 @@ class QuadSandboxTests(unittest.TestCase):
                 patch.object(SB, "_USERNS_OK", True), \
                 patch.object(SB, "_in_pid_namespace", return_value=True), \
                 patch.object(SB, "_root_is_read_only", return_value=False):
-            argv, _ = SB.wrap_quad(["/bin/true"], self.wt, profile="worker")
+            argv, _ = SB.wrap_quad_bwrap(["/bin/true"], self.wt, profile="worker")
         self.assertEqual(argv[0], "/usr/bin/bwrap")
 
     def test_verified_quad_boundary_skips_nesting(self):
@@ -134,7 +134,7 @@ class QuadSandboxTests(unittest.TestCase):
         with patch.object(SB, "BWRAP", "/usr/bin/bwrap"), \
                 patch.object(SB, "_in_pid_namespace", return_value=True), \
                 patch.object(SB, "_root_is_read_only", return_value=True):
-            argv, note = SB.wrap_quad(["/bin/true"], self.wt, profile="worker")
+            argv, note = SB.wrap_quad_bwrap(["/bin/true"], self.wt, profile="worker")
         self.assertEqual(argv, ["/bin/true"])
         self.assertIn("Quad 沙箱", note)
 
@@ -149,7 +149,7 @@ class QuadSandboxTests(unittest.TestCase):
         brief.write_text("BRIEF_OK\n", encoding="utf-8")
         with patch.object(SB, "BWRAP", "/usr/bin/bwrap"), \
                 patch.object(SB, "_USERNS_OK", True):
-            argv, _ = SB.wrap_quad(
+            argv, _ = SB.wrap_quad_bwrap(
                 ["/bin/true"], self.wt, profile="worker",
                 extra_read_only=(pack, brief))
         bounds = {(argv[i + 1], argv[i + 2]) for i, a in enumerate(argv)
@@ -168,7 +168,7 @@ class QuadSandboxTests(unittest.TestCase):
         brief.write_text("BRIEF_REAL_OK\n", encoding="utf-8")
         script = 'cat "$1/TASK.md"; cat "$2"'
         try:
-            argv, _ = SB.wrap_quad(
+            argv, _ = SB.wrap_quad_bwrap(
                 ["/bin/sh", "-c", script, "sh", str(pack), str(brief)],
                 self.wt, profile="worker", extra_read_only=(pack, brief))
         except SB.SandboxUnavailable as exc:
@@ -180,7 +180,7 @@ class QuadSandboxTests(unittest.TestCase):
 
     def test_profile_traversal_is_rejected(self):
         with self.assertRaises(SB.SandboxUnavailable):
-            SB.wrap_quad(["/bin/true"], self.wt, profile="../worker")
+            SB.wrap_quad_bwrap(["/bin/true"], self.wt, profile="../worker")
 
     def test_state_db_symlink_is_rejected(self):
         target = self.base / "real-db"
@@ -190,7 +190,7 @@ class QuadSandboxTests(unittest.TestCase):
         with patch.object(SB, "BWRAP", "/usr/bin/bwrap"), \
                 patch.object(SB, "_USERNS_OK", True):
             with self.assertRaises(SB.SandboxUnavailable):
-                SB.wrap_quad(["/bin/true"], self.wt, profile="worker")
+                SB.wrap_quad_bwrap(["/bin/true"], self.wt, profile="worker")
 
     @unittest.skipUnless(SB.BWRAP, "bwrap unavailable on this host")
     def test_real_filesystem_boundary(self):
@@ -207,7 +207,7 @@ class QuadSandboxTests(unittest.TestCase):
             'printf "%s %s %s %s %s %s %s %s\\n" "$a" "$b" "$c" "$d" "$e" "$f" "$g" "$h"'
         )
         try:
-            argv, _ = SB.wrap_quad(
+            argv, _ = SB.wrap_quad_bwrap(
                 ["/bin/sh", "-c", script, "sh", str(self.wt), str(self.outside),
                  str(self.wt / ".git"), str(self.db), str(self.config),
                  str(self.profile)], self.wt, profile="worker")
@@ -247,9 +247,13 @@ class QuadSandboxTests(unittest.TestCase):
             declared.append(dict(env or {}))
             return ["bwrap", *argv], "test isolated"
 
+        from agent_stack.agents import shell as SHELL
+        hermes_shell = SHELL.ShellDecision(
+            "cli", None, {"shell": "default", "backend": "cli", "agent": "hermes"})
         with patch.object(SB, "BWRAP", "/usr/bin/bwrap"), \
                 patch.object(SB, "_USERNS_OK", True), \
                 patch.object(SB, "wrap_quad", side_effect=fake_wrap), \
+                patch("agent_stack.agents.shell.resolve", return_value=hermes_shell), \
                 patch.object(SESS, "latest_session_id", return_value="sandbox-sid"), \
                 patch.object(SESS, "usage", return_value=(10, 2)), \
                 patch("agent_stack.runtime.capacity.acquire_session_slot", return_value=True), \
@@ -318,9 +322,13 @@ class QuadSandboxTests(unittest.TestCase):
             launched.append(list(cmd))
             return 0, "DONE"
 
+        from agent_stack.agents import shell as SHELL
+        hermes_shell = SHELL.ShellDecision(
+            "cli", None, {"shell": "default", "backend": "cli", "agent": "hermes"})
         with patch.object(SB, "BWRAP", "/usr/bin/bwrap"), \
                 patch.object(SB, "_USERNS_OK", True), \
                 patch.object(SB, "wrap_quad", side_effect=lambda a, c, **k: (a, "test")), \
+                patch("agent_stack.agents.shell.resolve", return_value=hermes_shell), \
                 patch.object(SESS, "latest_session_id", return_value=""), \
                 patch("agent_stack.runtime.capacity.acquire_session_slot", return_value=True), \
                 patch("agent_stack.runtime.capacity.release_session_slot"):
@@ -360,7 +368,11 @@ class QuadSandboxTests(unittest.TestCase):
 
         task = AgentTask(goal="终审", cwd=self.wt, write_set=[],
                          session=("topic", "checker:final"), topic="topic")
-        with patch.object(SB, "BWRAP", None), \
+        # 强制走 Linux bwrap 准入分支，使"BWRAP 缺失即拒绝"的断言在
+        # macOS 上也确定（mac 原生 Seatbelt 的 fail-closed 由
+        # test_sandbox_macos.py 覆盖）。
+        with patch.object(SB, "backend_name", return_value="bwrap"), \
+                patch.object(SB, "BWRAP", None), \
                 patch("agent_stack.runtime.capacity.acquire_session_slot", return_value=True), \
                 patch("agent_stack.runtime.capacity.release_session_slot"):
             SESS.set_llm(FakeLLM(), FakeProvs())
@@ -382,7 +394,11 @@ class QuadSandboxTests(unittest.TestCase):
             launched.append(list(cmd))
             return 0, "DONE"
 
-        with patch.object(SB, "BWRAP", None), \
+        # 强制走 Linux bwrap 准入分支，使"BWRAP 缺失即拒绝"的断言在
+        # macOS 上也确定（mac 原生 Seatbelt 的 fail-closed 由
+        # test_sandbox_macos.py 覆盖）。
+        with patch.object(SB, "backend_name", return_value="bwrap"), \
+                patch.object(SB, "BWRAP", None), \
                 patch("agent_stack.runtime.capacity.acquire_session_slot", return_value=True), \
                 patch("agent_stack.runtime.capacity.release_session_slot"):
             SESS.set_llm(FakeLLM(), FakeProvs())

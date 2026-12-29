@@ -15,6 +15,15 @@
 # 所有调用记 syslog + /var/log/priv-exec.log，非白名单动作也记。
 set -uo pipefail
 
+# 平台守卫：本脚本是 Linux（apt-get/systemd/docker 白名单）专用。
+# 即使被拷到 macOS/Windows（Git Bash）也绝不允许继续执行，避免因为
+# docker/apt 恰好存在而误执行特权动作。非 Linux 直接拒绝并退出非 0。
+if [ "$(uname -s 2>/dev/null || echo unknown)" != "Linux" ]; then
+  echo "拒绝：priv-exec 仅支持 Linux（apt/docker 受控白名单）；当前平台非 Linux。" >&2
+  echo "macOS/Windows 需由管理员安装各自原生的受控特权 helper，agent 不会自行提权。" >&2
+  exit 3
+fi
+
 DOCKER=/usr/bin/docker
 LOG=/var/log/priv-exec.log
 ALLOWED="freellmapi g4f magpie omniroute omniroute-shim"

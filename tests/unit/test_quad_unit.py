@@ -253,9 +253,10 @@ class QuadStepTests(unittest.TestCase):
         from agent_stack.runtime import sandbox as SB
         name = self.topic()
         ctx = self.context(name)
-        # 策略显式要求隔离：这条不变量与平台无关（Windows 上 auto 会降级，
-        # 那是另一条已由 test_agent_drivers 覆盖的行为）。
-        with patch.object(SB, "BWRAP", None), \
+        # 策略显式要求隔离：这条不变量与平台无关；模拟统一后端准入拒绝
+        # （三平台都不再降级为 off，缺后端即 fail-closed）。
+        unavailable = SB.SandboxUnavailable("测试模拟原生沙箱不可用")
+        with patch.object(SB, "require_quad_sandbox", side_effect=unavailable), \
                 patch.object(SP, "decision", return_value=(True, True, "test")):
             with self.assertRaisesRegex(QR.QuadInfra, "沙箱不可用"):
                 QR._run_session(ctx, ctx.store.load("root"), "executor", "work", self.home)

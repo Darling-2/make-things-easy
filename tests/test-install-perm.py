@@ -19,6 +19,7 @@
 from __future__ import annotations
 
 import json
+import re
 import shutil
 import subprocess
 import sys
@@ -54,6 +55,11 @@ _argv_ro, _ = SB.wrap("true", STACK, writable_wd=False)
 _pyd = str(SB.pydeps_dir(STACK))
 _shared_pyd = str(Path.home() / "life" / "pydeps")
 
+# 后端形态：Linux bwrap 用独立 token（--bind/--setenv），macOS Seatbelt 用
+# 合并的 `K=V` env token + `-p <profile>` 文件规则；Windows AppContainer
+# 的 spec 由 S2 后端另行断言。下面的 helper 同时解析两种 argv 形态。
+_BACKEND = SB.backend_name()
+
 
 def _mounts(argv: list[str], path: str) -> list[str]:
     """这个路径在 argv 里被以什么方式挂载（ro-bind / bind / 没有）。"""
@@ -65,18 +71,131 @@ def _mounts(argv: list[str], path: str) -> list[str]:
     return out
 
 
-check("实现者那条路：pydeps 可写（--bind）",
-      "--bind" in _mounts(_argv_rw, _pyd), str(_mounts(_argv_rw, _pyd)))
-check("验证命令那条路：pydeps 只读（--ro-bind-try，没有 --bind）",
-      _mounts(_argv_ro, _pyd) == ["--ro-bind-try"],
-      str(_mounts(_argv_ro, _pyd)))
-check("旧共享 pydeps 根目录不再挂入（跨 topic 投毒通道关闭）",
-      _mounts(_argv_rw, _shared_pyd) == []
-      and _mounts(_argv_ro, _shared_pyd) == [])
-check("PIP_TARGET/AGENT_STACK_PYDEPS 指向隔离 pydeps（装完就能 import）",
-      _pyd in _argv_rw and "AGENT_STACK_PYDEPS" in _argv_rw)
-check("关掉 pip 缓存（否则会去写只读的 ~/.cache 而报错）",
-      "PIP_NO_CACHE_DIR" in _argv_rw)
+def _env_of(argv: list[str]) -> dict[str, str]:
+    """解析沙箱 argv 的环境变量：bwrap 的 ``--setenv K V`` 与
+    ``/usr/bin/env -i K=V`` 合并 token 都覆盖。"""
+    env: dict[str, str] = {}
+    i = 0
+    while i < len(argv):
+        a = argv[i]
+        if a == "--setenv" and i + 2 < len(argv):
+            env[argv[i + 1]] = argv[i + 2]
+            i += 3
+            continue
+        if isinstance(a, str) and "=" in a and not a.startswith(("-", "/")):
+            k, v = a.split("=", 1)
+            if k:
+                env[k] = v
+        i += 1
+    return env
+
+
+def _profile_of(argv: list[str]) -> str:
+    """取 Seatbelt ``-p`` 后的 profile 文本（bwrap 无此参数）。"""
+    for i, a in enumerate(argv):
+        if a == "-p" and i + 1 < len(argv):
+            return argv[i + 1]
+    return ""
+
+
+_RULE_RE = re.compile(
+    r"^\((allow|deny)\s+([A-Za-z0-9_*\-]+)\s+"
+    r"\((literal|subpath)\s+\"((?:\\.|[^\"\\])*)\"\)\)$")
+
+
+def _unesc_path(s: str) -> str:
+    return s.replace('\\"', '"').replace("\\\\", "\\")
+
+
+def _file_rules(profile: str) -> list[tuple[str, str, str, str]]:
+    out = []
+    for line in profile.splitlines():
+        m = _RULE_RE.match(line.strip())
+        if m:
+            effect, op, kind, path = m.groups()
+            out.append((effect, op, kind, _unesc_path(path)))
+    return out
+
+
+def _write_verdict(profile: str, path: str):
+    """按 SBPL 文本顺序返回精确匹配 path 的最后一条写规则（allow/deny）。
+
+    Seatbelt 同操作后匹配生效；pydeps 可写时阶段 2 发 allow，只读时阶段 1
+    发 deny-write，二者互斥。无写规则返回 None。
+    """
+    verdict = None
+    for effect, op, _kind, p in _file_rules(profile):
+        if p == path and op.startswith("file-write"):
+            verdict = "allow" if effect == "allow" else "deny"
+    return verdict
+
+
+def _data_read_allowed(profile: str, path: str) -> bool:
+    """精确 path 是否有数据级读 allow（file-read* / file-read-data）。
+
+    仅 ``file-read-metadata``（祖先遍历用）不算"可读内容"。
+    """
+    last = None
+    for effect, op, _kind, p in _file_rules(profile):
+        if p == path and op.startswith("file-read") and op != "file-read-metadata":
+            last = effect
+    return last == "allow"
+
+
+def _data_rule_on(profile: str, path: str) -> bool:
+    """精确 path 是否存在数据级读/写 allow（metadata-only 遍历不算暴露）。"""
+    for effect, op, _kind, p in _file_rules(profile):
+        if p != path or effect != "allow":
+            continue
+        if op.startswith("file-write") or (
+                op.startswith("file-read") and op != "file-read-metadata"):
+            return True
+    return False
+
+
+_env_rw = _env_of(_argv_rw)
+_env_ro = _env_of(_argv_ro)
+
+if _BACKEND == "bwrap":
+    # Linux 精确挂载形态（bwrap 真实 argv 构造，不弱化）。
+    check("实现者那条路：pydeps 可写（--bind）",
+          "--bind" in _mounts(_argv_rw, _pyd), str(_mounts(_argv_rw, _pyd)))
+    check("验证命令那条路：pydeps 只读（--ro-bind-try，没有 --bind）",
+          _mounts(_argv_ro, _pyd) == ["--ro-bind-try"],
+          str(_mounts(_argv_ro, _pyd)))
+    check("旧共享 pydeps 根目录不再挂入（跨 topic 投毒通道关闭）",
+          _mounts(_argv_rw, _shared_pyd) == []
+          and _mounts(_argv_ro, _shared_pyd) == [])
+elif _BACKEND == "seatbelt":
+    # macOS Seatbelt：pydeps 是 profile 里的可写/只读子树，不是 bind 挂载。
+    _prof_rw = _profile_of(_argv_rw)
+    _prof_ro = _profile_of(_argv_ro)
+    check("实现者那条路：pydeps 可写（Seatbelt file-write allow）",
+          _write_verdict(_prof_rw, _pyd) == "allow",
+          f"verdict={_write_verdict(_prof_rw, _pyd)}")
+    check("验证命令那条路：pydeps 只读（Seatbelt deny-write 且可读）",
+          _write_verdict(_prof_ro, _pyd) == "deny"
+          and _data_read_allowed(_prof_ro, _pyd),
+          f"write={_write_verdict(_prof_ro, _pyd)} "
+          f"read={_data_read_allowed(_prof_ro, _pyd)}")
+    check("旧共享 pydeps 根目录不暴露数据（仅祖先 metadata 遍历，不读不写）",
+          not _data_rule_on(_prof_rw, _shared_pyd)
+          and not _data_rule_on(_prof_ro, _shared_pyd),
+          f"shared={_shared_pyd}")
+else:
+    # Windows AppContainer 的目录授权/spec 由 S2 后端与专属测试覆盖；
+    # 这里不伪造 bwrap/Seatbelt 断言。
+    print(f"  （跳过挂载形态断言：后端 {_BACKEND} 的目录授权由 Windows 专属测试覆盖）")
+
+# 环境变量在 bwrap（--setenv）与 Seatbelt（K=V）下都应可解析。
+if _BACKEND in ("bwrap", "seatbelt"):
+    check("PIP_TARGET/AGENT_STACK_PYDEPS 指向隔离 pydeps（装完就能 import）",
+          _env_rw.get("PIP_TARGET") == _pyd
+          and _env_rw.get("AGENT_STACK_PYDEPS") == _pyd,
+          f"PIP_TARGET={_env_rw.get('PIP_TARGET')!r} "
+          f"AGENT_STACK_PYDEPS={_env_rw.get('AGENT_STACK_PYDEPS')!r}")
+    check("关掉 pip 缓存（否则会去写只读的 ~/.cache 而报错）",
+          "PIP_NO_CACHE_DIR" in _env_rw, str(_env_rw.get("PIP_NO_CACHE_DIR")))
 
 print("\n[2] apt：包名形状校验在动作白名单这一层")
 def _dry(cmd: str) -> dict:
@@ -152,22 +271,38 @@ print("\n[6] 实现者那条沙箱路径也要有 pydeps（它不走 sandbox.wra
 import life as L  # noqa: E402
 
 _att = Path(tempfile.mkdtemp(prefix="att-"))
+(_att / "artifact").mkdir()
 try:
     _a = L.sandboxed_cmd("life", "p", "m", _att)
     # life overlay 已切隔离 pydeps：旧共享根不挂入，挂的是按
     # workdir 派生的专属目录，PIP_TARGET 指向它。
     _iso = str(SB.pydeps_dir(_att / "artifact"))
-    check("隔离 pydeps 以 --bind（可写）挂进实现者沙箱",
-          "--bind" in _mounts(_a, _iso), str(_mounts(_a, _iso)))
-    check("旧共享 pydeps 根不挂入实现者沙箱（投毒面关闭）",
-          _mounts(_a, _shared_pyd) == [], str(_mounts(_a, _shared_pyd)))
-    check("PIP_TARGET 指向隔离 pydeps",
-          "PIP_TARGET" in _a and _iso in _a)
-    check("PYTHONPATH 已配（bootstrap 在前，pydeps 不遮蔽 stdlib）",
-          "PYTHONPATH" in _a)
-    check("放开了 PEP 668（externally-managed 会拒绝一切安装，哪怕设了 target）",
-          "PIP_BREAK_SYSTEM_PACKAGES" in _a,
-          "Debian 的 pip 会因为 externally-managed-environment 直接拒绝")
+    _a_env = _env_of(_a)
+    if _BACKEND == "bwrap":
+        check("隔离 pydeps 以 --bind（可写）挂进实现者沙箱",
+              "--bind" in _mounts(_a, _iso), str(_mounts(_a, _iso)))
+        check("旧共享 pydeps 根不挂入实现者沙箱（投毒面关闭）",
+              _mounts(_a, _shared_pyd) == [], str(_mounts(_a, _shared_pyd)))
+    elif _BACKEND == "seatbelt":
+        _a_prof = _profile_of(_a)
+        check("隔离 pydeps 在 Seatbelt 中可写（file-write allow）",
+              _write_verdict(_a_prof, _iso) == "allow",
+              f"verdict={_write_verdict(_a_prof, _iso)}")
+        check("旧共享 pydeps 根不暴露数据（仅 metadata 遍历，投毒面关闭）",
+              not _data_rule_on(_a_prof, _shared_pyd),
+              f"shared={_shared_pyd}")
+    else:
+        print(f"  （跳过实现者挂载形态断言：后端 {_BACKEND} 由 Windows 专属测试覆盖）")
+    if _BACKEND in ("bwrap", "seatbelt"):
+        check("PIP_TARGET 指向隔离 pydeps",
+              _a_env.get("PIP_TARGET") == _iso,
+              f"PIP_TARGET={_a_env.get('PIP_TARGET')!r} iso={_iso!r}")
+        check("PYTHONPATH 已配（bootstrap 在前，pydeps 不遮蔽 stdlib）",
+              "PYTHONPATH" in _a_env and ".bootstrap" in _a_env["PYTHONPATH"],
+              _a_env.get("PYTHONPATH", ""))
+        check("放开了 PEP 668（externally-managed 会拒绝一切安装，哪怕设了 target）",
+              _a_env.get("PIP_BREAK_SYSTEM_PACKAGES") == "1",
+              "Debian 的 pip 会因为 externally-managed-environment 直接拒绝")
 finally:
     import shutil
     shutil.rmtree(_att, ignore_errors=True)

@@ -465,12 +465,22 @@ def _is_interactive_cli(args) -> bool:
         return False
 
 
+def _daemon_start_hint() -> str:
+    """平台感知的常驻推进器启动命令（S3b：Linux systemd/macOS launchd/
+    Windows 任务计划）；服务层不可用时退回 Linux 文案。"""
+    try:
+        from agent_stack.ops.loopd import service_remedy
+        return service_remedy("start", "agent-flow")
+    except Exception:  # noqa: BLE001  # noqa: swallow
+        return "systemctl --user start agent-flow"
+
+
 def _submit_advance(topic_name: str) -> dict:
     """受理后给用户的推进路径说明（run/daemon/result/note）。"""
     return {
         "run": f"python3 scripts/flow.py run --topic {topic_name}",
         "daemon": "python3 scripts/flow.py run --loop"
-                  "（或 systemctl --user start agent-flow）",
+                  f"（或 {_daemon_start_hint()}）",
         "result": f"agent-stack result {topic_name}",
         "note": "常驻 daemon 在跑时会自动接手推进；单次 run 推进一轮"
                 "（租约被 daemon 占时 run 会明确拒绝，不会双跑）",

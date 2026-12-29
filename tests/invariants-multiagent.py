@@ -11,7 +11,13 @@
   M4 事件可重建：删掉账本后，由 events.jsonl 重放出的账本必须与之一致
 
 跑法：python3 tests/invariants-multiagent.py
-不依赖 pytest，退出码 0 = 全过。
+不依赖 pytest，退出码 0 = 全过（外部 Hermes 运行时缺失的接线项显式
+跳过并打印原因，不计入通过、也不伪装成失败）。
+
+跨平台：沙箱内的文件操作/列目录/长睡进程一律用 sys.executable 生成的
+Python 探针，不依赖 cat/bash/grep/sleep 等 POSIX 工具；隔离边界由
+runtime.sandbox 的三平台后端（Linux bwrap / macOS Seatbelt /
+Windows AppContainer）真实执行。
 """
 from __future__ import annotations
 
@@ -26,7 +32,7 @@ import time
 from pathlib import Path
 
 STACK = Path(__file__).resolve().parent.parent  # 本测试所在的仓库根（worktree 也适用）
-PASS, FAIL = [], []
+PASS, FAIL, SKIPPED = [], [], []
 
 
 def check(label: str, cond: bool, detail: str = "") -> None:
@@ -36,6 +42,64 @@ def check(label: str, cond: bool, detail: str = "") -> None:
     else:
         FAIL.append(f"{label} {detail}")
         print(f"  ✗ {label}  {detail}")
+
+
+def skip(label: str, reason: str) -> None:
+    """外部运行时依赖缺失时的**显式条件跳过**：打印原因并单独记账，
+    不计入通过，也不伪装成断言成功（与静默 exit 0 假绿区分）。"""
+    SKIPPED.append(f"{label}（{reason}）")
+    print(f"  – {label}（跳过：{reason}）")
+
+
+def py_cmd(stmt: str) -> str:
+    """三平台可执行的单行 Python 命令（替代 grep/test/cat/echo 等 POSIX 工具）。
+
+    外层双引号包 `-c`（sh 与 cmd.exe 均认），Python 内部只用单引号；
+    作为 argv 传给沙箱时不经 shell 转义，路径/中文/空格都安全。
+    """
+    return f'"{sys.executable}" -c "{stmt}"'
+
+
+#: 沙箱内文件探针：由当前解释器执行，替代 cat/bash -c/ls/echo。
+#: 读/写/追加/列目录失败时以非零退出并打印异常类型，便于把
+#: 「被沙箱拒绝」与「探针自身没跑起来」区分开。
+_PROBE_SOURCE = r'''
+import sys
+from pathlib import Path
+
+def main():
+    op = sys.argv[1]
+    if op == "read":
+        sys.stdout.write(Path(sys.argv[2]).read_text(encoding="utf-8"))
+    elif op == "write":
+        Path(sys.argv[2]).write_text(sys.argv[3], encoding="utf-8")
+    elif op == "append":
+        with open(sys.argv[2], "a", encoding="utf-8") as fh:
+            fh.write(sys.argv[3])
+    elif op == "listdir":
+        for name in sorted(p.name for p in Path(sys.argv[2]).iterdir()):
+            print(name)
+    else:
+        return 2
+    return 0
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except OSError as exc:
+        print(f"{type(exc).__name__}: {exc}", file=sys.stderr)
+        sys.exit(1)
+'''
+
+
+def write_probe(workspace: Path) -> Path:
+    probe = workspace / "_isolate_probe.py"
+    probe.write_text(_PROBE_SOURCE, encoding="utf-8")
+    return probe
+
+
+def probe_argv(probe: Path, op: str, *args: str) -> list[str]:
+    return [sys.executable, str(probe), op, *args]
 
 
 def load(name: str, path: Path):
@@ -77,33 +141,48 @@ def main() -> int:
         da, db = tp.topic_dir("A"), tp.topic_dir("B")
         (db / "workspace" / "secret.txt").write_text("B 的私有数据\n", encoding="utf-8")
         (da / "workspace" / "a.txt").write_text("A 自己的\n", encoding="utf-8")
+        # 跨平台文件探针（替代 cat/bash/ls/echo）；随 A 的 workspace 挂载进沙箱。
+        probe = write_probe(da / "workspace")
 
         # A 的沙箱里：读 B 的文件必须失败
-        rc, out = run(tp.sandbox_cmd("A", ["cat", str(db / "workspace" / "secret.txt")]))
+        rc, out = run(tp.sandbox_cmd(
+            "A", probe_argv(probe, "read",
+                            str(db / "workspace" / "secret.txt"))))
         check("A 读不到 B 的文件", rc != 0, f"rc={rc} {out[:60]}")
 
         # A 的沙箱里：写 B 的文件必须失败
         rc, out = run(tp.sandbox_cmd(
-            "A", ["bash", "-c", f"echo hacked > {db}/workspace/secret.txt"]))
+            "A", probe_argv(probe, "write",
+                            str(db / "workspace" / "secret.txt"),
+                            "hacked\n")))
         check("A 写不了 B 的文件", rc != 0, f"rc={rc} {out[:60]}")
         check("B 的文件内容未变",
               (db / "workspace" / "secret.txt").read_text(encoding="utf-8").startswith("B 的私有"),
               (db / "workspace" / "secret.txt").read_text(encoding="utf-8")[:20])
 
-        # A 的沙箱里：连 topics 目录都看不到其它 topic
-        rc, out = run(tp.sandbox_cmd("A", ["bash", "-c", f"ls -A {tp.ROOT}"]))
-        check("topics 树被 tmpfs 遮住（看不到 B）", "B" not in out.split(), out[:60])
-
-        # A 的沙箱里：自己的 workspace 可写
+        # A 的沙箱里：连 topics 目录都看不到其它 topic（列目录被拒或目录不可见）
         rc, out = run(tp.sandbox_cmd(
-            "A", ["bash", "-c", f"echo ok > {da}/workspace/new.txt && cat {da}/workspace/new.txt"]))
-        check("自己的 workspace 可写", rc == 0 and "ok" in out, f"rc={rc} {out[:60]}")
+            "A", probe_argv(probe, "listdir", str(tp.ROOT))))
+        check("topics 树被遮住（看不到 B）", "B" not in out.split(),
+              f"rc={rc} {out[:60]}")
+
+        # A 的沙箱里：自己的 workspace 可写（写后读回）
+        rcw, _ = run(tp.sandbox_cmd(
+            "A", probe_argv(probe, "write",
+                            str(da / "workspace" / "new.txt"), "ok\n")))
+        rcr, out = run(tp.sandbox_cmd(
+            "A", probe_argv(probe, "read",
+                            str(da / "workspace" / "new.txt"))))
+        check("自己的 workspace 可写",
+              rcw == 0 and rcr == 0 and "ok" in out,
+              f"write={rcw} read={rcr} {out[:60]}")
 
         # 账本只读：能看不能改
-        rc, _ = run(tp.sandbox_cmd("A", ["cat", str(da / "ledger.json")]))
+        rc, _ = run(tp.sandbox_cmd(
+            "A", probe_argv(probe, "read", str(da / "ledger.json"))))
         check("账本可读", rc == 0)
         rc, _ = run(tp.sandbox_cmd(
-            "A", ["bash", "-c", f"echo x >> {da}/ledger.json"]))
+            "A", probe_argv(probe, "append", str(da / "ledger.json"), "x\n")))
         check("账本不可写（只读挂载）", rc != 0)
 
         # ── M3 空验证拒绝（先测，因为 M2 要用合法任务建链）────
@@ -114,7 +193,10 @@ def main() -> int:
         check("只给 true 被拒", rc == 2 and "空验证" in msg, msg[:60])
         rc, msg = tp.enqueue("A", "worker", "给 :", [":"])
         check("只给 : 被拒", rc == 2 and "空验证" in msg, msg[:60])
-        rc, msg = tp.enqueue("A", "worker", "真验证", ["grep -q ok /etc/hostname"])
+        rc, msg = tp.enqueue(
+            "A", "worker", "真验证",
+            [py_cmd("from pathlib import Path; "
+                    "assert Path('ok.txt').is_file()")])
         check("真验证通过", rc == 0, msg[:60])
         t1 = msg.split("已入账 ")[1].split("（")[0] if "已入账" in msg else ""
 
@@ -263,12 +345,23 @@ def main() -> int:
         vt = Path(tempfile.mkdtemp())
         try:
             (vt / "ok.txt").write_text("hello\n", encoding="utf-8")
-            task = {"verify_commands": ["grep -q hello ok.txt"]}
+            task = {"verify_commands": [
+                py_cmd("from pathlib import Path; "
+                       "assert 'hello' in Path('ok.txt').read_text("
+                       "encoding='utf-8')")]}
             ok, ev = pl.verify(task, vt)
             check("验证通过", ok, ev[:60])
-            bad = {"verify_commands": ["grep -q nope ok.txt"]}
+            bad = {"verify_commands": [
+                py_cmd("from pathlib import Path; "
+                       "assert 'nope' in Path('ok.txt').read_text("
+                       "encoding='utf-8')")]}
             ok, ev = pl.verify(bad, vt)
             check("验证不过被拦", not ok, ev[:60])
+            # 负向必须是“断言真的失败（rc!=0）”，而不是沙箱/命令不存在等
+            # 环境故障被当成失败放行；后者会让上面的 not ok 假绿。
+            check("验证失败来自断言而非环境故障",
+                  not ok and "VERIFY_ENV" not in ev and "rc=1" in ev,
+                  ev[:120])
         finally:
             shutil.rmtree(vt, ignore_errors=True)
 
@@ -333,7 +426,9 @@ def main() -> int:
                 "artifacts": [str(ws2)],
                 "handoff_reason": "input 占比超阈值",
                 "files": ["f.txt"],
-                "verify_commands": ["test -f f.txt"],
+                "verify_commands": [
+                    py_cmd("from pathlib import Path; "
+                           "assert Path('f.txt').is_file()")],
                 "workspace": str(ws2),
             }
             rc, msg = hd.save_pkg("th-1", pkg_fields)
@@ -422,7 +517,9 @@ def main() -> int:
                                         "rounds": 1}) + "\n", encoding="utf-8")
             rcsc, msgsc = hd.scribe("s1", "demo", prog, gws,
                                     {"goal": "改 a.txt", "state": "running",
-                                     "verify_commands": ["test -f a.txt"]})
+                                     "verify_commands": [
+                                         py_cmd("from pathlib import Path; "
+                                                "assert Path('a.txt').is_file()")]})
             check("书记员能重建交接包", rcsc == 0 and (hd.PKG_DIR / "s1-1.md").exists(),
                   msgsc[:60])
             oks, probss = hd.validate_pkg(hd.PKG_DIR / "s1-1.md", gws)
@@ -502,8 +599,10 @@ def main() -> int:
             v2, whyv2 = sc.victim()
             check("只剩 P0 时不杀", v2 == "", whyv2)
 
-            # 抢占：真实起一个 sleep 进程，走 SIGTERM → 优雅退出
-            proc = subprocess.Popen(["sleep", "60"])
+            # 抢占：真实起一个跨平台长睡进程，走终止信号 → 优雅退出。
+            # 不用 POSIX sleep（Windows 无此命令）；time.sleep 行为三平台一致。
+            proc = subprocess.Popen(
+                [sys.executable, "-c", "import time; time.sleep(60)"])
             tl = sc.preempt(proc.pid, "t-pre", "demo", grace=2)
             proc.wait(timeout=10)
             check("抢占后进程已退出", proc.returncode is not None,
@@ -645,8 +744,14 @@ def main() -> int:
         # ── 旧路径不受影响 ─────────────────────────────────
         print("\n[M6] 旧消息路径不受影响")
         check("legacy 队列常量存在", str(tp.LEGACY_QUEUE).endswith("message_queue"))
-        check("legacy 队列目录还在", tp.LEGACY_QUEUE.is_dir(),
-              str(tp.LEGACY_QUEUE))
+        # 队列目录属于仓库外 Hermes 运行时（~/.hermes/autonomous/message_queue）。
+        # 缺失时 bridge 有本地消息队列兼容层，这里显式条件跳过该真实接线断言，
+        # 而不是把"外部运行时未安装"记成产品失败，也不伪装成通过。
+        if tp.LEGACY_QUEUE.is_dir():
+            check("legacy 队列目录还在", True, str(tp.LEGACY_QUEUE))
+        else:
+            skip("legacy 队列目录存在（外部 Hermes 运行时接线）",
+                 f"{tp.LEGACY_QUEUE} 不存在；agent-bridge 已回退本地兼容队列")
         # 不带 topic 的消息文件不应该被 topic 逻辑碰到
         rc, msg = tp.status("不存在")
         check("未知 topic 不崩", rc == 1, msg)
@@ -656,12 +761,14 @@ def main() -> int:
         shutil.rmtree(base, ignore_errors=True)
 
     print("\n" + "=" * 60)
-    print(f"通过 {len(PASS)} / 失败 {len(FAIL)}")
+    print(f"通过 {len(PASS)} / 失败 {len(FAIL)} / 外部依赖跳过 {len(SKIPPED)}")
+    for s in SKIPPED:
+        print(f"  – {s}")
     if FAIL:
         for f in FAIL:
             print(f"  ✗ {f}")
         return 1
-    print("全部通过")
+    print("全部通过（外部依赖项已显式跳过）")
     return 0
 
 

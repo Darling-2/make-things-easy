@@ -169,18 +169,28 @@ def _pm(bin_path: str, args: list[str], timeout: int = 900) -> tuple[int, str]:
 
 
 def _restart_and_health(cfg: dict) -> tuple[bool, str]:
-    """重启 hermes 侧单元并做健康检查（is-active + 看板 HTTP）。"""
+    """重启 hermes 侧单元并做健康检查（服务层 active + 看板 HTTP）。
+
+    S3b：重启/判活走统一服务层（Linux systemd / macOS launchd /
+    Windows Task Scheduler），不再直调 systemctl。
+    """
     import urllib.request
+    try:
+        from agent_stack.ops import services
+        from agent_stack.ops.loopd import service_state_text
+    except Exception as exc:  # noqa: BLE001  # noqa: swallow
+        return False, f"服务层不可用：{type(exc).__name__}: {exc}"
     units = cfg.get("restart_units") or []
     for u in units:
-        r = PEXEC.run(["systemctl", "--user", "restart", u], timeout=120)
-        if r.rc != 0:
-            return False, f"restart {u} rc={r.rc}"
+        ok, msg = services.restart(u)
+        if not ok:
+            return False, f"restart {u} 失败：{msg}"
     time.sleep(6)
     for u in units:
-        r = PEXEC.run(["systemctl", "--user", "is-active", u], timeout=30)
-        if (r.out or "").strip() != "active":
-            return False, f"{u} not active after restart"
+        st = services.status(u)
+        if st.active is not True:
+            return False, (f"{u} 重启后未确认 active"
+                           f"（{service_state_text(st)}：{st.detail or ''}）")
     url = str(cfg.get("dashboard_url") or "")
     if url:
         try:

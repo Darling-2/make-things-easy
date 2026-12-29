@@ -440,127 +440,84 @@ def _kind_scores(rows: list[dict], supply: dict,
     return out
 
 
-def build() -> tuple[dict, dict, dict]:
-    bmc = _load_bmc()
-    gw = _http_models()
-    rows = _db_rows()
-    stats = _recent_stats()
-    reg = _provider_registry()
-    provider_specs = reg.get("providers") or {}
-    provider_models = {
-        (pname, str(m.get("id") or "")): m
-        for pname, spec in provider_specs.items()
-        if isinstance(spec, dict)
-        for m in (spec.get("models") or [])
-        if isinstance(m, dict) and m.get("id")
+def _catalog_entry(r: dict, old: dict, bmc, gw, stat: dict,
+                   provider_models: dict, provider_specs: dict):
+    mid, plat = str(r["model_id"]), str(r["platform"])
+    score = float(old.get("score") or bmc.proxy_score(mid))
+    src = str(old.get("score_src") or "proxy")
+    # 家族必须按**名字**归一，不能沿用旧条目的写法：旧表里同一个 qwen
+    # 底座出现过 `Qwen3.5-397B-A17B` / `qwen` 两种 family，组内投票
+    # 一旦选中长名，`providers.family()` 就会把跨家族盲审拆成两家。
+    family = bmc.guess_family(mid)
+    group = str(old.get("group") or bmc.group_of(mid))
+    state, note = _state_of(r, gw, stat)
+    lim = _limits_of(r)
+    e = {
+        "model": mid, "provider": plat, "group": group,
+        "score": round(score, 1), "score_src": src, "family": family,
+        "tier": str(old.get("tier") or
+                    ("strong" if score >= 43 else "fast" if score <= 36 else "")),
+        "free": free_for_row(
+            r, provider_models.get((plat, mid)), provider_specs.get(plat)),
+        # busy 仍可被选中（_dead 只杀 no_key/gone），但 alive=false 让
+        # `_by_pool_group` 把它排到真正平静的模型之后——第一次调用
+        # 不该先去撞一个刚 429/超时的模型。
+        "alive": state in ("ok", "unlisted"),
+        "state": state,
+        "probed_at": TODAY,
+        # 与 build-model-catalog 的历史口径一致：聚合器目录里的上游标签
+        # （custom/electronhub/kilo…）不是 providers.json 注册名，但
+        # resolve() 会兜底到网关；source 明确标注它们是目录条目。
+        "source": "gateway-catalog",
+        "catalog_rank": r.get("intelligence_rank"),
+        "speed_rank": r.get("speed_rank"),
+        "ctx": r.get("context_window"),
+        "tools": bool(r.get("supports_tools")),
+        "note": note,
     }
-    try:
-        old_rank = json.loads((CONFIG / "model-rank.json").read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        old_rank = {}
-    exact, byname = _rank_maps(old_rank)
-    supply = _supply_stats()
+    for k in ("rpm", "rpd", "tpm", "tpd"):
+        if lim.get(k):
+            e[k] = lim[k]
+    if old.get("role_routed"):
+        e["role_routed"] = True
+    if state == "busy":
+        e["busy"] = True
+    if state == "no_key":
+        e["locked"] = True
+    if old.get("last_probe") and state in ("no_key", "gone"):
+        e["last_probe"] = old["last_probe"]
+    return e, state, lim
 
-    entries: list[dict] = []
-    limits: dict[str, dict] = {}
-    state_map: dict[tuple[str, str], str] = {}
-    seen: set[tuple[str, str]] = set()
-    for r in rows:
-        mid, plat = str(r["model_id"]), str(r["platform"])
-        if (plat, mid) in seen:
-            continue
-        seen.add((plat, mid))
-        if bmc.kind_of(mid) != "chat":
-            continue        # embedding / parse / guard 不进 chat 调用链
-        old = exact.get((plat, mid)) or byname.get(mid.lower()) or {}
-        score = float(old.get("score") or bmc.proxy_score(mid))
-        src = str(old.get("score_src") or "proxy")
-        # 家族必须按**名字**归一，不能沿用旧条目的写法：旧表里同一个 qwen
-        # 底座出现过 `Qwen3.5-397B-A17B` / `qwen` 两种 family，组内投票
-        # 一旦选中长名，`providers.family()` 就会把跨家族盲审拆成两家。
-        family = bmc.guess_family(mid)
-        group = str(old.get("group") or bmc.group_of(mid))
-        state, note = _state_of(r, gw, stats.get((plat, mid), {}))
-        state_map[(plat, mid)] = state
-        lim = _limits_of(r)
-        if lim:
-            limits[f"{plat}::{mid}"] = lim
-        e = {
-            "model": mid, "provider": plat, "group": group,
-            "score": round(score, 1), "score_src": src, "family": family,
-            "tier": str(old.get("tier") or
-                        ("strong" if score >= 43 else "fast" if score <= 36 else "")),
-            "free": free_for_row(
-                r, provider_models.get((plat, mid)), provider_specs.get(plat)),
-            # busy 仍可被选中（_dead 只杀 no_key/gone），但 alive=false 让
-            # `_by_pool_group` 把它排到真正平静的模型之后——第一次调用
-            # 不该先去撞一个刚 429/超时的模型。
-            "alive": state in ("ok", "unlisted"),
-            "state": state,
-            "probed_at": TODAY,
-            # 与 build-model-catalog 的历史口径一致：聚合器目录里的上游标签
-            # （custom/electronhub/kilo…）不是 providers.json 注册名，但
-            # resolve() 会兜底到网关；source 明确标注它们是目录条目。
-            "source": "gateway-catalog",
-            "catalog_rank": r.get("intelligence_rank"),
-            "speed_rank": r.get("speed_rank"),
-            "ctx": r.get("context_window"),
-            "tools": bool(r.get("supports_tools")),
-            "note": note,
-        }
-        for k in ("rpm", "rpd", "tpm", "tpd"):
-            if lim.get(k):
-                e[k] = lim[k]
-        if old.get("role_routed"):
-            e["role_routed"] = True
-        if state == "busy":
-            e["busy"] = True
-        if state == "no_key":
-            e["locked"] = True
-        if old.get("last_probe") and state in ("no_key", "gone"):
-            e["last_probe"] = old["last_probe"]
-        entries.append(e)
 
-    # providers.json 里显式声明、但网关 DB 目录没有的模型（nous / amd /
-    # openrouter 的 :free 名单、magpie 角色路由）。它们不读 DB，但仍是
-    # 合法的路由名；漏掉会让 `providers.resolve()` 能解析、rank 表却找不到，
-    # 等于把已声明的额度白扔。magpie 的伪模型保留但标 gone：网关不认它，
-    # 放成 alive 会让它顶到候选表头（2026-11-12 实测 route_miss）。
-    for pname, spec in provider_specs.items():
-        if pname == "gateway" or not isinstance(spec, dict):
-            continue
-        for m in spec.get("models") or []:
-            mid = str((m or {}).get("id") or "")
-            if not mid or (pname, mid) in seen:
-                continue
-            if bmc.kind_of(mid) != "chat" or m.get("chat") is False:
-                continue        # embedding / reward / parse / 显式非 chat 不进调用链
-            seen.add((pname, mid))
-            old = exact.get((pname, mid)) or byname.get(mid.lower()) or {}
-            score = float(old.get("score") or bmc.proxy_score(mid))
-            state = "gone" if pname == "magpie" else "unlisted"
-            state_map[(pname, mid)] = state
-            e = {
-                "model": mid, "provider": pname,
-                "group": str(old.get("group") or bmc.group_of(mid)),
-                "score": round(score, 1),
-                "score_src": str(old.get("score_src") or "proxy"),
-                "family": bmc.guess_family(mid),
-                "tier": str(old.get("tier") or ""),
-                # 尊重逐模型 free 标记与 provider 的 free_default；正面收费
-                # 策略不能被 rank 快照重建为免费。
-                "free": declared_free(m, spec),
-                "alive": state in ("ok", "unlisted"),
-                "state": state,
-                "probed_at": TODAY,
-                "source": "providers.json",
-                "note": ("网关不认这个名字（route_miss）" if pname == "magpie"
-                         else "providers.json 声明的模型名，未在网关 DB 目录"),
-            }
-            if m.get("role_routed"):
-                e["role_routed"] = True
-            entries.append(e)
+def _declared_entry(pname: str, m: dict, old: dict, bmc,
+                    spec: dict) -> dict:
+    mid = str((m or {}).get("id") or "")
+    score = float(old.get("score") or bmc.proxy_score(mid))
+    state = "gone" if pname == "magpie" else "unlisted"
+    e = {
+        "model": mid, "provider": pname,
+        "group": str(old.get("group") or bmc.group_of(mid)),
+        "score": round(score, 1),
+        "score_src": str(old.get("score_src") or "proxy"),
+        "family": bmc.guess_family(mid),
+        "tier": str(old.get("tier") or ""),
+        # 尊重逐模型 free 标记与 provider 的 free_default；正面收费
+        # 策略不能被 rank 快照重建为免费。
+        "free": declared_free(m, spec),
+        "alive": state in ("ok", "unlisted"),
+        "state": state,
+        "probed_at": TODAY,
+        "source": "providers.json",
+        "note": ("网关不认这个名字（route_miss）" if pname == "magpie"
+                 else "providers.json 声明的模型名，未在网关 DB 目录"),
+    }
+    if m.get("role_routed"):
+        e["role_routed"] = True
+    return e
 
+
+def _build_rank_doc(entries: list[dict], rows: list[dict], gw: dict,
+                    limits: dict) -> tuple[dict, list[dict]]:
     # 与 policy.entries() 的排序契约一致：可用优先，再按分数；同 group 相邻。
     buckets: dict[str, list[dict]] = {}
     order: list[str] = []
@@ -574,7 +531,6 @@ def build() -> tuple[dict, dict, dict]:
     for g in sorted(order, key=lambda g: (not any(x["alive"] for x in buckets[g]),
                                           -max(x["score"] for x in buckets[g]), g)):
         flat.extend(sorted(buckets[g], key=lambda x: (not x["alive"], -x["score"])))
-
     states = {}
     for e in flat:
         states[e["state"]] = states.get(e["state"], 0) + 1
@@ -599,7 +555,11 @@ def build() -> tuple[dict, dict, dict]:
             "platforms": len({e["provider"] for e in flat}),
         },
     }
+    return rank, flat
 
+
+def _build_kind_doc(rows: list[dict], flat: list[dict], bmc,
+                    supply: dict, state_map: dict) -> dict:
     quality: dict[str, float] = {}
     for e in flat:
         n = _norm_model(str(e["model"]))
@@ -612,7 +572,7 @@ def build() -> tuple[dict, dict, dict]:
         names = [r["model"] for _, r in items][:160]
         kinds[kind] = names
         scores[kind] = {r["model"]: s for s, r in items[:160]}
-    kind_doc = {
+    return {
         "_comment": "per-kind 模型排行——不同任务类型的调用顺序应该不同。",
         "_synthesis": (
             "多份信号合成：网关 DB intelligence_rank/speed_rank/context/tools；"
@@ -627,7 +587,10 @@ def build() -> tuple[dict, dict, dict]:
         "kinds": kinds,
         "scores": scores,
     }
-    limits_doc = {
+
+
+def _build_limits_doc(limits: dict) -> dict:
+    return {
         "_comment": "逐模型限额（RPM/RPD/TPM/TPD），rateplan 在发请求前消费。",
         "_sources": ["freeapi.db models 表的 rpm/rpd/tpm/tpd",
                      "官方文档覆盖（Groq/OpenRouter/NVIDIA/Google/Cohere）"],
@@ -635,6 +598,93 @@ def build() -> tuple[dict, dict, dict]:
         "updated": TODAY,
         "models": limits,
     }
+
+
+def _collect_catalog_entries(rows: list[dict], *, bmc, gw: dict,
+                             stats: dict, exact: dict, byname: dict,
+                             provider_models: dict, provider_specs: dict,
+                             limits: dict, state_map: dict,
+                             entries: list[dict]) -> set[tuple[str, str]]:
+    seen: set[tuple[str, str]] = set()
+    for r in rows:
+        mid, plat = str(r["model_id"]), str(r["platform"])
+        if (plat, mid) in seen:
+            continue
+        seen.add((plat, mid))
+        if bmc.kind_of(mid) != "chat":
+            continue        # embedding / parse / guard 不进 chat 调用链
+        old = exact.get((plat, mid)) or byname.get(mid.lower()) or {}
+        e, state, lim = _catalog_entry(
+            r, old, bmc, gw, stats.get((plat, mid), {}),
+            provider_models, provider_specs)
+        state_map[(plat, mid)] = state
+        if lim:
+            limits[f"{plat}::{mid}"] = lim
+        entries.append(e)
+    return seen
+
+
+def _collect_declared_entries(provider_specs: dict, *, bmc,
+                              exact: dict, byname: dict,
+                              state_map: dict,
+                              entries: list[dict],
+                              seen: set[tuple[str, str]]) -> None:
+    for pname, spec in provider_specs.items():
+        if pname == "gateway" or not isinstance(spec, dict):
+            continue
+        for m in spec.get("models") or []:
+            mid = str((m or {}).get("id") or "")
+            if not mid or (pname, mid) in seen:
+                continue
+            if bmc.kind_of(mid) != "chat" or m.get("chat") is False:
+                continue        # embedding / reward / parse / 显式非 chat 不进调用链
+            seen.add((pname, mid))
+            old = exact.get((pname, mid)) or byname.get(mid.lower()) or {}
+            e = _declared_entry(pname, m, old, bmc, spec)
+            state_map[(pname, mid)] = e["state"]
+            entries.append(e)
+
+
+def build() -> tuple[dict, dict, dict]:
+    bmc = _load_bmc()
+    gw = _http_models()
+    rows = _db_rows()
+    stats = _recent_stats()
+    reg = _provider_registry()
+    provider_specs = reg.get("providers") or {}
+    provider_models = {
+        (pname, str(m.get("id") or "")): m
+        for pname, spec in provider_specs.items()
+        if isinstance(spec, dict)
+        for m in (spec.get("models") or [])
+        if isinstance(m, dict) and m.get("id")
+    }
+    try:
+        old_rank = json.loads((CONFIG / "model-rank.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        old_rank = {}
+    exact, byname = _rank_maps(old_rank)
+    supply = _supply_stats()
+
+    entries: list[dict] = []
+    limits: dict[str, dict] = {}
+    state_map: dict[tuple[str, str], str] = {}
+    seen = _collect_catalog_entries(
+        rows, bmc=bmc, gw=gw, stats=stats, exact=exact, byname=byname,
+        provider_models=provider_models, provider_specs=provider_specs,
+        limits=limits, state_map=state_map, entries=entries)
+    # providers.json 里显式声明、但网关 DB 目录没有的模型（nous / amd /
+    # openrouter 的 :free 名单、magpie 角色路由）。它们不读 DB，但仍是
+    # 合法的路由名；漏掉会让 `providers.resolve()` 能解析、rank 表却找不到，
+    # 等于把已声明的额度白扔。magpie 的伪模型保留但标 gone：网关不认它，
+    # 放成 alive 会让它顶到候选表头（2026-11-12 实测 route_miss）。
+    _collect_declared_entries(
+        provider_specs, bmc=bmc, exact=exact, byname=byname,
+        state_map=state_map, entries=entries, seen=seen)
+
+    rank, flat = _build_rank_doc(entries, rows, gw, limits)
+    kind_doc = _build_kind_doc(rows, flat, bmc, supply, state_map)
+    limits_doc = _build_limits_doc(limits)
     return rank, limits_doc, kind_doc
 
 

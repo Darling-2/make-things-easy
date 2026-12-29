@@ -91,63 +91,6 @@ except ImportError:  # Windows
         return handle
 
     def lock(fh: IO, *, exclusive: bool = True, blocking: bool = True) -> None:
-        op = fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH
-        if not blocking:
-            op |= fcntl.LOCK_NB
-        fcntl.flock(fh.fileno(), op)
-
-    def unlock(fh: IO) -> None:
-        fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
-
-except ImportError:  # Windows
-    import ctypes
-    import msvcrt
-    from ctypes import wintypes
-
-    class _OVERLAPPED(ctypes.Structure):
-        # 同步文件句柄（未带 FILE_FLAG_OVERLAPPED）下 hEvent 可空，
-        # 偏移通过 Offset/OffsetHigh 显式给出，不依赖文件当前指针。
-        _fields_ = [
-            ("Internal", ctypes.c_void_p),
-            ("InternalHigh", ctypes.c_void_p),
-            ("Offset", wintypes.DWORD),
-            ("OffsetHigh", wintypes.DWORD),
-            ("hEvent", wintypes.HANDLE),
-        ]
-
-    _k32 = ctypes.WinDLL("kernel32", use_last_error=True)
-    # LockFileEx(HANDLE, DWORD flags, DWORD reserved,
-    #            DWORD bytes_low, DWORD bytes_high, LPOVERLAPPED)
-    _k32.LockFileEx.argtypes = [
-        wintypes.HANDLE, wintypes.DWORD, wintypes.DWORD,
-        wintypes.DWORD, wintypes.DWORD, ctypes.POINTER(_OVERLAPPED)]
-    _k32.LockFileEx.restype = wintypes.BOOL
-    _k32.UnlockFileEx.argtypes = [
-        wintypes.HANDLE, wintypes.DWORD, wintypes.DWORD,
-        wintypes.DWORD, ctypes.POINTER(_OVERLAPPED)]
-    _k32.UnlockFileEx.restype = wintypes.BOOL
-
-    def _os_handle(fh: IO) -> int:
-        """CRT 文件描述符 → Win32 HANDLE（LockFileEx 需要 HANDLE 而非 fd）。"""
-        handle = msvcrt.get_osfhandle(fh.fileno())
-        if handle == -1:
-            raise OSError("无法取得文件句柄（get_osfhandle 失败）")
-        return handle
-
-    def _ensure_one_byte(fh: IO) -> None:
-        """空文件补到 1 字节（只追加零填充，不改写已有内容）。
-
-        只读句柄（如 ``r+`` 但无写权限）扩展会失败：此时不阻断加锁，
-        LockFileEx 允许锁定 EOF 之外的区域；若系统真的不接受，错误由
-        LockFileEx 原样抛出。
-        """
-        try:
-            if os.fstat(fh.fileno()).st_size < _LOCK_REGION_LEN:
-                os.ftruncate(fh.fileno(), _LOCK_REGION_LEN)
-        except OSError:  # noqa: swallow（只读/不支持截断：交给 LockFileEx）
-            pass
-
-    def lock(fh: IO, *, exclusive: bool = True, blocking: bool = True) -> None:
         flags = 0
         if exclusive:
             flags |= _LOCKFILE_EXCLUSIVE_LOCK

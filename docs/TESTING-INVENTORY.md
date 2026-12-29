@@ -6,8 +6,8 @@
 
 - `tests/unit/`：**278 个** `test_*.py` 单元/集成脚本（含 1 个在无 Node.js 时明确跳过的前端 JS 行为测试；2026-12-29 新增 `test_prompt_eval.py`、`test_benchmark_contracts.py`、`test_trajectory_annotation.py`；2026-12-28/29 新增 `test_prompt_pack.py`、`test_proposal_fidelity.py`、`test_security_interaction_closure.py`，批F 删除 5 个纯 legacy 单测）
 - `tests/`：**75 个**顶层 `test*.py` 回归脚本
-- lint 覆盖：**476 个文件**（`scripts/lint.py` 默认路径实测口径；与跟踪文件数、unit 数一起由 `scripts/docscheck.py` 计数闸核对，漂移即红）
-- 离线跨组件联调 harness：`scripts/integration-harness.py`（标准库起临时 gateway + 假 A2A 对端，覆盖 Agent Card v1.0.1、Slack/GitHub 验签与重放、A2A 拉卡→send→get→push 与 v1 push 回调归属/SSRF、MCP 2026-07-28 stateless 协商、outbox 幂等/退避/死信/错误分类与时钟跳变，38 项断言；离线、无外网、不写仓库文件）
+- lint 覆盖：**478 个文件**（`scripts/lint.py` 默认路径实测口径；与跟踪文件数、unit 数一起由 `scripts/docscheck.py` 计数闸核对，漂移即红）
+- 离线跨组件联调 harness：`scripts/integration-harness.py`（标准库起临时 gateway + 假 A2A 对端，覆盖 Agent Card v1.0.1、Slack/GitHub 验签与重放、A2A 拉卡→send→get→push 与 v1 push 回调归属/SSRF、gateway A2A 服务端 JSON-RPC 入口（SendMessage/GetTask/CancelTask/ListTasks）自环、MCP 2026-07-28 stateless 协商、outbox 幂等/退避/死信/错误分类与时钟跳变，43 项断言；离线、无外网、不写仓库文件）
 - 另有 `tests/run-local.py` 汇总器、`tests/functest.sh`、`tests/_fixtures.py`
 - 单测文件名与磁盘的逐一对应由 `tests/test-architecture.py` A14 核对；
   清单表在 [ARCHITECTURE_ZH.md](ARCHITECTURE_ZH.md) §14.1

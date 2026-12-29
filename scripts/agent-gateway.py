@@ -33,6 +33,10 @@
     GET  /v1/deliveries?state=&reply_to=&limit=
     POST /v1/tasks              {"goal": "...", "request_id": "...", "reply_to": "..."}
     POST /v1/deliveries/<id>/ack {"by": "..."}
+    POST /v1/a2a                A2A JSON-RPC 任务入口（SendMessage/GetTask/
+                                CancelTask/ListTasks；兼容旧 message/send、
+                                tasks/get、tasks/cancel 与根路径 POST；
+                                同 token/回环鉴权，响应不盖 schema_version）
     POST /v1/a2a/push           A2A push notification 回调接收
                                 （同 token/回环鉴权；归一化进
                                 a2a-push-events 账本，形状非法 400，
@@ -75,6 +79,7 @@ if str(_SRC) not in sys.path:
 
 import agent_stack  # noqa: E402
 from agent_stack.agents import drivers as DRIVERS  # noqa: E402
+from agent_stack.apps import a2a_endpoint as A2AE  # noqa: E402
 from agent_stack.gateways.external import api as EXT  # noqa: E402
 from agent_stack.store import transcripts as TR  # noqa: E402
 from agent_stack.store.topic import TopicStore  # noqa: E402
@@ -169,11 +174,13 @@ class Handler(BaseHTTPRequestHandler):
         sys.stderr.write("[gateway] %s - %s\n" % (self.client_address[0], line))
 
     def _send(self, code: int, obj,
-              extra: list[tuple[str, str]] | None = None) -> None:
+              extra: list[tuple[str, str]] | None = None, *,
+              stamp: bool = True) -> None:
         # B8：外部 API 统一信封——每个 JSON 响应都带 schema_version
         # （单一事实源 gateways/external/api.py::SCHEMA_VERSION；
         # 字段漂移由 tests/unit/test_agent_gateway.py 的快照断言拦截）。
-        body = _json_bytes(EXT.stamp_schema(obj))
+        # A2A JSON-RPC 响应传 stamp=False：协议信封不能夹带额外顶层字段。
+        body = _json_bytes(EXT.stamp_schema(obj) if stamp else obj)
         self.send_response(code)
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Content-Length", str(len(body)))
@@ -382,6 +389,9 @@ class Handler(BaseHTTPRequestHandler):
             self._route_post(parts, query, payload, raw,
                              form_encoded=form_encoded)
         except ValueError as exc:
+            if parts in ([], ["v1", "a2a"]):
+                self._send(200, A2AE.parse_error_response(exc), stamp=False)
+                return
             self._send(400, {"ok": False, "error": str(exc)})
         except Exception as exc:  # noqa: BLE001
             self._send(500, {"ok": False,
@@ -487,7 +497,8 @@ class Handler(BaseHTTPRequestHandler):
             description=os.environ.get("AGENT_STACK_CARD_DESCRIPTION", ""),
             url=os.environ.get("AGENT_STACK_CARD_URL", ""),
             version=str(agent_stack.__version__),
-            security=security)
+            security=security,
+            rpc_url=A2AE.card_rpc_url(os.environ))
         if card is None:
             self._send(503, {"ok": False,
                              "error": "Agent Card 未配置完整，缺："
@@ -806,6 +817,11 @@ class Handler(BaseHTTPRequestHandler):
     def _route_post(self, parts: list[str], query: dict,
                     payload: dict, raw: bytes = b"",
                     form_encoded: bool = False) -> None:
+        if parts in ([], ["v1", "a2a"]):
+            response, extra = A2AE.jsonrpc_response(
+                payload, self.headers.get("A2A-Version", ""))
+            self._send(200, response, extra, stamp=False)
+            return
         if parts == ["v1", "tasks"]:
             from agent_stack.flow import delivery_dispatch as DD
             result = DD.submit_external(

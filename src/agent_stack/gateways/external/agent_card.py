@@ -9,9 +9,13 @@ HTTP gateway 与 external 工具面。A2A（Agent2Agent）生态的发现入口
   · 这是**对外投影**，不是内部路由语义。`agents/registry.py` 的
     描述符（agent_descriptor_v1）仍是事实源；卡上没有的字段不代表
     内部没有，卡上有也不改变 route() 的降级规则。
-  · **未实现 A2A 任务协议本体**（message/send、tasks/get、流式
-    事件等）。卡片声明的 url 指向哪里、对方真发任务过来谁接，
-    是后续批次的事；在此之前不要把卡挂到公网假装已接入 A2A。
+  · A2A 任务协议同步入口已由 `gateways/external/a2a_server.py`（协议
+    翻译）+ `apps/a2a_endpoint.py`（账本/控制面接线）+ gateway
+    `POST /v1/a2a` 提供：SendMessage / GetTask / CancelTask / ListTasks
+    与旧 `message/send`、`tasks/get`、`tasks/cancel`。流式与 push
+    notification 配置 CRUD 未实现，capabilities 不声明 streaming /
+    pushNotifications；接口地址由部署方经 `AGENT_STACK_CARD_A2A_URL`
+    或 `AGENT_STACK_CARD_URL` 派生显式写入 `supportedInterfaces`。
   · 分层原因本模块不 import agents.registry（gateways 在 agents
     之下）：吃描述符 dict、吐 card dict，调用方负责喂数据。
 
@@ -227,8 +231,9 @@ def _supported_interfaces(descriptor: dict) -> list[dict]:
     """归一化 A2A v1.0.1 ``supportedInterfaces``。
 
     只有描述符显式声明接口（或显式声明 JSON-RPC 任务端点）时才输出；
-    仅有旧 ``url`` 不自动推断 JSONRPC binding，因为任务 JSON-RPC 入口
-    可能尚未实现。空数组仍是合法的 v1.0.1 字段，且不会把 discovery URL
+    仅有旧 ``url`` 不自动推断 JSONRPC binding——任务入口地址要由部署方
+    显式给出（gateway 经 ``system_card(rpc_url=...)`` 传入已挂载的
+    ``/v1/a2a``）。空数组仍是合法的 v1.0.1 字段，且不会把 discovery URL
     冒充成可调用任务端点。
     """
     explicit = descriptor.get("supported_interfaces")
@@ -427,12 +432,15 @@ def cards_for_registry(descriptors: list[dict], *,
 def system_card(descriptors: list[dict], *, name: str = "agent-stack",
                 description: str = "", url: str = "",
                 version: str = "",
-                security: dict | None = None) -> tuple[dict | None, list[str]]:
+                security: dict | None = None,
+                rpc_url: str = "") -> tuple[dict | None, list[str]]:
     """整个系统的一张 card：能力 = 各可用描述符 capabilities 并集。
 
     返回 `(card, missing)`：description/url 是 A2A 必填面，缺了就
     返回 `(None, ["description", ...])` 让调用方明确报错——不编造
     一段介绍或一个地址冒充已接入。扩展字段一律剥掉（对外面）。
+    `rpc_url` 非空时显式声明 JSON-RPC 任务接口（supportedInterfaces）；
+    不传则保持空数组，不把 discovery URL 冒充任务端点。
     """
     missing = [k for k, v in (("description", description), ("url", url))
                if not _text(v)]
@@ -444,8 +452,12 @@ def system_card(descriptors: list[dict], *, name: str = "agent-stack",
             for cap in _str_list(d.get("capabilities")):
                 if cap not in caps:
                     caps.append(cap)
+    descriptor: dict = {"name": name, "capabilities": caps}
+    rpc = _text(rpc_url)
+    if rpc:
+        descriptor["a2a_jsonrpc_endpoint"] = rpc
     card = descriptor_to_card(
-        {"name": name, "capabilities": caps},
+        descriptor,
         url=url, version=version, description=description,
         security=security, strip_extensions=True)
     return card, []

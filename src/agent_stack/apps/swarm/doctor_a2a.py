@@ -225,8 +225,7 @@ def _own_card_state(env: dict) -> dict:
             "code": "card_no_security_declaration", "level": "warn",
             "message": "本机 card 未声明 securitySchemes/security，"
                        "但 gateway 路由同鉴权（token/回环）：远端 "
-                       "client 读 card 会以为免鉴权，任务协议本体"
-                       "亦未实现",
+                       "client 读 card 会以为免鉴权",
             "remedy": "对外开放前给 card 补 security 声明，"
                       "或明确只作回环内发现面"})
     if url.lower().startswith("http://") and not any(

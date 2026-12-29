@@ -439,7 +439,7 @@ Quad 单元的主路径是 `INIT → MICRO_PLANNING → EXPLORING → AGGREGATIN
 
 ## 附：独立测试与拼接
 
-### 14.1 单测清单（280 个，[A14] 会核对这张表）
+### 14.1 单测清单（281 个，[A14] 会核对这张表）
 
 | 文件 | 钉住什么 |
 |---|---|
@@ -458,6 +458,7 @@ Quad 单元的主路径是 `INIT → MICRO_PLANNING → EXPLORING → AGGREGATIN
 | `test_autonomy_roles.py` | 自主双角色：探索者向外研究管线、管理者向内指标提议、去重与降级 |
 | `test_calibration_evolution.py` | 校准真学习：显著性/成本闸/指纹全历史去重/调后评估自动回滚 |
 | `test_evolution.py` | 进化账本：提案生命周期/评分选择/reject 负知识/冻结需人批/对账幂等 |
+| `test_evolution_experiment.py` | 实验契约/兑现验证/变体谱系/backlog 调度 |
 | `test_explorer_evolution.py` | 探索者深挖与研究记忆、确定性判定信号、管理者趋势提案 |
 | `test_b1_negative.py` | B1 独立负向：攻击契约与黑板 |
 | `test_backup_snapshot.py` | state.db 在线快照可打开 |

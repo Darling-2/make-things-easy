@@ -1228,6 +1228,176 @@ def _trigger_ledger_state(env: dict, *, env_injected: bool) -> dict:
     return summary
 
 
+def _trigger_platform_fields(cfg, scheme: str, TR) -> dict:
+    github_webhook = cfg.kind == TR.WEBHOOK and scheme == "github"
+    slack = scheme == "slack"
+    return {
+        "slack_events": list(cfg.slack_events) if slack else None,
+        "slack_events_disabled": [ev for ev in TR.SLACK_EVENT_TYPES
+                                  if ev not in cfg.slack_events]
+        if slack else None,
+        "slack_slash_commands": list(cfg.slack_slash_commands)
+        if slack else None,
+        # slash 默认关：空白名单 = 未开启，明示不靠缺席猜；
+        # 非 slack 源写 null（该面不适用，声明非空配置期已拒）。
+        "slack_slash_enabled": bool(cfg.slack_slash_commands)
+        if slack else None,
+        # linear/github 事件开关同构：开启集、未开启集、默认关
+        # 集合三列，默认关类型没开是明示事实不是缺席。不适用
+        # 的源写 null（github 只认 webhook+github，github_issue
+        # kind 声明非默认值配置期已拒）。
+        "linear_events": list(cfg.linear_events)
+        if scheme == "linear" else None,
+        "linear_events_disabled": [
+            ev for ev in TR.LINEAR_EVENT_TYPES
+            if ev not in cfg.linear_events]
+        if scheme == "linear" else None,
+        "linear_default_off_events": [
+            ev for ev in TR.LINEAR_EVENT_TYPES
+            if ev not in TR.LINEAR_DEFAULT_EVENTS]
+        if scheme == "linear" else None,
+        "github_events": list(cfg.github_events)
+        if github_webhook else None,
+        "github_events_disabled": [
+            ev for ev in TR.GITHUB_EVENT_TYPES
+            if ev not in cfg.github_events]
+        if github_webhook else None,
+        "github_default_off_events": [
+            ev for ev in TR.GITHUB_EVENT_TYPES
+            if ev not in TR.GITHUB_DEFAULT_EVENTS]
+        if github_webhook else None,
+        "actions": list(cfg.actions)
+        if cfg.kind == TR.GITHUB_ISSUE else None,
+        "labels": list(cfg.labels)
+        if cfg.kind == TR.GITHUB_ISSUE else None,
+    }
+
+
+def _trigger_row(cfg, e: dict, TR, payload_shapes: dict) -> dict:
+    scheme = cfg.signature_scheme
+    http_kind = cfg.kind in (TR.WEBHOOK, TR.GITHUB_ISSUE)
+    return {
+        "name": cfg.name,
+        "kind": cfg.kind,
+        "signature_scheme": scheme,
+        "signature_scheme_label": scheme or "generic",
+        "signature_headers": list(TR.SIGNATURE_HEADERS[scheme])
+        if http_kind else [],
+        "signature_required": bool(cfg.secret_env or scheme),
+        "payload_shape": payload_shapes.get(
+            (cfg.kind, scheme), "unknown"),
+        "secret": ({**_env_presence(e, cfg.secret_env),
+                    "named_in_config": True}
+                   if cfg.secret_env else None),
+        **_trigger_platform_fields(cfg, scheme, TR),
+        "issues": [],
+    }
+
+
+def _trigger_issue(row: dict, code: str, level: str, message: str,
+                   remedy: str) -> None:
+    row["issues"].append({"code": code, "level": level,
+                          "message": message, "remedy": remedy})
+
+
+def _trigger_signature_checks(cfg, row: dict, scheme: str,
+                              http_kind: bool, TR) -> None:
+    if cfg.secret_env and not row["secret"]["set"]:
+        _trigger_issue(row, "secret_env_missing", "warn",
+                       f"触发源 {cfg.name} secret_env 点名的环境变量 "
+                       f"{cfg.secret_env} 未设置（验签 fail-closed，"
+                       "事件进来必被拒）",
+                       "设置该环境变量（值与平台后台 secret 一致），"
+                       "或撤 secret_env/signature_scheme 声明")
+    if http_kind and not cfg.secret_env and not scheme:
+        _trigger_issue(row, "unsigned_http_trigger", "warn",
+                       f"触发源 {cfg.name} 是 {cfg.kind} 但未配 "
+                       "secret_env/signature_scheme，不验签：知道地址"
+                       "的人都能投事件建 topic",
+                       "配 secret_env（平台源再声明 signature_scheme）；"
+                       "确属回环内自用则确认 gateway 只绑回环")
+    if not http_kind and cfg.secret_env:
+        _trigger_issue(row, "secret_env_ignored", "warn",
+                       f"触发源 {cfg.name} kind={cfg.kind} 不走 HTTP "
+                       "签名，secret_env 声明不会生效（拒绝假装生效）",
+                       "撤 secret_env，或改 kind 为 webhook/github_issue")
+    if cfg.kind == TR.GITHUB_ISSUE and not scheme \
+            and cfg.secret_env:
+        _trigger_issue(row, "github_issue_generic_signature", "info",
+                       f"触发源 {cfg.name} github_issue 走通用 HMAC"
+                       "（认 sha256= 与裸 hex）；声明 "
+                       "signature_scheme=github 可收紧为 GitHub 头形状",
+                       "确认通用口径是有意的，或补 scheme 声明")
+    if scheme == "slack" and "message" in cfg.slack_events:
+        _trigger_issue(row, "slack_message_enabled", "info",
+                       f"触发源 {cfg.name} slack_events 含 message："
+                       "频道每条真人消息都会建 topic（bot/编辑类已过滤）",
+                       "只想 @ 才受理时设 slack_events=[\"app_mention\"]")
+    if scheme == "slack" and cfg.slack_slash_commands:
+        _trigger_issue(row, "slack_slash_enabled", "info",
+                       f"触发源 {cfg.name} slack slash 白名单已开启 "
+                       f"{list(cfg.slack_slash_commands)}：白名单命令"
+                       "每次调用建 topic（ephemeral 应答，"
+                       "response_url 不回发）",
+                       "确认白名单只含指到本端点的命令；"
+                       "全关撤 slack_slash_commands")
+
+
+def _trigger_platform_checks(cfg, row: dict, scheme: str, TR) -> None:
+    if scheme == "linear":
+        extra = [ev for ev in cfg.linear_events
+                 if ev not in TR.LINEAR_DEFAULT_EVENTS]
+        if extra:
+            _trigger_issue(row, "linear_default_off_events_enabled", "info",
+                           f"触发源 {cfg.name} linear_events 开启了"
+                           f"默认关类型 {extra}：comment 每条新建评论"
+                           "建 topic、project/cycle/document 变更"
+                           "建 topic（cycle 只受理新建与已完成、"
+                           "document 只受理新建），噪音高于 issue",
+                           "确认是部署有意开启；收紧改 linear_events"
+                           "（默认只 issue）")
+    if cfg.kind == TR.WEBHOOK and scheme == "github":
+        extra = [ev for ev in cfg.github_events
+                 if ev not in TR.GITHUB_DEFAULT_EVENTS]
+        if extra:
+            _trigger_issue(row, "github_default_off_events_enabled", "info",
+                           f"触发源 {cfg.name} github_events 开启了"
+                           f"默认关类型 {extra}：这类事件配置开启才"
+                           "受理（workflow_run 只受理 completed+"
+                           "失败结论，CI 变红建 topic），事件频次高"
+                           "时 topic 量随之涨",
+                           "确认是部署有意开启；收紧改 github_events"
+                           "（默认 issues/pull_request/push）")
+    if cfg.kind == TR.SCHEDULE:
+        row["interval_minutes"] = cfg.interval_minutes
+        row["cron_set"] = bool(cfg.cron.strip())
+        if cfg.interval_minutes <= 0 and not cfg.cron.strip():
+            _trigger_issue(row, "schedule_no_slot", "warn",
+                           f"触发源 {cfg.name} schedule 未配 "
+                           "interval_minutes/cron，泵永不派发",
+                           "配 interval_minutes 或五字段 cron")
+        elif cfg.interval_minutes > 0 and cfg.cron.strip():
+            _trigger_issue(row, "schedule_interval_and_cron", "info",
+                           f"触发源 {cfg.name} interval 与 cron 都配了，"
+                           "泵按 interval 优先、cron 不生效",
+                           "确认是有意的，或撤其一")
+    if cfg.kind == TR.FILE_DROP:
+        directory = Path(cfg.directory).expanduser()
+        row["directory"] = str(directory)
+        row["directory_exists"] = directory.is_dir()
+        if not row["directory_exists"]:
+            _trigger_issue(row, "file_drop_directory_missing", "info",
+                           f"触发源 {cfg.name} 投递目录 {directory} "
+                           "不存在，扫描恒为空（部署层未建目录不是错误）",
+                           "确认路径，或建目录后投递")
+
+
+def _trigger_apply_checks(cfg, row: dict, scheme: str, http_kind: bool,
+                          TR) -> None:
+    _trigger_signature_checks(cfg, row, scheme, http_kind, TR)
+    _trigger_platform_checks(cfg, row, scheme, TR)
+
+
 def trigger_states(env: dict | None = None,
                    config_dir: Path | str | None = None) -> dict:
     """triggers 面：逐 enabled 源的签名/事件开关/平台形状一致性。
@@ -1278,158 +1448,12 @@ def trigger_states(env: dict | None = None,
     for cfg in configs:
         scheme = cfg.signature_scheme
         http_kind = cfg.kind in (TR.WEBHOOK, TR.GITHUB_ISSUE)
-        row = {
-            "name": cfg.name,
-            "kind": cfg.kind,
-            "signature_scheme": scheme,
-            "signature_scheme_label": scheme or "generic",
-            "signature_headers": list(TR.SIGNATURE_HEADERS[scheme])
-            if http_kind else [],
-            "signature_required": bool(cfg.secret_env or scheme),
-            "payload_shape": payload_shapes.get(
-                (cfg.kind, scheme), "unknown"),
-            "secret": ({**_env_presence(e, cfg.secret_env),
-                        "named_in_config": True}
-                       if cfg.secret_env else None),
-            "slack_events": list(cfg.slack_events)
-            if scheme == "slack" else None,
-            "slack_events_disabled": [ev for ev in TR.SLACK_EVENT_TYPES
-                                      if ev not in cfg.slack_events]
-            if scheme == "slack" else None,
-            "slack_slash_commands": list(cfg.slack_slash_commands)
-            if scheme == "slack" else None,
-            # slash 默认关：空白名单 = 未开启，明示不靠缺席猜；
-            # 非 slack 源写 null（该面不适用，声明非空配置期已拒）。
-            "slack_slash_enabled": bool(cfg.slack_slash_commands)
-            if scheme == "slack" else None,
-            # linear/github 事件开关同构：开启集、未开启集、默认关
-            # 集合三列，默认关类型没开是明示事实不是缺席。不适用
-            # 的源写 null（github 只认 webhook+github，github_issue
-            # kind 声明非默认值配置期已拒）。
-            "linear_events": list(cfg.linear_events)
-            if scheme == "linear" else None,
-            "linear_events_disabled": [
-                ev for ev in TR.LINEAR_EVENT_TYPES
-                if ev not in cfg.linear_events]
-            if scheme == "linear" else None,
-            "linear_default_off_events": [
-                ev for ev in TR.LINEAR_EVENT_TYPES
-                if ev not in TR.LINEAR_DEFAULT_EVENTS]
-            if scheme == "linear" else None,
-            "github_events": list(cfg.github_events)
-            if cfg.kind == TR.WEBHOOK and scheme == "github"
-            else None,
-            "github_events_disabled": [
-                ev for ev in TR.GITHUB_EVENT_TYPES
-                if ev not in cfg.github_events]
-            if cfg.kind == TR.WEBHOOK and scheme == "github"
-            else None,
-            "github_default_off_events": [
-                ev for ev in TR.GITHUB_EVENT_TYPES
-                if ev not in TR.GITHUB_DEFAULT_EVENTS]
-            if cfg.kind == TR.WEBHOOK and scheme == "github"
-            else None,
-            "actions": list(cfg.actions)
-            if cfg.kind == TR.GITHUB_ISSUE else None,
-            "labels": list(cfg.labels)
-            if cfg.kind == TR.GITHUB_ISSUE else None,
-            "issues": [],
-        }
-
-        def issue(code: str, level: str, message: str,
-                  remedy: str) -> None:
-            row["issues"].append({"code": code, "level": level,
-                                  "message": message,
-                                  "remedy": remedy})
-
-        if cfg.secret_env and not row["secret"]["set"]:
-            issue("secret_env_missing", "warn",
-                  f"触发源 {cfg.name} secret_env 点名的环境变量 "
-                  f"{cfg.secret_env} 未设置（验签 fail-closed，"
-                  "事件进来必被拒）",
-                  "设置该环境变量（值与平台后台 secret 一致），"
-                  "或撤 secret_env/signature_scheme 声明")
-        if http_kind and not cfg.secret_env and not scheme:
-            issue("unsigned_http_trigger", "warn",
-                  f"触发源 {cfg.name} 是 {cfg.kind} 但未配 "
-                  "secret_env/signature_scheme，不验签：知道地址"
-                  "的人都能投事件建 topic",
-                  "配 secret_env（平台源再声明 signature_scheme）；"
-                  "确属回环内自用则确认 gateway 只绑回环")
-        if not http_kind and cfg.secret_env:
-            issue("secret_env_ignored", "warn",
-                  f"触发源 {cfg.name} kind={cfg.kind} 不走 HTTP "
-                  "签名，secret_env 声明不会生效（拒绝假装生效）",
-                  "撤 secret_env，或改 kind 为 webhook/github_issue")
-        if cfg.kind == TR.GITHUB_ISSUE and not scheme \
-                and cfg.secret_env:
-            issue("github_issue_generic_signature", "info",
-                  f"触发源 {cfg.name} github_issue 走通用 HMAC"
-                  "（认 sha256= 与裸 hex）；声明 "
-                  "signature_scheme=github 可收紧为 GitHub 头形状",
-                  "确认通用口径是有意的，或补 scheme 声明")
-        if scheme == "slack" and "message" in cfg.slack_events:
-            issue("slack_message_enabled", "info",
-                  f"触发源 {cfg.name} slack_events 含 message："
-                  "频道每条真人消息都会建 topic（bot/编辑类已过滤）",
-                  "只想 @ 才受理时设 slack_events=[\"app_mention\"]")
-        if scheme == "slack" and cfg.slack_slash_commands:
-            issue("slack_slash_enabled", "info",
-                  f"触发源 {cfg.name} slack slash 白名单已开启 "
-                  f"{list(cfg.slack_slash_commands)}：白名单命令"
-                  "每次调用建 topic（ephemeral 应答，"
-                  "response_url 不回发）",
-                  "确认白名单只含指到本端点的命令；"
-                  "全关撤 slack_slash_commands")
-        if scheme == "linear":
-            extra = [ev for ev in cfg.linear_events
-                     if ev not in TR.LINEAR_DEFAULT_EVENTS]
-            if extra:
-                issue("linear_default_off_events_enabled", "info",
-                      f"触发源 {cfg.name} linear_events 开启了"
-                      f"默认关类型 {extra}：comment 每条新建评论"
-                      "建 topic、project/cycle/document 变更"
-                      "建 topic（cycle 只受理新建与已完成、"
-                      "document 只受理新建），噪音高于 issue",
-                      "确认是部署有意开启；收紧改 linear_events"
-                      "（默认只 issue）")
-        if cfg.kind == TR.WEBHOOK and scheme == "github":
-            extra = [ev for ev in cfg.github_events
-                     if ev not in TR.GITHUB_DEFAULT_EVENTS]
-            if extra:
-                issue("github_default_off_events_enabled", "info",
-                      f"触发源 {cfg.name} github_events 开启了"
-                      f"默认关类型 {extra}：这类事件配置开启才"
-                      "受理（workflow_run 只受理 completed+"
-                      "失败结论，CI 变红建 topic），事件频次高"
-                      "时 topic 量随之涨",
-                      "确认是部署有意开启；收紧改 github_events"
-                      "（默认 issues/pull_request/push）")
-        if cfg.kind == TR.SCHEDULE:
-            row["interval_minutes"] = cfg.interval_minutes
-            row["cron_set"] = bool(cfg.cron.strip())
-            if cfg.interval_minutes <= 0 and not cfg.cron.strip():
-                issue("schedule_no_slot", "warn",
-                      f"触发源 {cfg.name} schedule 未配 "
-                      "interval_minutes/cron，泵永不派发",
-                      "配 interval_minutes 或五字段 cron")
-            elif cfg.interval_minutes > 0 and cfg.cron.strip():
-                issue("schedule_interval_and_cron", "info",
-                      f"触发源 {cfg.name} interval 与 cron 都配了，"
-                      "泵按 interval 优先、cron 不生效",
-                      "确认是有意的，或撤其一")
-        if cfg.kind == TR.FILE_DROP:
-            directory = Path(cfg.directory).expanduser()
-            row["directory"] = str(directory)
-            row["directory_exists"] = directory.is_dir()
-            if not row["directory_exists"]:
-                issue("file_drop_directory_missing", "info",
-                      f"触发源 {cfg.name} 投递目录 {directory} "
-                      "不存在，扫描恒为空（部署层未建目录不是错误）",
-                      "确认路径，或建目录后投递")
+        row = _trigger_row(cfg, e, TR, payload_shapes)
+        _trigger_apply_checks(cfg, row, scheme, http_kind, TR)
         rows.append(row)
     out["sources"] = rows
     return out
+
 
 
 _DECISION_STATUSES = ("pending", "resolved", "cancelled", "expired")
@@ -2850,6 +2874,206 @@ def _key_file_state(spec: dict, env: dict, config_dir: Path, *,
     return out
 
 
+def _provider_basic_checks(name, spec, issues: list[dict]):
+    if not isinstance(spec, dict):
+        _gw_issue(issues, "provider_spec_shape", "error",
+                  f"provider {name} 条目不是对象",
+                  "条目写成 {kind, base_url, key_env, …} 对象",
+                  name)
+        spec = {}
+    if not str(name).strip():
+        _gw_issue(issues, "provider_name_empty", "error",
+                  "provider 名为空字符串",
+                  "给 provider 起非空名字", name)
+    plain = _plaintext_secret_fields(spec)
+    if plain:
+        _gw_issue(issues, "plaintext_secret_in_config", "error",
+                  f"provider {name} 配置含明文凭据字段 "
+                  f"{', '.join(plain)}（值不回显）",
+                  "凭据移入 private/secrets.env，配置只留 "
+                  "key_env 名字", name)
+    kind = spec.get("kind")
+    if kind is not None and str(kind).strip().lower() != "openai":
+        _gw_issue(issues, "provider_kind_unknown", "warn",
+                  f"provider {name} kind={kind!r} 不是 openai："
+                  "模型网关只按 OpenAI 兼容协议发请求",
+                  "kind 改 openai，或确认该条目不走模型网关",
+                  name)
+    role_raw = str(spec.get("role") or "").strip().lower()
+    role = role_raw or ("router" if spec.get("router")
+                        else "provider")
+    if role not in ("provider", "manager", "router"):
+        _gw_issue(issues, "provider_role_unknown", "warn",
+                  f"provider {name} role={role_raw!r} 不在 "
+                  "provider/manager/router 词表",
+                  "role 改词表内值（manager/router 不是模型源）",
+                  name)
+    flags = {}
+    for flag in ("direct", "dynamic", "keyless", "router",
+                 "allow_paid", "metered"):
+        value = spec.get(flag)
+        if value is not None and not isinstance(value, bool):
+            _gw_issue(issues, "provider_flag_shape", "warn",
+                      f"provider {name} {flag} 不是布尔值"
+                      "（运行时按真值判，可能与意图相反）",
+                      f"{flag} 写 true/false", name)
+        flags[flag] = bool(value)
+    priority = spec.get("priority")
+    if priority is not None:
+        try:
+            int(priority)
+            if isinstance(priority, bool):
+                raise ValueError
+        except (TypeError, ValueError):  # noqa: swallow（priority 形状错是报告内容，运行时回落 50）
+            _gw_issue(issues, "provider_priority_shape", "warn",
+                      f"provider {name} priority 不是整数"
+                      "（运行时回落 50）",
+                      "priority 写整数", name)
+    return spec, kind, role, flags
+
+
+def _provider_models_checks(name, spec: dict,
+                            issues: list[dict]) -> int | None:
+    models = spec.get("models")
+    if models is None:
+        return 0
+    if not isinstance(models, list):
+        _gw_issue(issues, "provider_models_shape", "warn",
+                  f"provider {name} models 不是数组",
+                  "models 写 [{id, …}] 数组，动态来源写 []"
+                  " 并标 dynamic", name)
+        return None
+    ids = [str(m.get("id") or "") for m in models
+           if isinstance(m, dict)]
+    models_count = len([i for i in ids if i])
+    if len(ids) != len(models) or models_count != len(ids):
+        _gw_issue(issues, "provider_models_entries", "warn",
+                  f"provider {name} models 含非对象/缺 id "
+                  "条目（运行时跳过）",
+                  "每条写 {id: 模型名}", name)
+    if len(set(ids)) != len([i for i in ids if i]):
+        _gw_issue(issues, "provider_models_duplicate", "info",
+                  f"provider {name} models 含重复 id",
+                  "去重模型表", name)
+    return models_count
+
+
+def _provider_endpoint_checks(name, spec: dict, critical: set[str],
+                              issues: list[dict]):
+    endpoint, key, problems = _endpoint_state(
+        spec.get("base_url"), kind="provider_base")
+    for code, level, message, remedy in problems:
+        _gw_issue(issues, code, level,
+                  f"provider {name} {message}", remedy, name)
+    if not endpoint["set"]:
+        _gw_issue(issues, "provider_endpoint_missing",
+                  "error" if name in critical else "warn",
+                  f"provider {name} 未声明 base_url",
+                  "补 base_url（只到版本段，如 /v1）", name)
+    elif endpoint["scheme"] == "http" \
+            and endpoint["host_kind"] in ("public_ip", "hostname"):
+        _gw_issue(issues, "provider_endpoint_plain_http", "warn",
+                  f"provider {name} endpoint 是非回环/非私网 "
+                  "http 明文（凭据与请求内容裸奔）",
+                  "改 https，或确认是受信内网主机名", name)
+    return endpoint, key
+
+
+def _provider_key_env(name, spec: dict, issues: list[dict]) -> str:
+    key_env_raw = spec.get("key_env")
+    key_env = str(key_env_raw).strip() \
+        if isinstance(key_env_raw, str) else ""
+    if key_env_raw is not None and not key_env:
+        _gw_issue(issues, "provider_key_env_shape", "warn",
+                  f"provider {name} key_env 不是非空字符串",
+                  "key_env 写环境变量名，或撤掉改 keyless/"
+                  "key_file", name)
+    elif key_env and not _ENV_NAME_RE.match(key_env):
+        _gw_issue(issues, "provider_key_env_name", "warn",
+                  f"provider {name} key_env 名形状非法："
+                  f"{key_env}",
+                  "环境变量名只用字母/数字/下划线且不以数字"
+                  "开头", name)
+        key_env = ""
+    return key_env
+
+
+def _provider_credential(name, spec: dict, env: dict, config_dir: Path, *,
+                         env_injected: bool, critical: set[str],
+                         endpoint: dict, flags: dict, key_env: str,
+                         issues: list[dict], secret_files):
+    key_file = _key_file_state(spec, env, config_dir,
+                               env_injected=env_injected,
+                               issues=issues, scope=name)
+    keyless = flags["keyless"]
+    needs_key = (not keyless) and bool(key_env
+                                       or key_file["declared"])
+    if keyless and (key_env or key_file["declared"]):
+        _gw_issue(issues, "provider_keyless_conflict", "warn",
+                  f"provider {name} 同时声明 keyless 与 "
+                  "key_env/key_file（keyless 胜出，凭据声明"
+                  "闲置）",
+                  "二选一：免密钥删凭据声明，要鉴权删 keyless",
+                  name)
+    if key_file["declared"] and key_env and not keyless:
+        _gw_issue(issues, "provider_key_file_shadows_key_env",
+                  "info",
+                  f"provider {name} key_file 与 key_env 同"
+                  "声明：运行时只读 key_file，key_env 闲置",
+                  "确认遮蔽是有意的，否则删一侧", name)
+    if keyless:
+        credential = {"required": False, "set": None,
+                      "source": "keyless", "key_env": key_env
+                      or None, "key_file": key_file}
+    elif key_file["declared"]:
+        credential = {"required": True,
+                      "set": key_file["field_set"],
+                      "source": "key_file"
+                      if key_file["field_set"] else "none"
+                      if key_file["field_set"] is False
+                      else "unknown",
+                      "key_env": key_env or None,
+                      "key_file": key_file}
+    elif key_env:
+        presence = _secret_presence(env, key_env, secret_files)
+        credential = {"required": True, "set": presence["set"],
+                      "source": presence["source"],
+                      "key_env": key_env, "key_file": key_file}
+    else:
+        credential = {"required": False, "set": None,
+                      "source": "none", "key_env": None,
+                      "key_file": key_file}
+        if endpoint["set"] and not endpoint["loopback"]:
+            _gw_issue(issues, "provider_no_auth_declared",
+                      "info",
+                      f"provider {name} 非回环 endpoint 未声明"
+                      "任何凭据（keyless/key_env/key_file 皆无）",
+                      "免密钥显式写 keyless，要鉴权补 key_env",
+                      name)
+    if needs_key and credential["set"] is False:
+        _gw_issue(issues, "provider_credential_missing",
+                  "warn" if name in critical else "info",
+                  f"provider {name} 凭据未设置"
+                  + (f"（{key_env} 在进程 env/private "
+                     "secrets/stack.env 皆无）" if key_env
+                     and not key_file["declared"] else
+                     "（key_file 字段缺失）"),
+                  "把凭据填进 private/secrets.env 或进程 env"
+                  "（值不要写进 providers.json）", name)
+    return key_file, keyless, needs_key, credential
+
+
+def _provider_fallback(name, spec: dict, issues: list[dict]) -> str:
+    fallback_raw = spec.get("fallback")
+    fallback = str(fallback_raw).strip() \
+        if isinstance(fallback_raw, str) else ""
+    if fallback_raw is not None and not fallback:
+        _gw_issue(issues, "provider_fallback_shape", "warn",
+                  f"provider {name} fallback 不是非空字符串",
+                  "fallback 写 provider 名或撤掉", name)
+    return fallback
+
+
 def _provider_rows(specs: dict, env: dict, config_dir: Path, *,
                    env_injected: bool,
                    secret_files: list[tuple[str, dict]],
@@ -2865,182 +3089,17 @@ def _provider_rows(specs: dict, env: dict, config_dir: Path, *,
     for name in specs:
         spec = specs[name]
         issues: list[dict] = []
-        if not isinstance(spec, dict):
-            _gw_issue(issues, "provider_spec_shape", "error",
-                      f"provider {name} 条目不是对象",
-                      "条目写成 {kind, base_url, key_env, …} 对象",
-                      name)
-            spec = {}
-        if not str(name).strip():
-            _gw_issue(issues, "provider_name_empty", "error",
-                      "provider 名为空字符串",
-                      "给 provider 起非空名字", name)
-        plain = _plaintext_secret_fields(spec)
-        if plain:
-            _gw_issue(issues, "plaintext_secret_in_config", "error",
-                      f"provider {name} 配置含明文凭据字段 "
-                      f"{', '.join(plain)}（值不回显）",
-                      "凭据移入 private/secrets.env，配置只留 "
-                      "key_env 名字", name)
-        kind = spec.get("kind")
-        if kind is not None and str(kind).strip().lower() != "openai":
-            _gw_issue(issues, "provider_kind_unknown", "warn",
-                      f"provider {name} kind={kind!r} 不是 openai："
-                      "模型网关只按 OpenAI 兼容协议发请求",
-                      "kind 改 openai，或确认该条目不走模型网关",
-                      name)
-        role_raw = str(spec.get("role") or "").strip().lower()
-        role = role_raw or ("router" if spec.get("router")
-                            else "provider")
-        if role not in ("provider", "manager", "router"):
-            _gw_issue(issues, "provider_role_unknown", "warn",
-                      f"provider {name} role={role_raw!r} 不在 "
-                      "provider/manager/router 词表",
-                      "role 改词表内值（manager/router 不是模型源）",
-                      name)
-        flags = {}
-        for flag in ("direct", "dynamic", "keyless", "router",
-                     "allow_paid", "metered"):
-            value = spec.get(flag)
-            if value is not None and not isinstance(value, bool):
-                _gw_issue(issues, "provider_flag_shape", "warn",
-                          f"provider {name} {flag} 不是布尔值"
-                          "（运行时按真值判，可能与意图相反）",
-                          f"{flag} 写 true/false", name)
-            flags[flag] = bool(value)
-        priority = spec.get("priority")
-        if priority is not None:
-            try:
-                int(priority)
-                if isinstance(priority, bool):
-                    raise ValueError
-            except (TypeError, ValueError):  # noqa: swallow（priority 形状错是报告内容，运行时回落 50）
-                _gw_issue(issues, "provider_priority_shape", "warn",
-                          f"provider {name} priority 不是整数"
-                          "（运行时回落 50）",
-                          "priority 写整数", name)
-        models = spec.get("models")
-        models_count: int | None = 0
-        if models is None:
-            models_count = 0
-        elif not isinstance(models, list):
-            models_count = None
-            _gw_issue(issues, "provider_models_shape", "warn",
-                      f"provider {name} models 不是数组",
-                      "models 写 [{id, …}] 数组，动态来源写 []"
-                      " 并标 dynamic", name)
-        else:
-            ids = [str(m.get("id") or "") for m in models
-                   if isinstance(m, dict)]
-            models_count = len([i for i in ids if i])
-            if len(ids) != len(models) or models_count != len(ids):
-                _gw_issue(issues, "provider_models_entries", "warn",
-                          f"provider {name} models 含非对象/缺 id "
-                          "条目（运行时跳过）",
-                          "每条写 {id: 模型名}", name)
-            if len(set(ids)) != len([i for i in ids if i]):
-                _gw_issue(issues, "provider_models_duplicate",
-                          "info",
-                          f"provider {name} models 含重复 id",
-                          "去重模型表", name)
-        endpoint, key, problems = _endpoint_state(
-            spec.get("base_url"), kind="provider_base")
+        spec, kind, role, flags = _provider_basic_checks(name, spec, issues)
+        models_count = _provider_models_checks(name, spec, issues)
+        endpoint, key = _provider_endpoint_checks(
+            name, spec, critical, issues)
         keys[name] = key
-        for code, level, message, remedy in problems:
-            _gw_issue(issues, code, level,
-                      f"provider {name} {message}", remedy, name)
-        if not endpoint["set"]:
-            _gw_issue(issues, "provider_endpoint_missing",
-                      "error" if name in critical else "warn",
-                      f"provider {name} 未声明 base_url",
-                      "补 base_url（只到版本段，如 /v1）", name)
-        elif endpoint["scheme"] == "http" \
-                and endpoint["host_kind"] in ("public_ip",
-                                              "hostname"):
-            _gw_issue(issues, "provider_endpoint_plain_http", "warn",
-                      f"provider {name} endpoint 是非回环/非私网 "
-                      "http 明文（凭据与请求内容裸奔）",
-                      "改 https，或确认是受信内网主机名", name)
-        key_env_raw = spec.get("key_env")
-        key_env = str(key_env_raw).strip() \
-            if isinstance(key_env_raw, str) else ""
-        if key_env_raw is not None and not key_env:
-            _gw_issue(issues, "provider_key_env_shape", "warn",
-                      f"provider {name} key_env 不是非空字符串",
-                      "key_env 写环境变量名，或撤掉改 keyless/"
-                      "key_file", name)
-        elif key_env and not _ENV_NAME_RE.match(key_env):
-            _gw_issue(issues, "provider_key_env_name", "warn",
-                      f"provider {name} key_env 名形状非法："
-                      f"{key_env}",
-                      "环境变量名只用字母/数字/下划线且不以数字"
-                      "开头", name)
-            key_env = ""
-        key_file = _key_file_state(spec, env, config_dir,
-                                   env_injected=env_injected,
-                                   issues=issues, scope=name)
-        keyless = flags["keyless"]
-        needs_key = (not keyless) and bool(key_env
-                                           or key_file["declared"])
-        if keyless and (key_env or key_file["declared"]):
-            _gw_issue(issues, "provider_keyless_conflict", "warn",
-                      f"provider {name} 同时声明 keyless 与 "
-                      "key_env/key_file（keyless 胜出，凭据声明"
-                      "闲置）",
-                      "二选一：免密钥删凭据声明，要鉴权删 keyless",
-                      name)
-        if key_file["declared"] and key_env and not keyless:
-            _gw_issue(issues, "provider_key_file_shadows_key_env",
-                      "info",
-                      f"provider {name} key_file 与 key_env 同"
-                      "声明：运行时只读 key_file，key_env 闲置",
-                      "确认遮蔽是有意的，否则删一侧", name)
-        if keyless:
-            credential = {"required": False, "set": None,
-                          "source": "keyless", "key_env": key_env
-                          or None, "key_file": key_file}
-        elif key_file["declared"]:
-            credential = {"required": True,
-                          "set": key_file["field_set"],
-                          "source": "key_file"
-                          if key_file["field_set"] else "none"
-                          if key_file["field_set"] is False
-                          else "unknown",
-                          "key_env": key_env or None,
-                          "key_file": key_file}
-        elif key_env:
-            presence = _secret_presence(env, key_env, secret_files)
-            credential = {"required": True, "set": presence["set"],
-                          "source": presence["source"],
-                          "key_env": key_env, "key_file": key_file}
-        else:
-            credential = {"required": False, "set": None,
-                          "source": "none", "key_env": None,
-                          "key_file": key_file}
-            if endpoint["set"] and not endpoint["loopback"]:
-                _gw_issue(issues, "provider_no_auth_declared",
-                          "info",
-                          f"provider {name} 非回环 endpoint 未声明"
-                          "任何凭据（keyless/key_env/key_file 皆无）",
-                          "免密钥显式写 keyless，要鉴权补 key_env",
-                          name)
-        if needs_key and credential["set"] is False:
-            _gw_issue(issues, "provider_credential_missing",
-                      "warn" if name in critical else "info",
-                      f"provider {name} 凭据未设置"
-                      + (f"（{key_env} 在进程 env/private "
-                         "secrets/stack.env 皆无）" if key_env
-                         and not key_file["declared"] else
-                         "（key_file 字段缺失）"),
-                      "把凭据填进 private/secrets.env 或进程 env"
-                      "（值不要写进 providers.json）", name)
-        fallback_raw = spec.get("fallback")
-        fallback = str(fallback_raw).strip() \
-            if isinstance(fallback_raw, str) else ""
-        if fallback_raw is not None and not fallback:
-            _gw_issue(issues, "provider_fallback_shape", "warn",
-                      f"provider {name} fallback 不是非空字符串",
-                      "fallback 写 provider 名或撤掉", name)
+        key_env = _provider_key_env(name, spec, issues)
+        key_file, keyless, needs_key, credential = _provider_credential(
+            name, spec, env, config_dir, env_injected=env_injected,
+            critical=critical, endpoint=endpoint, flags=flags,
+            key_env=key_env, issues=issues, secret_files=secret_files)
+        fallback = _provider_fallback(name, spec, issues)
         rows.append({
             "name": name,
             "kind": str(kind).strip().lower() if kind else None,

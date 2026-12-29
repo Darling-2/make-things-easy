@@ -1619,29 +1619,8 @@ def _default_token_usage_seam() -> dict:
     return {"ok": not missing, "missing": missing}
 
 
-def live_preflight(tasks: list[dict], *, arm: str = "Q1",
-                   executor: str = "live", budget_tokens=None,
-                   budget_wall_s=None, budget_tool_calls=None,
-                   repo_root: Path = REPO, probes: dict | None = None) -> dict:
-    """Q1 live adapter 就绪检查：确定性、逐项点名、缺项 fail-closed。
-
-    检查项（顺序固定，problems 与 checks 同序）：
-      arm / executor / tasks 形状 → 逐题预算三元组 → 逐题隐藏验收
-      （存在且未泄漏进 goal/可见验收）→ 供给 config 文件 →
-      agent 后端（backend_status 逐角色）→ 模型供应探活
-      （pick plan/review + health 真探）→ token usage 接缝。
-    executor=fake 时后端/供应/接缝三项明确标注未执行、live_ready=false
-    ——fake 只验证 harness，永远不冒充 live 就绪。
-    probes 可注入同名接缝（backend_status/pick_model/probe_model/
-    token_usage_seam）供离线测试；缺省走真实现（探活会发极短补全）。
-    返回 dict 可 JSON 序列化，可嵌进 run spec 供子进程校验复用。
-    """
-    probes = dict(probes or {})
-    checks: list[dict] = []
-
-    def check(name: str, ok: bool, detail: str) -> None:
-        checks.append({"name": name, "ok": bool(ok), "detail": detail})
-
+def _preflight_basic_checks(arm: str, executor: str, tasks: list,
+                            check) -> tuple[bool, list, list[str]]:
     fake = executor == "fake"
     check("arm", arm in ("Q1", "S1"),
           f"arm={arm}" if arm in ("Q1", "S1")
@@ -1658,6 +1637,11 @@ def live_preflight(tasks: list[dict], *, arm: str = "Q1",
           and all(str(t.get("goal") or "").strip() for t in tasks),
           f"{len(tasks)} 题：{','.join(ids)}" if tasks
           else "tasks 为空")
+    return fake, tasks, ids
+
+
+def _preflight_budget_checks(tasks: list, check, *, budget_tokens,
+                             budget_wall_s, budget_tool_calls) -> dict:
     # CLI 预算参数本身先验：给了就必须是正数（task 覆盖也不能掩盖误填）。
     for label, value, integer in (
             ("budget_tokens", budget_tokens, True),
@@ -1702,6 +1686,10 @@ def live_preflight(tasks: list[dict], *, arm: str = "Q1",
               else f"{tid} 隐藏验收缺失（hidden_acceptance 为空）"
               if not cmds
               else f"{tid} 隐藏验收泄漏进 goal/可见验收：{leaked[0][:80]}")
+    return budgets
+
+
+def _preflight_supply_check(repo_root: Path, check) -> str:
     cfg_dir = Path(repo_root) / "config"
     missing_cfg = [n for n in _PREFLIGHT_CONFIG_FILES
                    if not (cfg_dir / n).is_file()]
@@ -1709,76 +1697,125 @@ def live_preflight(tasks: list[dict], *, arm: str = "Q1",
           f"config/ 供给文件齐（{','.join(_PREFLIGHT_CONFIG_FILES)}）"
           if not missing_cfg
           else f"config/ 缺供给文件：{','.join(missing_cfg)}")
-    supply_snapshot = (_sha256_file(cfg_dir / RANK_FILE)
-                       if (cfg_dir / RANK_FILE).is_file() else "")
-    backend: dict[str, dict] = {}
-    models: dict[str, str] = {}
+    return (_sha256_file(cfg_dir / RANK_FILE)
+            if (cfg_dir / RANK_FILE).is_file() else "")
+
+
+def _preflight_backend_checks(backend: dict, probes: dict, check) -> None:
+    backend_fn = probes.get("backend_status") or _default_backend_status
+    for role in _PREFLIGHT_ROLES:
+        try:
+            status = dict(backend_fn(role) or {})
+        except Exception as exc:  # noqa: BLE001（探针崩 = 后端不可用，点名）
+            status = {"ok": False, "backend": "unresolved",
+                      "why": f"backend_status 异常："
+                             f"{type(exc).__name__}: {exc}", "hint": ""}
+        backend[role] = status
+        check(f"agent_backend:{role}", bool(status.get("ok")),
+              f"{role} backend={status.get('backend')} "
+              f"{status.get('why', '')}"
+              + (f"；{status['hint']}" if status.get("hint") else ""))
+
+
+def _preflight_model_checks(checks: list[dict], models: dict, probes: dict, check) -> None:
+    pick_fn = probes.get("pick_model") or _default_pick_model
+    probe_fn = probes.get("probe_model") or _default_probe_model
+    probed: dict[str, bool] = {}
+    for kind in ("plan", "review"):
+        try:
+            model = str(pick_fn(kind) or "")
+        except Exception as exc:  # noqa: BLE001（选模崩 = 供应不可用，点名）
+            model = ""
+            check(f"model_supply:{kind}", False,
+                  f"pick({kind}) 异常：{type(exc).__name__}: {exc}")
+        models[kind] = model
+        if not model:
+            if not any(c["name"] == f"model_supply:{kind}"
+                       for c in checks):
+                check(f"model_supply:{kind}", False,
+                      f"pick({kind}) 无可用模型（供应池空/全冷却）")
+            continue
+        if model not in probed:
+            try:
+                probed[model] = bool(probe_fn(model))
+            except Exception as exc:  # noqa: BLE001（探活崩 = 不可用，点名）
+                probed[model] = False
+                check(f"model_probe:{model}", False,
+                      f"health({model}) 异常："
+                      f"{type(exc).__name__}: {exc}")
+        check(f"model_supply:{kind}", probed[model],
+              f"{kind} 模型 {model} 探活"
+              + ("通过" if probed[model] else "失败（health=false）"))
+
+
+def _preflight_seam_check(probes: dict, check) -> None:
+    seam_fn = probes.get("token_usage_seam") or _default_token_usage_seam
+    try:
+        seam = seam_fn()
+    except Exception as exc:  # noqa: BLE001（接缝探针崩 = 接缝不可用）
+        seam = {"ok": False,
+                "missing": [f"{type(exc).__name__}: {exc}"]}
+    if isinstance(seam, bool):
+        seam = {"ok": seam, "missing": [] if seam else ["injected"]}
+    check("token_usage_seam", bool(seam.get("ok")),
+          "token usage 接缝可用（token_mark/tokens_since_mark/"
+          "tokens_known/session.run/default_context）"
+          if seam.get("ok")
+          else "token usage 接缝不可用，缺："
+               + ", ".join(str(m) for m in seam.get("missing") or []))
+
+
+def _preflight_probe_checks(checks: list[dict], check, probes: dict, *,
+                            fake: bool, backend: dict, models: dict) -> None:
     if fake:
         for name in ("agent_backend", "model_supply", "token_usage_seam"):
             check(name, False,
                   "fake 模式未执行 live 检查（不冒充 live 就绪）")
-    elif any(not c["ok"] for c in checks):
+        return
+    if any(not c["ok"] for c in checks):
         # 确定性检查已判死时不探活烧额度：三项如实标注未执行，
         # 修完上项重跑 preflight 再验后端/供应/接缝。
         for name in ("agent_backend", "model_supply", "token_usage_seam"):
             check(name, False,
                   "前置确定性检查未通过，未执行（修完上项后重跑 preflight）")
-    else:
-        backend_fn = probes.get("backend_status") or _default_backend_status
-        for role in _PREFLIGHT_ROLES:
-            try:
-                status = dict(backend_fn(role) or {})
-            except Exception as exc:  # noqa: BLE001（探针崩 = 后端不可用，点名）
-                status = {"ok": False, "backend": "unresolved",
-                          "why": f"backend_status 异常："
-                                 f"{type(exc).__name__}: {exc}", "hint": ""}
-            backend[role] = status
-            check(f"agent_backend:{role}", bool(status.get("ok")),
-                  f"{role} backend={status.get('backend')} "
-                  f"{status.get('why', '')}"
-                  + (f"；{status['hint']}" if status.get("hint") else ""))
-        pick_fn = probes.get("pick_model") or _default_pick_model
-        probe_fn = probes.get("probe_model") or _default_probe_model
-        probed: dict[str, bool] = {}
-        for kind in ("plan", "review"):
-            try:
-                model = str(pick_fn(kind) or "")
-            except Exception as exc:  # noqa: BLE001（选模崩 = 供应不可用，点名）
-                model = ""
-                check(f"model_supply:{kind}", False,
-                      f"pick({kind}) 异常：{type(exc).__name__}: {exc}")
-            models[kind] = model
-            if not model:
-                if not any(c["name"] == f"model_supply:{kind}"
-                           for c in checks):
-                    check(f"model_supply:{kind}", False,
-                          f"pick({kind}) 无可用模型（供应池空/全冷却）")
-                continue
-            if model not in probed:
-                try:
-                    probed[model] = bool(probe_fn(model))
-                except Exception as exc:  # noqa: BLE001（探活崩 = 不可用，点名）
-                    probed[model] = False
-                    check(f"model_probe:{model}", False,
-                          f"health({model}) 异常："
-                          f"{type(exc).__name__}: {exc}")
-            check(f"model_supply:{kind}", probed[model],
-                  f"{kind} 模型 {model} 探活"
-                  + ("通过" if probed[model] else "失败（health=false）"))
-        seam_fn = probes.get("token_usage_seam") or _default_token_usage_seam
-        try:
-            seam = seam_fn()
-        except Exception as exc:  # noqa: BLE001（接缝探针崩 = 接缝不可用）
-            seam = {"ok": False,
-                    "missing": [f"{type(exc).__name__}: {exc}"]}
-        if isinstance(seam, bool):
-            seam = {"ok": seam, "missing": [] if seam else ["injected"]}
-        check("token_usage_seam", bool(seam.get("ok")),
-              "token usage 接缝可用（token_mark/tokens_since_mark/"
-              "tokens_known/session.run/default_context）"
-              if seam.get("ok")
-              else "token usage 接缝不可用，缺："
-                   + ", ".join(str(m) for m in seam.get("missing") or []))
+        return
+    _preflight_backend_checks(backend, probes, check)
+    _preflight_model_checks(checks, models, probes, check)
+    _preflight_seam_check(probes, check)
+
+
+def live_preflight(tasks: list[dict], *, arm: str = "Q1",
+                   executor: str = "live", budget_tokens=None,
+                   budget_wall_s=None, budget_tool_calls=None,
+                   repo_root: Path = REPO, probes: dict | None = None) -> dict:
+    """Q1 live adapter 就绪检查：确定性、逐项点名、缺项 fail-closed。
+
+    检查项（顺序固定，problems 与 checks 同序）：
+      arm / executor / tasks 形状 → 逐题预算三元组 → 逐题隐藏验收
+      （存在且未泄漏进 goal/可见验收）→ 供给 config 文件 →
+      agent 后端（backend_status 逐角色）→ 模型供应探活
+      （pick plan/review + health 真探）→ token usage 接缝。
+    executor=fake 时后端/供应/接缝三项明确标注未执行、live_ready=false
+    ——fake 只验证 harness，永远不冒充 live 就绪。
+    probes 可注入同名接缝（backend_status/pick_model/probe_model/
+    token_usage_seam）供离线测试；缺省走真实现（探活会发极短补全）。
+    返回 dict 可 JSON 序列化，可嵌进 run spec 供子进程校验复用。
+    """
+    probes = dict(probes or {})
+    checks: list[dict] = []
+
+    def check(name: str, ok: bool, detail: str) -> None:
+        checks.append({"name": name, "ok": bool(ok), "detail": detail})
+
+    fake, tasks, ids = _preflight_basic_checks(arm, executor, tasks, check)
+    budgets = _preflight_budget_checks(
+        tasks, check, budget_tokens=budget_tokens,
+        budget_wall_s=budget_wall_s, budget_tool_calls=budget_tool_calls)
+    supply_snapshot = _preflight_supply_check(repo_root, check)
+    backend: dict[str, dict] = {}
+    models: dict[str, str] = {}
+    _preflight_probe_checks(checks, check, probes, fake=fake,
+                            backend=backend, models=models)
     problems = [f"{c['name']}: {c['detail']}" for c in checks if not c["ok"]]
     ok = not problems
     return {"ok": ok, "live_ready": ok, "mode": executor,
@@ -1937,6 +1974,170 @@ def _hidden_acceptance(task: dict, workspace: Path) -> bool | None:
     return True
 
 
+def _q1_progress_cap(*, executor: str, cap, budget_wall, budget_tools,
+                     tokens_now: int, tools_now: int, t0: float):
+    if cap is not None and tokens_now >= cap:
+        return True, f"token 预算帽触发（{tokens_now} ≥ {cap}）"
+    if budget_wall and time.time() - t0 >= float(budget_wall):
+        return True, f"wall 预算帽触发（≥{budget_wall}s）"
+    if budget_tools and tools_now >= int(budget_tools):
+        return True, f"tool_calls 预算帽触发（{tools_now} ≥ {budget_tools}）"
+    return False, ""
+
+
+def _q1_tool_calls(usage: dict, counters: dict, executor: str) -> int:
+    if executor == "fake":
+        return sum(int(counters.get(x) or 0) for x in
+                   ("llm_calls", "sessions", "checker_calls"))
+    return int(usage.get("calls") or 0)
+
+
+def _run_quad_loop(store, topic_name: str, root_id: str, ctx, *,
+                   executor: str, cap, budget_wall, budget_tools,
+                   t0: float, max_steps: int, counters: dict):
+    from agent_stack.flow import quad_runner
+    steps = 0
+    censored = False
+    why = ""
+    last_action, last_why = "", ""
+    stall_steps = 0
+    # fake 推进期钉死 API 压力：真实供给饱和是宿主状态，不该让确定性
+    # harness 停 INIT/EXECUTING（session_budget 直读 api_pressure，
+    # ambient 夹具覆盖不到）；live 保持真实准入。退出自动还原 reader。
+    from contextlib import ExitStack
+    with ExitStack() as _stack:
+        if executor == "fake":
+            # 先触发 gateways.model 的 reader 安装（import 副作用），
+            # 否则推进中首次 import 会覆盖 fixture 钉死的 clear reader，
+            # 还原的也会是错的 reader（顺序依赖实测）。
+            import agent_stack.gateways.model  # noqa: F401
+            from agent_stack.runtime.capacity import api_pressure_fixture
+            _stack.enter_context(api_pressure_fixture())
+        while steps < max_steps:
+            if store.load(topic_name).phase in TERMINAL_PHASES:
+                break
+            if ctx.store.load(root_id).terminal:
+                break
+            phase_before = str(ctx.store.load(root_id).phase or "")
+            last_action, last_why = quad_runner.step(
+                topic_name, topics=store, ctx=ctx)
+            steps += 1
+            # 停滞必须可见：step 返回 STAY 且根相位没动 = 资源闸/暂停/
+            # 无就绪 Unit。此前返回值被丢弃，宿主高压时 fake 根停 INIT
+            # 静默烧满 80 步，账本只剩 failure_reason=phase=running。
+            if (str(last_action) == "stay"
+                    and str(ctx.store.load(root_id).phase or "")
+                    == phase_before):
+                stall_steps += 1
+                if executor == "fake" and stall_steps >= 3:
+                    why = (f"fake 推进停滞（根停 {phase_before}，"
+                           f"step stay×{stall_steps}：{last_why}）")
+                    break
+                if executor != "fake":
+                    # live 的 STAY 是合法等待（容量/暂停）：退避等下一拍，
+                    # 不瞬间烧满步数；wall 帽在下方每轮照常执法。
+                    time.sleep(2.0)
+            else:
+                stall_steps = 0
+            usage = ctx.store.load(root_id).usage or {}
+            tokens_now = (int(usage.get("tokens_in") or 0)
+                          + int(usage.get("tokens_out") or 0))
+            tools_now = _q1_tool_calls(usage, counters, executor)
+            censored, why = _q1_progress_cap(
+                executor=executor, cap=cap, budget_wall=budget_wall,
+                budget_tools=budget_tools, tokens_now=tokens_now,
+                tools_now=tools_now, t0=t0)
+            if censored:
+                break
+    return steps, censored, why, last_action, last_why
+
+
+def _q1_preflight_evidence(preflight: dict | None):
+    if not preflight:
+        return None
+    return {"ok": True, "mode": "live",
+            "models": preflight.get("models") or {},
+            "backend": {r: (s or {}).get("backend")
+                        for r, s in
+                        (preflight.get("backend") or {}).items()},
+            "supply_snapshot": preflight.get("supply_snapshot") or ""}
+
+
+def _q1_model_label(ctx, root, executor: str) -> str:
+    if executor == "fake":
+        return "fake-quad"
+    return (",".join(sorted({
+        str(m) for m in [ctx.planner_model, *(root.producer_models or [])]
+        if str(m or "").strip()})) or "unknown")
+
+
+def _q1_failure_reason(passed: bool, why: str, root, topic,
+                       last_action: str, last_why: str) -> str:
+    if passed:
+        return ""
+    return (why or str(root.failure_reason or "")
+            or (f"phase={topic.phase} "
+                f"root_phase={root.phase} "
+                f"last_step={last_action}: {last_why}"))
+
+
+def _q1_build_row(*, task_id: str, k: int, run_id: str, run_ts: str,
+                  sha: str, sha_post: str, executor: str, preflight,
+                  in_tok: int, out_tok: int, usage: dict, cap,
+                  budget_wall, budget_tools, topic, root, ctx, hidden,
+                  steps: int, censored: bool, why: str, last_action: str,
+                  last_why: str, t0: float, tool_calls: int) -> dict:
+    passed = bool(hidden) if hidden is not None else (topic.phase == "closed")
+    return {
+        "run_id": run_id,
+        "task": task_id, "arm": "Q1", "k": int(k),
+        "run_ts": run_ts,
+        "config_sha": sha, "config_sha_post": sha_post,
+        "executor": executor, "mode": executor,
+        "fake": executor == "fake",
+        "capability_claim": False,
+        "preflight": _q1_preflight_evidence(preflight),
+        # live 有调用却零 token = usage 没回账，实测成本未知，
+        # 报告层据此 withheld；fake 是确定性注入计量，恒已知。
+        "token_usage_known": (executor == "fake"
+                              or in_tok + out_tok > 0
+                              or int(usage.get("calls") or 0) == 0),
+        "topic": topic.name, "phase": str(topic.phase or ""),
+        "outcome": str(getattr(topic, "terminal_outcome", "") or ""),
+        "root_phase": str(root.phase or ""),
+        "first_pass": topic.phase == "closed"
+                      and int((root.rounds or {}).get("F1") or 0) <= 1,
+        "passed": passed, "score": 1.0 if passed else 0.0,
+        "hidden_acceptance_passed": hidden,
+        "in_tok": in_tok, "out_tok": out_tok, "cache_read": 0,
+        "tokens": in_tok + out_tok,
+        "calls": int(usage.get("calls") or 0),
+        "tool_calls": tool_calls,
+        "call_fail_rate": 0.0,
+        "duration_s": round(time.time() - t0, 3),
+        "wall_s": round(time.time() - t0, 3),
+        "active_s": round(float(usage.get("active_s") or 0), 3),
+        "budget": {"tokens": cap,
+                   "wall_s": (float(budget_wall)
+                              if budget_wall else None),
+                   "tool_calls": (int(budget_tools)
+                                  if budget_tools else None)},
+        # 解析后的实际帽（live 经 preflight 必为正数；fake 缺省时
+        # 回落 staged limits 帽）——报告审计读这个，不读原始入参。
+        "budget_tokens": cap,
+        "censored": censored, "censor_why": why,
+        "infra_events": 0, "steps": steps, "defects": [],
+        "last_step_action": str(last_action or ""),
+        "last_step_why": str(last_why or "")[:300],
+        "model": _q1_model_label(ctx, root, executor),
+        "usage_unknown": executor != "fake" and (in_tok + out_tok) == 0,
+        "usage_source": "fake" if executor == "fake" else "control_plane_meter",
+        "supply_snapshot": "fake" if executor == "fake" else sha,
+        "failure_reason": _q1_failure_reason(
+            passed, why, root, topic, last_action, last_why),
+    }
+
+
 def _run_one_quad(spec: dict, task: dict, *, executor: str,
                   budget_tokens, repo_root: Path, task_id: str,
                   k: int, log, preflight: dict | None = None) -> dict:
@@ -1983,67 +2184,11 @@ def _run_one_quad(spec: dict, task: dict, *, executor: str,
         else:
             ctx = quad_runner.default_context(topic_name, topics=store)
         cap = _budget_cap(budget_tokens, home)
-        steps = 0
-        censored = False
-        why = ""
         max_steps = int(spec.get("max_steps") or 80)
-        last_action, last_why = "", ""
-        stall_steps = 0
-        # fake 推进期钉死 API 压力：真实供给饱和是宿主状态，不该让确定性
-        # harness 停 INIT/EXECUTING（session_budget 直读 api_pressure，
-        # ambient 夹具覆盖不到）；live 保持真实准入。退出自动还原 reader。
-        from contextlib import ExitStack
-        with ExitStack() as _stack:
-            if executor == "fake":
-                # 先触发 gateways.model 的 reader 安装（import 副作用），
-                # 否则推进中首次 import 会覆盖 fixture 钉死的 clear reader，
-                # 还原的也会是错的 reader（顺序依赖实测）。
-                import agent_stack.gateways.model  # noqa: F401
-                from agent_stack.runtime.capacity import (
-                    api_pressure_fixture)
-                _stack.enter_context(api_pressure_fixture())
-            while steps < max_steps:
-                if store.load(topic_name).phase in TERMINAL_PHASES:
-                    break
-                if ctx.store.load(root_id).terminal:
-                    break
-                phase_before = str(ctx.store.load(root_id).phase or "")
-                last_action, last_why = quad_runner.step(
-                    topic_name, topics=store, ctx=ctx)
-                steps += 1
-                # 停滞必须可见：step 返回 STAY 且根相位没动 = 资源闸/暂停/
-                # 无就绪 Unit。此前返回值被丢弃，宿主高压时 fake 根停 INIT
-                # 静默烧满 80 步，账本只剩 failure_reason=phase=running。
-                if (str(last_action) == "stay"
-                        and str(ctx.store.load(root_id).phase or "")
-                        == phase_before):
-                    stall_steps += 1
-                    if executor == "fake" and stall_steps >= 3:
-                        why = (f"fake 推进停滞（根停 {phase_before}，"
-                               f"step stay×{stall_steps}：{last_why}）")
-                        break
-                    if executor != "fake":
-                        # live 的 STAY 是合法等待（容量/暂停）：退避等下一拍，
-                        # 不瞬间烧满步数；wall 帽在下方每轮照常执法。
-                        time.sleep(2.0)
-                else:
-                    stall_steps = 0
-                usage = ctx.store.load(root_id).usage or {}
-                tokens_now = (int(usage.get("tokens_in") or 0)
-                              + int(usage.get("tokens_out") or 0))
-                tools_now = (sum(int(counters.get(x) or 0) for x in
-                                 ("llm_calls", "sessions", "checker_calls"))
-                             if executor == "fake"
-                             else int(usage.get("calls") or 0))
-                if cap is not None and tokens_now >= cap:
-                    censored, why = True, f"token 预算帽触发（{tokens_now} ≥ {cap}）"
-                    break
-                if budget_wall and time.time() - t0 >= float(budget_wall):
-                    censored, why = True, f"wall 预算帽触发（≥{budget_wall}s）"
-                    break
-                if budget_tools and tools_now >= int(budget_tools):
-                    censored, why = True, f"tool_calls 预算帽触发（{tools_now} ≥ {budget_tools}）"
-                    break
+        steps, censored, why, last_action, last_why = _run_quad_loop(
+            store, topic_name, root_id, ctx, executor=executor, cap=cap,
+            budget_wall=budget_wall, budget_tools=budget_tools, t0=t0,
+            max_steps=max_steps, counters=counters)
         topic = store.load(topic_name)
         root = ctx.store.load(root_id)
         usage = root.usage or {}
@@ -2051,77 +2196,22 @@ def _run_one_quad(spec: dict, task: dict, *, executor: str,
         hidden = _hidden_acceptance(task, workspace)
         in_tok = int(usage.get("tokens_in") or 0)
         out_tok = int(usage.get("tokens_out") or 0)
-        tool_calls = (sum(int(counters.get(x) or 0) for x in
-                          ("llm_calls", "sessions", "checker_calls"))
-                      if executor == "fake"
-                      else int(usage.get("calls") or 0))
+        tool_calls = _q1_tool_calls(usage, counters, executor)
         passed = bool(hidden) if hidden is not None else (
             topic.phase == "closed")
         sha_post = _sha256_file(cfg_dir / RANK_FILE)
-        row = {
-            "run_id": f"{task_id}-Q1-{k:02d}-"
-                      f"{datetime.now().strftime('%Y%m%dT%H%M%S')}",
-            "task": task_id, "arm": "Q1", "k": int(k),
-            "run_ts": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
-            "config_sha": sha, "config_sha_post": sha_post,
-            "executor": executor, "mode": executor,
-            "fake": executor == "fake",
-            "capability_claim": False,
-            "preflight": ({"ok": True, "mode": "live",
-                           "models": preflight.get("models") or {},
-                           "backend": {r: (s or {}).get("backend")
-                                       for r, s in
-                                       (preflight.get("backend")
-                                        or {}).items()},
-                           "supply_snapshot":
-                               preflight.get("supply_snapshot") or ""}
-                          if preflight else None),
-            # live 有调用却零 token = usage 没回账，实测成本未知，
-            # 报告层据此 withheld；fake 是确定性注入计量，恒已知。
-            "token_usage_known": (executor == "fake"
-                                  or in_tok + out_tok > 0
-                                  or int(usage.get("calls") or 0) == 0),
-            "topic": topic_name, "phase": str(topic.phase or ""),
-            "outcome": str(getattr(topic, "terminal_outcome", "") or ""),
-            "root_phase": str(root.phase or ""),
-            "first_pass": topic.phase == "closed"
-                          and int((root.rounds or {}).get("F1") or 0) <= 1,
-            "passed": passed, "score": 1.0 if passed else 0.0,
-            "hidden_acceptance_passed": hidden,
-            "in_tok": in_tok, "out_tok": out_tok, "cache_read": 0,
-            "tokens": in_tok + out_tok,
-            "calls": int(usage.get("calls") or 0),
-            "tool_calls": tool_calls,
-            "call_fail_rate": 0.0,
-            "duration_s": round(time.time() - t0, 3),
-            "wall_s": round(time.time() - t0, 3),
-            "active_s": round(float(usage.get("active_s") or 0), 3),
-            "budget": {"tokens": cap,
-                       "wall_s": (float(budget_wall)
-                                  if budget_wall else None),
-                       "tool_calls": (int(budget_tools)
-                                      if budget_tools else None)},
-            # 解析后的实际帽（live 经 preflight 必为正数；fake 缺省时
-            # 回落 staged limits 帽）——报告审计读这个，不读原始入参。
-            "budget_tokens": cap,
-            "censored": censored, "censor_why": why,
-            "infra_events": 0, "steps": steps, "defects": [],
-            "last_step_action": str(last_action or ""),
-            "last_step_why": str(last_why or "")[:300],
-            "model": ("fake-quad" if executor == "fake" else
-                      ",".join(sorted({str(m) for m in
-                                       [ctx.planner_model,
-                                        *(root.producer_models or [])]
-                                       if str(m or "").strip()})) or "unknown"),
-            "usage_unknown": executor != "fake" and (in_tok + out_tok) == 0,
-            "usage_source": "fake" if executor == "fake" else "control_plane_meter",
-            "supply_snapshot": "fake" if executor == "fake" else sha,
-            "failure_reason": ("" if passed else
-                               why or str(root.failure_reason or "")
-                               or (f"phase={topic.phase} "
-                                   f"root_phase={root.phase} "
-                                   f"last_step={last_action}: {last_why}")),
-        }
+        row = _q1_build_row(
+            task_id=task_id, k=k,
+            run_id=(f"{task_id}-Q1-{k:02d}-"
+                    f"{datetime.now().strftime('%Y%m%dT%H%M%S')}"),
+            run_ts=datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+            sha=sha, sha_post=sha_post, executor=executor,
+            preflight=preflight, in_tok=in_tok, out_tok=out_tok,
+            usage=usage, cap=cap, budget_wall=budget_wall,
+            budget_tools=budget_tools, topic=topic, root=root,
+            ctx=ctx, hidden=hidden, steps=steps, censored=censored,
+            why=why, last_action=last_action, last_why=last_why,
+            t0=t0, tool_calls=tool_calls)
     if executor == "fake":
         shutil.rmtree(tmp, ignore_errors=True)
     else:
@@ -2810,23 +2900,8 @@ def _env_key_names(repo_root: Path) -> set[str]:
     return names
 
 
-def pilot_preflight(tasks: list[dict], arms: list[str], k: int, *,
-                    budget_tokens: int | None, executor: str,
-                    out: str, repo_root: Path = REPO,
-                    probe: bool = True) -> dict:
-    """Pilot 前置校验：任务集/臂/预算/供给/续跑账本。纯检查不烧额度。
-
-    返回 {ok, errors[], warnings[], estimate{...}}。live 缺供给是
-    error（明确指出缺哪个 key_env / 哪个本地网关连不上），fake 只
-    warning（capability_claim=false）。probe 只对 localhost 供给做
-    TCP 连通性检查（不发请求、不带密钥），--no-probe 可关。
-    """
-    errors: list[str] = []
-    warnings: list[str] = []
-    if set(arms) != {"Q1", "S1"}:
-        errors.append(f"equal-budget pilot 必须恰好两臂 Q1,S1（收到 {','.join(arms)}）")
-    if int(k) < 1:
-        errors.append(f"k 必须 ≥1（收到 {k}）")
+def _pilot_task_checks(tasks: list[dict], *, budget_tokens,
+                       errors: list[str], warnings: list[str]) -> dict[str, int]:
     seen: set[str] = set()
     families: dict[str, int] = {}
     for t in tasks:
@@ -2864,101 +2939,152 @@ def pilot_preflight(tasks: list[dict], arms: list[str], k: int, *,
         if not cap or int(cap) <= 0:
             errors.append(f"任务 {tid} 无 token 预算帽（逐题 budget_tokens "
                           "或 --budget-tokens 必须给正数，equal-budget 前提）")
-    if len(tasks) < PILOT_MIN_TASKS:
-        warnings.append(f"任务集只有 {len(tasks)} 题（< {PILOT_MIN_TASKS}）："
-                        "只能验管道，capability_claim 不成立")
-    cells = len(tasks) * len(arms) * max(1, int(k))
-    caps = [int(t["budget_tokens"]) if t.get("budget_tokens") is not None
-            else int(budget_tokens or 0) for t in tasks]
-    max_tokens = sum(caps) * len(arms) * max(1, int(k))
-    done = 0
+    return families
+
+
+def _pilot_done_cells(tasks: list[dict], arms: list[str], k: int,
+                      out: str, errors: list[str]) -> int:
     try:
         keys = done_keys(out)
-        done = sum(1 for t in tasks for a in arms
+        return sum(1 for t in tasks for a in arms
                    for i in range(1, max(1, int(k)) + 1)
                    if (str(t.get("id") or ""), a, i) in keys)
     except Exception as exc:  # noqa: BLE001（账读不通必须人处置，不静默续跑）
         errors.append(f"已有 runs 账本读不通（{type(exc).__name__}: {exc}）："
                       "先处置坏行再续跑")
-    if executor == "fake":
-        warnings.append("executor=fake：只验管道，capability_claim=false，"
-                        "结果不代表能力")
-    elif executor == "live":
-        cfg = repo_root / "config"
-        prov_path = cfg / "providers.json"
-        if not prov_path.is_file():
-            errors.append("缺 config/providers.json（供给配置不存在）")
-        else:
-            try:
-                prov = json.loads(prov_path.read_text(encoding="utf-8"))
-            except Exception as exc:  # noqa: BLE001
-                errors.append(f"config/providers.json 解析失败：{exc}")
-                prov = {}
-            providers = prov.get("providers") or {}
-            egress = str(prov.get("egress") or prov.get("default") or "")
-            active = {egress} if egress in providers else set(providers)
-            key_names = _env_key_names(repo_root)
-            usable = []
-            for name in sorted(active):
-                spec = providers.get(name) or {}
-                if spec.get("keyless"):
-                    usable.append(name)
-                    continue
-                ke = str(spec.get("key_env") or "")
-                kf = spec.get("key_file")
-                if ke and ke in key_names:
-                    usable.append(name)
-                elif isinstance(kf, dict) and kf.get("path") and Path(
-                        str(kf["path"])).expanduser().is_file():
-                    usable.append(name)
-                elif ke:
-                    warnings.append(f"供给 {name} 的 {ke} 未配置"
-                                    "（环境变量/config/stack.env 均无）")
-            if not usable:
-                errors.append("live 无可用供给：egress 指向的 provider 全部缺"
-                              "密钥/凭据文件——先配 config/stack.env（见 "
-                              "config/stack.env.example）再跑，拒绝假跑")
-            if probe:
-                import socket
-                from urllib.parse import urlparse
-                for name in sorted(active):
-                    base = str((providers.get(name) or {}).get("base_url") or "")
-                    u = urlparse(base)
-                    if u.hostname not in ("127.0.0.1", "localhost", "::1"):
-                        continue
-                    port = u.port or (443 if u.scheme == "https" else 80)
-                    try:
-                        with socket.create_connection((u.hostname, port),
-                                                      timeout=2):
-                            pass
-                    except OSError:
-                        errors.append(f"本地供给 {name} 连不上 {base}"
-                                      "（网关没起？先启动再跑，或 --no-probe 跳过）")
-        rank_path = cfg / RANK_FILE
-        if not rank_path.is_file():
-            errors.append(f"缺 config/{RANK_FILE}（模型供给表不存在）")
-        else:
-            try:
-                entries = json.loads(rank_path.read_text(
-                    encoding="utf-8")).get("entries") or []
-                alive = [e for e in entries if e.get("alive")]
-                if not alive:
-                    errors.append(f"config/{RANK_FILE} 无 alive 模型条目")
-            except Exception as exc:  # noqa: BLE001
-                errors.append(f"config/{RANK_FILE} 解析失败：{exc}")
-    else:
-        errors.append(f"未知 executor {executor!r}（fake|live）")
+        return 0
+
+
+def _pilot_local_probe(providers: dict, active: set[str],
+                       errors: list[str]) -> None:
+    import socket
+    from urllib.parse import urlparse
+    for name in sorted(active):
+        base = str((providers.get(name) or {}).get("base_url") or "")
+        u = urlparse(base)
+        if u.hostname not in ("127.0.0.1", "localhost", "::1"):
+            continue
+        port = u.port or (443 if u.scheme == "https" else 80)
+        try:
+            with socket.create_connection((u.hostname, port), timeout=2):
+                pass
+        except OSError:
+            errors.append(f"本地供给 {name} 连不上 {base}"
+                          "（网关没起？先启动再跑，或 --no-probe 跳过）")
+
+
+def _pilot_provider_checks(repo_root: Path, probe: bool,
+                           errors: list[str], warnings: list[str]) -> None:
+    cfg = repo_root / "config"
+    prov_path = cfg / "providers.json"
+    if not prov_path.is_file():
+        errors.append("缺 config/providers.json（供给配置不存在）")
+        return
+    try:
+        prov = json.loads(prov_path.read_text(encoding="utf-8"))
+    except Exception as exc:  # noqa: BLE001
+        errors.append(f"config/providers.json 解析失败：{exc}")
+        return
+    providers = prov.get("providers") or {}
+    egress = str(prov.get("egress") or prov.get("default") or "")
+    active = {egress} if egress in providers else set(providers)
+    key_names = _env_key_names(repo_root)
+    usable = []
+    for name in sorted(active):
+        spec = providers.get(name) or {}
+        if spec.get("keyless"):
+            usable.append(name)
+            continue
+        ke = str(spec.get("key_env") or "")
+        kf = spec.get("key_file")
+        if ke and ke in key_names:
+            usable.append(name)
+        elif isinstance(kf, dict) and kf.get("path") and Path(
+                str(kf["path"])).expanduser().is_file():
+            usable.append(name)
+        elif ke:
+            warnings.append(f"供给 {name} 的 {ke} 未配置"
+                            "（环境变量/config/stack.env 均无）")
+    if not usable:
+        errors.append("live 无可用供给：egress 指向的 provider 全部缺"
+                      "密钥/凭据文件——先配 config/stack.env（见 "
+                      "config/stack.env.example）再跑，拒绝假跑")
+    if probe:
+        _pilot_local_probe(providers, active, errors)
+
+
+def _pilot_rank_check(repo_root: Path, errors: list[str]) -> None:
+    rank_path = repo_root / "config" / RANK_FILE
+    if not rank_path.is_file():
+        errors.append(f"缺 config/{RANK_FILE}（模型供给表不存在）")
+        return
+    try:
+        entries = json.loads(rank_path.read_text(
+            encoding="utf-8")).get("entries") or []
+        if not any(e.get("alive") for e in entries):
+            errors.append(f"config/{RANK_FILE} 无 alive 模型条目")
+    except Exception as exc:  # noqa: BLE001
+        errors.append(f"config/{RANK_FILE} 解析失败：{exc}")
+
+
+def _pilot_live_checks(repo_root: Path, probe: bool,
+                       errors: list[str], warnings: list[str]) -> None:
+    _pilot_provider_checks(repo_root, probe, errors, warnings)
+    _pilot_rank_check(repo_root, errors)
+
+
+def _pilot_estimate(tasks: list[dict], arms: list[str], k: int,
+                    budget_tokens, families: dict[str, int],
+                    done: int) -> dict:
+    cells = len(tasks) * len(arms) * max(1, int(k))
+    caps = [int(t["budget_tokens"]) if t.get("budget_tokens") is not None
+            else int(budget_tokens or 0) for t in tasks]
+    max_tokens = sum(caps) * len(arms) * max(1, int(k))
     difficulties: dict[str, int] = {}
     for t in tasks:
         d = str(t.get("difficulty") or "unknown")
         difficulties[d] = difficulties.get(d, 0) + 1
-    estimate = {"tasks": len(tasks), "families": families,
-                "difficulties": difficulties, "arms": arms,
-                "k": int(k), "cells": cells, "cells_done": done,
-                "cells_todo": cells - done,
-                "max_tokens_total": max_tokens,
-                "max_tokens_todo": (max_tokens * (cells - done) // cells
-                                    if cells else 0)}
+    return {"tasks": len(tasks), "families": families,
+            "difficulties": difficulties, "arms": arms,
+            "k": int(k), "cells": cells, "cells_done": done,
+            "cells_todo": cells - done,
+            "max_tokens_total": max_tokens,
+            "max_tokens_todo": (max_tokens * (cells - done) // cells
+                                if cells else 0)}
+
+
+def pilot_preflight(tasks: list[dict], arms: list[str], k: int, *,
+                    budget_tokens: int | None, executor: str,
+                    out: str, repo_root: Path = REPO,
+                    probe: bool = True) -> dict:
+    """Pilot 前置校验：任务集/臂/预算/供给/续跑账本。纯检查不烧额度。
+
+    返回 {ok, errors[], warnings[], estimate{...}}。live 缺供给是
+    error（明确指出缺哪个 key_env / 哪个本地网关连不上），fake 只
+    warning（capability_claim=false）。probe 只对 localhost 供给做
+    TCP 连通性检查（不发请求、不带密钥），--no-probe 可关。
+    """
+    errors: list[str] = []
+    warnings: list[str] = []
+    if set(arms) != {"Q1", "S1"}:
+        errors.append(f"equal-budget pilot 必须恰好两臂 Q1,S1（收到 {','.join(arms)}）")
+    if int(k) < 1:
+        errors.append(f"k 必须 ≥1（收到 {k}）")
+    families = _pilot_task_checks(
+        tasks, budget_tokens=budget_tokens, errors=errors, warnings=warnings)
+    if len(tasks) < PILOT_MIN_TASKS:
+        warnings.append(f"任务集只有 {len(tasks)} 题（< {PILOT_MIN_TASKS}）："
+                        "只能验管道，capability_claim 不成立")
+    done = _pilot_done_cells(tasks, arms, k, out, errors)
+    if executor == "fake":
+        warnings.append("executor=fake：只验管道，capability_claim=false，"
+                        "结果不代表能力")
+    elif executor == "live":
+        _pilot_live_checks(repo_root, probe, errors, warnings)
+    else:
+        errors.append(f"未知 executor {executor!r}（fake|live）")
+    estimate = _pilot_estimate(
+        tasks, arms, k, budget_tokens, families, done)
     return {"ok": not errors, "errors": errors, "warnings": warnings,
             "estimate": estimate}
 

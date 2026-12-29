@@ -3128,68 +3128,112 @@ def _handoff_error_category(error: str) -> str:
     return "other"
 
 
-def handoff_ledger(store: TopicStore | None = None, name: str = "",
-                   *, queue_root: Path | str | None = None,
-                   policy=None, env: dict | None = None,
-                   limit: int = 2000, recent: int = 10) -> dict:
-    """handoff/通信账本只读汇总：方向分布 + 拒绝原因复核。
+def _comm_queue_root(queue_root, env_map: dict, env, queue_mod):
+    if queue_root is not None:
+        return Path(queue_root), "param"
+    if str(env_map.get("AGENT_STACK_QUEUE") or "").strip():
+        return Path(str(env_map["AGENT_STACK_QUEUE"]).strip()), "env"
+    if str(env_map.get("AGENT_STACK_HOME") or "").strip():
+        return (Path(str(env_map["AGENT_STACK_HOME"]).strip())
+                / ".hermes" / "autonomous" / "message_queue"), "env_home"
+    if env is None:
+        return queue_mod.queue_root(), "default"
+    return None, "unconfigured"
 
-    通信账：队列存量消息的方向（sender_kind→recipient_kind、
-    发送→收件对封顶）、类型/状态/优先级/已读/触发类/群发
-    分布，完成类群发违规单列。拒绝两数并列（第六十八批）：
-    comm.denial_ledger 是拒绝真账汇总（denial_ledger，
-    路径剥除不进投影）；comm.denied 是矩阵启用（policy 参数
-    或 env AGENT_STACK_COMM_FLOWS）时存量消息逐条过
-    check_message 的复核数——按当前声明会被拒，与真账
-    不是同一数。矩阵未启用/声明坏掉 denied 写 None 明说，
-    不写 0 冒充没被拒过，真账不受影响照常给。队列根不
-    存在真零（从未用过队列），是文件/读不出来计数
-    None + error。坏消息文件计数不丢行。
 
-    handoff 账：各 topic（name 给了只扫该 topic）unit 的
-    handoff.payload 现场校验汇总——outcome 分布、from→to
-    方向对封顶、校验错误分类、双 ID 完成信号数与重复幂等
-    键数（重复投递痕迹）、无 payload 的 handoff 数、坏
-    payload 形状数。unit 坏账（corrupt_units）计数明说。
-
-    正文纪律：消息 content 与 handoff summary 永不进投影，
-    recent 只给方向/类型/状态/outcome 元数据。扫描有界：
-    队列文件与 unit 各封顶 limit（队列按 mtime 最近优先），
-    超限 truncated 明说窗口口径，计数是窗口内真数不是全量。
-    """
+def _scan_comm_files(qroot: Path, cap: int, recent: int, pol,
+                     validate_message, deny_category, Q) -> tuple[str, dict]:
     from collections import Counter
+    files: list = []
+    try:
+        for sub in sorted(qroot.iterdir()):
+            if sub.is_dir() and not sub.is_symlink():
+                files.extend(sub.glob("*.json"))
+    except OSError as exc:
+        return f"队列目录读不出来：{type(exc).__name__}: {exc}", {}
 
-    from agent_stack.agents.handoff_filter import (
-        HandoffPayload, idempotency_key, validate_payload)
+    def _mtime(p):
+        try:
+            return p.stat().st_mtime
+        except OSError:  # noqa: swallow（stat 失败按最旧排，读时再判坏）
+            return 0.0
+
+    files.sort(key=lambda p: (-_mtime(p), str(p)))
+    window = files[:cap]
+    messages = []
+    bad = 0
+    for p in window:
+        m = Q.QueuedMessage.from_file(p)
+        if m is None:
+            bad += 1
+        else:
+            messages.append(m)
+    directions: Counter = Counter()
+    pairs: Counter = Counter()
+    types: Counter = Counter()
+    states: Counter = Counter()
+    priorities: Counter = Counter()
+    read_n = triggering_n = group_n = violations = 0
+    denied_reasons: Counter = Counter()
+    denied_recent = []
+    for m in messages:
+        directions[f"{m.sender_kind}->{m.recipient_kind}"] += 1
+        pairs[f"{m.sender} -> {m.recipient}"] += 1
+        types[m.type or "(空)"] += 1
+        states[m.state or "(未认领)"] += 1
+        priorities[m.priority or "(空)"] += 1
+        read_n += 1 if m.read else 0
+        triggering_n += 1 if m.triggering else 0
+        if m.recipient_kind.startswith("group:"):
+            group_n += 1
+        ok_msg, _ = validate_message(m.recipient, m.type)
+        if not ok_msg:
+            violations += 1
+        if pol is not None:
+            ok, reason = pol.check_message(m.sender, m.recipient, m.type)
+            if not ok:
+                cat = deny_category(reason)
+                denied_reasons[cat] += 1
+                if len(denied_recent) < recent:
+                    denied_recent.append({
+                        "sender": m.sender,
+                        "recipient": m.recipient,
+                        "type": m.type, "category": cat})
+    pair_rows, pair_other, pair_trunc = _capped_pairs(dict(pairs))
+    out = {
+        "candidate_count": len(files), "truncated": len(files) > cap,
+        "scanned_count": len(window), "count": len(messages),
+        "bad_files": bad,
+        "directions": dict(sorted(directions.items())),
+        "pairs": pair_rows, "pairs_other": pair_other,
+        "pairs_truncated": pair_trunc,
+        "types": dict(sorted(types.items())),
+        "states": dict(sorted(states.items())),
+        "priorities": dict(sorted(priorities.items())),
+        "read": read_n, "unread": len(messages) - read_n,
+        "triggering": triggering_n, "group_recipients": group_n,
+        "completion_group_violations": violations,
+        "recent": [{"sender": m.sender,
+                    "recipient": m.recipient, "type": m.type,
+                    "state": m.state, "read": m.read,
+                    "timestamp": m.timestamp}
+                   for m in messages[:recent]],
+    }
+    if pol is not None:
+        out.update(
+            denied=sum(denied_reasons.values()),
+            denied_reasons=dict(sorted(denied_reasons.items())),
+            denied_recent=denied_recent)
+    return "", out
+
+
+def _collect_comm_ledger(env_map: dict, env, queue_root, policy,
+                         cap: int, recent: int) -> dict:
+    from agent_stack.gateways.message import denial_ledger as DLEDGER
     from agent_stack.gateways.message import queue as Q
     from agent_stack.gateways.message.flows import (
         CommunicationPolicy, validate_message)
-    from agent_stack.store.quad import QuadStore
-
-    env_map = dict(os.environ) if env is None else dict(env)
-    cap = max(1, int(limit))
-
-    # ── 通信队列账 ──
-    # 注入 env 包即 hermetic 声明（overview dependencies_env
-    # 同包口径）：包里没给队列根/家目录就不偷读真 home，
-    # 计数写 null 明说未配置；env=None（真部署）才走
-    # queue.queue_root() 默认口径。
-    qroot = None
-    if queue_root is not None:
-        qroot = Path(queue_root)
-        root_source = "param"
-    elif str(env_map.get("AGENT_STACK_QUEUE") or "").strip():
-        qroot = Path(str(env_map["AGENT_STACK_QUEUE"]).strip())
-        root_source = "env"
-    elif str(env_map.get("AGENT_STACK_HOME") or "").strip():
-        qroot = (Path(str(env_map["AGENT_STACK_HOME"]).strip())
-                 / ".hermes" / "autonomous" / "message_queue")
-        root_source = "env_home"
-    elif env is None:
-        qroot = Q.queue_root()
-        root_source = "default"
-    else:
-        root_source = "unconfigured"
+    qroot, root_source = _comm_queue_root(queue_root, env_map, env, Q)
     comm: dict = {"root_source": root_source, "exists": None,
                   "error": "", "candidate_count": None,
                   "scanned_count": None, "truncated": None,
@@ -3220,7 +3264,6 @@ def handoff_ledger(store: TopicStore | None = None, name: str = "",
                     f"AGENT_STACK_COMM_FLOWS 声明非法：{exc}")
     comm["policy_enabled"] = pol is not None
 
-    messages = []
     if qroot is None:
         comm["error"] = ("注入 env 未给 AGENT_STACK_QUEUE/"
                          "AGENT_STACK_HOME，队列根未配置，"
@@ -3241,184 +3284,167 @@ def handoff_ledger(store: TopicStore | None = None, name: str = "",
                     error="队列根不是目录，通信计数未知")
     else:
         comm["exists"] = True
-        files: list = []
-        try:
-            for sub in sorted(qroot.iterdir()):
-                if sub.is_dir() and not sub.is_symlink():
-                    files.extend(sub.glob("*.json"))
-        except OSError as exc:
-            comm["error"] = (f"队列目录读不出来："
-                             f"{type(exc).__name__}: {exc}")
-            files = []
-        if not comm["error"]:
-            def _mtime(p):
-                try:
-                    return p.stat().st_mtime
-                except OSError:  # noqa: swallow（stat 失败按最旧排，读时再判坏）
-                    return 0.0
-            files.sort(key=lambda p: (-_mtime(p), str(p)))
-            comm["candidate_count"] = len(files)
-            comm["truncated"] = len(files) > cap
-            window = files[:cap]
-            comm["scanned_count"] = len(window)
-            bad = 0
-            for p in window:
-                m = Q.QueuedMessage.from_file(p)
-                if m is None:
-                    bad += 1
-                else:
-                    messages.append(m)
-            directions: Counter = Counter()
-            pairs: Counter = Counter()
-            types: Counter = Counter()
-            states: Counter = Counter()
-            priorities: Counter = Counter()
-            read_n = triggering_n = group_n = violations = 0
-            denied_reasons: Counter = Counter()
-            denied_recent = []
-            for m in messages:
-                directions[f"{m.sender_kind}->{m.recipient_kind}"] += 1
-                pairs[f"{m.sender} -> {m.recipient}"] += 1
-                types[m.type or "(空)"] += 1
-                states[m.state or "(未认领)"] += 1
-                priorities[m.priority or "(空)"] += 1
-                read_n += 1 if m.read else 0
-                triggering_n += 1 if m.triggering else 0
-                if m.recipient_kind.startswith("group:"):
-                    group_n += 1
-                ok_msg, _ = validate_message(m.recipient, m.type)
-                if not ok_msg:
-                    violations += 1
-                if pol is not None:
-                    ok, reason = pol.check_message(
-                        m.sender, m.recipient, m.type)
-                    if not ok:
-                        cat = _deny_category(reason)
-                        denied_reasons[cat] += 1
-                        if len(denied_recent) < recent:
-                            denied_recent.append({
-                                "sender": m.sender,
-                                "recipient": m.recipient,
-                                "type": m.type, "category": cat})
-            pair_rows, pair_other, pair_trunc = _capped_pairs(
-                dict(pairs))
-            comm.update(
-                count=len(messages), bad_files=bad,
-                directions=dict(sorted(directions.items())),
-                pairs=pair_rows, pairs_other=pair_other,
-                pairs_truncated=pair_trunc,
-                types=dict(sorted(types.items())),
-                states=dict(sorted(states.items())),
-                priorities=dict(sorted(priorities.items())),
-                read=read_n, unread=len(messages) - read_n,
-                triggering=triggering_n, group_recipients=group_n,
-                completion_group_violations=violations,
-                recent=[{"sender": m.sender,
-                         "recipient": m.recipient, "type": m.type,
-                         "state": m.state, "read": m.read,
-                         "timestamp": m.timestamp}
-                        for m in messages[:recent]])
-            if pol is not None:
-                comm.update(
-                    denied=sum(denied_reasons.values()),
-                    denied_reasons=dict(sorted(
-                        denied_reasons.items())),
-                    denied_recent=denied_recent)
+        err, payload = _scan_comm_files(
+            qroot, cap, recent, pol, validate_message, _deny_category, Q)
+        if err:
+            comm["error"] = err
+        else:
+            comm.update(payload)
 
     # ── 拒绝真账（第六十八批，与复核 denied 并列不相加）──
-    from agent_stack.gateways.message import denial_ledger as DLEDGER
     denial = DLEDGER.denial_summary(queue_root=qroot, env=env_map,
                                     scan_limit=cap, recent=recent)
     denial.pop("path", None)  # 队列根路径不进投影（同历史面纪律）
     comm["denial_ledger"] = denial
+    return comm
 
-    # ── handoff payload 账 ──
-    store = store or TopicStore()
-    topics = [name] if name else [t.name for t in store.list()]
-    outcomes: Counter = Counter()
-    hpairs: Counter = Counter()
-    error_cats: Counter = Counter()
-    units_scanned = with_handoff = with_payload = 0
-    no_payload = bad_payload = invalid = 0
-    dual_id = duplicate_keys = corrupt_units = 0
-    seen_keys: set = set()
-    hrecent = []
-    h_truncated = False
-    for topic_name in topics:
-        if units_scanned >= cap:
-            h_truncated = True
+
+def _new_handoff_scan_state() -> dict:
+    from collections import Counter
+    return {"outcomes": Counter(), "hpairs": Counter(),
+            "error_cats": Counter(), "units_scanned": 0,
+            "with_handoff": 0, "with_payload": 0, "no_payload": 0,
+            "bad_payload": 0, "invalid": 0, "dual_id": 0,
+            "duplicate_keys": 0, "corrupt_units": 0,
+            "seen_keys": set(), "hrecent": [], "h_truncated": False}
+
+
+def _accumulate_handoff_payload(st: dict, unit, topic_name: str,
+                                raw_payload: dict, recent: int,
+                                HandoffPayload, validate_payload,
+                                idempotency_key) -> None:
+    try:
+        payload = HandoffPayload.from_dict(raw_payload)
+    except Exception:  # noqa: swallow（坏 payload 计数明说，不拖垮整面）
+        st["bad_payload"] += 1
+        st["with_payload"] -= 1
+        return
+    errors = validate_payload(payload)
+    if errors:
+        st["invalid"] += 1
+        for e in errors:
+            st["error_cats"][_handoff_error_category(e)] += 1
+    st["outcomes"][payload.outcome or "(未声明)"] += 1
+    st["hpairs"][f"{payload.from_unit or '?'} -> "
+                 f"{payload.to_unit or '?'}"] += 1
+    if payload.task_id.strip() and payload.dispatch_id.strip():
+        st["dual_id"] += 1
+        try:
+            key = idempotency_key(payload)
+        except ValueError:
+            key = ""
+        if key:
+            if key in st["seen_keys"]:
+                st["duplicate_keys"] += 1
+            st["seen_keys"].add(key)
+    if len(st["hrecent"]) < recent:
+        st["hrecent"].append({
+            "topic": topic_name, "unit_id": unit.unit_id,
+            "from_unit": payload.from_unit,
+            "to_unit": payload.to_unit,
+            "outcome": payload.outcome,
+            "valid": not errors})
+
+
+def _scan_topic_handoffs(qs, topic_name: str, cap: int, recent: int,
+                         st: dict, HandoffPayload, validate_payload,
+                         idempotency_key) -> bool:
+    if st["units_scanned"] >= cap:
+        st["h_truncated"] = True
+        return True
+    units = qs.list()
+    st["corrupt_units"] += len(getattr(qs, "corrupt_units", []) or [])
+    for unit in units:
+        if st["units_scanned"] >= cap:
+            st["h_truncated"] = True
             break
+        st["units_scanned"] += 1
+        handoff = unit.handoff if isinstance(unit.handoff, dict) else {}
+        if not handoff:
+            continue
+        st["with_handoff"] += 1
+        raw_payload = handoff.get("payload")
+        if raw_payload is None:
+            st["no_payload"] += 1
+            continue
+        if not isinstance(raw_payload, dict) or not raw_payload:
+            st["bad_payload"] += 1
+            continue
+        st["with_payload"] += 1
+        _accumulate_handoff_payload(
+            st, unit, topic_name, raw_payload, recent, HandoffPayload,
+            validate_payload, idempotency_key)
+    return st["h_truncated"]
+
+
+def _collect_handoff_ledger(store: TopicStore, name: str,
+                            cap: int, recent: int) -> dict:
+    from agent_stack.agents.handoff_filter import (
+        HandoffPayload, idempotency_key, validate_payload)
+    from agent_stack.store.quad import QuadStore
+    topics = [name] if name else [t.name for t in store.list()]
+    st = _new_handoff_scan_state()
+    for topic_name in topics:
         qs = QuadStore(store, topic_name)
-        units = qs.list()
-        corrupt_units += len(getattr(qs, "corrupt_units", []) or [])
-        for unit in units:
-            if units_scanned >= cap:
-                h_truncated = True
-                break
-            units_scanned += 1
-            handoff = unit.handoff if isinstance(
-                unit.handoff, dict) else {}
-            if not handoff:
-                continue
-            with_handoff += 1
-            raw_payload = handoff.get("payload")
-            if raw_payload is None:
-                no_payload += 1
-                continue
-            if not isinstance(raw_payload, dict) or not raw_payload:
-                bad_payload += 1
-                continue
-            with_payload += 1
-            try:
-                payload = HandoffPayload.from_dict(raw_payload)
-            except Exception:  # noqa: swallow（坏 payload 计数明说，不拖垮整面）
-                bad_payload += 1
-                with_payload -= 1
-                continue
-            errors = validate_payload(payload)
-            if errors:
-                invalid += 1
-                for e in errors:
-                    error_cats[_handoff_error_category(e)] += 1
-            outcomes[payload.outcome or "(未声明)"] += 1
-            hpairs[f"{payload.from_unit or '?'} -> "
-                   f"{payload.to_unit or '?'}"] += 1
-            if payload.task_id.strip() and payload.dispatch_id.strip():
-                dual_id += 1
-                try:
-                    key = idempotency_key(payload)
-                except ValueError:
-                    key = ""
-                if key:
-                    if key in seen_keys:
-                        duplicate_keys += 1
-                    seen_keys.add(key)
-            if len(hrecent) < recent:
-                hrecent.append({
-                    "topic": topic_name, "unit_id": unit.unit_id,
-                    "from_unit": payload.from_unit,
-                    "to_unit": payload.to_unit,
-                    "outcome": payload.outcome,
-                    "valid": not errors})
-    hpair_rows, hpair_other, hpair_trunc = _capped_pairs(dict(hpairs))
-    handoff_part = {
+        if _scan_topic_handoffs(qs, topic_name, cap, recent, st,
+                                HandoffPayload, validate_payload,
+                                idempotency_key):
+            break
+    hpair_rows, hpair_other, hpair_trunc = _capped_pairs(dict(st["hpairs"]))
+    return {
         "topics_scanned": len(topics),
-        "units_scanned": units_scanned,
-        "truncated": h_truncated,
-        "corrupt_units": corrupt_units,
-        "with_handoff": with_handoff,
-        "with_payload": with_payload,
-        "no_payload": no_payload,
-        "bad_payload": bad_payload,
-        "invalid": invalid,
-        "error_reasons": dict(sorted(error_cats.items())),
-        "outcomes": dict(sorted(outcomes.items())),
+        "units_scanned": st["units_scanned"],
+        "truncated": st["h_truncated"],
+        "corrupt_units": st["corrupt_units"],
+        "with_handoff": st["with_handoff"],
+        "with_payload": st["with_payload"],
+        "no_payload": st["no_payload"],
+        "bad_payload": st["bad_payload"],
+        "invalid": st["invalid"],
+        "error_reasons": dict(sorted(st["error_cats"].items())),
+        "outcomes": dict(sorted(st["outcomes"].items())),
         "pairs": hpair_rows, "pairs_other": hpair_other,
         "pairs_truncated": hpair_trunc,
-        "dual_id_signals": dual_id,
-        "duplicate_idempotency_keys": duplicate_keys,
-        "recent": hrecent,
+        "dual_id_signals": st["dual_id"],
+        "duplicate_idempotency_keys": st["duplicate_keys"],
+        "recent": st["hrecent"],
     }
+
+
+def handoff_ledger(store: TopicStore | None = None, name: str = "",
+                   *, queue_root: Path | str | None = None,
+                   policy=None, env: dict | None = None,
+                   limit: int = 2000, recent: int = 10) -> dict:
+    """handoff/通信账本只读汇总：方向分布 + 拒绝原因复核。
+
+    通信账：队列存量消息的方向（sender_kind→recipient_kind、
+    发送→收件对封顶）、类型/状态/优先级/已读/触发类/群发
+    分布，完成类群发违规单列。拒绝两数并列（第六十八批）：
+    comm.denial_ledger 是拒绝真账汇总（denial_ledger，
+    路径剥除不进投影）；comm.denied 是矩阵启用（policy 参数
+    或 env AGENT_STACK_COMM_FLOWS）时存量消息逐条过
+    check_message 的复核数——按当前声明会被拒，与真账
+    不是同一数。矩阵未启用/声明坏掉 denied 写 None 明说，
+    不写 0 冒充没被拒过，真账不受影响照常给。队列根不
+    存在真零（从未用过队列），是文件/读不出来计数
+    None + error。坏消息文件计数不丢行。
+
+    handoff 账：各 topic（name 给了只扫该 topic）unit 的
+    handoff.payload 现场校验汇总——outcome 分布、from→to
+    方向对封顶、校验错误分类、双 ID 完成信号数与重复幂等
+    键数（重复投递痕迹）、无 payload 的 handoff 数、坏
+    payload 形状数。unit 坏账（corrupt_units）计数明说。
+
+    正文纪律：消息 content 与 handoff summary 永不进投影，
+    recent 只给方向/类型/状态/outcome 元数据。扫描有界：
+    队列文件与 unit 各封顶 limit（队列按 mtime 最近优先），
+    超限 truncated 明说窗口口径，计数是窗口内真数不是全量。
+    """
+    env_map = dict(os.environ) if env is None else dict(env)
+    cap = max(1, int(limit))
+    comm = _collect_comm_ledger(env_map, env, queue_root, policy, cap, recent)
+    handoff_part = _collect_handoff_ledger(
+        store or TopicStore(), name, cap, recent)
     return {
         "comm": comm,
         "handoff": handoff_part,

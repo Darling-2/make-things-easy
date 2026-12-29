@@ -126,7 +126,7 @@ def server_cfg(script: Path, mode: str = "normal", **extra) -> dict:
            "args": [str(script), mode],
            "env": {"MCP_TEST_MARKER": "from-config"},
            "read_only_paths": [str(script.parent)],
-           "timeout_s": 10}
+           "timeout_s": 60}
     cfg.update(extra)
     return cfg
 

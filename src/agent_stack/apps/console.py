@@ -3189,6 +3189,104 @@ def topic_topology(store: TopicStore, name: str) -> dict:
                       for w in tasks]}
 
 
+def _bb_key_label(canon: str) -> str:
+    label = canon
+    try:
+        parsed = json.loads(canon)
+        if isinstance(parsed, dict):
+            label = ":".join(str(parsed.get(k) or "?")
+                             for k in ("provider_id", "consumer_id",
+                                       "interface_name"))
+    except ValueError:  # noqa: swallow（不是 JSON 就原样展示 canon）
+        pass
+    return label
+
+
+def _bb_key_versions(kd_dir: Path) -> list[int]:
+    return sorted(
+        (int(m.group(1)) for f in kd_dir.glob("v*.json")
+         for m in [re.match(r"v(\d+)\.json$", f.name)] if m),
+        reverse=True)
+
+
+def _bb_contract_keys(contract_dir: Path, idx_keys: dict, rj) -> list[dict]:
+    # key 目录 = sha256(canon)[:12]，目录内 key.txt 存 canonical JSON。
+    # 直接枚举目录读明文，再回索引查 current/rev_count——不自己算哈希，
+    # 目录名规则若在 B1 内部演化，这里只是少显示几条，不会说错。
+    keys: list[dict] = []
+    if contract_dir.is_dir():
+        for kd_dir in sorted(contract_dir.iterdir()):
+            if not kd_dir.is_dir() or kd_dir.name in ("intents",):
+                continue
+            canon = ""
+            try:
+                canon = (kd_dir / "key.txt").read_text(encoding="utf-8").strip()
+            except OSError:  # noqa: swallow（key.txt 缺失只影响这一条的展示）
+                pass
+            label = _bb_key_label(canon)
+            e = idx_keys.get(canon) if canon else {}
+            e = e if isinstance(e, dict) else {}
+            versions = _bb_key_versions(kd_dir)
+            keys.append({"label": label[:120], "kd": kd_dir.name,
+                         "current": e.get("current"),
+                         "rev_count": e.get("rev_count"),
+                         "versions": versions[:6]})
+        if not keys and idx_keys:
+            # 有索引没目录：把索引原样列出来（B1 中间态也该看得见）
+            keys = [{"label": str(c)[:120], "kd": "", "current":
+                     (v.get("current") if isinstance(v, dict) else None),
+                     "rev_count": (v.get("rev_count") if isinstance(v, dict) else None),
+                     "versions": []} for c, v in sorted(idx_keys.items())]
+    return keys
+
+
+def _bb_intents(contract_dir: Path, rj) -> dict:
+    # intents：prepared / committed 计数（WAL 观测，不判定有效性）
+    intents = {"prepared": 0, "committed": 0, "other": 0, "files": 0}
+    intents_dir = contract_dir / "intents"
+    paths = sorted(intents_dir.glob("*.json")) if intents_dir.is_dir() else []
+    for p in paths:
+        intents["files"] += 1
+        it = rj(p)
+        st = str((it or {}).get("status") or "")
+        if st in ("prepared", "committed"):
+            intents[st] += 1
+        elif st:
+            intents["other"] += 1
+    return intents
+
+
+def _bb_count_dir(p: Path, pat: str = "*") -> int:
+    try:
+        return sum(1 for _ in p.glob(pat))
+    except OSError:  # noqa: swallow（目录读不到按 0 计：观测层不猜测原因）
+        return 0
+
+
+def _bb_assets(root: Path, rj) -> tuple[dict, str]:
+    """周边资产计数：proposals / digest / research / progress / manifest。"""
+    assets = {
+        "proposals": _bb_count_dir(root / "proposals", "*.json"),
+        "digests": _bb_count_dir(root / "digest", "*.md"),
+        "research_units": _bb_count_dir(root / "research"),
+        "progress": _bb_count_dir(root / "progress", "*.json"),
+        # B2 起容器路径接真活（D2 扳闸）：派工信封与交付包是单元 I/O 的
+        # 账面——观测存在与数量，不判定内容（fail-closed 是 blackboard
+        # 读侧自己的语义）。
+        "dispatches": _bb_count_dir(root / "dispatches", "*.json"),
+        "deliveries": _bb_count_dir(root / "deliveries", "*.json"),
+    }
+    man_p = root / "manifest.json"
+    man = rj(man_p)
+    err = ""
+    if man_p.exists() and man is None:
+        err = "manifest.json 读不到或损坏"
+    if isinstance(man, dict):
+        arts = man.get("artifacts") or man.get("items") or []
+        assets["manifest_artifacts"] = len(arts) if isinstance(arts, list) else 0
+    return assets, err
+
+
 def blackboard_state(store: TopicStore, name: str) -> dict:
     """topic 黑板/契约库的**只读观测**快照（B1 落地后才有内容）。
 
@@ -3220,83 +3318,13 @@ def blackboard_state(store: TopicStore, name: str) -> dict:
     if idx_p.exists() and idx is None:
         out["contract_error"] = "contract/index.json 读不到或损坏"
     idx_keys = (idx.get("keys") or {}) if isinstance(idx, dict) else {}
-    keys: list[dict] = []
-    # key 目录 = sha256(canon)[:12]，目录内 key.txt 存 canonical JSON。
-    # 直接枚举目录读明文，再回索引查 current/rev_count——不自己算哈希，
-    # 目录名规则若在 B1 内部演化，这里只是少显示几条，不会说错。
-    if contract_dir.is_dir():
-        for kd_dir in sorted(contract_dir.iterdir()):
-            if not kd_dir.is_dir() or kd_dir.name in ("intents",):
-                continue
-            canon = ""
-            try:
-                canon = (kd_dir / "key.txt").read_text(encoding="utf-8").strip()
-            except OSError:  # noqa: swallow（key.txt 缺失只影响这一条的展示）
-                pass
-            label = canon
-            try:
-                parsed = json.loads(canon)
-                if isinstance(parsed, dict):
-                    label = ":".join(str(parsed.get(k) or "?")
-                                     for k in ("provider_id", "consumer_id",
-                                               "interface_name"))
-            except ValueError:  # noqa: swallow（不是 JSON 就原样展示 canon）
-                pass
-            e = idx_keys.get(canon) if canon else {}
-            e = e if isinstance(e, dict) else {}
-            versions = sorted(
-                (int(m.group(1)) for f in kd_dir.glob("v*.json")
-                 for m in [re.match(r"v(\d+)\.json$", f.name)] if m),
-                reverse=True)
-            keys.append({"label": label[:120], "kd": kd_dir.name,
-                         "current": e.get("current"),
-                         "rev_count": e.get("rev_count"),
-                         "versions": versions[:6]})
-        if not keys and idx_keys:
-            # 有索引没目录：把索引原样列出来（B1 中间态也该看得见）
-            keys = [{"label": str(c)[:120], "kd": "", "current":
-                     (v.get("current") if isinstance(v, dict) else None),
-                     "rev_count": (v.get("rev_count") if isinstance(v, dict) else None),
-                     "versions": []} for c, v in sorted(idx_keys.items())]
+    keys = _bb_contract_keys(contract_dir, idx_keys, rj)
     out["contract"] = {"epoch": idx.get("epoch") if isinstance(idx, dict) else None,
                        "key_count": len(idx_keys) or len(keys), "keys": keys[:60]}
-
-    # intents：prepared / committed 计数（WAL 观测，不判定有效性）
-    intents = {"prepared": 0, "committed": 0, "other": 0, "files": 0}
-    for p in sorted((contract_dir / "intents").glob("*.json")) if (contract_dir / "intents").is_dir() else []:
-        intents["files"] += 1
-        it = rj(p)
-        st = str((it or {}).get("status") or "")
-        if st in ("prepared", "committed"):
-            intents[st] += 1
-        elif st:
-            intents["other"] += 1
-    out["intents"] = intents
-
-    # 周边资产计数：proposals / digest / research / progress / manifest
-    def count_dir(p: Path, pat: str = "*") -> int:
-        try:
-            return sum(1 for _ in p.glob(pat))
-        except OSError:  # noqa: swallow（目录读不到按 0 计：观测层不猜测原因）
-            return 0
-    assets = {
-        "proposals": count_dir(root / "proposals", "*.json"),
-        "digests": count_dir(root / "digest", "*.md"),
-        "research_units": count_dir(root / "research"),
-        "progress": count_dir(root / "progress", "*.json"),
-        # B2 起容器路径接真活（D2 扳闸）：派工信封与交付包是单元 I/O 的
-        # 账面——观测存在与数量，不判定内容（fail-closed 是 blackboard
-        # 读侧自己的语义）。
-        "dispatches": count_dir(root / "dispatches", "*.json"),
-        "deliveries": count_dir(root / "deliveries", "*.json"),
-    }
-    man_p = root / "manifest.json"
-    man = rj(man_p)
-    if man_p.exists() and man is None:
-        out["assets_error"] = "manifest.json 读不到或损坏"
-    if isinstance(man, dict):
-        arts = man.get("artifacts") or man.get("items") or []
-        assets["manifest_artifacts"] = len(arts) if isinstance(arts, list) else 0
+    out["intents"] = _bb_intents(contract_dir, rj)
+    assets, assets_err = _bb_assets(root, rj)
+    if assets_err:
+        out["assets_error"] = assets_err
     out["assets"] = assets
     return out
 

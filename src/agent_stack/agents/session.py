@@ -349,7 +349,6 @@ def _run_via_driver(driver, *, role: str, prompt: str, cwd: Path,
     run_driver = _maybe_wrap_history_driver(driver, log)
     try:
         res = run_driver.run(req)
-        res = run_driver.run(req)
         _report_supply_outcome(shell_meta, res.rc == 0, str(res.error or ""))
     except Exception as exc:  # noqa: BLE001
         elapsed = round(time.time() - started, 1)

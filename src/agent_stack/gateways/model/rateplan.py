@@ -63,6 +63,7 @@ import os
 import sys
 import threading
 import time
+import traceback
 
 from ... import config, limits
 from ...core import filecache
@@ -76,6 +77,8 @@ RESERVATIONS = "request-reservations.jsonl"
 MAX_REQUEST_TIMEOUT_S = 3600
 RESERVATION_GRACE_S = 30
 _RESERVATION_LOCK = threading.RLock()
+#: 最近 20 次 gate 内部异常 traceback（排障可见性；热路径不刷 stderr）。
+LAST_ERRORS: list[str] = []
 COVERAGE = {
     "scope": "local_http_attempts_only",
     "true_upstream_usage": None,
@@ -860,6 +863,34 @@ def release(attempt_id: str, *, in_tok: int | None = None,
             raise OSError("reservation release failed")
 
 
+def _reserve_with_retry(model: str, provider: str, attempt_id: str,
+                        timeout: float, enforce: bool) -> list[dict]:
+    """带瞬态存储重试的 _reserve。
+
+    高并发/Windows 下文件锁与原子替换偶发 PermissionError/OSError：这类
+    存储瞬态不是上游限速，直接 fail-closed 成 "reservation unavailable"
+    会把没超额的请求误拦（test-rateplan 并发实测偶发 8 拒 1）。
+    - 只对 OSError 做短退避重试（0.05/0.15/0.3s）；真正限额违规返回的
+      violations 列表原样立即返回，绝不重试绕过限速；
+    - 若上一次调用其实已把租约落盘、只是收尾 unlock/close 抛了 OSError，
+      重试会撞 'duplicate attempt_id'：这是本次同一请求自己写的占位，
+      视为已取得租约返回 []（attempt_id 由调用方按次新生成，不与他人撞）。
+    """
+    delays = (0.05, 0.15, 0.3)
+    for attempt in range(len(delays) + 1):
+        try:
+            return _reserve(model, provider, attempt_id, timeout, enforce)
+        except OSError:
+            if attempt >= len(delays):
+                raise
+            time.sleep(delays[attempt])
+        except ValueError as exc:
+            if attempt > 0 and "duplicate attempt_id" in str(exc):
+                return []
+            raise
+    return []
+
+
 def gate(model: str, provider: str, *, agent: str = "",
          kind: str = "chat", attempt_id: str = "", timeout: float = 180,
          probe: bool = False) -> str | None:
@@ -882,12 +913,14 @@ def gate(model: str, provider: str, *, agent: str = "",
         if not v:
             _spacing_wait(model, mw)
             if attempt_id:
-                v = _reserve(model, provider, attempt_id, timeout, enabled)
+                v = _reserve_with_retry(model, provider, attempt_id,
+                                         timeout, enabled)
                 if v:
                     wait = max(float(x.get("wait_s") or 0) for x in v)
                     if 0 < wait <= mw:
                         time.sleep(min(wait + 0.05, mw))
-                        v = _reserve(model, provider, attempt_id, timeout, enabled)
+                        v = _reserve_with_retry(model, provider, attempt_id,
+                                         timeout, enabled)
         if v:
             wait = max(float(x.get("wait_s") or 0) for x in v)
             _, key = plan_for(model, provider)
@@ -896,7 +929,11 @@ def gate(model: str, provider: str, *, agent: str = "",
                    f"{key} {top.get('limit')} {top.get('used')}/{top.get('cap')} 已满"
                    f"（本地 HTTP 尝试限速计划，未发请求）")
     except Exception as exc:
-        why = f"RATEPLAN reservation unavailable: {type(exc).__name__}"
+        # 记最近 20 条完整 traceback 供排障（有界、内存常量），错误串带异常摘要。
+        LAST_ERRORS.append(traceback.format_exc(limit=6))
+        del LAST_ERRORS[:-20]
+        msg = str(exc).replace("\n", " ")[:120]
+        why = f"RATEPLAN reservation unavailable: {type(exc).__name__}: {msg}"
     if why:
         try:
             usage.record(model, provider=provider, agent=agent, kind=kind, ok=False,

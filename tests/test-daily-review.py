@@ -153,7 +153,8 @@ _old_topics = D.TOPICS
 D.TOPICS = _td
 try:
     _act = D.topics_activity(time.time() - 3600)
-    # 用相对当前时间的未来窗口作对照，避免硬编码日期随系统时间过期。
+    # 窗口外截止时间用相对未来时刻，不写死日历日期：写死 2026-12-29 00:00
+    # 会在本地跨过午夜后把刚写入的 now 事件算进“旧窗口”，跨时区必红。
     _act_old = D.topics_activity(time.time() + 3600)
 finally:
     D.TOPICS = _old_topics

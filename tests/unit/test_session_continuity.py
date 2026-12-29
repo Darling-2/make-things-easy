@@ -70,11 +70,15 @@ class SessionContinuityTests(unittest.TestCase):
         self.home.mkdir(parents=True)
         self._env = patch.dict(os.environ, {
             "HOME": str(self.home),
+            # Windows 的 Path.home() 优先读 USERPROFILE 而非 HOME，两者都钉住。
+            "USERPROFILE": str(self.home),
             "AGENT_STACK_HOME": str(self.home),
             "AGENT_STACK_TOPICS": str(self.topics_root),
             "AGENT_STACK_SESSION_ITEMS_DB": str(self.base / "items.db"),
             "AGENT_STACK_GUARDRAILS": "off",
             "AGENT_STACK_LESSONS": "0",
+            # 单测隔离多路供应池改派策略，只验会话连续性本身（干净检出默认开池）。
+            "AGENT_STACK_SUPPLY_POOL": "0",
             "AGENT_STACK_GLOBAL_DAILY_MAX_CALLS": "100000000",
             "AGENT_STACK_GLOBAL_DAILY_MAX_TOKENS": "100000000000",
         })

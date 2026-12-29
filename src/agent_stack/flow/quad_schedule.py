@@ -74,9 +74,8 @@ def _project_topic(ctx: QuadContext) -> None:
                 "why": f"{type(exc).__name__}: {exc}"[:240]})
 
 
-def _refresh_schedule(ctx: QuadContext) -> None:
-    units = ctx.store.list()
-    by_id = {u.unit_id: u for u in units}
+def _validate_unit_graph(units: list[QuadUnit], by_id: dict[str, QuadUnit]) -> None:
+    """父节点存在 + 显式栈 DFS 环检测（错误文案与递归版一致）。"""
     for u in units:
         if u.parent_id and u.parent_id not in by_id:
             raise ValueError(f"Unit 父节点不存在：{u.unit_id}→{u.parent_id}")
@@ -109,61 +108,87 @@ def _refresh_schedule(ctx: QuadContext) -> None:
                     raise ValueError(f"Unit 等待环：{dep}")
                 if color.get(dep) != 2:
                     stack.append((dep, False))
+
+
+def _schedule_fail_graph(ctx: QuadContext, u: QuadUnit,
+                         by_id: dict[str, QuadUnit]) -> bool:
+    """依赖/子节点退役或失败时把 u 标失败；返回 True 表示已处理。"""
+    retired_deps = [d for d in u.depends_on
+                    if by_id[d].control_state == "retired"]
+    if retired_deps:
+        # 依赖被人工退役/替代后，等待边永远不会满足；fail-closed
+        # 比无声阻塞好，依赖方需要重新规划或走人工重开。
+        QE.fail(ctx, u, cause="dependency_retired", label="dependencies",
+                reason=f"依赖 Unit 已退役：{retired_deps[0]}",
+                source_ids=retired_deps)
+        ctx.store.append_event(u.unit_id, {"event": "unit.dependency.retired",
+                                           "dependencies": retired_deps})
+        return True
+    retired_children = [x for x in u.children_ids
+                        if x in by_id
+                        and by_id[x].control_state == "retired"
+                        and not by_id[x].superseded_by]
+    if retired_children:
+        QE.fail(ctx, u, cause="child_retired", label="children",
+                reason=f"子 Unit 已退役：{retired_children[0]}",
+                source_ids=retired_children)
+        ctx.store.append_event(u.unit_id, {"event": "unit.child.retired",
+                                           "children": retired_children})
+        return True
+    failed_deps = [d for d in u.depends_on
+                   if by_id[d].phase == QuadPhase.FAILED.value]
+    if failed_deps:
+        QE.fail(ctx, u, cause="dependency_failed", label="dependencies",
+                reason=f"依赖 Unit 失败：{failed_deps[0]}",
+                source_ids=failed_deps)
+        ctx.store.append_event(u.unit_id, {"event": "unit.dependency.failed",
+                                           "dependencies": failed_deps})
+        return True
+    return False
+
+
+def _dep_satisfied(ctx: QuadContext, u: QuadUnit, by_id: dict[str, QuadUnit],
+                   dep_id: str) -> bool:
+    if by_id[dep_id].phase == QuadPhase.COMPLETED.value:
+        return True
+    # 契约级提前发布：承诺接口已 READY 可提前消费，不死等整棵子树。
+    try:
+        from agent_stack.flow import quad_contracts as QC
+        return QC.export_dep_satisfied(ctx.store, u, dep_id)
+    except Exception:  # noqa: BLE001  # noqa: swallow（早发布判定失败按未满足等待）
+        return False
+
+
+def _blockers_for_unit(ctx: QuadContext, u: QuadUnit,
+                       by_id: dict[str, QuadUnit]) -> list[str] | None:
+    """计算 u 的阻塞项；u 因依赖/子节点退役或失败被标失败时返回 None。"""
+    if u.control_state in {"requested", "pausing", "paused"}:
+        return ["intervention"]
+    if _schedule_fail_graph(ctx, u, by_id):
+        return None
+    # 等待父级不因单个子失败被全局熔断：_waiting_children 在全部
+    # 子节点终态后做部分交付决策；健康兄弟在此期间继续推进。
+    blockers = [d for d in u.depends_on
+                if not _dep_satisfied(ctx, u, by_id, d)]
+    if u.phase == QuadPhase.WAITING_CHILDREN.value:
+        blockers.extend(
+            x for x in u.children_ids
+            if not by_id[x].terminal
+            and by_id[x].control_state != "retired"
+            and not by_id[x].superseded_by)
+    return blockers
+
+
+def _refresh_schedule(ctx: QuadContext) -> None:
+    units = ctx.store.list()
+    by_id = {u.unit_id: u for u in units}
+    _validate_unit_graph(units, by_id)
     for u in units:
         if u.terminal or u.control_state == "retired":
             continue
-        if u.control_state in {"requested", "pausing", "paused"}:
-            blockers = ["intervention"]
-        else:
-            retired_deps = [d for d in u.depends_on
-                            if by_id[d].control_state == "retired"]
-            if retired_deps:
-                # 依赖被人工退役/替代后，等待边永远不会满足；fail-closed
-                # 比无声阻塞好，依赖方需要重新规划或走人工重开。
-                QE.fail(ctx, u, cause="dependency_retired", label="dependencies",
-                        reason=f"依赖 Unit 已退役：{retired_deps[0]}",
-                        source_ids=retired_deps)
-                ctx.store.append_event(u.unit_id, {"event": "unit.dependency.retired",
-                                                   "dependencies": retired_deps})
-                continue
-            retired_children = [x for x in u.children_ids
-                                if x in by_id
-                                and by_id[x].control_state == "retired"
-                                and not by_id[x].superseded_by]
-            if retired_children:
-                QE.fail(ctx, u, cause="child_retired", label="children",
-                        reason=f"子 Unit 已退役：{retired_children[0]}",
-                        source_ids=retired_children)
-                ctx.store.append_event(u.unit_id, {"event": "unit.child.retired",
-                                                   "children": retired_children})
-                continue
-            failed_deps = [d for d in u.depends_on if by_id[d].phase == QuadPhase.FAILED.value]
-            if failed_deps:
-                QE.fail(ctx, u, cause="dependency_failed", label="dependencies",
-                        reason=f"依赖 Unit 失败：{failed_deps[0]}",
-                        source_ids=failed_deps)
-                ctx.store.append_event(u.unit_id, {"event": "unit.dependency.failed",
-                                                   "dependencies": failed_deps})
-                continue
-            # 等待父级不因单个子失败被全局熔断：_waiting_children 在全部
-            # 子节点终态后做部分交付决策；健康兄弟在此期间继续推进。
-            def _dep_satisfied(dep_id: str) -> bool:
-                if by_id[dep_id].phase == QuadPhase.COMPLETED.value:
-                    return True
-                # 契约级提前发布：承诺接口已 READY 可提前消费，不死等整棵子树。
-                try:
-                    from agent_stack.flow import quad_contracts as QC
-                    return QC.export_dep_satisfied(ctx.store, u, dep_id)
-                except Exception:  # noqa: BLE001  # noqa: swallow（早发布判定失败按未满足等待）
-                    return False
-
-            blockers = [d for d in u.depends_on if not _dep_satisfied(d)]
-            if u.phase == QuadPhase.WAITING_CHILDREN.value:
-                blockers.extend(
-                    x for x in u.children_ids
-                    if not by_id[x].terminal
-                    and by_id[x].control_state != "retired"
-                    and not by_id[x].superseded_by)
+        blockers = _blockers_for_unit(ctx, u, by_id)
+        if blockers is None:
+            continue
         state = ScheduleState.BLOCKED.value if blockers else ScheduleState.READY.value
         if u.schedule_state != state or u.blocked_by != blockers:
             was_blocked = u.schedule_state == ScheduleState.BLOCKED.value
@@ -172,7 +197,6 @@ def _refresh_schedule(ctx: QuadContext) -> None:
             if was_blocked and not blockers:
                 ctx.store.append_event(u.unit_id, {"event": "unit.wakeup",
                                                    "deps": list(u.depends_on)})
-
 
 def _safe_refresh(ctx: QuadContext) -> tuple[bool, str]:
     """刷新调度；失败时把根 Unit 记为失败并投影 Topic（调用方直接返回）。

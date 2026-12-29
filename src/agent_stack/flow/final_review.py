@@ -205,6 +205,158 @@ def build_material(*, topic: str, goal: str, workspace: Path,
     return "\n\n".join(parts)
 
 
+def _final_auditor(*, producer_model: str, producer_models: list[str] | None,
+                   exclude_auditor: str, log) -> tuple[str, list[str], dict | None, int]:
+    """选 final 档终审裁判并排除生产者/坏裁判家族。
+
+    返回 (代表生产者, 排除家族列表, 选中的 pick 或 None, rank 下限)。
+    """
+    from agent_stack.ops import checker as GATE
+    _models = sorted({m for m in (list(producer_models or [])
+                                  + [producer_model]) if m})
+    _rep = producer_model or (_models[0] if _models else "")
+    _fams = sorted({f for f in (GATE.model_family(m) for m in _models) if f})
+    # 上一位答不出裁决的裁判：换会话只解决"照着抄"，要连带解决"还是他答"。
+    _bad_fam = GATE.model_family(exclude_auditor) if exclude_auditor else ""
+    if _bad_fam and _bad_fam not in _fams:
+        _fams = sorted([*_fams, _bad_fam])
+        log(f"  · 终审换裁判：{exclude_auditor}（家族={_bad_fam}）上一轮答的"
+            f"不是裁决，本轮整个家族不再被选中")
+    pick = GATE.choose_auditor(_rep, gate=ReviewGate.FINAL.value,
+                               exclude_family_extra=",".join(sorted(_fams)),
+                               require_independent=True)
+    floor = GATE.GATE_POLICY[ReviewGate.FINAL.value]["min"]
+    if not _rep or not pick["model"] or pick["family"] in _fams or pick["score"] < floor:
+        log("  终审拒绝：生产者未知或没有独立高 rank 候选")
+        return _rep, _fams, None, floor
+    if pick["degraded"]:
+        log(f"  ! 终审裁判降级：{pick['why']}")
+    log(f"  · 终审裁判={pick['model'] or '（无候选）'}"
+        f"（家族={pick['family'] or '?'} rank={pick['score']:.0f}，"
+        f"生产者={_rep or '未知'}）")
+    return _rep, _fams, pick, floor
+
+
+def _inspect_final(checker, task, *, store, log, model: str,
+                   producer_model: str, fresh_reason: str):
+    """调用终审会话；返回 (verdict, raw, exc)。异常不抛，交调用方判。"""
+    try:
+        v, raw = checker.inspect(task, store=store, log=log,
+                                 model=model, producer_model=producer_model,
+                                 fresh_reason=fresh_reason)
+        return v, raw, None
+    except Exception as exc:  # noqa: BLE001
+        return None, "", exc
+
+
+def _first_verdict_gate(v, raw: str, fams: list[str], floor: int, log):
+    """第一裁判结果的本地闸：停止/浅评审/跨家族身份/infra。
+
+    全部通过返回 None；否则返回应直接交给 runner 的 FinalResult。
+    """
+    from agent_stack.ops import checker as GATE
+    # **先分清是不是我们自己要收工**。被停止打断的终审在 `verdict` 里长得和
+    # "网关没答话"一模一样（error + infra），照 infra 记就会留下一次不存在的
+    # 上游故障，严重时把一次正常重启说成"终审连续不可用"。
+    if SHUTDOWN.requested():
+        log(f"  ⇢ 停止中：终审不作结论（{SHUTDOWN.reason()}）")
+        return FinalResult(passed=False, verdict=v, raw=raw, stopped=True,
+                           note="停止中：终审未作结论（不计失败）")
+    if getattr(v, "shallow", False):
+        log("  ⊘ 终审浅评审：重派已在 inspect 内做过一次，本轮不烧轮次")
+        return FinalResult(passed=False, verdict=v, raw=raw, shallow=True,
+                           note="终审评审不达深度下限（shallow_review）")
+    # 跨家族核对不过去，就不是"另一个检查者"。仍然让它判（判了才有材料看），
+    # 但把这句话钉在 note 上——否则一次同家族通过和一次真盲审通过
+    # 在账本里长得一模一样。
+    actual_family = GATE.model_family(v.auditor_model)
+    if not v.infra and (not actual_family or actual_family in fams
+                        or GATE.model_score(v.auditor_model) < floor):
+        log("  终审拒绝：实际模型未跨家族或未达 rank 下限")
+        return FinalResult(verdict=Verdict(verdict="error", infra=True,
+                           reasons=["实际终审模型不满足家族独立性或 rank 下限"]),
+                           raw=raw, note="终审身份校验失败，不接受模型自述通过")
+    if v.infra:
+        log(f"  ! 终审未跑成：{str((v.reasons or ['?'])[0])[:160]}")
+        # infra 一律记 unparseable。原来的判据是 bool(raw)——"答了话但解析不出"
+        # 才算；可会话**死在开口之前**（rc=1 零输出，例：会话槽交接闸封死、
+        # 网关秒拒）时 raw 是空的，于是 FinalRetry 永不触发，每轮 resume 都续
+        # 同一条死会话——实测 2026-11-12 replay-wp7e：终审槽 handoff 3/3 封死
+        # 后 pause/resume 空转 5+ 个周期，2/2 成功的切片两天闭不了环。
+        # 空输出比"答了不可解析"更没有"续"的价值：它连可继续的评审记忆都没
+        # 留下。统一交 FinalRetry（换裁判+新会话）；真上游抖动也只是多花一次
+        # 重读材料的功夫，不烧 final_rounds。
+        return FinalResult(passed=False, verdict=v, raw=raw,
+                           unparseable=True,
+                           note="终审未跑成（上游不可用，不计失败）")
+    return None
+
+
+def _second_judge(checker, task, *, store, log, v, rep: str,
+                  fams: list[str], floor: int):
+    """开放性大型任务的第二独立裁判：返回 (v, early)；early 非 None 直接返回。"""
+    from agent_stack.ops import checker as GATE
+    first_fam = GATE.model_family(v.auditor_model)
+    excl = sorted(set(fams) | ({first_fam} if first_fam else set()))
+    pick2 = GATE.choose_auditor(rep, gate=ReviewGate.FINAL.value,
+                                exclude_family_extra=",".join(excl),
+                                require_independent=True)
+    if (not pick2["model"] or pick2["family"] in excl
+            or pick2["score"] < floor):
+        # 开放性大型任务必须两个独立家族都通过。缺第二裁判时**不降级
+        # 放行**：单裁判通过等于把"双盲"悄悄改回"单盲"，而这条 topic
+        # 恰恰是最需要第二双眼的那一类。按 infra 处理：不烧轮次，
+        # 等候选恢复；连续不可用由 runner 的 infra 闸转人工。
+        log("  ! 终审面板：没有第二个独立高 rank 家族，拒绝放行（不降级）")
+        return v, FinalResult(
+            passed=False,
+            verdict=Verdict(verdict="error", infra=True,
+                            reasons=["终审面板缺第二独立家族裁判"]),
+            note="终审面板候选不足，未放行", unparseable=True)
+    log(f"  · 终审第二裁判={pick2['model']}"
+        f"（家族={pick2['family']} rank={pick2['score']:.0f}）")
+    v2, raw2, exc = _inspect_final(
+        checker, task, store=store, log=log, model=pick2["model"],
+        producer_model=rep, fresh_reason="终审第二独立裁判（开放性任务面板）")
+    if exc is not None:
+        log(f"  ! 终审第二裁判调用失败：{type(exc).__name__}: {exc}")
+        return v, FinalResult(
+            passed=False, raw="",
+            verdict=Verdict(verdict=VerdictKind.ERROR.value, infra=True,
+                            reasons=[f"第二裁判 {type(exc).__name__}: {exc}"]),
+            note="终审第二裁判未跑成（上游不可用）", unparseable=True)
+    if SHUTDOWN.requested():
+        return v, FinalResult(passed=False, verdict=v2, raw=raw2,
+                              stopped=True, note="停止中：第二裁判未作结论")
+    if getattr(v2, "shallow", False):
+        return v, FinalResult(passed=False, verdict=v2, raw=raw2,
+                              shallow=True, note="终审第二裁判不达深度下限")
+    if v2.infra:
+        return v, FinalResult(passed=False, verdict=v2, raw=raw2,
+                              unparseable=True, note="终审第二裁判未跑成（上游不可用）")
+    fam2 = GATE.model_family(v2.auditor_model)
+    if not fam2 or fam2 in fams or fam2 == first_fam \
+            or GATE.model_score(v2.auditor_model) < floor:
+        log("  ! 终审面板第二裁判身份不合格，拒绝放行（不降级）")
+        return v, FinalResult(
+            passed=False,
+            verdict=Verdict(verdict="error", infra=True,
+                            reasons=["终审面板第二裁判身份不合格"]),
+            raw=raw2, note="终审面板第二裁判身份校验失败，未放行")
+    if not v2.passed:
+        log(f"  ⊘ 终审第二裁判未通过：{v2.verdict}")
+        return v, FinalResult(passed=False, verdict=v2, raw=raw2,
+                              note="终审第二裁判未通过（面板）")
+    v = _replace(v, effort={
+        **v.effort,
+        "panel": {"second": v2.auditor_model,
+                  "second_family": fam2,
+                  "cross_family": bool(v2.cross_family),
+                  "degraded": False}})
+    log("  ✓ 终审面板：两位独立家族裁判均通过")
+    return v, None
+
+
 def run(*, topic: str, goal: str, workspace: Path, report: str = "",
         results: list | None = None, merged: list[str] | None = None,
         store: TopicStore | None = None, checker=None,
@@ -233,7 +385,6 @@ def run(*, topic: str, goal: str, workspace: Path, report: str = "",
     """
     from agent_stack.agents.base import AgentTask
     from agent_stack.agents.checker import Checker
-    from agent_stack.ops import checker as GATE
 
     log = log or (lambda m: None)
     if SHUTDOWN.requested():
@@ -249,22 +400,10 @@ def run(*, topic: str, goal: str, workspace: Path, report: str = "",
     # 选裁判：`gate=final` 档（44+），排掉这一批**所有**生产者的家族。
     # 为什么要自己选而不交给会话的默认链：默认链按角色与难度挑人，
     # 它不知道生产者是谁，于是"高 rank 的检查者"这句话里只有前半句成立。
-    _models = sorted({m for m in (list(producer_models or [])
-                                  + [producer_model]) if m})
-    _rep = producer_model or (_models[0] if _models else "")
-    _fams = sorted({f for f in (GATE.model_family(m) for m in _models) if f})
-    # 上一位答不出裁决的裁判：换会话只解决"照着抄"，要连带解决"还是他答"。
-    _bad_fam = GATE.model_family(exclude_auditor) if exclude_auditor else ""
-    if _bad_fam and _bad_fam not in _fams:
-        _fams = sorted([*_fams, _bad_fam])
-        log(f"  · 终审换裁判：{exclude_auditor}（家族={_bad_fam}）上一轮答的"
-            f"不是裁决，本轮整个家族不再被选中")
-    pick = GATE.choose_auditor(_rep, gate=ReviewGate.FINAL.value,
-                               exclude_family_extra=",".join(sorted(_fams)),
-                               require_independent=True)
-    floor = GATE.GATE_POLICY[ReviewGate.FINAL.value]["min"]
-    if not _rep or not pick["model"] or pick["family"] in _fams or pick["score"] < floor:
-        log("  终审拒绝：生产者未知或没有独立高 rank 候选")
+    _rep, _fams, pick, floor = _final_auditor(
+        producer_model=producer_model, producer_models=producer_models,
+        exclude_auditor=exclude_auditor, log=log)
+    if pick is None:
         # unparseable=True（2026-11-13，v6.5.1 合并回归抓到的残留缺口）：
         # infra 一律走 FinalRetry——"候选不足未起会话"与"跑了但没跑成"
         # 是同一种"没有可续的评审记忆"，漏标会让 resume 周期空转
@@ -272,11 +411,6 @@ def run(*, topic: str, goal: str, workspace: Path, report: str = "",
         return FinalResult(verdict=Verdict(verdict="error", infra=True,
                            reasons=["没有满足高 rank 与跨家族约束的终审候选"]),
                            note="终审候选不足，未起会话", unparseable=True)
-    if pick["degraded"]:
-        log(f"  ! 终审裁判降级：{pick['why']}")
-    log(f"  · 终审裁判={pick['model'] or '（无候选）'}"
-        f"（家族={pick['family'] or '?'} rank={pick['score']:.0f}，"
-        f"生产者={_rep or '未知'}）")
 
     from agent_stack.flow.budget_envelope import impl_budget
     budget = impl_budget()
@@ -290,11 +424,10 @@ def run(*, topic: str, goal: str, workspace: Path, report: str = "",
         task_id=f"{topic}-final", topic=topic, workstream="final",
     )
 
-    try:
-        v, raw = checker.inspect(task, store=store, log=log,
+    v, raw, exc = _inspect_final(checker, task, store=store, log=log,
                                  model=pick["model"], producer_model=_rep,
                                  fresh_reason=fresh_reason)
-    except Exception as exc:  # noqa: BLE001
+    if exc is not None:
         log(f"  ! 终审调用失败：{type(exc).__name__}: {exc}")
         return FinalResult(passed=False, raw="",
                            verdict=Verdict(verdict=VerdictKind.ERROR.value,
@@ -302,42 +435,9 @@ def run(*, topic: str, goal: str, workspace: Path, report: str = "",
                                            reasons=[f"{type(exc).__name__}: {exc}"]),
                            note="终审未跑成（上游不可用）")
 
-    # **先分清是不是我们自己要收工**。被停止打断的终审在 `verdict` 里长得和
-    # "网关没答话"一模一样（error + infra），照 infra 记就会留下一次不存在的
-    # 上游故障，严重时把一次正常重启说成"终审连续不可用"。
-    if SHUTDOWN.requested():
-        log(f"  ⇢ 停止中：终审不作结论（{SHUTDOWN.reason()}）")
-        return FinalResult(passed=False, verdict=v, raw=raw, stopped=True,
-                           note="停止中：终审未作结论（不计失败）")
-    if getattr(v, "shallow", False):
-        log("  ⊘ 终审浅评审：重派已在 inspect 内做过一次，本轮不烧轮次")
-        return FinalResult(passed=False, verdict=v, raw=raw, shallow=True,
-                           note="终审评审不达深度下限（shallow_review）")
-
-    # 跨家族核对不过去，就不是"另一个检查者"。仍然让它判（判了才有材料看），
-    # 但把这句话钉在 note 上——否则一次同家族通过和一次真盲审通过
-    # 在账本里长得一模一样。
-    actual_family = GATE.model_family(v.auditor_model)
-    if not v.infra and (not actual_family or actual_family in _fams
-                        or GATE.model_score(v.auditor_model) < floor):
-        log("  终审拒绝：实际模型未跨家族或未达 rank 下限")
-        return FinalResult(verdict=Verdict(verdict="error", infra=True,
-                           reasons=["实际终审模型不满足家族独立性或 rank 下限"]),
-                           raw=raw, note="终审身份校验失败，不接受模型自述通过")
-
-    if v.infra:
-        log(f"  ! 终审未跑成：{str((v.reasons or ['?'])[0])[:160]}")
-        # infra 一律记 unparseable。原来的判据是 bool(raw)——"答了话但解析不出"
-        # 才算；可会话**死在开口之前**（rc=1 零输出，例：会话槽交接闸封死、
-        # 网关秒拒）时 raw 是空的，于是 FinalRetry 永不触发，每轮 resume 都续
-        # 同一条死会话——实测 2026-11-12 replay-wp7e：终审槽 handoff 3/3 封死
-        # 后 pause/resume 空转 5+ 个周期，2/2 成功的切片两天闭不了环。
-        # 空输出比"答了不可解析"更没有"续"的价值：它连可继续的评审记忆都没
-        # 留下。统一交 FinalRetry（换裁判+新会话）；真上游抖动也只是多花一次
-        # 重读材料的功夫，不烧 final_rounds。
-        return FinalResult(passed=False, verdict=v, raw=raw,
-                           unparseable=True,
-                           note="终审未跑成（上游不可用，不计失败）")
+    early = _first_verdict_gate(v, raw, _fams, floor, log)
+    if early is not None:
+        return early
 
     # F1 面板（AGENT_STACK_F1_PANEL，默认关）：多位终审员 mixture/
     # majority 聚合缺陷与分歧留痕。debate 在 inspect 路径降为
@@ -354,71 +454,10 @@ def run(*, topic: str, goal: str, workspace: Path, report: str = "",
     # 报告写得顺，没有判断"现实结果是否真的达成"。第二个裁判必须来自
     # 生产者之外、且与第一裁判不同的家族；两边都 pass 才放行。
     if panel and v.passed:
-        first_fam = GATE.model_family(v.auditor_model)
-        excl = sorted(set(_fams) | ({first_fam} if first_fam else set()))
-        pick2 = GATE.choose_auditor(_rep, gate=ReviewGate.FINAL.value,
-                                    exclude_family_extra=",".join(excl),
-                                    require_independent=True)
-        if (not pick2["model"] or pick2["family"] in excl
-                or pick2["score"] < floor):
-            # 开放性大型任务必须两个独立家族都通过。缺第二裁判时**不降级
-            # 放行**：单裁判通过等于把"双盲"悄悄改回"单盲"，而这条 topic
-            # 恰恰是最需要第二双眼睛的那一类。按 infra 处理：不烧轮次，
-            # 等候选恢复；连续不可用由 runner 的 infra 闸转人工。
-            log("  ! 终审面板：没有第二个独立高 rank 家族，拒绝放行（不降级）")
-            return FinalResult(
-                passed=False,
-                verdict=Verdict(verdict="error", infra=True,
-                                reasons=["终审面板缺第二独立家族裁判"]),
-                note="终审面板候选不足，未放行", unparseable=True)
-        else:
-            log(f"  · 终审第二裁判={pick2['model']}"
-                f"（家族={pick2['family']} rank={pick2['score']:.0f}）")
-            try:
-                v2, raw2 = checker.inspect(
-                    task, store=store, log=log, model=pick2["model"],
-                    producer_model=_rep,
-                    fresh_reason="终审第二独立裁判（开放性任务面板）")
-            except Exception as exc:  # noqa: BLE001
-                log(f"  ! 终审第二裁判调用失败：{type(exc).__name__}: {exc}")
-                return FinalResult(
-                    passed=False, raw="",
-                    verdict=Verdict(verdict=VerdictKind.ERROR.value,
-                                    infra=True,
-                                    reasons=[f"第二裁判 {type(exc).__name__}: {exc}"]),
-                    note="终审第二裁判未跑成（上游不可用）", unparseable=True)
-            if SHUTDOWN.requested():
-                return FinalResult(passed=False, verdict=v2, raw=raw2,
-                                   stopped=True, note="停止中：第二裁判未作结论")
-            if getattr(v2, "shallow", False):
-                return FinalResult(passed=False, verdict=v2, raw=raw2,
-                                   shallow=True,
-                                   note="终审第二裁判不达深度下限")
-            if v2.infra:
-                return FinalResult(passed=False, verdict=v2, raw=raw2,
-                                   unparseable=True,
-                                   note="终审第二裁判未跑成（上游不可用）")
-            fam2 = GATE.model_family(v2.auditor_model)
-            if not fam2 or fam2 in _fams or fam2 == first_fam \
-                    or GATE.model_score(v2.auditor_model) < floor:
-                log("  ! 终审面板第二裁判身份不合格，拒绝放行（不降级）")
-                return FinalResult(
-                    passed=False,
-                    verdict=Verdict(verdict="error", infra=True,
-                                    reasons=["终审面板第二裁判身份不合格"]),
-                    raw=raw2, note="终审面板第二裁判身份校验失败，未放行")
-            elif not v2.passed:
-                log(f"  ⊘ 终审第二裁判未通过：{v2.verdict}")
-                return FinalResult(passed=False, verdict=v2, raw=raw2,
-                                   note="终审第二裁判未通过（面板）")
-            else:
-                v = _replace(v, effort={
-                    **v.effort,
-                    "panel": {"second": v2.auditor_model,
-                              "second_family": fam2,
-                              "cross_family": bool(v2.cross_family),
-                              "degraded": False}})
-                log("  ✓ 终审面板：两位独立家族裁判均通过")
+        v, early = _second_judge(checker, task, store=store, log=log, v=v,
+                                 rep=_rep, fams=_fams, floor=floor)
+        if early is not None:
+            return early
 
     if v.passed:
         log("  ✓ 终审通过")
@@ -434,7 +473,6 @@ def run(*, topic: str, goal: str, workspace: Path, report: str = "",
         log(f"    - {d.where}: {d.what[:80]} → {d.fix[:80]}")
     return FinalResult(passed=False, verdict=v, raw=raw,
                        note=f"终审未通过（{v.verdict}）")
-
 
 def _f1_panel(*, checker, task, store, log, first, raw, mode, rep,
               fams, floor) -> FinalResult:

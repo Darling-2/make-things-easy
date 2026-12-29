@@ -225,6 +225,20 @@ class Evidence:
                 "retry_after_s": self.retry_after_s, **self.recovery}
 
 
+# 判定顺序：限流 > 额度 > 鉴权 > 下线 > 无响应 > 过载 > 传输 > 未知。
+# 先字面词（更贴近厂商真实语义），后兜底状态码。
+_CLASSIFY_RULES = (
+    (RATE_LIMITED, _RATE_WORDS, (429,), 429),
+    (QUOTA, _QUOTA_WORDS, (402,), 402),
+    (AUTH, _AUTH_WORDS, (401, 403), 401),
+    (GONE, _GONE_WORDS, (404,), 404),
+    (CONTEXT_OVERFLOW, _CONTEXT_OVERFLOW_WORDS, (413,), 413),
+    (UNRESPONSIVE, _TIMEOUT_WORDS, (408, 504), 408),
+    (OVERLOADED, _OVERLOADED_WORDS, (503, 529), 503),
+    (TRANSPORT, _TRANSPORT_WORDS, (500, 502), 502),
+)
+
+
 def classify(text: str, *, status: int = 0, garbage: bool = False) -> Evidence:
     """把失败文本归到稳定类别。
 
@@ -240,41 +254,11 @@ def classify(text: str, *, status: int = 0, garbage: bool = False) -> Evidence:
         return Evidence(GARBAGE, code, ra, "garbage")
     if not t and not code:
         return Evidence(UNKNOWN, 0, 0, "")
-
-    hit = has_any(t, _RATE_WORDS)
-    if hit or code == 429:
-        return Evidence(RATE_LIMITED, code or 429, ra, hit or "429")
-
-    hit = has_any(t, _QUOTA_WORDS)
-    if code == 402 or hit:
-        return Evidence(QUOTA, code or 402, ra, hit or "402")
-
-    hit = has_any(t, _AUTH_WORDS)
-    if code in (401, 403) or hit:
-        return Evidence(AUTH, code or (401 if hit else 0), ra, hit or str(code))
-
-    hit = has_any(t, _GONE_WORDS)
-    if code == 404 or hit:
-        return Evidence(GONE, code or 404, ra, hit or "404")
-
-    hit = has_any(t, _CONTEXT_OVERFLOW_WORDS)
-    if code == 413 or hit:
-        return Evidence(CONTEXT_OVERFLOW, code or (413 if hit else 0), ra,
-                        hit or "413")
-
-    hit = has_any(t, _TIMEOUT_WORDS)
-    if code in (408, 504) or hit:
-        return Evidence(UNRESPONSIVE, code or (408 if hit else 0), ra,
-                        hit or str(code))
-
-    hit = has_any(t, _OVERLOADED_WORDS)
-    if code in (503, 529) or hit:
-        return Evidence(OVERLOADED, code or 503, ra, hit or str(code))
-
-    hit = has_any(t, _TRANSPORT_WORDS)
-    if code in (500, 502) or hit:
-        return Evidence(TRANSPORT, code or 502, ra, hit or str(code))
-
+    for kind, words, statuses, default_status in _CLASSIFY_RULES:
+        hit = has_any(t, words)
+        if hit or code in statuses:
+            st = code or default_status
+            return Evidence(kind, st, ra, hit or str(st))
     return Evidence(UNKNOWN, code, ra, "")
 
 

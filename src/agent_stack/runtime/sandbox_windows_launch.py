@@ -371,7 +371,7 @@ def delete_profile(profile_name: str, *, strict: bool = False) -> None:
 # ---------------------------------------------------------------------------
 
 def _get_dacl(path: str):
-    _, advapi32, _ = _api()
+    _, advapi32, kernel32 = _api()
     old_acl = c_void_p()
     sd = c_void_p()
     rc = advapi32.GetNamedSecurityInfoW(
@@ -403,7 +403,7 @@ def apply_acl(
     applied: list[str] | None = None,
 ) -> list[str]:
     """按 SID 合并 allow/deny ACE；成功处理的路径实时写入 ``applied``。"""
-    _, advapi32, _ = _api()
+    _, advapi32, kernel32 = _api()
     if applied is None:
         applied = []
 
@@ -441,16 +441,16 @@ def apply_acl(
         )
         if rc != 0:
             if sd.value:
-                advapi32.LocalFree(sd)
+                kernel32.LocalFree(sd)
             _raise_win32(rc, f"SetEntriesInAclW({path})")
         rc = advapi32.SetNamedSecurityInfoW(
             _win32_path(path), 1, 0x00000004,
             None, None, new_acl, None,
         )
         if new_acl.value:
-            advapi32.LocalFree(new_acl)
+            kernel32.LocalFree(new_acl)
         if sd.value:
-            advapi32.LocalFree(sd)
+            kernel32.LocalFree(sd)
         if rc != 0:
             _raise_win32(rc, f"SetNamedSecurityInfoW({path})")
         applied.append(path)
@@ -522,12 +522,12 @@ def set_integrity_level(
 
 def revoke_sid_aces(path: str, sid: c_void_p) -> None:
     """删除该 AppContainer SID 在一个对象上的全部 ACE；失败只告警。"""
-    _, advapi32, _ = _api()
+    _, advapi32, kernel32 = _api()
     try:
         old_acl, sd = _get_dacl(path)
         if not old_acl.value:
             if sd.value:
-                advapi32.LocalFree(sd)
+                kernel32.LocalFree(sd)
             return
 
         info = _ACL_SIZE_INFORMATION()
@@ -535,7 +535,7 @@ def revoke_sid_aces(path: str, sid: c_void_p) -> None:
             old_acl, ctypes.byref(info), ctypes.sizeof(info), 2
         ):
             if sd.value:
-                advapi32.LocalFree(sd)
+                kernel32.LocalFree(sd)
             return
 
         for index in range(int(info.AceCount) - 1, -1, -1):
@@ -559,7 +559,7 @@ def revoke_sid_aces(path: str, sid: c_void_p) -> None:
             None, None, old_acl, None,
         )
         if sd.value:
-            advapi32.LocalFree(sd)
+            kernel32.LocalFree(sd)
         if rc != 0:
             print(
                 f"[agent-stack-windows] 警告：清理 ACL 失败 {path} "

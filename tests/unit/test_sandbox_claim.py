@@ -97,6 +97,10 @@ def _setenvs(argv):
     return out
 
 
+@unittest.skipUnless(
+    sys.platform != "win32",
+    "bwrap argv 契约仅 POSIX 可达；Windows 走 AppContainer 原生测试",
+)
 class MinimalVisibilityTests(unittest.TestCase):
     """默认拒绝：verify / strict / 非 strict 都不全盘只读，降级不静默。
 
@@ -438,6 +442,10 @@ class MinimalVisibilityTests(unittest.TestCase):
 
 
 
+@unittest.skipUnless(
+    sys.platform != "win32",
+    "bwrap argv 契约仅 POSIX 可达；Windows 走 AppContainer overlay 测试",
+)
 class OverlaySessionTests(unittest.TestCase):
     """overlay 会话（life/manager/topic）默认拒绝最小可见 + 降级留痕。
 

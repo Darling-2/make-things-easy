@@ -142,56 +142,46 @@ def _overlaps(prefix: str, path: str) -> bool:
         or prefix.startswith(path + "/")
 
 
-def annotate_children(children: list, entries: list) -> tuple[list, dict]:
-    """逐 child 校验/推断证据引用，返回 (problems, 账本摘要)。
+def _evidence_matches(by_id: dict[str, dict], child: dict) -> list[str]:
+    paths = _child_paths(child)
+    return [eid for eid, entry in by_id.items()
+            if entry.get("source") in {
+                "investigation_excerpt", "explorer_artifact",
+                "grounded_hub"}
+            and any(_overlaps(p, str(entry.get("ref") or ""))
+                    for p in paths)]
 
-    原地给每个 child 写 evidence_refs（校验后）/evidence_status
-    （backed|inferred|unbacked）。未知显式引用进 problems。
-    """
-    by_id = {str(e["id"]): e for e in dedupe(entries)}
-    problems: list[str] = []
-    backed = inferred = unbacked = 0
-    cited: set[str] = set()
-    confidences: list[float] = []
-    for child in children or []:
-        if not isinstance(child, dict):
-            continue
-        name = str(child.get("name") or child.get("goal") or "?")[:40]
-        raw_refs = child.get("evidence_refs")
-        refs = [str(r).strip() for r in raw_refs
-                if str(r).strip()] if isinstance(raw_refs, list) else []
-        unknown = [r for r in refs if r not in by_id]
-        if unknown:
-            problems.append(
-                f"子目标 {name} 引用未知证据 id {unknown[:3]}"
-                "（伪造/过期证据引用，拒绝）")
-        refs = [r for r in refs if r in by_id]
-        status = "backed" if refs else ""
-        if not refs:
-            paths = _child_paths(child)
-            hits = [eid for eid, entry in by_id.items()
-                    if entry.get("source") in {
-                        "investigation_excerpt", "explorer_artifact",
-                        "grounded_hub"}
-                    and any(_overlaps(p, str(entry.get("ref") or ""))
-                            for p in paths)]
-            if hits:
-                refs, status = sorted(hits)[:4], "inferred"
-        if not status:
-            status = "unbacked"
-        child["evidence_refs"] = refs
-        child["evidence_status"] = status
-        cited.update(refs)
-        confidences += [float(by_id[r].get("confidence") or 0)
-                        for r in refs]
-        if status == "backed":
-            backed += 1
-        elif status == "inferred":
-            inferred += 1
-        else:
-            unbacked += 1
+
+def _annotate_child(child: dict, by_id: dict[str, dict],
+                    problems: list[str]) -> tuple[list[str], str]:
+    name = str(child.get("name") or child.get("goal") or "?")[:40]
+    raw_refs = child.get("evidence_refs")
+    refs = [str(r).strip() for r in raw_refs
+            if str(r).strip()] if isinstance(raw_refs, list) else []
+    unknown = [r for r in refs if r not in by_id]
+    if unknown:
+        problems.append(
+            f"子目标 {name} 引用未知证据 id {unknown[:3]}"
+            "（伪造/过期证据引用，拒绝）")
+    refs = [r for r in refs if r in by_id]
+    status = "backed" if refs else ""
+    if not refs:
+        hits = _evidence_matches(by_id, child)
+        if hits:
+            refs, status = sorted(hits)[:4], "inferred"
+    if not status:
+        status = "unbacked"
+    child["evidence_refs"] = refs
+    child["evidence_status"] = status
+    return refs, status
+
+
+def _annotate_summary(children: list, by_id: dict[str, dict],
+                      cited: set[str], confidences: list[float],
+                      backed: int, inferred: int,
+                      unbacked: int) -> dict:
     total = backed + inferred + unbacked
-    summary = {
+    return {
         "schema": SCHEMA,
         "entries": [by_id[k] for k in sorted(by_id)],
         "entry_count": len(by_id),
@@ -213,6 +203,34 @@ def annotate_children(children: list, entries: list) -> tuple[list, dict]:
             if isinstance(c, dict)
             and c.get("evidence_status") == "unbacked"],
     }
+
+
+def annotate_children(children: list, entries: list) -> tuple[list, dict]:
+    """逐 child 校验/推断证据引用，返回 (problems, 账本摘要)。
+
+    原地给每个 child 写 evidence_refs（校验后）/evidence_status
+    （backed|inferred|unbacked）。未知显式引用进 problems。
+    """
+    by_id = {str(e["id"]): e for e in dedupe(entries)}
+    problems: list[str] = []
+    backed = inferred = unbacked = 0
+    cited: set[str] = set()
+    confidences: list[float] = []
+    for child in children or []:
+        if not isinstance(child, dict):
+            continue
+        refs, status = _annotate_child(child, by_id, problems)
+        cited.update(refs)
+        confidences += [float(by_id[r].get("confidence") or 0)
+                        for r in refs]
+        if status == "backed":
+            backed += 1
+        elif status == "inferred":
+            inferred += 1
+        else:
+            unbacked += 1
+    summary = _annotate_summary(children, by_id, cited, confidences,
+                                backed, inferred, unbacked)
     return problems, summary
 
 

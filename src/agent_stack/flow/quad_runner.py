@@ -166,15 +166,8 @@ def _budget_envelope_text(ctx: QuadContext, u: QuadUnit) -> str:
     )
 
 
-def _split_children_problem(ctx: QuadContext, u: QuadUnit,
-                            decision: dict) -> str:
-    """拆分前的动态闸：不再用固定深度，只看“拆了能不能独立交付、预算够不够”。
-
-    前四道是运行约束（数量/重复/深度/预算），最后交给 `quad_decomposition`
-    检查拆分声明本身：每个子单元是否有 kind/deliverable/acceptance，覆盖矩阵
-    是否有孤儿分支、是否交代了现状/环境/工具/参考项目与验证。
-    """
-    children = decision.get("children") if isinstance(decision, dict) else None
+def _split_basic_problem(ctx: QuadContext, u: QuadUnit, children) -> str:
+    """拆分前的形状/数量/预算前置约束；返回首个问题文本或空串。"""
     if str(u.mode or "").strip() == QuadPhase.EXECUTING.value:
         return ("本 Unit 已进入执行阶段，宏观决策不能事后改树；执行中发现可隔离"
                 "子问题应由 lead executor 用 DELEGATION_JSON 动态委派")
@@ -200,6 +193,113 @@ def _split_children_problem(ctx: QuadContext, u: QuadUnit,
         total = _unit_total_budget(ctx)
         return (f"Unit 预算不足：剩余 {remaining}，本次要建 {len(children)}，"
                 f"总预算 {total}")
+    return ""
+
+
+def _split_economics_problems(ctx: QuadContext, u: QuadUnit,
+                              children: list, decision: dict) -> list[str]:
+    """委派经济学/证据闭环/计划评分与预算份额分配；返回追加的问题列表。"""
+    # 委派经济学进主路径：此前 assess() 只管动态委派，C4 拆树
+    # 全靠 planner 自报 + checker 语义。接地信号（耦合图/契约
+    # 完整度/写集）占主导融合自报；强负证据才否决（耦合切断
+    # 过多或净值深负），证据不足时记录并交 checker 看，不编造。
+    # 通过时程序真分配 budget_share 并给每个子 Unit 落 shape，
+    # 校准账本从此有真实分组（此前 spec.shape 恒空、学习环断）。
+    from agent_stack.flow import workspace as WS
+    try:
+        grounded = PE.grounded_signals(
+            WS.topic_workspace(ctx.topic), children)
+    except Exception:  # noqa: swallow（接地失败不误杀拆分，checker 仍在）
+        grounded = {}
+    evidence = grounded.pop("_evidence", {}) if isinstance(
+        grounded, dict) else {}
+    blended = QDL.blend_signals(decision.get("signals"), grounded)
+    try:
+        from agent_stack.flow import calibration as CAL
+        thresholds = CAL.current()
+    except Exception:  # noqa: swallow（校准不可用回落设计门槛）
+        thresholds = None
+    verdict_econ = QDL.assess(blended, thresholds=thresholds)
+    shape = verdict_econ.shape
+    if shape in {"solo", "scout_solo"}:
+        shape = QDL.structural_shape(children)
+    decision["economics"] = {
+        **verdict_econ.to_dict(), "shape": shape,
+        "signals": blended, "grounded_evidence": evidence,
+        "grounded_signals": grounded,
+    }
+    # 计划评分落决策账本：单候选也记分，预测 vs 实际对账与
+    # 多候选二选一共用同一口径（权重未校准，只作相对比较）。
+    try:
+        from agent_stack.flow import plan_scoring as PS
+        decision["second_candidate"] = PS.should_generate_second(
+            verdict_econ.net_value, blended, len(children), False)
+    except Exception:  # noqa: swallow（评分是账本增强，不挡拆分闸门）
+        pass
+    problems: list[str] = []
+    coupling = blended.get("coupling", 0.0)
+    if coupling >= 0.8:
+        problems.append(
+            f"经济学闸门：接地耦合 {coupling:.2f}——拆分切断的导入边"
+            "占比过高，先收敛接口/写集或改 solo，不要把强耦合切碎")
+    elif verdict_econ.net_value < -0.15 and evidence.get("import_edges"):
+        problems.append(
+            f"经济学闸门：拆分净值 {verdict_econ.net_value:+.2f} 深负"
+            f"（收益 {verdict_econ.split_benefit:.2f} vs 协调成本 "
+            f"{verdict_econ.coordination_cost:.2f}）；改 subdivide:false "
+            "或补齐 interface/write_set 后再拆")
+    elif (verdict_econ.max_children
+          and len(children) > verdict_econ.max_children
+          and verdict_econ.shape not in {"solo", "scout_solo"}):
+        problems.append(
+            f"经济学闸门：形状 {verdict_econ.shape} 最多 "
+            f"{verdict_econ.max_children} 个子 Unit，本次 "
+            f"{len(children)} 个；收敛切片")
+    # 证据闭环：逐 child 校验 evidence_refs（未知 id 拒绝）、
+    # 写集重叠推断映射、无证据显式 unbacked 落决策账本。
+    try:
+        ev_problems, ev_summary = EL.annotate_children(
+            children, _evidence_entries(ctx, u, evidence))
+        problems.extend(ev_problems)
+        decision["evidence_ledger"] = ev_summary
+        if ev_summary.get("unbacked"):
+            ctx.store.append_event(u.unit_id, {
+                "event": "unit.subdivision.unbacked_children",
+                "unbacked": ev_summary["unbacked_children"],
+                "coverage": ev_summary["coverage"]})
+    except Exception:  # noqa: swallow（证据标注失败不误杀拆分，checker 仍在）
+        pass
+    # plan_score 必须在证据标注之后算：此前首候选只计显式引用
+    # 率、第二候选含推断半权重，比较不对称系统性低估首候选。
+    try:
+        from agent_stack.flow import plan_scoring as PS
+        decision["plan_score"] = PS.score_candidate(
+            decision, grounded, parent_goal=str(u.goal or ""))
+    except Exception:  # noqa: swallow（评分是账本增强，不挡拆分闸门）
+        pass
+    if not problems:
+        allocated = QDL.allocate_budget_shares(children)
+        for child, alloc in zip(children, allocated):
+            if isinstance(child, dict) and isinstance(alloc, dict):
+                child["budget_share"] = alloc.get("budget_share")
+                child["shape"] = shape
+                child["signals"] = blended
+        decision["children"] = children
+    return problems
+
+
+def _split_children_problem(ctx: QuadContext, u: QuadUnit,
+                            decision: dict) -> str:
+    """拆分前的动态闸：不再用固定深度，只看“拆了能不能独立交付、预算够不够”。
+
+    前四道是运行约束（数量/重复/深度/预算），最后交给 `quad_decomposition`
+    检查拆分声明本身：每个子单元是否有 kind/deliverable/acceptance，覆盖矩阵
+    是否有孤儿分支、是否交代了现状/环境/工具/参考项目与验证。
+    """
+    children = decision.get("children") if isinstance(decision, dict) else None
+    basic = _split_basic_problem(ctx, u, children)
+    if basic:
+        return basic
     from agent_stack.flow import quad_decomposition as QD
     try:
         _rows, existing, allowed = _dependency_scope(ctx, u)
@@ -209,91 +309,7 @@ def _split_children_problem(ctx: QuadContext, u: QuadUnit,
                                 existing_unit_ids=existing,
                                 allowed_unit_ids=allowed)
     if not problems:
-        # 委派经济学进主路径：此前 assess() 只管动态委派，C4 拆树
-        # 全靠 planner 自报 + checker 语义。接地信号（耦合图/契约
-        # 完整度/写集）占主导融合自报；强负证据才否决（耦合切断
-        # 过多或净值深负），证据不足时记录并交 checker 看，不编造。
-        # 通过时程序真分配 budget_share 并给每个子 Unit 落 shape，
-        # 校准账本从此有真实分组（此前 spec.shape 恒空、学习环断）。
-        from agent_stack.flow import workspace as WS
-        try:
-            grounded = PE.grounded_signals(
-                WS.topic_workspace(ctx.topic), children)
-        except Exception:  # noqa: swallow（接地失败不误杀拆分，checker 仍在）
-            grounded = {}
-        evidence = grounded.pop("_evidence", {}) if isinstance(
-            grounded, dict) else {}
-        blended = QDL.blend_signals(decision.get("signals"), grounded)
-        try:
-            from agent_stack.flow import calibration as CAL
-            thresholds = CAL.current()
-        except Exception:  # noqa: swallow（校准不可用回落设计门槛）
-            thresholds = None
-        verdict_econ = QDL.assess(blended, thresholds=thresholds)
-        shape = verdict_econ.shape
-        if shape in {"solo", "scout_solo"}:
-            shape = QDL.structural_shape(children)
-        decision["economics"] = {
-            **verdict_econ.to_dict(), "shape": shape,
-            "signals": blended, "grounded_evidence": evidence,
-            "grounded_signals": grounded,
-        }
-        # 计划评分落决策账本：单候选也记分，预测 vs 实际对账与
-        # 多候选二选一共用同一口径（权重未校准，只作相对比较）。
-        try:
-            from agent_stack.flow import plan_scoring as PS
-            decision["second_candidate"] = PS.should_generate_second(
-                verdict_econ.net_value, blended, len(children), False)
-        except Exception:  # noqa: swallow（评分是账本增强，不挡拆分闸门）
-            pass
-        coupling = blended.get("coupling", 0.0)
-        if coupling >= 0.8:
-            problems.append(
-                f"经济学闸门：接地耦合 {coupling:.2f}——拆分切断的导入边"
-                "占比过高，先收敛接口/写集或改 solo，不要把强耦合切碎")
-        elif verdict_econ.net_value < -0.15 and evidence.get("import_edges"):
-            problems.append(
-                f"经济学闸门：拆分净值 {verdict_econ.net_value:+.2f} 深负"
-                f"（收益 {verdict_econ.split_benefit:.2f} vs 协调成本 "
-                f"{verdict_econ.coordination_cost:.2f}）；改 subdivide:false "
-                "或补齐 interface/write_set 后再拆")
-        elif (verdict_econ.max_children
-              and len(children) > verdict_econ.max_children
-              and verdict_econ.shape not in {"solo", "scout_solo"}):
-            problems.append(
-                f"经济学闸门：形状 {verdict_econ.shape} 最多 "
-                f"{verdict_econ.max_children} 个子 Unit，本次 "
-                f"{len(children)} 个；收敛切片")
-        # 证据闭环：逐 child 校验 evidence_refs（未知 id 拒绝）、
-        # 写集重叠推断映射、无证据显式 unbacked 落决策账本。
-        try:
-            ev_problems, ev_summary = EL.annotate_children(
-                children, _evidence_entries(ctx, u, evidence))
-            problems.extend(ev_problems)
-            decision["evidence_ledger"] = ev_summary
-            if ev_summary.get("unbacked"):
-                ctx.store.append_event(u.unit_id, {
-                    "event": "unit.subdivision.unbacked_children",
-                    "unbacked": ev_summary["unbacked_children"],
-                    "coverage": ev_summary["coverage"]})
-        except Exception:  # noqa: swallow（证据标注失败不误杀拆分，checker 仍在）
-            pass
-        # plan_score 必须在证据标注之后算：此前首候选只计显式引用
-        # 率、第二候选含推断半权重，比较不对称系统性低估首候选。
-        try:
-            from agent_stack.flow import plan_scoring as PS
-            decision["plan_score"] = PS.score_candidate(
-                decision, grounded, parent_goal=str(u.goal or ""))
-        except Exception:  # noqa: swallow（评分是账本增强，不挡拆分闸门）
-            pass
-        if not problems:
-            allocated = QDL.allocate_budget_shares(children)
-            for child, alloc in zip(children, allocated):
-                if isinstance(child, dict) and isinstance(alloc, dict):
-                    child["budget_share"] = alloc.get("budget_share")
-                    child["shape"] = shape
-                    child["signals"] = blended
-            decision["children"] = children
+        problems.extend(_split_economics_problems(ctx, u, children, decision))
     if len(problems) > 6:
         # 字段级问题可能很多；反馈要保留最关键的收口项（例如缺 aspects
         # 覆盖矩阵），否则模型每轮只修一批字段，问题被截断在后面看不见。
@@ -2388,6 +2404,80 @@ def _maybe_orca_dispatch(ctx: QuadContext, u: QuadUnit, role: str, prompt: str,
     return (output, "")
 
 
+def _accepts_param(fn, name: str) -> bool:
+    """函数签名是否显式接收 name 或 **kwargs（兼容旧测试注入的会话/账本函数）。"""
+    import inspect as _inspect
+    try:
+        params = _inspect.signature(fn).parameters
+    except (TypeError, ValueError):
+        return False
+    return name in params or any(
+        v.kind == _inspect.Parameter.VAR_KEYWORD for v in params.values())
+
+
+def _session_budget(fn, sid: str, ctx: QuadContext):
+    if _accepts_param(fn, "topic"):
+        return fn(sid, topic=ctx.topic, meter_root=ctx.topics.root)
+    return fn(sid)
+
+
+def _session_budget_handoff(ctx: QuadContext, u: QuadUnit, role: str,
+                            cwd: Path, model: str, task: dict | None,
+                            toolsets: str | None,
+                            sid: str) -> tuple[str, str] | None:
+    """已有会话预算耗尽时转 handoff；未触发返回 None。"""
+    from agent_stack.agents import context as CTX
+    budget = _session_budget(CTX.tracker().budget, sid, ctx)
+    if not budget.should_handoff:
+        return None
+    result = _handoff_session(ctx, u, role, cwd, model,
+                              task, toolsets, budget)
+    if isinstance(result, tuple):
+        return str(result[1]), ""
+    return (str(getattr(result, "out", "") or ""),
+            str(getattr(result, "model", "") or ""))
+
+
+def _session_kwargs(ctx: QuadContext, u: QuadUnit, role: str, *,
+                    fresh: bool, session: tuple, store, toolsets: str | None,
+                    model: str, extra_read_only: tuple[Path, ...],
+                    external: bool) -> dict:
+    kw = {"timeout": ctx.session_timeout_s, "fresh": fresh,
+          "session": session, "store": store, "sandbox": not external}
+    if fresh:
+        kw["fresh_note"] = f"{role}-fresh"
+    if toolsets is not None:
+        kw["toolsets"] = toolsets
+    if model:
+        kw["model"] = model
+    unit_agent = str((u.spec or {}).get("agent") or "")
+    if unit_agent and _accepts_param(ctx.session, "agent"):
+        kw["agent"] = unit_agent
+    if extra_read_only and _accepts_param(ctx.session, "extra_read_only"):
+        kw["extra_read_only"] = tuple(extra_read_only)
+    return kw
+
+
+def _settle_session_result(ctx: QuadContext, u: QuadUnit, sid: str,
+                           baseline: tuple, result, reservation, started: float
+                           ) -> None:
+    if result is not None:
+        result_sid = str(getattr(result, "session_id", "") or sid)
+        _record_session_usage(ctx, u, result_sid, result,
+                              baseline if result_sid == sid else (0, 0),
+                              reservation=reservation)
+    else:
+        _settle_reservation(ctx, u, reservation,
+                            active_s=time.monotonic() - started)
+
+
+def _session_outcome(result) -> tuple[int, str]:
+    if isinstance(result, tuple):
+        return int(result[0]), str(result[1])
+    return (int(getattr(result, "rc", 0) or 0),
+            str(getattr(result, "out", "") or ""))
+
+
 def _run_session(ctx: QuadContext, u: QuadUnit, role: str, prompt: str, cwd: Path,
                  model: str = "", *, fresh: bool = False,
                  toolsets: str | None = None,
@@ -2416,78 +2506,27 @@ def _run_session(ctx: QuadContext, u: QuadUnit, role: str, prompt: str, cwd: Pat
                               role=role, task_id=task_id)
     sid = "" if fresh else store.get(*session)
     if not fresh and sid:
-        from agent_stack.agents import context as CTX
-        import inspect as _ins
-        _budget_fn = CTX.tracker().budget
-        try:
-            _bp = _ins.signature(_budget_fn).parameters
-        except (TypeError, ValueError):
-            _bp = {}
-        if "topic" in _bp or any(v.kind == _ins.Parameter.VAR_KEYWORD
-                                 for v in _bp.values()):
-            budget = _budget_fn(sid, topic=ctx.topic,
-                                meter_root=ctx.topics.root)
-        else:
-            budget = _budget_fn(sid)
-        if budget.should_handoff:
-            result = _handoff_session(ctx, u, role, cwd, model,
-                                      task, toolsets, budget)
-            if isinstance(result, tuple):
-                return str(result[1]), ""
-            return (str(getattr(result, "out", "") or ""),
-                    str(getattr(result, "model", "") or ""))
+        handoff = _session_budget_handoff(ctx, u, role, cwd, model,
+                                          task, toolsets, sid)
+        if handoff is not None:
+            return handoff
     baseline = _usage_baseline(ctx, u, sid)
     reservation = _reserve_call(ctx, u=ctx.store.load(ctx.root_id), role=role)
     result = None
     started = time.monotonic()
     try:
-        kw = {"timeout": ctx.session_timeout_s, "fresh": fresh,
-              "session": session, "store": store, "sandbox": not external}
-        if fresh:
-            kw["fresh_note"] = f"{role}-fresh"
-        if toolsets is not None:
-            kw["toolsets"] = toolsets
-        if model:
-            kw["model"] = model
-        unit_agent = str((u.spec or {}).get("agent") or "")
-        if unit_agent:
-            import inspect as _inspect
-            try:
-                params = _inspect.signature(ctx.session).parameters
-            except (TypeError, ValueError):
-                params = {}
-            if "agent" in params or any(
-                    v.kind == _inspect.Parameter.VAR_KEYWORD
-                    for v in params.values()):
-                kw["agent"] = unit_agent
-        if extra_read_only:
-            import inspect as _inspect
-            try:
-                params = _inspect.signature(ctx.session).parameters
-            except (TypeError, ValueError):
-                params = {}
-            if "extra_read_only" in params or any(
-                    v.kind == _inspect.Parameter.VAR_KEYWORD
-                    for v in params.values()):
-                kw["extra_read_only"] = tuple(extra_read_only)
+        kw = _session_kwargs(ctx, u, role, fresh=fresh, session=session,
+                             store=store, toolsets=toolsets, model=model,
+                             extra_read_only=extra_read_only,
+                             external=external)
         result = ctx.session(role, prompt, cwd, **kw)
     except Exception as exc:
         raise QuadInfra(f"{role} 会话没跑成：{type(exc).__name__}: {exc}") from exc
     finally:
-        if result is not None:
-            result_sid = str(getattr(result, "session_id", "") or sid)
-            _record_session_usage(ctx, u, result_sid, result,
-                                  baseline if result_sid == sid else (0, 0),
-                                  reservation=reservation)
-        else:
-            _settle_reservation(ctx, u, reservation,
-                                active_s=time.monotonic() - started)
+        _settle_session_result(ctx, u, sid, baseline, result,
+                               reservation, started)
     _ensure_running(ctx, u)
-    if isinstance(result, tuple):
-        rc, out = int(result[0]), str(result[1])
-    else:
-        rc = int(getattr(result, "rc", 0) or 0)
-        out = str(getattr(result, "out", "") or "")
+    rc, out = _session_outcome(result)
     if rc != 0:
         raise QuadInfra(f"{role} 会话 rc={rc}：{out[:200]}")
     return out, str(getattr(result, "model", "") or "")
@@ -4452,82 +4491,68 @@ def _panel_needed(*, unit_count: int, changed_files: int,
     return False, "small_delivery"
 
 
-def _panel_final_check(ctx: QuadContext, u: QuadUnit, *,
-                       producer_models: list[str], report: str,
-                       merged: list[str], human: str,
-                       reason: str) -> tuple[dict, bool, bool]:
-    """双裁判终审（final_review.run panel=True）适配 F1 判定口径。
-
-    成本走同一预留/计量缝（双会话估算）；infra/shallow/stopped
-    一律 infra 返回，调用方 STAY 不烧 F1 轮次；判定落 checks/F1.json
-    与 attempt 账本，与单裁判同账。预算/暂停控制信号原样上抛。
-    """
+def _panel_run(ctx: QuadContext, u: QuadUnit, producer_models: list[str],
+               report: str, merged: list[str], human: str):
+    """调用双裁判终审；infra 异常转 crash 文本，控制信号原样上抛。"""
     from agent_stack.flow import final_review as FR
     from agent_stack.flow import workspace as WS
-    _ensure_running(ctx, u)
-    reservation = _reserve_call(
-        ctx, u, "final_panel", est_tokens=2 * _EST_SESSION_TOKENS,
-        est_wall_s=2 * _EST_SESSION_WALL_S)
-    started = time.monotonic()
-    meter: dict = {}
-    result = None
     try:
-        with _metered() as meter:
-            result = FR.run(
-                topic=ctx.topic, goal=str(u.goal or ""),
-                workspace=WS.topic_workspace(ctx.topic), report=report,
-                merged=merged, store=ctx.topics,
-                producer_model=_primary_producer(producer_models),
-                producer_models=producer_models, human_note=human,
-                panel=True)
+        result = FR.run(
+            topic=ctx.topic, goal=str(u.goal or ""),
+            workspace=WS.topic_workspace(ctx.topic), report=report,
+            merged=merged, store=ctx.topics,
+            producer_model=_primary_producer(producer_models),
+            producer_models=producer_models, human_note=human,
+            panel=True)
     except (QuadPauseRequested, QuadBudgetExceeded):
         raise
     except Exception as exc:  # noqa: BLE001  # noqa: swallow（panel 崩=infra 不冒充产物失败）
-        result = None
-        crash = f"{type(exc).__name__}: {exc}"
-    else:
-        crash = ""
-    finally:
-        _settle_reservation(ctx, u, reservation,
-                            active_s=time.monotonic() - started,
-                            meter=meter, result=result)
+        return None, f"{type(exc).__name__}: {exc}"
+    return result, ""
+
+
+def _panel_verdict(result, reason: str, crash: str) -> tuple[dict, bool, bool]:
     if result is None:
         verdict = {"verdict": "error", "infra": True,
                    "reasons": [f"终审 panel 未跑成：{crash}"[:240]],
                    "panel": True, "panel_reason": reason}
-        passed, infra = False, True
-    else:
-        v = result.verdict
-        infra = bool(getattr(v, "infra", False) or result.stopped
-                     or result.shallow or result.unparseable)
-        passed = bool(result.passed) and not infra
-        issues = []
-        for d in (getattr(v, "issues", None) or [])[:12]:
-            if isinstance(d, dict):
-                issues.append(d)
-            else:
-                issues.append({
-                    "where": str(getattr(d, "where", "") or ""),
-                    "what": str(getattr(d, "what", "") or ""),
-                    "fix": str(getattr(d, "fix", "") or "")})
-        verdict = {
-            "verdict": ("pass" if passed else
-                        "error" if infra else
-                        str(getattr(v, "verdict", "") or "reject")),
-            "infra": infra,
-            "reasons": list(getattr(v, "reasons", None) or [])[:6]
-                       or ([result.note] if result.note else []),
-            "issues": issues,
-            "confidence": getattr(v, "confidence", None),
-            "auditor_model": str(getattr(v, "auditor_model", "") or ""),
-            "cross_family": bool(getattr(v, "cross_family", False)),
-            "effort": dict(getattr(v, "effort", None) or {}),
-            "panel": True, "panel_reason": reason,
-            "panel_note": result.note,
-        }
+        return verdict, False, True
+    v = result.verdict
+    infra = bool(getattr(v, "infra", False) or result.stopped
+                 or result.shallow or result.unparseable)
+    passed = bool(result.passed) and not infra
+    issues = []
+    for d in (getattr(v, "issues", None) or [])[:12]:
+        if isinstance(d, dict):
+            issues.append(d)
+        else:
+            issues.append({
+                "where": str(getattr(d, "where", "") or ""),
+                "what": str(getattr(d, "what", "") or ""),
+                "fix": str(getattr(d, "fix", "") or "")})
+    verdict = {
+        "verdict": ("pass" if passed else
+                    "error" if infra else
+                    str(getattr(v, "verdict", "") or "reject")),
+        "infra": infra,
+        "reasons": list(getattr(v, "reasons", None) or [])[:6]
+                   or ([result.note] if result.note else []),
+        "issues": issues,
+        "confidence": getattr(v, "confidence", None),
+        "auditor_model": str(getattr(v, "auditor_model", "") or ""),
+        "cross_family": bool(getattr(v, "cross_family", False)),
+        "effort": dict(getattr(v, "effort", None) or {}),
+        "panel": True, "panel_reason": reason,
+        "panel_note": result.note,
+    }
+    return verdict, passed, infra
+
+
+def _panel_store_verdict(ctx: QuadContext, uid: str, verdict: dict,
+                         infra: bool) -> int:
+    """CAS 落盘 checks/F1.json 并写 F1.json 文件；返回 infra 连续失败数。"""
     # 与 _check 同口径落盘：checks 合并进最新 rev，轮次不在此记
     # （F1 轮次由消费判定处记，infra 不烧轮次）。
-    uid = u.unit_id
     streak = 0
     for attempt in range(4):
         fresh = ctx.store.load(uid)
@@ -4545,10 +4570,15 @@ def _panel_final_check(ctx: QuadContext, u: QuadUnit, *,
             if "CAS" not in str(exc) or attempt == 3:
                 raise
     _write_json(_node_dir(ctx, uid) / "checks" / "F1.json", verdict)
+    return streak
+
+
+def _panel_ledger(ctx: QuadContext, u: QuadUnit, verdict: dict, passed: bool,
+                  infra: bool, meter: dict, started: float) -> None:
     try:
         from agent_stack.flow.attempt_ledger import append_attempt
         append_attempt(ctx.topics.dir(ctx.topic), {
-            "arm": "quad_adaptive", "unit_id": uid, "gate": "F1",
+            "arm": "quad_adaptive", "unit_id": u.unit_id, "gate": "F1",
             "kind": "checker", "model": verdict.get("auditor_model") or "",
             "verdict": verdict.get("verdict") or "",
             "shape": str((u.spec or {}).get("shape") or ""),
@@ -4560,6 +4590,38 @@ def _panel_final_check(ctx: QuadContext, u: QuadUnit, *,
             "spec": u.spec or {}})
     except Exception:  # noqa: swallow（attempt 账本失败不阻断判定落盘）
         pass
+
+
+def _panel_final_check(ctx: QuadContext, u: QuadUnit, *,
+                       producer_models: list[str], report: str,
+                       merged: list[str], human: str,
+                       reason: str) -> tuple[dict, bool, bool]:
+    """双裁判终审（final_review.run panel=True）适配 F1 判定口径。
+
+    成本走同一预留/计量缝（双会话估算）；infra/shallow/stopped
+    一律 infra 返回，调用方 STAY 不烧 F1 轮次；判定落 checks/F1.json
+    与 attempt 账本，与单裁判同账。预算/暂停控制信号原样上抛。
+    """
+    _ensure_running(ctx, u)
+    reservation = _reserve_call(
+        ctx, u, "final_panel", est_tokens=2 * _EST_SESSION_TOKENS,
+        est_wall_s=2 * _EST_SESSION_WALL_S)
+    started = time.monotonic()
+    meter: dict = {}
+    result = None
+    crash = ""
+    try:
+        with _metered() as meter:
+            result, crash = _panel_run(ctx, u, producer_models, report,
+                                       merged, human)
+    finally:
+        _settle_reservation(ctx, u, reservation,
+                            active_s=time.monotonic() - started,
+                            meter=meter, result=result)
+    verdict, passed, infra = _panel_verdict(result, reason, crash)
+    uid = u.unit_id
+    streak = _panel_store_verdict(ctx, uid, verdict, infra)
+    _panel_ledger(ctx, u, verdict, passed, infra, meter, started)
     ctx.store.append_event(uid, {
         "event": "check.F1.panel", "passed": passed, "infra": infra,
         "reason": reason,

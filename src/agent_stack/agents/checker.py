@@ -348,6 +348,37 @@ def _replay_repro(cmd: str, cwd: Path | None) -> tuple[bool, str]:
 
 
 # ── 检查者 ──────────────────────────────────────────────────
+def _replay_issues(v: Verdict, snap) -> dict[str, str]:
+    reps: dict[str, str] = {}
+    for d in v.issues:
+        if d.severity not in (DefectSeverity.BLOCKER.value,
+                              DefectSeverity.MAJOR.value):
+            continue
+        cmd = str((d.repro or {}).get("cmd") or "").strip()
+        if not cmd:
+            reps[d.where or d.what[:40]] = "missing"
+            continue
+        if snap is None:
+            reps[d.where or d.what[:40]] = "unverified:no_snapshot"
+            continue
+        ok, detail = _replay_repro(cmd, snap)
+        reps[d.where or d.what[:40]] = "ok" if ok else f"fail:{detail[:60]}"
+    return reps
+
+
+def _apply_repro(v: Verdict, reps: dict[str, str]) -> Verdict:
+    if not reps:
+        return v
+    issues = []
+    for d in v.issues:
+        key = d.where or d.what[:40]
+        if key in reps:
+            ok = reps[key] == "ok"
+            d = _replace(d, repro_ok=ok)
+        issues.append(d)
+    return _replace(v, issues=issues)
+
+
 class Checker(Agent):
     """检查者。`role` 固定，`gate` 由调用方按判位指定。"""
 
@@ -453,6 +484,105 @@ class Checker(Agent):
         return _replace(chosen, effort={**chosen.effort, "arbitration": stamp})
 
     # ── 只读复核（终审 / 管理者）───────────────────────────
+    def _inspect_act(self, task2: AgentTask, *, store, tracker, llm, _lg,
+                     toolsets, model: str, fresh_reason: str):
+        res = self.act(task2, store=store, tracker=tracker, llm=llm,
+                       log=_lg, toolsets=toolsets,
+                       model=model, fresh_reason=fresh_reason, sandbox=True)
+        if (getattr(res, "blocked", False)
+                and "CONTEXT_LIMIT" in str(getattr(res, "reason", "") or "")):
+            # 会话槽交接已达上限（max_handoffs 闸；交接计数是**槽位终身账**，
+            # 见 agents/handoff.py handoff_count）。续槽在预算闸处必然再封，
+            # 返回 rc=1 空输出。审查者判的是**当下的材料**，没有必须继承的
+            # 记忆——就地重开一条新会话重跑（同一裁判），而不是把空输出上交
+            # 流程层被当"上游抖动"pause/resume 空转（实测 2026-11-12
+            # replay-wp7e 终审槽封死后空转 5+ 个周期）。只重试一次：新会话
+            # 自身再撞闸就照常上交，由 FinalRetry 的下一轮 fresh 兜底。
+            _lg("  ↻ 复核槽交接已达上限——审查者无记忆依赖，重开新会话重跑")
+            res = self.act(task2, store=store, tracker=tracker, llm=llm,
+                           log=_lg, toolsets=toolsets, model=model,
+                           fresh_reason="复核槽交接已达上限，重开审查会话",
+                           sandbox=True)
+        return res
+
+    def _inspect_escape_check(self, task: AgentTask, store, real_state,
+                              snap, res, _lg) -> None:
+        """真实工作区完整性：评审会话跑在副本里，真目录若被动了 = 越狱。"""
+        if snap is not None and _git_state(task.cwd) != real_state:
+            _lg("  ⚠ 评审会话写入了真实工作区（应在副本里跑）——已记入账本")
+            try:
+                if store is not None and getattr(task, "topic", ""):
+                    store.append_event(task.topic, {
+                        "event": "review.escaped", "who": self.role,
+                        "session": res.session_id})
+            except Exception:  # noqa: BLE001  # noqa: swallow（账本写不进也要把报警打出来）
+                pass
+
+    def _inspect_judge_obj(self, res, _lg) -> dict:
+        obj = _verdict_obj(res, _lg)
+        if (not _judged(obj) and str(res.out or "").strip()
+                and str(getattr(res, "model", "") or "").strip()):
+            # 裁决**答了话但不可解析**：session 层的形状检测只认音频整段和
+            # canned 短语，Copilot 网页文本/乱码这类第三类垃圾漏到这一层
+            # （实测 8 条 rc=0 垃圾裁决进 final.infra）。给这个模型记一次软
+            # 失败：不记的话供给学习与冷却永远不知道它在裁决位产垃圾，
+            # 下一轮终审还选它，垃圾循环到下一个 topic。cool=600 同 noop
+            # 口径；fails+1 让 ok_rate 学习一并看到。
+            try:
+                from agent_stack.gateways.model import policy as _PVG
+                _PVG.fail(str(res.model), "gateway",
+                          reason="verdict 输出不可解析 cool=600")
+            except Exception:  # noqa: BLE001  # noqa: swallow（供给状态写不进不影响裁决流）
+                pass
+        return obj
+
+    def _inspect_floor(self, task: AgentTask, store):
+        try:
+            from agent_stack.core import workflow_profile as WP
+            return WP.depth_floor(store, str(getattr(task, "topic", "") or ""))
+        except Exception:  # noqa: BLE001  # noqa: swallow（画像读不到=全局下限）
+            return None
+
+    def _inspect_effort_check(self, task2: AgentTask, res, obj: dict, *,
+                              store, tracker, llm, _lg, toolsets, model: str,
+                              executable: bool, floor):
+        """深度下限：effort 从会话库读（不采信模型自述）。不达标 → 换新会话
+        重派一次；仍不达标 → shallow=True 上交（调用方不烧轮次）。
+
+        三道止损，都是 2026-11-06 现场付过学费的：
+          · 重派之后**必须换新裁决**。原来只换了 `res`（用来盖 effort 与
+            会话号），`obj` 还是浅评审那一条答的——重派白花一整条会话的钱，
+            交回流程层的仍是原来那份判断。
+          · 没判成（verdict=error，多半是上游不可用）时不查深度：那条会话
+            根本没评审过任何东西，再为"浅"重派是把 infra 故障按两遍钱，
+            而 `_infra_gate` 已经在管这类重来了。
+          · 库里查不到这条会话（found=False）时也不判浅：测量不可核不等于
+            评审者偷懒。
+        """
+        effort = _session_effort(res.session_id)
+        shallow = _judged(obj) and _is_shallow(effort, _lg,
+                                               executable=executable,
+                                               floor=floor)
+        if shallow:
+            _lg(f"  ⊘ 浅评审（{effort}），重派一次新会话")
+            res = self.act(task2, store=store, tracker=tracker, llm=llm,
+                           log=_lg, toolsets=toolsets,
+                           model=model,
+                           fresh_reason="上一条评审会话太浅（shallow_review），重派")
+            obj = _verdict_obj(res, _lg)
+            effort = _session_effort(res.session_id)
+            shallow = _judged(obj) and _is_shallow(effort, _lg,
+                                                   executable=executable,
+                                                   floor=floor)
+            if shallow:
+                _lg("  ⊘ 重派后仍浅：按 shallow 上交，不烧本轮轮次")
+                try:
+                    obj.setdefault("reasons", []).append(
+                        "评审两次都不达深度下限（shallow_review），本结论不可信")
+                except Exception:  # noqa: BLE001  # noqa: swallow（obj 形状意外时保住主路径）
+                    pass
+        return res, obj, effort, shallow
+
     def inspect(self, task: AgentTask, *, store=None, tracker=None,
                 llm=None, log=None, model: str = "",
                 producer_model: str = "",
@@ -521,115 +651,21 @@ class Checker(Agent):
         if not executable:
             _lg("  ! 无隔离副本：禁用执行工具与 repro 重放，仅只读评审")
             fresh_reason = fresh_reason or "快照不可用，切换只读新会话"
-        res = self.act(task2, store=store, tracker=tracker, llm=llm,
-                       log=_lg, toolsets=toolsets,
-                       model=model, fresh_reason=fresh_reason, sandbox=True)
-        if (getattr(res, "blocked", False)
-                and "CONTEXT_LIMIT" in str(getattr(res, "reason", "") or "")):
-            # 会话槽交接已达上限（max_handoffs 闸；交接计数是**槽位终身账**，
-            # 见 agents/handoff.py handoff_count）。续槽在预算闸处必然再封，
-            # 返回 rc=1 空输出。审查者判的是**当下的材料**，没有必须继承的
-            # 记忆——就地重开一条新会话重跑（同一裁判），而不是把空输出上交
-            # 流程层被当"上游抖动"pause/resume 空转（实测 2026-11-12
-            # replay-wp7e 终审槽封死后空转 5+ 个周期）。只重试一次：新会话
-            # 自身再撞闸就照常上交，由 FinalRetry 的下一轮 fresh 兜底。
-            _lg("  ↻ 复核槽交接已达上限——审查者无记忆依赖，重开新会话重跑")
-            res = self.act(task2, store=store, tracker=tracker, llm=llm,
-                           log=_lg, toolsets=toolsets, model=model,
-                           fresh_reason="复核槽交接已达上限，重开审查会话",
-                           sandbox=True)
-
-        # 真实工作区完整性：评审会话跑在副本里，真目录若被动了 = 越狱
-        if snap is not None and _git_state(task.cwd) != real_state:
-            _lg("  ⚠ 评审会话写入了真实工作区（应在副本里跑）——已记入账本")
-            try:
-                if store is not None and getattr(task, "topic", ""):
-                    store.append_event(task.topic, {
-                        "event": "review.escaped", "who": self.role,
-                        "session": res.session_id})
-            except Exception:  # noqa: BLE001  # noqa: swallow（账本写不进也要把报警打出来）
-                pass
-
-        obj = _verdict_obj(res, _lg)
-        if (not _judged(obj) and str(res.out or "").strip()
-                and str(getattr(res, "model", "") or "").strip()):
-            # 裁决**答了话但不可解析**：session 层的形状检测只认音频整段和
-            # canned 短语，Copilot 网页文本/乱码这类第三类垃圾漏到这一层
-            # （实测 8 条 rc=0 垃圾裁决进 final.infra）。给这个模型记一次软
-            # 失败：不记的话供给学习与冷却永远不知道它在裁决位产垃圾，
-            # 下一轮终审还选它，垃圾循环到下一个 topic。cool=600 同 noop
-            # 口径；fails+1 让 ok_rate 学习一并看到。
-            try:
-                from agent_stack.gateways.model import policy as _PVG
-                _PVG.fail(str(res.model), "gateway",
-                          reason="verdict 输出不可解析 cool=600")
-            except Exception:  # noqa: BLE001  # noqa: swallow（供给状态写不进不影响裁决流）
-                pass
-        # 深度下限：effort 从会话库读（不采信模型自述）。不达标 → 换新会话
-        # 重派一次；仍不达标 → shallow=True 上交（调用方不烧轮次）。
-        #
-        # 三道止损，都是 2026-11-06 现场付过学费的：
-        #   · 重派之后**必须换新裁决**。原来只换了 `res`（用来盖 effort 与
-        #     会话号），`obj` 还是浅评审那一条答的——重派白花一整条会话的钱，
-        #     交回流程层的仍是原来那份判断。
-        #   · 没判成（verdict=error，多半是上游不可用）时不查深度：那条会话
-        #     根本没评审过任何东西，再为"浅"重派是把 infra 故障按两遍钱，
-        #     而 `_infra_gate` 已经在管这类重来了。
-        #   · 库里查不到这条会话（found=False）时也不判浅：测量不可核不等于
-        #     评审者偷懒。
-        effort = _session_effort(res.session_id)
-        floor = None
-        try:
-            from agent_stack.core import workflow_profile as WP
-            floor = WP.depth_floor(store, str(getattr(task, "topic", "") or ""))
-        except Exception:  # noqa: BLE001  # noqa: swallow（画像读不到=全局下限）
-            floor = None
-        shallow = _judged(obj) and _is_shallow(effort, _lg, executable=executable,
-                                               floor=floor)
-        if shallow:
-            _lg(f"  ⊘ 浅评审（{effort}），重派一次新会话")
-            res = self.act(task2, store=store, tracker=tracker, llm=llm,
-                           log=_lg, toolsets=toolsets,
-                           model=model,
-                           fresh_reason="上一条评审会话太浅（shallow_review），重派")
-            obj = _verdict_obj(res, _lg)
-            effort = _session_effort(res.session_id)
-            shallow = _judged(obj) and _is_shallow(effort, _lg,
-                                                   executable=executable,
-                                                   floor=floor)
-            if shallow:
-                _lg("  ⊘ 重派后仍浅：按 shallow 上交，不烧本轮轮次")
-                try:
-                    obj.setdefault("reasons", []).append(
-                        "评审两次都不达深度下限（shallow_review），本结论不可信")
-                except Exception:  # noqa: BLE001  # noqa: swallow（obj 形状意外时保住主路径）
-                    pass
+        res = self._inspect_act(task2, store=store, tracker=tracker, llm=llm,
+                                _lg=_lg, toolsets=toolsets, model=model,
+                                fresh_reason=fresh_reason)
+        self._inspect_escape_check(task, store, real_state, snap, res, _lg)
+        obj = self._inspect_judge_obj(res, _lg)
+        floor = self._inspect_floor(task, store)
+        res, obj, effort, shallow = self._inspect_effort_check(
+            task2, res, obj, store=store, tracker=tracker, llm=llm,
+            _lg=_lg, toolsets=toolsets, model=model,
+            executable=executable, floor=floor)
         obj = {**obj, "auditor_model": res.model, "producer_model": producer_model}
         v = to_verdict(obj, gate=self.gate, round_no=0)
         # Repro 重放（在评审副本里；blocker/major 必须给 cmd）
-        reps = {}
-        for d in v.issues:
-            if d.severity not in (DefectSeverity.BLOCKER.value,
-                                  DefectSeverity.MAJOR.value):
-                continue
-            cmd = str((d.repro or {}).get("cmd") or "").strip()
-            if not cmd:
-                reps[d.where or d.what[:40]] = "missing"
-                continue
-            if snap is None:
-                reps[d.where or d.what[:40]] = "unverified:no_snapshot"
-                continue
-            ok, detail = _replay_repro(cmd, snap)
-            reps[d.where or d.what[:40]] = "ok" if ok else f"fail:{detail[:60]}"
-        if reps:
-            issues = []
-            for d in v.issues:
-                key = d.where or d.what[:40]
-                if key in reps:
-                    ok = reps[key] == "ok"
-                    d = _replace(d, repro_ok=ok)
-                issues.append(d)
-            v = _replace(v, issues=issues)
+        reps = _replay_issues(v, snap)
+        v = _apply_repro(v, reps)
         v = _replace(v, effort={**effort, "repro": reps},
                      shallow=shallow)
         v = self._stamp_provenance(v, auditor=res.model, producer=producer_model)

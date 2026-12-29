@@ -217,45 +217,10 @@ def _run(argv: list[str], rule: dict, keep_raw: bool = False) -> dict:
         return {"cmd": " ".join(cmd), "rc": 1, "out": f"{type(exc).__name__}: {exc}"}
 
 
-def main() -> int:
-    ap = argparse.ArgumentParser(description="受限系统动作执行器")
-    ap.add_argument("plan")
-    ap.add_argument("--dry-run", action="store_true")
-    args = ap.parse_args()
-
-    try:
-        plan = _loads(Path(args.plan).read_text(encoding="utf-8"))
-    except Exception as exc:  # noqa: BLE001
-        plan = None
-    if not isinstance(plan, dict):
-        print(json.dumps({"ok": False, "reason": "计划文件读不出来或不是 JSON 对象"},
-                         ensure_ascii=False))
-        return 1
-
-    cmds = [str(x) for x in (plan.get("commands") or [])]
-    verifies = [str(x) for x in (plan.get("verify_commands") or [])]
-    rollbacks = [str(x) for x in (plan.get("rollback_commands") or [])]
-    # 数值断言：`verify_commands` 只能表达"退出码 0"，写不出"内存应等于 512MiB"。
-    # 每条 {"cmd": <白名单命令>, "path": "[0].HostConfig.Memory",
-    #       "op": "==|!=|>|>=|<|<=|contains", "value": ...}
-    asserts = [a for a in (plan.get("asserts") or []) if isinstance(a, dict)]
-
-    if not cmds:
-        print(json.dumps({"ok": False, "reason": "没有要执行的命令"}, ensure_ascii=False))
-        return 1
-    if not verifies and not asserts:
-        # 既没有验证命令、也没有数值断言 = 无法判断是否成功，按"未验证"拒绝。
-        # 断言本身就是一种验证（而且更硬），所以它可以顶替 verify_commands。
-        print(json.dumps({"ok": False, "reason": "缺少验证命令（无法判断是否生效）"},
-                         ensure_ascii=False))
-        return 1
-
-    rules = load_rules()
-    # 四条列表都要过白名单——包括回滚和断言，否则它们可能被用来做别的事
+def _validate_groups(rules: dict, groups) -> tuple[list[dict], list[dict]]:
+    """四条命令列表一起过白名单；返回 (validated, bad)。"""
     validated, bad = [], []
-    for group, items in (("commands", cmds), ("verify", verifies),
-                         ("rollback", rollbacks),
-                         ("assert", [str(a.get("cmd") or "") for a in asserts])):
+    for group, items in groups:
         for c in items:
             ok, info, rule, argv = validate(c, rules)
             if ok:
@@ -263,17 +228,28 @@ def main() -> int:
                                   "timeout": rule.get("timeout")})
             else:
                 bad.append({"group": group, "cmd": c, "reason": info})
+    return validated, bad
 
-    if bad:
-        print(json.dumps({"ok": False, "reason": bad[0]["reason"], "rejected": bad,
-                          "validated": validated}, ensure_ascii=False))
-        return 1
 
-    if args.dry_run:
-        print(json.dumps({"ok": True, "dry_run": True, "validated": validated},
-                         ensure_ascii=False))
-        return 0
+def _run_rollback(rollbacks: list[str], rules: dict) -> list[dict]:
+    rb = []
+    for rc_cmd in rollbacks:
+        _o, _r2, rule2, argv2 = validate(rc_cmd, rules)
+        s = _run(argv2, rule2)
+        s["phase"] = "rollback"
+        rb.append(s)
+    return rb
 
+
+def _rollback_ok(rb: list[dict]) -> bool:
+    # rolled_back 必须反映**回滚是否成功**，不是"有没有回滚命令"。
+    # 原来写 bool(rb)：回滚命令 rc=1/超时也返回 true，调用方
+    # （life.py）就以为系统已回到安全状态，实际停在改了一半的配置上。
+    # 这是自主执行路径，没有人会去复核，所以这里必须说真话。
+    return bool(rb) and all(x.get("rc") == 0 for x in rb)
+
+
+def _run_commands(cmds: list[str], rules: dict) -> tuple[list[dict], dict | None]:
     steps = []
     for c in cmds:
         _ok, _rid, rule, argv = validate(c, rules)
@@ -281,22 +257,11 @@ def main() -> int:
         step["phase"] = "do"
         steps.append(step)
         if step["rc"] != 0:
-            # 执行阶段失败：直接回滚，不跑验证
-            rb = []
-            for rc_cmd in rollbacks:
-                _o, _r2, rule2, argv2 = validate(rc_cmd, rules)
-                s = _run(argv2, rule2); s["phase"] = "rollback"; rb.append(s)
-            # rolled_back 必须反映**回滚是否成功**，不是"有没有回滚命令"。
-            # 原来写 bool(rb)：回滚命令 rc=1/超时也返回 true，调用方
-            # （life.py）就以为系统已回到安全状态，实际停在改了一半的配置上。
-            # 这是自主执行路径，没有人会去复核，所以这里必须说真话。
-            rb_ok = bool(rb) and all(x.get("rc") == 0 for x in rb)
-            print(json.dumps({"ok": False, "reason": f"执行失败：{step['cmd']} rc={step['rc']}",
-                              "steps": steps, "rollback": rb, "rolled_back": rb_ok,
-                              "rollback_failed": [x.get("cmd") for x in rb if x.get("rc") != 0]},
-                             ensure_ascii=False))
-            return 1
+            return steps, step
+    return steps, None
 
+
+def _run_verify(verifies: list[str], rules: dict) -> tuple[list[dict], str]:
     vsteps = []
     failed = ""
     for c in verifies:
@@ -307,7 +272,11 @@ def main() -> int:
         if s["rc"] != 0:
             failed = s["cmd"]
             break
+    return vsteps, failed
 
+
+def _run_asserts(asserts: list[dict], rules: dict,
+                 failed: str) -> tuple[list[dict], str]:
     # ── 数值断言 ──────────────────────────────────────────────
     # 在 verify 之后跑：先确认"命令确实执行成功"，再确认"结果真的是想要的数值"。
     # 断言命令本身也要过白名单（上面已校验），所以它只能是只读动作，改不了状态。
@@ -331,21 +300,73 @@ def main() -> int:
             failed = (f"断言未通过：{s['path'] or '（整体）'} {s['op']} {s['want']}"
                       f"（实际 {got!r}，rc={s['rc']}）")
             break
+    return asteps, failed
 
-    if failed:
-        rb = []
-        for rc_cmd in rollbacks:
-            _o, _r2, rule2, argv2 = validate(rc_cmd, rules)
-            s = _run(argv2, rule2); s["phase"] = "rollback"; rb.append(s)
-        rb_ok = bool(rb) and all(x.get("rc") == 0 for x in rb)
-        print(json.dumps({"ok": False, "reason": f"验证未通过：{failed}",
-                          "steps": steps, "verify": vsteps, "asserts": asteps,
-                          "rollback": rb,
-                          "rolled_back": rb_ok,
-                          "rollback_failed": [x.get("cmd") for x in rb if x.get("rc") != 0]},
+
+def _fail(reason: str, **extra) -> int:
+    print(json.dumps({"ok": False, "reason": reason, **extra},
+                     ensure_ascii=False))
+    return 1
+
+
+def _plan_lists(plan: dict):
+    cmds = [str(x) for x in (plan.get("commands") or [])]
+    verifies = [str(x) for x in (plan.get("verify_commands") or [])]
+    rollbacks = [str(x) for x in (plan.get("rollback_commands") or [])]
+    asserts = [a for a in (plan.get("asserts") or []) if isinstance(a, dict)]
+    return cmds, verifies, rollbacks, asserts
+
+
+def _rollback_payload(rb: list[dict]) -> dict:
+    return {"rollback": rb, "rolled_back": _rollback_ok(rb),
+            "rollback_failed": [x.get("cmd") for x in rb
+                                if x.get("rc") != 0]}
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description="受限系统动作执行器")
+    ap.add_argument("plan")
+    ap.add_argument("--dry-run", action="store_true")
+    args = ap.parse_args()
+
+    try:
+        plan = _loads(Path(args.plan).read_text(encoding="utf-8"))
+    except Exception as exc:  # noqa: BLE001
+        plan = None
+    if not isinstance(plan, dict):
+        return _fail("计划文件读不出来或不是 JSON 对象")
+    cmds, verifies, rollbacks, asserts = _plan_lists(plan)
+    if not cmds:
+        return _fail("没有要执行的命令")
+    if not verifies and not asserts:
+        # 既没有验证命令、也没有数值断言 = 无法判断是否成功，按"未验证"拒绝。
+        # 断言本身就是一种验证（而且更硬），所以它可以顶替 verify_commands。
+        return _fail("缺少验证命令（无法判断是否生效）")
+
+    rules = load_rules()
+    # 四条列表都要过白名单——包括回滚和断言，否则它们可能被用来做别的事
+    validated, bad = _validate_groups(rules, (
+        ("commands", cmds), ("verify", verifies), ("rollback", rollbacks),
+        ("assert", [str(a.get("cmd") or "") for a in asserts])))
+    if bad:
+        return _fail(bad[0]["reason"], rejected=bad, validated=validated)
+    if args.dry_run:
+        print(json.dumps({"ok": True, "dry_run": True, "validated": validated},
                          ensure_ascii=False))
-        return 1
+        return 0
 
+    steps, failed_step = _run_commands(cmds, rules)
+    if failed_step is not None:
+        # 执行阶段失败：直接回滚，不跑验证
+        rb = _run_rollback(rollbacks, rules)
+        return _fail(f"执行失败：{failed_step['cmd']} rc={failed_step['rc']}",
+                     steps=steps, **_rollback_payload(rb))
+    vsteps, failed = _run_verify(verifies, rules)
+    asteps, failed = _run_asserts(asserts, rules, failed)
+    if failed:
+        rb = _run_rollback(rollbacks, rules)
+        return _fail(f"验证未通过：{failed}", steps=steps, verify=vsteps,
+                     asserts=asteps, **_rollback_payload(rb))
     print(json.dumps({"ok": True, "steps": steps, "verify": vsteps,
                       "asserts": asteps}, ensure_ascii=False))
     return 0

@@ -547,6 +547,170 @@ class OrcaDriver:
                          meta={"protocol": PROTOCOL, **meta})
 
     # ── 主流程 ────────────────────────────────────────────────────
+    def _start_run_task(self, started: float, req: RunRequest, title: str,
+                        meta: dict, budget):
+        """建 Run + Task；成功返回 (run_id, task_id)，失败返回 RunResult。"""
+        # 2) 建 Run + Task。objective/spec 带角色与提示词全文：
+        #    worker 的 spec 就是这一轮的任务书，不截断。
+        rc, run_payload, err = self._call(
+            ["orchestration", "run-create", "--objective", title, "--json"],
+            req.cwd, budget())
+        if rc != 0:
+            return self._fail(started, f"Orca run-create 失败：{err}", meta)
+        run_id = _find_id(run_payload, "runId", "run_id", "id")
+        if not run_id:
+            return self._fail(
+                started, "Orca run-create 未返回 run id（命令面可能已变动）",
+                meta)
+        meta["run_id"] = run_id
+
+        rc, task_payload, err = self._call(
+            ["orchestration", "task-create", "--spec", req.prompt,
+             "--task-title", title, "--run", run_id, "--json"],
+            req.cwd, budget())
+        if rc != 0:
+            return self._fail(started, f"Orca task-create 失败：{err}", meta)
+        task_id = _find_id(task_payload, "taskId", "task_id", "id")
+        if not task_id:
+            return self._fail(
+                started, "Orca task-create 未返回 task id（命令面可能已变动）",
+                meta)
+        meta["task_id"] = task_id
+        return run_id, task_id
+
+    def _dispatch_worker(self, started: float, req: RunRequest, task_id: str,
+                         run_id: str, meta: dict, agent: str, budget):
+        """派 worker；成功返回 dispatch_id（可能为空串），失败返回 RunResult。"""
+        # 3) 派 worker。不传任何跳权限参数（见模块 docstring 的冲突说明）。
+        start_args = ["orchestration", "worker-start", "--task", task_id,
+                      "--worktree", self.worktree, "--run", run_id]
+        if self.worktree != "current":
+            start_args += ["--name", f"{req.role}-{task_id[-8:]}"]
+        if agent:
+            start_args += ["--agent", agent]
+            meta["agent"] = agent
+        else:
+            start_args += ["--terminal", self.terminal]
+            meta["terminal"] = self.terminal
+        if self.model:
+            start_args += ["--model", self.model]
+        start_args.append("--json")
+        rc, start_payload, err = self._call(start_args, req.cwd, budget())
+        if rc != 0:
+            return self._fail(started, f"Orca worker-start 失败：{err}", meta)
+        dispatch_id = _find_id(start_payload, "dispatchId", "dispatch_id", "id")
+        if dispatch_id:
+            meta["dispatch_id"] = dispatch_id
+        return dispatch_id
+
+    def _claim_done(self, msg: dict, task_id: str, dispatch_id: str,
+                    fallback: dict | None):
+        """认领一条 worker_done；返回 (可接受消息|None, fallback, 重复记录|None)。"""
+        mtid = _msg_field(msg, "taskId", "task_id", "task-id")
+        # 恰好一次：同批/跨批重复投递只认第一次认领，
+        # 重复的记进 meta，不重复映射结果（哪怕重复
+        # 那条 outcome 不同也不翻案）。无 dispatch id
+        # 时无法组幂等键，保持旧口径直接认（_done 仍
+        # 校验 outcome，不伪造成功）。
+        mdid = _msg_field(msg, "dispatchId", "dispatch_id") or dispatch_id
+        claimed = True
+        if mdid:
+            try:
+                claimed = self._done_ledger.claim(
+                    HandoffPayload(
+                        task_id=mtid or task_id,
+                        dispatch_id=mdid,
+                        outcome=_msg_field(msg, "outcome").lower()
+                        or "succeeded"))
+            except HandoffValidationError:
+                # outcome 非二值等非法完成信号：不占
+                # 幂等键、也不挡后续合法信号；整批
+                # 没有合法认领时才交给 _done 判失败。
+                if fallback is None:
+                    fallback = msg
+                return None, fallback, None
+        dup = {"task_id": mtid or task_id, "dispatch_id": mdid,
+               "outcome": _msg_field(msg, "outcome"),
+               "subject": _msg_field(msg, "subject")}
+        if claimed:
+            return msg, fallback, dup
+        return None, fallback, dup
+
+    def _notice_record(self, msg: dict, mtype: str, mtid: str) -> dict:
+        return {
+            "type": mtype or "unknown",
+            "subject": _msg_field(msg, "subject"),
+            "body": _msg_field(msg, "body")[:500],
+            "task_id": mtid,
+            "dispatch_id": _msg_field(msg, "dispatchId", "dispatch_id"),
+            # 回推定位字段（第十批）：escalation 的
+            # approval payload 可能嵌在 payload 里，
+            # _find_id 容忍形状漂移；缺失留空，
+            # gate 回推时记 unsupported 不猜。
+            "approval_id": _find_id(msg, "approvalId", "approval_id"),
+            "allowed_actions": _allowed_actions(msg),
+            "person_only": _person_only(msg),
+            "message_id": _msg_field(msg, "messageId", "message_id", "id"),
+            "thread_id": _msg_field(msg, "threadId", "thread_id")}
+
+    def _poll_inbox(self, started: float, req: RunRequest, run_id: str,
+                    task_id: str, dispatch_id: str, meta: dict,
+                    deadline: float, timeout: int, budget) -> RunResult:
+        """轮询收件箱直到匹配 taskId 的 worker_done / 超时 / 停机。"""
+        # 4) 轮询收件箱直到匹配 taskId 的 worker_done / 超时 / 停机。
+        notices: list[dict] = []
+        duplicates: list[dict] = []
+        while True:
+            if SHUTDOWN.requested():
+                return RunResult(
+                    rc=SHUTDOWN.STOPPED_RC, stopped=True,
+                    error=(f"停止中：Orca worker 可能仍在跑"
+                           f"（task={task_id} dispatch={dispatch_id or '?'}），"
+                           "等待方退出"),
+                    elapsed=round(time.time() - started, 1),
+                    meta={"protocol": PROTOCOL, **meta, "notices": notices})
+            rc, payload, err = self._call(
+                ["orchestration", "check", "--run", run_id, "--json"],
+                req.cwd, budget())
+            if rc == 0:
+                accepted: dict | None = None
+                fallback: dict | None = None
+                for msg in _messages(payload):
+                    mtype = _msg_field(msg, "type")
+                    mtid = _msg_field(msg, "taskId", "task_id", "task-id")
+                    if mtype == "worker_done" and mtid in ("", task_id):
+                        candidate, fallback, dup = self._claim_done(
+                            msg, task_id, dispatch_id, fallback)
+                        if candidate is not None and accepted is None:
+                            accepted = candidate
+                        elif dup is not None:
+                            duplicates.append(dup)
+                        continue
+                    if mtype in _NOTICE_TYPES or mtype:
+                        # escalation/question 等：记录后继续等，绝不擅自批准，
+                        # 也绝不把通知误判成完成。
+                        notice = self._notice_record(msg, mtype, mtid)
+                        self._maybe_gate(notice, req)
+                        notices.append(notice)
+                chosen = accepted if accepted is not None else fallback
+                if chosen is not None:
+                    return self._done(
+                        started, req, chosen,
+                        {**meta, "duplicate_worker_done": duplicates},
+                        notices, dispatch_id)
+            # check 失败（runtime 重启等瞬时故障）不立即判死：等到整体超时
+            # 再如实报最后一次错误；worker 可能已经干完了。
+            if time.time() >= deadline:
+                detail = f"；最后一次 check 错误：{err}" if rc != 0 else ""
+                return self._fail(
+                    started,
+                    f"等待 Orca worker_done 超时（{timeout}s）："
+                    f"task={task_id} dispatch={dispatch_id or '?'} run={run_id}；"
+                    "超时不等于 worker 失败，它可能仍在 Orca 里跑，"
+                    f"可用 dispatch id 在 Orca 里恢复查看{detail}",
+                    {**meta, "notices": notices}, rc=TIMEOUT_RC)
+            time.sleep(min(self.poll_s, max(0.05, deadline - time.time())))
+
     def run(self, req: RunRequest) -> RunResult:
         started = time.time()
         timeout = int(req.timeout or self.timeout_s)
@@ -590,153 +754,19 @@ class OrcaDriver:
                 "（确认 Orca 桌面端/headless serve 在运行且实验性编排已启用）",
                 meta)
 
-        # 2) 建 Run + Task。objective/spec 带角色与提示词全文：
-        #    worker 的 spec 就是这一轮的任务书，不截断。
         title = f"{req.role}: {req.prompt.strip().splitlines()[0][:80]}" \
             if req.prompt.strip() else req.role
-        rc, run_payload, err = self._call(
-            ["orchestration", "run-create", "--objective", title, "--json"],
-            req.cwd, budget())
-        if rc != 0:
-            return self._fail(started, f"Orca run-create 失败：{err}", meta)
-        run_id = _find_id(run_payload, "runId", "run_id", "id")
-        if not run_id:
-            return self._fail(
-                started, "Orca run-create 未返回 run id（命令面可能已变动）",
-                meta)
-        meta["run_id"] = run_id
-
-        rc, task_payload, err = self._call(
-            ["orchestration", "task-create", "--spec", req.prompt,
-             "--task-title", title, "--run", run_id, "--json"],
-            req.cwd, budget())
-        if rc != 0:
-            return self._fail(started, f"Orca task-create 失败：{err}", meta)
-        task_id = _find_id(task_payload, "taskId", "task_id", "id")
-        if not task_id:
-            return self._fail(
-                started, "Orca task-create 未返回 task id（命令面可能已变动）",
-                meta)
-        meta["task_id"] = task_id
-
-        # 3) 派 worker。不传任何跳权限参数（见模块 docstring 的冲突说明）。
-        start_args = ["orchestration", "worker-start", "--task", task_id,
-                      "--worktree", self.worktree, "--run", run_id]
-        if self.worktree != "current":
-            start_args += ["--name", f"{req.role}-{task_id[-8:]}"]
-        if agent:
-            start_args += ["--agent", agent]
-            meta["agent"] = agent
-        else:
-            start_args += ["--terminal", self.terminal]
-            meta["terminal"] = self.terminal
-        if self.model:
-            start_args += ["--model", self.model]
-        start_args.append("--json")
-        rc, start_payload, err = self._call(start_args, req.cwd, budget())
-        if rc != 0:
-            return self._fail(started, f"Orca worker-start 失败：{err}", meta)
-        dispatch_id = _find_id(start_payload, "dispatchId", "dispatch_id", "id")
-        if dispatch_id:
-            meta["dispatch_id"] = dispatch_id
-
-        # 4) 轮询收件箱直到匹配 taskId 的 worker_done / 超时 / 停机。
-        notices: list[dict] = []
-        duplicates: list[dict] = []
-        while True:
-            if SHUTDOWN.requested():
-                return RunResult(
-                    rc=SHUTDOWN.STOPPED_RC, stopped=True,
-                    error=(f"停止中：Orca worker 可能仍在跑"
-                           f"（task={task_id} dispatch={dispatch_id or '?'}），"
-                           "等待方退出"),
-                    elapsed=round(time.time() - started, 1),
-                    meta={"protocol": PROTOCOL, **meta, "notices": notices})
-            rc, payload, err = self._call(
-                ["orchestration", "check", "--run", run_id, "--json"],
-                req.cwd, budget())
-            if rc == 0:
-                accepted: dict | None = None
-                fallback: dict | None = None
-                for msg in _messages(payload):
-                    mtype = _msg_field(msg, "type")
-                    mtid = _msg_field(msg, "taskId", "task_id", "task-id")
-                    if mtype == "worker_done" and mtid in ("", task_id):
-                        # 恰好一次：同批/跨批重复投递只认第一次认领，
-                        # 重复的记进 meta，不重复映射结果（哪怕重复
-                        # 那条 outcome 不同也不翻案）。无 dispatch id
-                        # 时无法组幂等键，保持旧口径直接认（_done 仍
-                        # 校验 outcome，不伪造成功）。
-                        mdid = _msg_field(msg, "dispatchId", "dispatch_id") \
-                            or dispatch_id
-                        claimed = True
-                        if mdid:
-                            try:
-                                claimed = self._done_ledger.claim(
-                                    HandoffPayload(
-                                        task_id=mtid or task_id,
-                                        dispatch_id=mdid,
-                                        outcome=_msg_field(
-                                            msg, "outcome").lower()
-                                        or "succeeded"))
-                            except HandoffValidationError:
-                                # outcome 非二值等非法完成信号：不占
-                                # 幂等键、也不挡后续合法信号；整批
-                                # 没有合法认领时才交给 _done 判失败。
-                                if fallback is None:
-                                    fallback = msg
-                                continue
-                        if claimed and accepted is None:
-                            accepted = msg
-                        else:
-                            duplicates.append({
-                                "task_id": mtid or task_id,
-                                "dispatch_id": mdid,
-                                "outcome": _msg_field(msg, "outcome"),
-                                "subject": _msg_field(msg, "subject")})
-                        continue
-                    if mtype in _NOTICE_TYPES or mtype:
-                        # escalation/question 等：记录后继续等，绝不擅自批准，
-                        # 也绝不把通知误判成完成。
-                        notice = {
-                            "type": mtype or "unknown",
-                            "subject": _msg_field(msg, "subject"),
-                            "body": _msg_field(msg, "body")[:500],
-                            "task_id": mtid,
-                            "dispatch_id": _msg_field(
-                                msg, "dispatchId", "dispatch_id"),
-                            # 回推定位字段（第十批）：escalation 的
-                            # approval payload 可能嵌在 payload 里，
-                            # _find_id 容忍形状漂移；缺失留空，
-                            # gate 回推时记 unsupported 不猜。
-                            "approval_id": _find_id(
-                                msg, "approvalId", "approval_id"),
-                            "allowed_actions": _allowed_actions(msg),
-                            "person_only": _person_only(msg),
-                            "message_id": _msg_field(
-                                msg, "messageId", "message_id", "id"),
-                            "thread_id": _msg_field(
-                                msg, "threadId", "thread_id")}
-                        self._maybe_gate(notice, req)
-                        notices.append(notice)
-                chosen = accepted if accepted is not None else fallback
-                if chosen is not None:
-                    return self._done(
-                        started, req, chosen,
-                        {**meta, "duplicate_worker_done": duplicates},
-                        notices, dispatch_id)
-            # check 失败（runtime 重启等瞬时故障）不立即判死：等到整体超时
-            # 再如实报最后一次错误；worker 可能已经干完了。
-            if time.time() >= deadline:
-                detail = f"；最后一次 check 错误：{err}" if rc != 0 else ""
-                return self._fail(
-                    started,
-                    f"等待 Orca worker_done 超时（{timeout}s）："
-                    f"task={task_id} dispatch={dispatch_id or '?'} run={run_id}；"
-                    "超时不等于 worker 失败，它可能仍在 Orca 里跑，"
-                    f"可用 dispatch id 在 Orca 里恢复查看{detail}",
-                    {**meta, "notices": notices}, rc=TIMEOUT_RC)
-            time.sleep(min(self.poll_s, max(0.05, deadline - time.time())))
+        started_ids = self._start_run_task(started, req, title, meta, budget)
+        if isinstance(started_ids, RunResult):
+            return started_ids
+        run_id, task_id = started_ids
+        dispatched = self._dispatch_worker(
+            started, req, task_id, run_id, meta, agent, budget)
+        if isinstance(dispatched, RunResult):
+            return dispatched
+        dispatch_id = dispatched
+        return self._poll_inbox(started, req, run_id, task_id, dispatch_id,
+                                meta, deadline, timeout, budget)
 
     # ── 只读查询（第二十三批，命令面核实见模块 docstring）──────
     def list_tasks(self, cwd=None, run_id: str = "") -> list[dict]:

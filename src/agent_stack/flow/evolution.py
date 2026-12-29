@@ -56,7 +56,8 @@ __all__ = [
     "mark_selected", "mark_evaluation_failed", "mark_outcome",
     "expire_stale", "proposals", "pending", "score_proposal",
     "select_next", "track_record", "summary", "reconcile",
-    "research_memory",
+    "research_memory", "record_verification", "verification_due",
+    "verify_landed",
 ]
 
 STATES = ("proposed", "selected", "landed", "failed",
@@ -160,6 +161,20 @@ def _fold(events: list[dict]) -> dict[str, dict]:
         cur = out.get(pid)
         if cur is None:
             continue
+        if kind == "verified":
+            # 兑现验证不是状态转移：landed 之后观察窗满才判
+            # confirmed/regressed/inconclusive，结论挂在行上供
+            # fitness/战绩消费。重复验证只认第一次终判
+            # （confirmed/regressed），inconclusive 可被后续
+            # 样本补齐后的终判覆盖。
+            if cur["state"] != "landed":
+                continue
+            prev = (cur.get("verification") or {}).get("verdict")
+            if prev in ("confirmed", "regressed"):
+                continue
+            cur["verification"] = dict(e.get("verification") or {})
+            cur["history"].append(e)
+            continue
         if kind not in _TRANSITIONS.get(cur["state"], set()):
             continue
         cur["state"] = kind
@@ -168,6 +183,8 @@ def _fold(events: list[dict]) -> dict[str, dict]:
             cur["topic"] = str(e.get("topic") or "")
             cur["selected_at"] = e.get("at", "")
             cur["selected_ts"] = float(e.get("ts") or 0)
+            if isinstance(e.get("experiment"), dict):
+                cur["experiment"] = dict(e["experiment"])
         if kind in ("landed", "failed", "evaluation_failed", "expired"):
             cur["outcome"] = dict(e.get("outcome") or {})
             cur["closed_at"] = e.get("at", "")
@@ -204,8 +221,12 @@ def track_record(rows: list[dict] | None = None, *,
                          ("origin_kind", p.get("origin_kind") or "?")):
             g = out[dim].setdefault(
                 str(key), {"landed": 0, "failed": 0, "rate": None,
+                           "confirmed": 0, "regressed": 0,
                            "_fitness": []})
             g["landed" if p["state"] == "landed" else "failed"] += 1
+            verdict = (p.get("verification") or {}).get("verdict")
+            if verdict in ("confirmed", "regressed"):
+                g[verdict] += 1
             fit = fitness(p)
             if fit is not None:
                 g["_fitness"].append(fit)
@@ -279,16 +300,34 @@ def risk_grade(prop: dict, frozen: list[str] | None = None) -> str:
 
 
 def fitness(prop: dict) -> float | None:
-    """结局可比较分（借 life fitness 口径）：真交付为正、轮数扣分。
+    """结局可比较分：交付只是入场券，兑现才拿满分。
 
-    manual/infra 不进排名的原则落在这里：只有 landed/failed/
-    evaluation_failed 有分，needs_human/expired 返回 None。
+    此前 landed 直接 ~1.0，系统学的是"容易交付"而非"真的
+    变好"（Goodhart）。现在：landed 未验证封顶 0.6；观察窗
+    判定 confirmed 按 realized_rel 加分至 1.2；regressed
+    转负（交付了有害改动比没交付更糟）；inconclusive 0.3。
+    manual/infra 不进排名：needs_human/expired 返回 None。
     """
     state = prop.get("state")
     outcome = prop.get("outcome") or {}
     rounds = int(outcome.get("rounds_total") or 0)
     if state == "landed":
-        return round(1.0 - min(rounds, 10) * 0.05, 3)
+        base = 0.6 - min(rounds, 10) * 0.02
+        ver = prop.get("verification") or {}
+        verdict = ver.get("verdict")
+        if verdict == "confirmed":
+            rel = ver.get("realized_rel")
+            bonus = 0.4 + (min(float(rel), 0.5)
+                           if isinstance(rel, (int, float)) else 0.0)
+            return round(min(base + bonus, 1.2), 3)
+        if verdict == "regressed":
+            rel = ver.get("realized_rel")
+            penalty = 0.8 + (min(abs(float(rel)), 0.5)
+                             if isinstance(rel, (int, float)) else 0.0)
+            return round(base - penalty, 3)
+        if verdict == "inconclusive":
+            return round(min(base, 0.3), 3)
+        return round(base, 3)
     if state == "failed":
         return round(-1.0 - min(rounds, 10) * 0.02, 3)
     if state == "evaluation_failed":
@@ -318,7 +357,12 @@ def _score_static_parts(prop: dict, grade: str,
     parts["risk_grade"] = 0.1 if grade == "auto" else -0.1
     parts["origin"] = _score_origin(prop)
     evidence = prop.get("evidence") or []
-    parts["evidence"] = round(min(len(evidence), 4) * 0.08, 3)
+    # 防刷分：evidence 条数本身可文本膨胀。只给含可核验标记
+    # （数字/链接/路径/等式）的条目计分，纯形容词不算证据。
+    verifiable = sum(
+        1 for e in evidence
+        if re.search(r"\d|https?://|[/=]", str(e or "")))
+    parts["evidence"] = round(min(verifiable, 4) * 0.08, 3)
     src_kinds = {str(s.get("kind") or "") for s in (prop.get("sources") or [])
                  if isinstance(s, dict)}
     parts["sources"] = round(
@@ -334,6 +378,13 @@ def _score_static_parts(prop: dict, grade: str,
         parts["benefit"] = 0.15
     if re.search(r"\d", str(prop.get("expected_benefit") or "")):
         parts["quantified_benefit"] = 0.1
+    # 实验契约：带可证伪假设+可复测指标的提案优先于只有
+    # 自由文本收益的——前者落地后能被判兑现，后者永远无法
+    # 证明自己有用，学习信号也无从产生。
+    from agent_stack.flow.evolution_experiment import experiment_quality
+    eq = experiment_quality(prop)
+    if eq:
+        parts["experiment"] = round(eq * 0.25, 3)
     if weak_themes and prop.get("theme") in weak_themes:
         parts["weak_theme"] = 0.3
     return parts
@@ -362,6 +413,7 @@ def _score_history_parts(prop: dict, record: dict,
 def score_proposal(prop: dict, *, record: dict | None = None,
                    weak_themes: set | None = None,
                    frozen: list[str] | None = None,
+                   parent_fitness: float | None = None,
                    now: float | None = None) -> dict:
     """确定性价值评分。返回 {score, parts, eligible, needs_human, why}。
 
@@ -383,6 +435,13 @@ def score_proposal(prop: dict, *, record: dict | None = None,
     grade = risk_grade(prop, frozen=frozen)
     parts = _score_static_parts(prop, grade, weak_themes)
     _score_history_parts(prop, record or {}, parts, now)
+    if parent_fitness is not None and prop.get("parent_id"):
+        # 谱系潜力（DGM/HGM 父代选择的确定性版）：confirmed
+        # 谱系的后代优先探索；失败谱系的变体小额加分（已带
+        # 反思修正，不与全新提案同等看待），有界不压证据。
+        parts["lineage"] = round(
+            0.15 if parent_fitness > 0.6 else
+            0.05 if parent_fitness < 0 else 0.0, 3)
     score = round(sum(parts.values()), 3)
     return {"score": score, "parts": parts, "eligible": True,
             "needs_human": False, "risk_grade": grade,
@@ -399,13 +458,16 @@ def select_next(*, weak_themes: set | None = None,
     """
     rows = proposals(path=path)
     record = track_record(rows)
+    by_id = {p["id"]: p for p in rows}
     best = None
     for p in rows:
         if p["state"] != "proposed":
             continue
-        scored = score_proposal(p, record=record,
-                                weak_themes=weak_themes,
-                                frozen=frozen, now=now)
+        parent = by_id.get(str(p.get("parent_id") or ""))
+        scored = score_proposal(
+            p, record=record, weak_themes=weak_themes,
+            frozen=frozen, now=now,
+            parent_fitness=fitness(parent) if parent else None)
         if not scored["eligible"]:
             continue
         cand = {**p, "score": scored["score"],
@@ -417,20 +479,46 @@ def select_next(*, weak_themes: set | None = None,
     return best
 
 
-def _history_problem_index(existing: dict, ts: float) -> list[tuple[str, float]]:
-    """构建历史问题列表；终局超过冷却期的同类问题不再抑制重提。"""
-    history_problems: list[tuple[str, float]] = []
+def _history_problem_index(existing: dict, ts: float) -> list[tuple[str, str, str]]:
+    """构建历史问题列表 (id, problem)；终局超过冷却期的同类
+    问题不再抑制重提。带 id 是为了变体豁免能只排除父提案。"""
+    history_problems: list[tuple[str, str, str]] = []
     for p in existing.values():
         closed_ts = float(p.get("closed_ts") or 0)
         if p["state"] in TERMINAL_STATES and closed_ts and \
                 ts - closed_ts > REVISIT_COOLDOWN_S:
             continue  # 冷却期满：不再抑制同类重提
-        history_problems.append((str(p.get("problem") or ""), ts))
+        history_problems.append((str(p.get("id") or ""),
+                                 str(p.get("parent_id") or ""),
+                                 str(p.get("problem") or "")))
     return history_problems
 
 
+#: 每条父提案最多变体数：反思变异是进步通道，不是无限重试
+#: 通道——三代还不行说明方向本身有问题，等冷却/新证据。
+MAX_VARIANTS_PER_PARENT = 3
+
+
+def _is_legit_variant(raw: dict, existing: dict) -> bool:
+    """合法变体：parent 存在且已终局（或 landed 后 regressed）、
+    variant_note 写清改了什么、未超变体上限。"""
+    parent_id = str(raw.get("parent_id") or "").strip()
+    if not parent_id or not str(raw.get("variant_note") or "").strip():
+        return False
+    parent = existing.get(parent_id)
+    if parent is None:
+        return False
+    regressed = (parent.get("verification") or {}).get(
+        "verdict") == "regressed"
+    if parent["state"] not in TERMINAL_STATES and not regressed:
+        return False
+    siblings = sum(1 for p in existing.values()
+                   if str(p.get("parent_id") or "") == parent_id)
+    return siblings < MAX_VARIANTS_PER_PARENT
+
+
 def _evaluate_new_proposal(raw, existing: dict,
-                           history_problems: list[tuple[str, float]],
+                           history_problems: list[tuple[str, str, str]],
                            ts: float):
     """判定单条新提案。
 
@@ -456,7 +544,15 @@ def _evaluate_new_proposal(raw, existing: dict,
             return "suppress", {"id": pid, "reason":
                                 f"终局 {cur['state']} 冷却期内，"
                                 "不重复提案"}
-    nov = novelty(problem, [h for h, _ in history_problems])
+    # 合法变体豁免与父提案的相似抑制（变体本来就与父相似，
+    # 此前反思改进版与原样重提同罪、被新颖度检查一并杀掉，
+    # 失败只能进冷却、不能进化）；与其它历史仍须新颖。
+    parent_id = str(raw.get("parent_id") or "").strip()
+    legit = bool(parent_id) and _is_legit_variant(raw, existing)
+    pool = [prob for hid, hparent, prob in history_problems
+            if not (legit and (hid == parent_id
+                               or hparent == parent_id))]
+    nov = novelty(problem, pool)
     if not nov["novel"]:
         return "suppress", {"id": pid, "reason":
                             f"与历史提案相似度 {nov['max_similarity']}"
@@ -498,7 +594,7 @@ def record_proposals(new: list[dict], *, now: float | None = None,
                                         if prop.get("reuse_mode") == "reject"
                                         else "proposed"),
                       "proposed_ts": ts, "proposed_at": _fmt(ts)})
-        history_problems.append((problem, ts))
+        history_problems.append((pid, str(raw.get("parent_id") or ""), problem))
         existing[pid] = added[-1]
     persisted = _append(events, path) if events else True
     return {"added": added, "suppressed": suppressed,
@@ -506,7 +602,8 @@ def record_proposals(new: list[dict], *, now: float | None = None,
 
 
 def _transition(pid: str, kind: str, *, outcome: dict | None = None,
-                topic: str = "", now: float | None = None,
+                topic: str = "", experiment: dict | None = None,
+                now: float | None = None,
                 path: Path | None = None) -> bool:
     pid = str(pid or "").strip()
     if not pid:
@@ -521,13 +618,20 @@ def _transition(pid: str, kind: str, *, outcome: dict | None = None,
     if outcome:
         event["outcome"] = {k: v for k, v in outcome.items()
                             if v not in (None, "")}
+    if experiment:
+        event["experiment"] = experiment
     return _append([event], path)
 
 
-def mark_selected(pid: str, topic: str, *, now: float | None = None,
+def mark_selected(pid: str, topic: str, *,
+                  experiment: dict | None = None,
+                  now: float | None = None,
                   path: Path | None = None) -> bool:
+    """立项落账。experiment 是立项时实测基线的快照——提案在
+    队列里躺了多久，基线就有多过期；兑现判定必须对立项时
+    的真实世界负责，不是对提案时的。"""
     return _transition(pid, "selected", topic=str(topic or ""),
-                       now=now, path=path)
+                       experiment=experiment, now=now, path=path)
 
 
 def mark_evaluation_failed(pid: str, *, note: str = "",
@@ -630,6 +734,79 @@ def reconcile(store, *, now: float | None = None,
     return {"reconciled": done, "count": len(done)}
 
 
+def record_verification(pid: str, verification: dict, *,
+                        now: float | None = None,
+                        path: Path | None = None) -> bool:
+    """兑现判定落账。仅 landed 且未终判者可记（折叠侧同闸）。"""
+    pid = str(pid or "").strip()
+    if not pid or not isinstance(verification, dict):
+        return False
+    cur = _fold(_read_events(path)).get(pid)
+    if cur is None or cur["state"] != "landed":
+        return False
+    if (cur.get("verification") or {}).get("verdict") in (
+            "confirmed", "regressed"):
+        return False
+    ts = _now_ts(now)
+    clean = {k: v for k, v in verification.items()
+             if v not in (None, "")}
+    return _append([{"event": "verified", "id": pid, "ts": ts,
+                     "at": _fmt(ts), "verification": clean}], path)
+
+
+def verification_due(*, now: float | None = None,
+                     path: Path | None = None) -> list[dict]:
+    """观察窗已满、尚未终判的 landed 提案。"""
+    ts = _now_ts(now)
+    due = []
+    for p in proposals(path=path):
+        if p["state"] != "landed":
+            continue
+        if (p.get("verification") or {}).get("verdict") in (
+                "confirmed", "regressed"):
+            continue
+        exp = p.get("experiment") or {}
+        window = float(exp.get("window_days") or 7) * 86400
+        closed_ts = float(p.get("closed_ts") or 0)
+        if closed_ts and ts - closed_ts >= window:
+            due.append(p)
+    return due
+
+
+def verify_landed(metrics: dict, *, now: float | None = None,
+                  path: Path | None = None, log=None) -> dict:
+    """兑现验证清扫：窗满的 landed 提案对照当前指标判定。
+
+    metrics 由调用方采集（collect_internal_metrics），本函数
+    只做判定+落账。regressed 的提案在返回里单独列出，调用方
+    据此生成回滚/修复提案——验证不只记账，要触发纠正动作。
+    inconclusive 记账但允许后续样本补齐后重判（折叠侧放行）。
+    """
+    from agent_stack.flow.evolution_experiment import evaluate
+    log = log or (lambda m: None)
+    ts = _now_ts(now)
+    judged, regressed = [], []
+    for p in verification_due(now=ts, path=path):
+        elapsed = (ts - float(p.get("closed_ts") or ts)) / 86400
+        ver = evaluate(p.get("experiment") or {}, metrics,
+                       elapsed_days=elapsed)
+        if ver["verdict"] == "pending":
+            continue
+        # inconclusive 且此前已 inconclusive：不重复落账刷账本，
+        # 等样本/指标变化后 verdict 变化才记。
+        prev = (p.get("verification") or {}).get("verdict")
+        if ver["verdict"] == "inconclusive" and prev == "inconclusive":
+            continue
+        if record_verification(p["id"], ver, now=ts, path=path):
+            judged.append({"id": p["id"], **ver})
+            log(f"  · 兑现验证：{p['id']} → {ver['verdict']}"
+                f"（{ver['detail']}）")
+            if ver["verdict"] == "regressed":
+                regressed.append({**p, "verification": ver})
+    return {"judged": judged, "regressed": regressed,
+            "count": len(judged)}
+
+
 def _count_states(rows: list[dict]) -> dict[str, int]:
     counts: dict[str, int] = {}
     for p in rows:
@@ -640,10 +817,14 @@ def _count_states(rows: list[dict]) -> dict[str, int]:
 def _pending_top(rows: list[dict], record, now) -> list[dict]:
     """待选提案打分并按分数降序（最多由调用方截断）。"""
     pend = []
+    by_id = {p["id"]: p for p in rows}
     for p in rows:
         if p["state"] != "proposed":
             continue
-        scored = score_proposal(p, record=record, now=now)
+        parent = by_id.get(str(p.get("parent_id") or ""))
+        scored = score_proposal(
+            p, record=record, now=now,
+            parent_fitness=fitness(parent) if parent else None)
         pend.append({"id": p["id"], "source": p.get("source"),
                      "theme": p.get("theme"),
                      "problem": str(p.get("problem") or "")[:120],
@@ -704,6 +885,36 @@ def _recent_outcomes(recent: list[dict]) -> list[dict]:
             for p in recent[:10]]
 
 
+def pareto_front(pend: list[dict], rows: list[dict]) -> list[str]:
+    """待选提案的 Pareto 前沿（GEPA 多目标选择的确定性版）。
+
+    单标量 argmax 把成本/风险/价值压成一个数，权重手写且
+    从不校准；前沿保留非支配者（score 高、成本低、风险低
+    三维无一被全面压过），让"便宜安全但分略低"的提案在
+    诊断面可见，而不是被总分埋掉。选择仍走 select_next
+    确定性评分，前沿是可观测面 + 后续采样依据。
+    """
+    by_id = {p["id"]: p for p in rows}
+    cost_rank = {"small": 0, "medium": 1, "large": 2}
+    vecs = []
+    for x in pend:
+        if not x["eligible"]:
+            continue
+        p = by_id.get(x["id"]) or {}
+        vecs.append((x["id"], x["score"],
+                     -cost_rank.get(str(p.get("cost") or "").lower(), 1),
+                     1 if x["risk_grade"] == "auto" else 0))
+    front = []
+    for vid, *v in vecs:
+        dominated = any(
+            all(o >= m for o, m in zip(ov, v))
+            and any(o > m for o, m in zip(ov, v))
+            for oid, *ov in vecs if oid != vid)
+        if not dominated:
+            front.append(vid)
+    return front
+
+
 def summary(*, now: float | None = None,
             path: Path | None = None) -> dict:
     """一页进化状态：各状态计数、待选 Top、战绩、最近终局。"""
@@ -724,6 +935,11 @@ def summary(*, now: float | None = None,
     # 结局的提案单独点名——立项了不等于在推进，manager 应复盘
     # 是 topic 卡住还是对账漏了，而不是只看 in_flight 计数。
     stalled = _stalled_in_flight(rows, ts)
+    ver_counts: dict[str, int] = {}
+    for p in rows:
+        v = (p.get("verification") or {}).get("verdict")
+        if v:
+            ver_counts[v] = ver_counts.get(v, 0) + 1
     diagnostics = {
         "eligible_pending": eligible_n,
         "needs_human_pending": human_n,
@@ -731,6 +947,11 @@ def summary(*, now: float | None = None,
         "stalled_in_flight": stalled,
         "starvation": starvation,
         "next_revisit_ts": min(revisit) if revisit else None,
+        # 兑现验证面：landed 里多少已判、多少窗满待判——
+        # "交付了"与"证明变好了"在诊断里分开数。
+        "verification": ver_counts,
+        "verification_due": len(verification_due(now=ts, path=path)),
+        "pareto_front": pareto_front(pend, rows),
     }
     return {
         "counts": counts, "total": len(rows),

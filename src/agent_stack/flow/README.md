@@ -59,7 +59,7 @@
 | `engine_router.py` | 路由到 Quad；legacy topic 明确拒绝（已退役） |
 | `runner.py` | 推进器入口（恢复暂停、消费人工介入、按容量路由） |
 | `roles.py` | 可派角色注册表（`_RUNNABLE`） |
-| `autonomy.py` / `autonomy_roles.py` / `evolution.py` | 自主双角色（探索者向外 / 管理者向内）与自进化 |
+| `autonomy.py` / `autonomy_roles.py` / `evolution.py` / `evolution_experiment.py` | 自主双角色（探索者向外 / 管理者向内）与自进化（实验契约/兑现验证） |
 | `blackboard.py` / `workspace.py` | 黑板/WAL、项目级工作区/写锁/提交/验绿合并/冻结区 |
 | `cancel_queue.py` | 取消子树持久队列 |
 | `discovery.py` | 资源/技能发现 |

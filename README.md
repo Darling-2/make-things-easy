@@ -1,8 +1,9 @@
 <div align="center">
 
-# Agent Stack
+# mte
 
-**A multi-agent autonomous delivery system for complex tasks: decompose only when it pays, verify with evidence, and ship auditable deliverables.**
+**Make Things Easy — a self-hosted multi-agent delivery system for complex tasks.**
+**Decompose only when it pays, verify with evidence, and never call failure a success.**
 
 [![CI](https://github.com/Darling-2/make-things-easy/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/Darling-2/make-things-easy/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
@@ -13,20 +14,20 @@
 
 **English** · [简体中文](README.zh-CN.md)
 
-[![Agent Stack banner](docs/assets/banner.svg)](docs/ARCHITECTURE_ZH.md)
+[![mte banner](docs/assets/banner.svg)](docs/ARCHITECTURE_ZH.md)
 
-[30-second demo](#try-it-in-30-seconds) · [Why Agent Stack](#why-agent-stack) · [How it works](#how-it-works) · [Quick start](#quick-start) · [Safety](#safety-boundaries) · [Limits](#honest-limits) · [Docs](#documentation)
+[30-second demo](#try-it-in-30-seconds) · [Why mte](#why-mte) · [How it works](#how-it-works) · [Quick start](#quick-start) · [Safety](#safety-boundaries) · [Honest limits](#honest-limits) · [Docs](#documentation)
 
 </div>
 
 ## Try it in 30 seconds
 
-**No API key. No network. No third-party runtime dependencies.** Run the real Quad control plane end-to-end with a deterministic scripted agent (the verification command is genuinely executed):
+**No API key. No network. No third-party runtime dependencies.** Run the real Quad control plane end-to-end with a deterministic scripted agent — the verification command is genuinely executed:
 
 ```bash
 git clone https://github.com/Darling-2/make-things-easy.git
 cd make-things-easy
-python3 scripts/demo.py        # or: ./bin/agent-stack demo
+python3 scripts/demo.py
 ```
 
 ```
@@ -34,19 +35,25 @@ Unit 状态链  : MICRO_PLANNING → EXECUTING → AGGREGATING → MACRO_PLANNIN
 verify 命令  : python3 -m unittest -q test_greeting.py
   ✓ rc=0  Ran 3 tests in 0.000s  OK
 final_verify : True · scorecard: 100/100
-结果    : closed / COMPLETED · 5 步 · ~1.4s · 0 API keys · 0 network
+结果    : closed / COMPLETED · 5 步 · ~1.5s · 0 API keys · 0 network
 产物    : README.md, greeting.py, test_greeting.py
 ```
 
-[![Agent Stack 30-second demo](docs/assets/demo.svg)](docs/assets/demo.svg)
+[![mte 30-second demo](docs/assets/demo.svg)](docs/assets/demo.svg)
 
 The planner, agent and checker in this demo are **deterministic scripts** (`mode=fake`); the state machine, gates, verify execution, task brief, scorecard and delivery closure are the **real production code**. It proves the control plane works — not that a real model produces this quality. For real tasks, see [Quick start](#quick-start).
 
-## Why Agent Stack
+## What is mte?
 
-Most agent frameworks are either chat loops or fixed DAGs where the model decides when it is done. Agent Stack flips the authority: **models produce work and judgments; the program owns state, verification, commits and delivery.**
+mte turns one goal into a **Topic** with an isolated workspace, a recursive **Quad Unit** tree, a task brief, budgets, transcripts and a delivery package. A single deterministic control plane owns state, scheduling, verification, commits/merges and delivery closure. Models produce work and judgments; they never own authority. A model's claim of "done" is never evidence.
 
-| | Agent Stack | Typical agent frameworks | Coding agents (CLI/IDE) |
+It is built for long, complex development, research and operations tasks where decomposition, context isolation, independent verification and an audit trail matter. It is not a group chat, not a fixed pipeline of simulated job roles, and not a turnkey SaaS product.
+
+## Why mte?
+
+Most agent frameworks are either chat loops or fixed DAGs where the model decides when it is done. mte flips the authority: **models produce work and judgments; the program owns state, verification, commits and delivery.**
+
+| | mte | Typical agent frameworks | Coding agents (CLI/IDE) |
 |---|---|---|---|
 | Unit of work | Typed **Unit contract** (goal, deliverable, acceptance, write set, budget share) | Message / prompt / graph node | Session / turn |
 | Who decides "done" | Deterministic `verify_commands` + independent checker gates (C1/C2/E1/C3/C4/F1) | Model self-report or human | Model self-report |
@@ -56,22 +63,6 @@ Most agent frameworks are either chat loops or fixed DAGs where the model decide
 | Runtime footprint | **Python stdlib only**, runs on a 4 GB Raspberry Pi | Often many dependencies | Native binary + cloud service |
 
 If you want a turnkey SaaS or a chat-with-your-repo assistant, this is not it. If you want an inspectable, self-hosted runtime that can be trusted to attempt long tasks and **refuse to call failure a success**, keep reading.
-
-## What this is
-
-Agent Stack turns one goal into a **Topic** with an isolated workspace, a recursive **Quad Unit** tree, a task brief, budgets, transcripts and a delivery package. A single deterministic control plane owns state, scheduling, verification, commits/merges and delivery closure. Models produce work and judgments; they never own authority. A model's claim of "done" is never evidence.
-
-It is built for long, complex development, research and operations tasks where decomposition, context isolation, independent verification and an audit trail matter. It is not a group chat, not a fixed pipeline of simulated job roles, and not a turnkey SaaS product.
-
-## Design philosophy
-
-1. **Default to one capable lead agent.** Split only when parallel benefit + context-isolation benefit + risk-isolation benefit exceeds coordination, handoff, aggregation, checking, token and latency cost.
-2. **A Unit is a work contract**, not a persona: goal, deliverable, acceptance, interface, independence, write set, budget share and typed ports.
-3. **Evidence before decomposition.** Planners see a deterministic workspace index and may request bounded read-only excerpts before committing to a plan.
-4. **Production and judgment are separate.** Checkers are dispatched by the control plane; a producer cannot review itself.
-5. **The program owns authority.** Verify commands, state transitions, merges and delivery are executed deterministically.
-6. **Failure is localized, never disguised.** Failed children are quarantined for parent decision, replacement or explicit degradation; partial delivery cannot pass final review as success.
-7. **Measure, don't ritualize.** Attempt ledger, checker confidence and an equal-budget benchmark harness exist so strategy claims can be calibrated instead of asserted.
 
 ## How it works
 
@@ -90,6 +81,16 @@ flowchart TD
 ```
 
 Unit phases: `INIT → MICRO_PLANNING → EXPLORING → AGGREGATING → MACRO_PLANNING → EXECUTING → WAITING_CHILDREN → COMPLETED / FAILED`. Gates: C1 plan, C2 exploration, E1 execution, C3 aggregation, C4 split/execute decision, F1 root final review. Direct mode skips redundant review but still requires executable verification; rubric-only direct work is promoted to standard review.
+
+## Design principles
+
+1. **Default to one capable lead agent.** Split only when parallel benefit + context-isolation benefit + risk-isolation benefit exceeds coordination, handoff, aggregation, checking, token and latency cost.
+2. **A Unit is a work contract**, not a persona: goal, deliverable, acceptance, interface, independence, write set, budget share and typed ports.
+3. **Evidence before decomposition.** Planners see a deterministic workspace index and may request bounded read-only excerpts before committing to a plan.
+4. **Production and judgment are separate.** Checkers are dispatched by the control plane; a producer cannot review itself.
+5. **The program owns authority.** Verify commands, state transitions, merges and delivery are executed deterministically.
+6. **Failure is localized, never disguised.** Failed children are quarantined for parent decision, replacement or explicit degradation; partial delivery cannot pass final review as success.
+7. **Measure, don't ritualize.** Attempt ledger, checker confidence and an equal-budget benchmark harness exist so strategy claims can be calibrated instead of asserted.
 
 ## Core mechanisms
 
@@ -115,12 +116,15 @@ Unit phases: `INIT → MICRO_PLANNING → EXPLORING → AGGREGATING → MACRO_PL
 - Objective verify failure does not buy a model checker; `NO_CHANGE:` is a legitimate outcome when verification passes.
 - Isolated task changes are verified before merge; verify-failed branches are discarded. Merged results are re-verified, and failure resets to the pre-merge HEAD. Shared-workspace verify failure rolls back changed paths.
 - **Attempt strategy ladder:** defect fingerprints are normalized so rewording does not reset the count — first failure fixes precisely, second forces a fresh session and strategy change, third forbids same-route retry (delegate, replan or degrade explicitly).
-- Checker-reported confidence/evidence coverage gate pass: below 0.5 (standard/full), or below 0.75 under single-family degraded review, a pass is downgraded to rework; under single-family degraded review missing numeric scores also fail closed (`missing_scores_downgrade`). These fixed thresholds are not yet calibrated against a real ledger (see `flow/verify_tier.py`).
+- Checker pass requires numeric confidence/evidence coverage ≥ 0.5 (standard/full), raised to ≥ 0.75 under single-family degraded review; a `pass` with unresolved blocker/major issues or missing scores under degraded review is downgraded to rework (`quad_verdict_rules.py`).
 
 ### Measurement
 - Append-only attempt ledger (locked, bounded fields, spec hashed) plus `recommend()` calibration by success rate and tokens per success; insufficient samples produce no recommendation.
 - `scripts/quad-bench.py` compares `single_lead`, `quad_direct`, `quad_adaptive`, `flat_fanout` and `Q1` arms under equal budgets with hidden acceptance the adapter never sees. Fake mode validates harness shape only; pilot tasks are calibration placeholders, not capability evidence.
-- `scripts/eval_paper.py --arms Q1` is the current Quad benchmark arm (S0/C0/R1 retired, R0 pending): it submits a Quad topic in a temporary store, drives it, runs hidden acceptance afterwards, and ledgers `tokens`/`wall_s`/`tool_calls` against the same-budget fields. Fake rows are labeled `mode=fake`, `capability_claim=false` — harness evidence, not capability scores. Hard token/wall budgets are enforced by pre-dispatch reservation: parallel dispatches reserve estimated tokens/wall atomically and are refused fail-closed past the cap, then settle against actuals.
+- `scripts/eval_paper.py --arms Q1` is the current Quad benchmark arm: it submits a Quad topic in a temporary store, drives it, runs hidden acceptance afterwards, and ledgers `tokens`/`wall_s`/`tool_calls` against the same-budget fields. Fake rows are labeled `mode=fake`, `capability_claim=false` — harness evidence, not capability scores. Hard token/wall budgets are enforced by pre-dispatch reservation: parallel dispatches reserve estimated tokens/wall atomically and are refused fail-closed past the cap, then settle against actuals.
+
+### Pluggable execution shell
+- Any CLI agent (argv template), HTTP agent, file mailbox, or built-in OpenAI-compatible API agent can back a role — swap the shell without changing the workflow. Every prompt, output, usage record and artifact is written to `store/transcripts/`.
 
 ## Safety boundaries
 
@@ -134,8 +138,7 @@ Unit phases: `INIT → MICRO_PLANNING → EXPLORING → AGGREGATING → MACRO_PL
 **Requirements:** Python ≥ 3.10, standard library only at runtime. The installer's config check also uses PyYAML (`python3 -m pip install pyyaml`) if you run `install.sh` or installer tests on Linux.
 
 ```bash
-./bin/agent-stack demo              # 30s, zero keys — start here
-./bin/agent-stack setup             # 5s blocked-only check, one next command
+python3 scripts/demo.py                # 30s, zero keys — start here
 python3 scripts/bootstrap.py --check   # capability matrix, zero writes
 python3 scripts/bootstrap.py           # generate config from what is installed
 # development checks:
@@ -148,11 +151,13 @@ python3 tests/test-architecture.py
 ```
 
 > On Windows use `python` instead of `python3`. Linux-only (bwrap/systemd/`/proc`) and external-Hermes cases are skipped with reasons; CI runs the same suite on Linux, macOS and Windows.
+> The `bin/agent-stack` wrapper exposes the same entry points (`demo`, `setup`, `submit`, `brief`, `result`, `doctor`); it can be invoked as `bash bin/agent-stack <cmd>` on any platform.
 
 ```bash
 python3 scripts/flow.py submit "Build a tool that organizes my desktop files, must be cross-platform" --origin human --name my-task
-python3 scripts/flow.py run --topic my-task   # advance one round (submit prints this path; or run --loop / agent-flow daemon)
+python3 scripts/flow.py run --topic my-task   # advance one round (or --loop / agent-flow daemon)
 python3 scripts/flow.py brief my-task     # how the system understood the goal
+python3 scripts/flow.py cockpit           # what's running, what's blocked, what needs you
 python3 scripts/flow.py result my-task    # delivery result card (--json for machines)
 python3 scripts/agent-gateway.py --port 9300 --token <TOKEN>
 python3 scripts/agent-dashboard.py --port 9200
@@ -192,36 +197,20 @@ See [config/README.md](config/README.md). Optional role backends: `config/agents
 | `dashboard/`, `roles/`, `skills/`, `config/`, `systemd/` | Web console, role prompts, skills, config templates, service units |
 | `tests/` | Script-style offline tests with negative cases for gates |
 
-Legacy note: Quad is the sole delivery engine — intake routing rejects legacy topics and `scripts/legacy-drain.py` only observes leftover legacy records. Legacy pipeline/unit modules are still present in the tree (referenced by tests, a few console/autonomy paths) and are pending archival/deletion; they are not an active engine path. Model-supply data carries a provenance manifest (`scripts/model-provenance.py`).
+**Engine note:** Quad is the sole delivery engine — the legacy unit engine and classic pipeline are physically removed (listed in `scripts/arch-map.py::RETIRED_LEGACY_MODULES`); intake rejects legacy topics and `scripts/legacy-drain.py` only observes leftover legacy records. Model-supply data carries a provenance manifest (`scripts/model-provenance.py`).
 
-<details>
-<summary>Release notes &amp; stabilization log (v6.65–v6.85) — click to expand</summary>
+## Current status (2026-12-29)
 
-## 2026-12-28 stabilization, validation & cleanup
-
-File-based prompt packs (`flow/prompt_pack.py`) for capable CLI agents with inline fallback; verify-command normalization now only rewrites the `python`/`pytest` command word outside quotes and heredocs; checker gates receive the current Unit goal and explicit child-Unit scope so sub-units are not judged against the whole root brief; macOS CLI fixes (`hostname -I` fallback, self-contained `keys`, working `flow phases`); real Topic validation passed both single-executor (`e2e-example`: 10/10 checks) and macro-split (`e2e-example`: 3 child Units + root integration, 21/21 verify checks, scorecard 100, F1 pass — its generated holdout was degraded/not executed in that run, now disclosed in the scorecard and result card). Cleanup removed internal analysis reports, v7 design drafts and the stale deletion plan from the public tree (892 tracked files), rewrote the runbook and synchronized docs. Final local macOS regression: **324 passed / 0 failed / 31 skipped**; lint, docscheck, privacy-scan (tracked files: 0 findings), arch-map, entrypoint-check and test-architecture all green. Details: [docs/STATUS_ZH.md](docs/STATUS_ZH.md) · [CHANGELOG.md](CHANGELOG.md).
-
-## What changed in v6.81–v6.85
-
-Strict default-deny sandbox for overlay sessions and ApiAgent, dashboard convergence to a single console surface (v6.81); seven-line integration — consistency/pilot readiness, capability ceiling, portable ecosystem, Swarm/Orca reuse, self-evolution, product UX, reliability & security (v6.84); full Swarm batches 13–70 — tool-execution approval, A2A client/stream/push/OAuth, multi-source trigger intake (GitHub/Slack/Linear), decision gates, guardrail adjudication, ledger rotation, console Swarm panels, OTel metrics (v6.85). 2026-12-26 stabilization: defect-fix batch (hygiene divide-by-zero, batch-CAS rollback, state tmp/path guards, unit_spec duplicate keys, Windows filelock), CI gates for hygiene/entrypoint-check/executable bits plus Python 3.10–3.12 matrix, first-run `setup` / `doctor --quick`, read-only `config explain/profile` and `validate --strict`, cockpit linked into console, per-bucket tokens in console life band, dead-code candidates to 0. Core runtime stays stdlib-only; new Swarm switches default off. See [CHANGELOG.md](CHANGELOG.md) and [docs/STATUS_ZH.md](docs/STATUS_ZH.md).
-
-## What changed in v6.75–v6.80
-
-External-reuse batch (progress-ledger stall detection, proposal novelty dedup, cognitive types); portable plugin architecture (agent registry discovery, per-Unit agent routing, magpie/LiteLLM gateway presets); enterprise hardening (per-Unit dispatch wired, feedback loop, checker confidence, terminal lock, corrupt-Unit isolation); deletion of design-conflicting legacy (omniroute shim, legacy unit engine, classic pipeline — Quad is the sole engine); OTel gen_ai export and agent/gateway discovery; autonomy landing via Quad intake, Q1 equal-budget bench arm (fake executor only), hard token/wall budget gate, first-use closure; MCP client and tool-surface injection with audit; checker cross-family independence by default; explorer-outward / manager-inward autonomy roles with model analyzer; bounded calibration auto-tuning; human intervention closure (numbered needs-human actions, one-click quarantine recovery); structured JSON observability with Prometheus export; default-deny minimal-visibility sandbox for verify and strict Quad agent sessions alike (toolchain closure mounted explicitly, degradation is an explicit event, never a silent full-disk fallback). See [CHANGELOG.md](CHANGELOG.md) and [docs/PR2_SUMMARY_ZH.md](docs/PR2_SUMMARY_ZH.md).
-
-## What changed in v6.65–v6.74
-
-Adaptive dynamic delegation and typed handoff; whole-project hardening (sandbox env/`.git`, frozen fail-closed, gateway checks, typed ports, checker confidence, attempt ledger, bench skeleton, CI isolation); subtree budget quotas and planner evidence; merge re-verify and shared rollback; attempt strategy ladder, capture/dashboard hardening, bench command adapter; outbox/terminal guards, legacy-drain observability, entrypoint manifest, model provenance; CI repair across three OSes; planner investigation loop, scheduling value+aging, budget degradation action; sandbox network policy and port fingerprint invalidation; transcript redaction and calibration consumer; continuous-refill scheduling. See [CHANGELOG.md](CHANGELOG.md) and [docs/UNIT_TREE_REDESIGN_ZH.md](docs/UNIT_TREE_REDESIGN_ZH.md).
-
-</details>
+- Version **6.86.0**; core runtime stays **stdlib-only**.
+- Latest local macOS verification: **327 passed / 0 failed / 30 skipped** (`tests/run-local.py`); lint, docscheck, privacy-scan, arch-map, entrypoint-check and test-architecture green. See [docs/STATUS_ZH.md](docs/STATUS_ZH.md) for the detailed evidence log.
+- Recent releases: v6.86 tightened agent-to-agent feedback/handoff fidelity, closed approval-bypass and A2A outbound security holes, and removed six retired legacy modules; v6.85 added A2A client/server, multi-source triggers, decision gates, guardrail adjudication and OTel metrics. Full history: [CHANGELOG.md](CHANGELOG.md).
 
 ## Honest limits
 
 - No equal-budget single-agent benchmark result yet: mechanism design is principled, superiority is **not** yet measured. Run the bench pilot with a real adapter before claiming gains.
 - Planner investigation is control-plane excerpt readback, not a free tool session. Delegation/scheduling/budget scores are heuristics awaiting calibration data.
-- Sandbox: verify commands and strict Quad agent sessions are default-deny minimal-visibility on Linux (network off for verify where the kernel supports it); API-agent shell mode and the legacy scripts/ overlay sessions still have weaker isolation.
-- Legacy engine/classic pipeline are off the routing path (Quad is the only engine), but legacy modules still exist in the tree pending archival/deletion; plane split, CLI consolidation and generated-data removal remain roadmap items, not done.
-- This is a self-hosted source release for review, not a turnkey product. Audit and roadmap docs are the authority on boundaries: [docs/AUDIT_FINDINGS_ZH.md](docs/AUDIT_FINDINGS_ZH.md), [docs/ROADMAP_ZH.md](docs/ROADMAP_ZH.md).
+- Sandbox: verify commands and strict Quad agent sessions are default-deny minimal-visibility on Linux (network off for verify where the kernel supports it); API-agent shell mode and legacy scripts overlay sessions still have weaker isolation.
+- This is a self-hosted source release for review, not a turnkey product. Current boundaries are in [docs/STATUS_ZH.md](docs/STATUS_ZH.md) and [docs/ROADMAP_ZH.md](docs/ROADMAP_ZH.md); [docs/AUDIT_FINDINGS_ZH.md](docs/AUDIT_FINDINGS_ZH.md) and [docs/HEALTH_AUDIT_2026-12-28.md](docs/HEALTH_AUDIT_2026-12-28.md) are dated snapshots, not current status.
 
 ## Contributing & community
 
@@ -229,10 +218,9 @@ Contributions are welcome — especially **English documentation** (deep docs ar
 
 - [CONTRIBUTING.md](CONTRIBUTING.md) — dev setup, gates, frozen-zone rules
 - [GOVERNANCE.md](GOVERNANCE.md) — maintainer roles & decision process
-- [docs/HEALTH_AUDIT_2026-12-28.md](docs/HEALTH_AUDIT_2026-12-28.md) — current health score, risks and prioritized work
-- [.github/CODEOWNERS](.github/CODEOWNERS) — review ownership
-- [docs/GOOD_FIRST_ISSUES.md](docs/GOOD_FIRST_ISSUES.md) — 8 curated, data-backed starter tasks
+- [docs/GOOD_FIRST_ISSUES.md](docs/GOOD_FIRST_ISSUES.md) — curated, data-backed starter tasks
 - [docs/GETTING_STARTED_EN.md](docs/GETTING_STARTED_EN.md) — English 10-minute walkthrough
+- [.github/CODEOWNERS](.github/CODEOWNERS) — review ownership
 - Please run `python3 scripts/demo.py` first and include its output in bug reports.
 
 If this project saves you time or teaches you something, **star the repo** — it helps a solo-maintained open-source project grow a community.
@@ -251,4 +239,4 @@ Deep docs are currently in Chinese; translations welcome.
 
 ## License
 
-[MIT](LICENSE) © agent-stack contributors. The web console vendors Light UI from Lancer / pi-gui under MIT; see [dashboard/vendor/light-ui/NOTICE](dashboard/vendor/light-ui/NOTICE).
+[MIT](LICENSE) © mte contributors.

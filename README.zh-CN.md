@@ -1,8 +1,9 @@
 <div align="center">
 
-# Agent Stack
+# mte
 
-**面向复杂任务的多 agent 自主交付系统：拆分只在收益大于协调成本时发生，验证靠证据，交付可审计。**
+**Make Things Easy — 面向复杂任务的自托管多 agent 交付系统。**
+**拆分只在收益大于协调成本时发生，验证靠证据，绝不把失败说成成功。**
 
 [![CI](https://github.com/Darling-2/make-things-easy/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/Darling-2/make-things-easy/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
@@ -13,9 +14,9 @@
 
 [English](README.md) · **简体中文**
 
-[![Agent Stack banner](docs/assets/banner.svg)](docs/ARCHITECTURE_ZH.md)
+[![mte banner](docs/assets/banner.svg)](docs/ARCHITECTURE_ZH.md)
 
-[30 秒演示](#30-秒零密钥演示) · [为什么是它](#为什么是-agent-stack) · [如何工作](#如何工作) · [快速开始](#快速开始) · [安全](#安全边界) · [边界](#诚实边界) · [文档](#文档)
+[30 秒演示](#30-秒零密钥演示) · [为什么是 mte](#为什么是-mte) · [如何工作](#如何工作) · [快速开始](#快速开始) · [安全](#安全边界) · [边界](#诚实边界) · [文档](#文档)
 
 </div>
 
@@ -26,7 +27,7 @@
 ```bash
 git clone https://github.com/Darling-2/make-things-easy.git
 cd make-things-easy
-python3 scripts/demo.py        # 或 ./bin/agent-stack demo
+python3 scripts/demo.py
 ```
 
 ```
@@ -34,19 +35,25 @@ Unit 状态链  : MICRO_PLANNING → EXECUTING → AGGREGATING → MACRO_PLANNIN
 verify 命令  : python3 -m unittest -q test_greeting.py
   ✓ rc=0  Ran 3 tests in 0.000s  OK
 final_verify : True · scorecard: 100/100
-结果    : closed / COMPLETED · 5 步 · ~1.4s · 0 API keys · 0 network
+结果    : closed / COMPLETED · 5 步 · ~1.5s · 0 API keys · 0 network
 产物    : README.md, greeting.py, test_greeting.py
 ```
 
-[![Agent Stack 30 秒零密钥演示](docs/assets/demo.svg)](docs/assets/demo.svg)
+[![mte 30 秒零密钥演示](docs/assets/demo.svg)](docs/assets/demo.svg)
 
 演示中的 planner / agent / checker 是确定性剧本（`mode=fake`）；状态机、闸门、verify 执行、任务书、评分卡与交付收口全部是**生产代码**。它证明控制面真的在运转，不代表真实模型的产出质量。真实任务见[快速开始](#快速开始)。
 
-## 为什么是 Agent Stack
+## 这是什么
 
-多数 agent 框架要么是聊天循环，要么是模型自己宣布完成的固定 DAG。Agent Stack 翻转了权威归属：**模型产出工作和判断，程序拥有状态、验证、提交与交付权。**
+mte 把一个目标变成 **Topic**：隔离工作区、递归 **Quad Unit** 树、任务书、预算、转录和交付包。确定性控制面拥有状态、调度、验证、合并与交付关闭权；模型只产出工作与判断，永远不拥有权威。模型自称“完成”不是证据。
 
-| | Agent Stack | 常见 agent 框架 | 编码 agent（CLI/IDE） |
+它服务于长周期复杂开发、调研与运维任务——需要分解、上下文隔离、独立验证和审计轨迹的场景。它不是群聊，不是模拟岗位的固定流水线，也不是开箱 SaaS。
+
+## 为什么是 mte
+
+多数 agent 框架要么是聊天循环，要么是模型自己宣布完成的固定 DAG。mte 翻转了权威归属：**模型产出工作和判断，程序拥有状态、验证、提交与交付权。**
+
+| | mte | 常见 agent 框架 | 编码 agent（CLI/IDE） |
 |---|---|---|---|
 | 工作单元 | 类型化 **Unit 合同**（目标/交付物/验收/写集/预算份额） | 消息 / 提示词 / 图节点 | 会话 / 轮次 |
 | 谁判「完成」 | 确定性 `verify_commands` + 独立检查闸门（C1/C2/E1/C3/C4/F1） | 模型自报或人工 | 模型自报 |
@@ -56,22 +63,6 @@ final_verify : True · scorecard: 100/100
 | 运行依赖 | **仅 Python 标准库**，4GB 树莓派可跑 | 通常多依赖 | 原生二进制 + 云服务 |
 
 如果你要的是开箱 SaaS 或聊天式代码助手，它不是。如果你要的是一套自托管、可检查、能挑战长任务且**拒绝把失败伪装成成功**的运行时，请继续。
-
-## 这是什么
-
-Agent Stack 把一个目标变成 **Topic**：隔离工作区、递归 **Quad Unit** 树、任务书、预算、转录和交付包。确定性控制面拥有状态、调度、验证、合并与交付关闭权；模型只产出工作与判断，永远不拥有权威。模型自称“完成”不是证据。
-
-它服务于长周期复杂开发、调研与运维任务——需要分解、上下文隔离、独立验证和审计轨迹的场景。它不是群聊，不是模拟岗位的固定流水线，也不是开箱 SaaS。
-
-## 设计哲学
-
-1. **默认一个能干的 lead agent。** 只有并行收益 + 上下文隔离收益 + 风险隔离收益 > 协调/交接/聚合/检查/token/延迟成本时才拆。
-2. **Unit 是工作合同**，不是人设：目标、交付物、验收、接口、独立性、写集、预算份额、类型化端口。
-3. **先证据后分解。** 规划者先看确定性工作区索引，可请求有界只读摘录，再承诺计划。
-4. **生产与判断分离。** 检查者由控制面派发，生产者不能审自己。
-5. **程序拥有权威。** 验证命令、状态迁移、合并、交付都由确定性代码执行。
-6. **失败局部化，绝不伪装。** 失败子 Unit 被隔离给父级决策、替换或显式降级；部分交付不能以成功姿态过终审。
-7. **测量而非仪式。** attempt 账本、checker 置信与同预算基准的存在，是为了校准策略而非宣称策略。
 
 ## 如何工作
 
@@ -90,6 +81,16 @@ flowchart TD
 ```
 
 Unit 阶段：`INIT → MICRO_PLANNING → EXPLORING → AGGREGATING → MACRO_PLANNING → EXECUTING → WAITING_CHILDREN → COMPLETED / FAILED`。闸门：C1 计划、C2 探索、E1 执行、C3 聚合、C4 拆分/执行决策、F1 根终审。Direct 模式跳过冗余审查但必须有可执行验证；只有 rubric 的 direct 会被升为 standard。
+
+## 设计哲学
+
+1. **默认一个能干的 lead agent。** 只有并行收益 + 上下文隔离收益 + 风险隔离收益 > 协调/交接/聚合/检查/token/延迟成本时才拆。
+2. **Unit 是工作合同**，不是人设：目标、交付物、验收、接口、独立性、写集、预算份额、类型化端口。
+3. **先证据后分解。** 规划者先看确定性工作区索引，可请求有界只读摘录，再承诺计划。
+4. **生产与判断分离。** 检查者由控制面派发，生产者不能审自己。
+5. **程序拥有权威。** 验证命令、状态迁移、合并、交付都由确定性代码执行。
+6. **失败局部化，绝不伪装。** 失败子 Unit 被隔离给父级决策、替换或显式降级；部分交付不能以成功姿态过终审。
+7. **测量而非仪式。** attempt 账本、checker 置信与同预算基准的存在，是为了校准策略而非宣称策略。
 
 ## 核心机制
 
@@ -115,11 +116,15 @@ Unit 阶段：`INIT → MICRO_PLANNING → EXPLORING → AGGREGATING → MACRO_P
 - 客观验证失败不买模型 checker；验证通过时 `NO_CHANGE:` 是合法结果。
 - 隔离改动先验后合，验红分支丢弃；合并后复验，失败退回合并前 HEAD；共享工作区验红回滚改动路径。
 - **Attempt 策略阶梯：** 缺陷指纹归一化，换措辞不重置计数——首次精确修复，第二次强制新会话换策略，第三次禁止同路线重试（委派/重规划/显式降级）。
-- Checker 置信/证据覆盖只记录校准，不作未校准的拒绝阈值。
+- Checker 通过需要数值 confidence/evidence_coverage ≥ 0.5（standard/full），单家族降级审查时抬到 ≥ 0.75；`pass` 但仍有未解决 blocker/major，或降级审查缺少数值评分，会被降为返工复核（`quad_verdict_rules.py`）。
 
 ### 测量
 - Append-only attempt 账本（跨进程锁、字段有界、spec 哈希）+ `recommend()` 按成功率与单位成功成本校准；样本不足不下结论。
-- `scripts/quad-bench.py` 在同预算下比较 `single_lead` / `quad_direct` / `quad_adaptive` / `flat_fanout`，hidden acceptance 对 adapter 不可见。Fake 模式只验 harness 形状；pilot 任务是校准占位，不是能力证据。
+- `scripts/quad-bench.py` 在同预算下比较 `single_lead` / `quad_direct` / `quad_adaptive` / `flat_fanout` / `Q1` 臂，hidden acceptance 对 adapter 不可见。Fake 模式只验 harness 形状；pilot 任务是校准占位，不是能力证据。
+- `scripts/eval_paper.py --arms Q1` 是当前 Quad 基准臂：在临时 store 提交 Quad topic、驱动执行、事后跑 hidden acceptance，并把 `tokens`/`wall_s`/`tool_calls` 记入同预算账本。Fake 行标记 `mode=fake`、`capability_claim=false`——是 harness 证据，不是能力分数。硬 token/wall 预算在派发前原子预留，超限 fail-closed，事后按实际结算。
+
+### 可插拔执行壳
+- 任意 CLI agent（argv 模板）、HTTP agent、文件 mailbox、内置 OpenAI 兼容 API agent 都可作为角色后端——换壳不改流程。每轮提示词、输出、用量与产物都会写入 `store/transcripts/`。
 
 ## 安全边界
 
@@ -133,35 +138,10 @@ Unit 阶段：`INIT → MICRO_PLANNING → EXPLORING → AGGREGATING → MACRO_P
 **要求：** Python ≥ 3.10，运行时仅标准库。安装器配置校验另需 PyYAML（`python3 -m pip install pyyaml`，跑 `install.sh` 或安装器测试时）。
 
 ```bash
-./bin/agent-stack demo                # 30 秒零密钥跑通真实控制面（推荐第一步）
-./bin/agent-stack setup               # 5 秒体检，只给一条下一步（只读）
+python3 scripts/demo.py                # 30 秒零密钥跑通真实控制面（推荐第一步）
 python3 scripts/bootstrap.py --check   # 能力矩阵：本机 agent/网关/配置，零写入
 python3 scripts/bootstrap.py           # 按探测生成配置（不覆盖已有文件）
-python3 scripts/flow.py setup   # 等价 agent-stack setup；--init 跑最小配置向导
-```
-
-想理解某个面板旋钮何时生效、或对照场景预设，用只读的
-`./bin/agent-stack config explain [旋钮]` 与 `./bin/agent-stack config profile [starter|balanced|research]`；
-发布前校验用 `./bin/agent-stack config validate --strict`。
-
-`setup` 会指出缺什么（agent 后端/配置）并只给一条下一步；就绪后提交
-第一个任务。人只记八个动词：`setup / submit / cockpit / watch /
-pause / resume / steer / result`（见 [docs/PRODUCT_UX_ZH.md](docs/PRODUCT_UX_ZH.md)）。
-
-```bash
-python3 scripts/flow.py submit "做一个整理桌面文件的工具，必须跨平台" --name my-task
-python3 scripts/flow.py run --topic my-task   # 推进一轮（或 run --loop 常驻自动接手）
-python3 scripts/flow.py cockpit               # 驾驶舱：在干什么/卡在哪/花多少/需要你什么
-python3 scripts/flow.py watch my-task         # 盯着推进，终态/需你决定时退出
-python3 scripts/flow.py pause my-task --instruction "改成只支持 macOS"  # 改目标重规划
-python3 scripts/flow.py resume my-task
-python3 scripts/flow.py result my-task        # 交付结果卡
-python3 scripts/agent-dashboard.py --port 9200
-```
-
-开发验证（改代码时跑）：
-
-```bash
+# 开发验证（改代码时跑）：
 python3 tests/run-local.py
 python3 scripts/lint.py
 python3 scripts/docscheck.py
@@ -171,14 +151,19 @@ python3 tests/test-architecture.py
 ```
 
 > Windows 用 `python` 代替 `python3`。Linux 专属（bwrap/systemd/`/proc`）与外部 Hermes 用例会带理由跳过；CI 在 Linux/macOS/Windows 跑同一套。
-
-关闭后 `~/deliverables/<topic>/` 含 `RESULT.md`、`BRIEF.md`、`report.md`、`scorecard.json`、`manifest.json` 与 `files/`。
-
-想离线验证同预算基准管线（不花真额度）：
+> `bin/agent-stack` 是同一组入口（`demo`/`setup`/`submit`/`brief`/`result`/`doctor`）的包装，任意平台可用 `bash bin/agent-stack <cmd>` 调用。
 
 ```bash
-./bin/agent-stack bench   # 默认 fake 模式：只验 harness/账本形状，不是能力分数；真跑加 --mode command --adapter-cmd ...
+python3 scripts/flow.py submit "做一个整理桌面文件的工具，必须跨平台" --origin human --name my-task
+python3 scripts/flow.py run --topic my-task   # 推进一轮（或 --loop 常驻自动接手）
+python3 scripts/flow.py brief my-task     # 看系统如何理解目标与验收标准
+python3 scripts/flow.py cockpit           # 驾驶舱：在干什么/卡在哪/花多少/需要你什么
+python3 scripts/flow.py result my-task    # 交付结果卡（--json 机器可读）
+python3 scripts/agent-gateway.py --port 9300 --token <TOKEN>
+python3 scripts/agent-dashboard.py --port 9200
 ```
+
+关闭后 `~/deliverables/<topic>/` 含 `RESULT.md`、`BRIEF.md`、`report.md`、`scorecard.json`、`manifest.json` 与 `files/`。
 
 配置模型访问（仓库不带任何模型配置）：
 
@@ -212,36 +197,20 @@ chmod 600 config/private/secrets.env
 | `dashboard/`、`roles/`、`skills/`、`config/`、`systemd/` | Web 控制台、角色提示、技能、配置模板、服务单元 |
 | `tests/` | 脚本式离线测试，闸门带负向用例 |
 
-Legacy 说明：Quad 是唯一交付引擎，intake 路由拒绝 legacy topic，`scripts/legacy-drain.py` 只观测遗留 legacy 记录；但 legacy pipeline/unit 模块仍留在树内（被测试与少量控制台/自治路径引用），尚未归档删除，不属于活跃引擎链路。模型供给数据带 provenance 清单（`scripts/model-provenance.py`）。
+**引擎说明：** Quad 是唯一交付引擎——legacy unit 引擎与经典 pipeline 已物理删除（清单见 `scripts/arch-map.py::RETIRED_LEGACY_MODULES`）；intake 显式拒绝 legacy topic，`scripts/legacy-drain.py` 只观测遗留 legacy 记录。模型供给数据带 provenance 清单（`scripts/model-provenance.py`）。
 
-<details>
-<summary>发布记录与稳定化日志（v6.65–v6.85）——点击展开</summary>
+## 当前状态（2026-12-29）
 
-## 2026-12-28 全量验证、修复与整理
-
-新增面向能力型 CLI agent 的文件任务包（`flow/prompt_pack.py`，能力不支持时回退内联）；验收命令归一化只在 shell 命令位改写 `python`/`pytest`，不再破坏引号与 heredoc 内的脚本字面量；所有闸门收到当前 Unit 目标与子 Unit 授权边界，避免把只负责子项目的子 Unit 拿根任务书误判；修复 macOS CLI（`hostname -I` 回退、自包含 `keys`、可用的 `flow phases`）。真实 Topic 验收通过：`e2e-example`（10/10 判据）与 `e2e-example`（C4 拆出 3 个子 Unit + 根整合，21/21 verify 判据、scorecard 100、F1 pass——该轮生成式 holdout 降级未执行，现在会在评分卡与结果卡中明确披露）。公开树清理内部工作分析、v7 设计草稿与过时删除计划（跟踪文件 892 个），重写运行手册并同步全部文档。最终本地 macOS 回归：**324 通过 / 0 失败 / 31 跳过**；lint、docscheck、privacy-scan（Git 跟踪口径 0 命中）、arch-map、entrypoint-check 与 test-architecture 全绿。详见 [docs/STATUS_ZH.md](docs/STATUS_ZH.md) 与 [CHANGELOG.md](CHANGELOG.md)。
-
-## v6.81–v6.85 做了什么
-
-overlay 会话与 ApiAgent 严格默认拒绝沙箱、控制台收敛到单一入口（v6.81）；七线整合——一致性/试点准备、能力上限、可移植生态、Swarm/Orca 复用、自进化、产品 UX、可靠性与安全（v6.84）；Swarm 批次 13–70 全量纳入——工具执行审批、A2A 客户端/流式/推送/OAuth、多触发源 intake（GitHub/Slack/Linear）、decision gate、护栏裁决、账本轮转、控制台 Swarm 面板、OTel metrics（v6.85）。2026-12-26 收口：缺陷修复批次（hygiene 除零、批量 CAS 回滚、状态临时文件/路径越界、unit_spec 重复键、Windows 文件锁）、CI 补 hygiene/entrypoint-check/可执行位闸门与 Python 3.10–3.12 矩阵、首启 `setup` / `doctor --quick`、只读 `config explain/profile` 与 `validate --strict`、`/cockpit` 接入控制台、控制台生命带每桶 tokens、死代码候选清零。核心运行期仍零第三方依赖；Swarm 新开关默认关。见 [CHANGELOG.md](CHANGELOG.md) 与 [docs/STATUS_ZH.md](docs/STATUS_ZH.md)。
-
-## v6.75–v6.80 做了什么
-
-外部复用批次（进展账本停滞评估、提议新颖性去重、认知类型）；便携插件架构（agent 注册表发现、每 Unit agent 路由、magpie/LiteLLM 网关预设）；企业级硬化（每 Unit 派发接线、反馈环、checker 置信、终态锁、坏 Unit 隔离）；删除设计冲突旧件（omniroute shim、legacy unit 引擎、经典 pipeline，Quad 成为唯一引擎）；OTel gen_ai 导出与 agent/gateway 发现；自治落地走 Quad intake、Q1 同预算基准臂（仅 fake executor）、token/wall 硬预算闸、首次使用闭环；MCP client 与工具面注入审计；checker 跨家族独立默认要求；探索者向外/管理者向内自主双角色与模型 analyzer；校准有界自动调阈；人工干预闭环（needs-human 编号动作、隔离一键恢复）；结构化 JSON 观测与 Prometheus 导出；verify 与 strict Quad agent 会话同为默认拒绝最小可见沙箱（工具链闭包显式挂载，降级是明确事件，绝不静默回退全盘）。见 [CHANGELOG.md](CHANGELOG.md) 与 [docs/PR2_SUMMARY_ZH.md](docs/PR2_SUMMARY_ZH.md)。
-
-## v6.65–v6.74 做了什么
-
-自适应动态委派与类型化 handoff；全项目硬化（沙箱环境/`.git`、frozen fail-closed、gateway 校验、类型化端口、checker 置信、attempt 账本、bench 骨架、CI 隔离）；子树预算配额与规划证据包；合并复验与共享回滚；attempt 策略阶梯、capture/dashboard 硬化、bench command adapter；outbox/终态守卫、legacy-drain 观测、入口清单、模型 provenance；三平台 CI 修复；规划调查回路、调度价值+老化、预算降级动作；沙箱网络策略与端口指纹失效；转录脱敏与校准消费者；连续补位调度。见 [CHANGELOG.md](CHANGELOG.md) 与 [docs/UNIT_TREE_REDESIGN_ZH.md](docs/UNIT_TREE_REDESIGN_ZH.md)。
-
-</details>
+- 版本 **6.86.0**；核心运行期保持 **零第三方依赖**。
+- 最新本地 macOS 复验：**327 通过 / 0 失败 / 30 跳过**（`tests/run-local.py`）；lint、docscheck、privacy-scan、arch-map、entrypoint-check、test-architecture 全绿。详细证据见 [docs/STATUS_ZH.md](docs/STATUS_ZH.md)。
+- 近期版本：v6.86 收紧 agent 间反馈/交接保真、堵住工具审批绕过与 A2A 外发安全漏洞、物理删除 6 个 legacy 退役模块；v6.85 引入 A2A 客户端/服务端、多触发源、decision gate、护栏裁决与 OTel metrics。完整历史见 [CHANGELOG.md](CHANGELOG.md)。
 
 ## 诚实边界
 
 - 尚无同预算单 agent 对照实测：机制设计有原理依据，优越性**尚未**被测量。先用真实 adapter 跑 bench pilot，再谈收益。
 - 规划调查是控制面摘录回读，不是自由工具会话；委派/调度/预算评分是待校准启发式。
 - 沙箱：verify 命令与 strict Quad agent 会话在 Linux 上同为默认拒绝最小可见（verify 在内核支持时无网络）；ApiAgent shell 模式与 scripts/ 旧 overlay 会话隔离仍较弱。
-- Legacy 引擎/经典 pipeline 已退出路由（Quad 是唯一引擎），但遗留模块仍在树内待归档删除；平面拆分、CLI 整合、生成数据移出仓库仍是路线图项，未完成。
-- 这是自托管源码发布，不是开箱产品；边界以审计与路线图为准：[docs/AUDIT_FINDINGS_ZH.md](docs/AUDIT_FINDINGS_ZH.md)、[docs/ROADMAP_ZH.md](docs/ROADMAP_ZH.md)。
+- 这是自托管源码发布，不是开箱产品。当前边界以 [docs/STATUS_ZH.md](docs/STATUS_ZH.md) 与 [docs/ROADMAP_ZH.md](docs/ROADMAP_ZH.md) 为准；[docs/AUDIT_FINDINGS_ZH.md](docs/AUDIT_FINDINGS_ZH.md) 与 [docs/HEALTH_AUDIT_2026-12-28.md](docs/HEALTH_AUDIT_2026-12-28.md) 是带日期的历史快照，不代表当前状态。
 
 ## 参与共建
 
@@ -249,10 +218,9 @@ overlay 会话与 ApiAgent 严格默认拒绝沙箱、控制台收敛到单一�
 
 - [CONTRIBUTING.md](CONTRIBUTING.md) — 开发环境、门禁与冻结区规则
 - [GOVERNANCE.md](GOVERNANCE.md) — 维护者角色与决策流程
-- [docs/HEALTH_AUDIT_2026-12-28.md](docs/HEALTH_AUDIT_2026-12-28.md) — 健康度评分、风险与优先级
-- [.github/CODEOWNERS](.github/CODEOWNERS) — 评审归属
-- [docs/GOOD_FIRST_ISSUES.md](docs/GOOD_FIRST_ISSUES.md) — 8 个基于真实扫描数据的可认领任务
+- [docs/GOOD_FIRST_ISSUES.md](docs/GOOD_FIRST_ISSUES.md) — 基于真实扫描数据的可认领任务
 - [docs/GETTING_STARTED_EN.md](docs/GETTING_STARTED_EN.md) — 英文 10 分钟上手指南
+- [.github/CODEOWNERS](.github/CODEOWNERS) — 评审归属
 - 提 bug 时请先跑 `python3 scripts/demo.py` 并附上输出。
 
 如果这个项目帮到了你或让你学到东西，欢迎 **Star** —— 这对单人维护的开源项目非常重要。
@@ -269,4 +237,4 @@ overlay 会话与 ApiAgent 严格默认拒绝沙箱、控制台收敛到单一�
 
 ## 许可
 
-[MIT](LICENSE) © agent-stack contributors。Web 控制台 vendored Light UI（Lancer / pi-gui，MIT），见 [dashboard/vendor/light-ui/NOTICE](dashboard/vendor/light-ui/NOTICE)。
+[MIT](LICENSE) © mte contributors。

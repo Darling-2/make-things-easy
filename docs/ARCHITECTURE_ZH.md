@@ -439,7 +439,7 @@ Quad 单元的主路径是 `INIT → MICRO_PLANNING → EXPLORING → AGGREGATIN
 
 ## 附：独立测试与拼接
 
-### 14.1 单测清单（276 个，[A14] 会核对这张表）
+### 14.1 单测清单（278 个，[A14] 会核对这张表）
 
 | 文件 | 钉住什么 |
 |---|---|
@@ -494,7 +494,9 @@ Quad 单元的主路径是 `INIT → MICRO_PLANNING → EXPLORING → AGGREGATIN
 | `test_capability_report.py` | 能力账本聚合报告六节/无数据标注/采纳率/成本趋势 |
 | `test_capability_host.py` | 能力宿主（builtin/prefer/external 三模式、探活缓存、降级原因、不可信拒绝） |
 | `test_pilot_taskset.py` | pilot 任务集 20 题十 family/难度分层帽/初始隐藏验收全失败 |
-| `test_pilot_package.py` | pilot 落地包：preflight 拒绝假跑/判读门槛/报告渲染 |
+| `test_pilot_package.py` | pilot 落地包：preflight 拒绝假跑/判读门槛/报告渲染、私有 holdout 仓库外校验与 SHA-256 预检 |
+| `test_benchmark_contracts.py` | benchmark 契约：控制面 usage 来源判定（非控制面禁 capability_claim）、判分隔离与 integrity 扫描（sitecustomize 等）、task_set_sha256/git_head  provenance、canary 泄漏判定 |
+| `test_trajectory_annotation.py` | 统一轨迹导出 trajectory_row_v1（Q1 attempt/session 同构）与离线 MAST 标注候选、judge 校准 kappa/confusion |
 | `test_execution_adapter.py` | 执行引擎适配缝 |
 | `test_explorer_recall.py` | 探索者召回闸 |
 | `test_external_intake.py` | 外部接入打标签/抢占/幂等 |

@@ -111,6 +111,96 @@ def _finalize(state: dict) -> tuple[dict | None, str]:
     return data, ""
 
 
+def _sse_cleanup(resp, pump, aborted: bool) -> None:
+    if aborted:
+        _abort(resp)
+        # Windows 上 shutdown 不保证唤醒阻塞在 recv 的读线程；此时
+        # resp.close() 会等读线程持有的 BufferedReader 锁直到对端
+        # 断开（实测 4s，远晚于事件级早断窗口）。底层 socket 已由
+        # _abort 关闭，daemon 读线程会随对端断开退出——不等它，
+        # 否则"早断"在 Windows 上退化成等满整段静默。
+        pump.join(timeout=0.2)
+    if not aborted or not pump.is_alive():
+        try:
+            resp.close()
+        except Exception:  # noqa: BLE001  # noqa: swallow（关闭已断连接失败无可挽回）
+            pass
+
+
+def _sse_watchdog_error(now: float, started: float, last_activity: float, *,
+                        deadline: float | None, ttft_timeout_s: float,
+                        stall_s: float, reasoning_floor_s: float,
+                        monitor) -> tuple[str, str] | None:
+    """流式读的超时/静默/首输出看门狗；触发时返回 (error, reason)。"""
+    if deadline is not None and now > deadline:
+        return ("no response: 流式请求超出总时限（timed out）", "deadline")
+    quiet = now - last_activity
+    if stall_s and stall_s > 0:
+        grace = reasoning_floor_s if monitor.activity.reasoning_chunks \
+            else stall_s
+        if quiet > grace:
+            return (
+                f"no response: 流式响应静默 {quiet:.1f}s（stalled，"
+                f"无任何事件，grace={grace:g}s）", "stalled")
+    if ttft_timeout_s and ttft_timeout_s > 0 \
+            and monitor.activity.first_output_at is None \
+            and now - started > ttft_timeout_s:
+        return (
+            f"no first token: 首输出超过 {ttft_timeout_s:g}s"
+            "（timed out，仅心跳/隐藏推理不算输出）", "ttft_timeout")
+    return None
+
+
+def _sse_process_line(line: str, now: float, monitor, state: dict,
+                      finished: dict) -> tuple[str, str] | None:
+    """处理一行 SSE；返回 None=继续，("", "done")=流正常结束，或 (err, reason)。"""
+    if not line:
+        return None
+    if line.startswith(":"):
+        monitor.feed(": " + line.lstrip(":").strip(), now=now)
+        return None
+    if not line.startswith("data:"):
+        # event: ping 等非 data 帧也算活动
+        monitor.feed(line, now=now)
+        return None
+    body = line[5:].strip()
+    if body == "[DONE]":
+        finished["clean"] = True
+        return ("", "done")
+    monitor.feed(body, now=now)
+    try:
+        chunk = json.loads(body)
+    except ValueError:  # noqa: swallow（坏 JSON 帧跳过，保住流里其它有效帧）
+        return None
+    if not isinstance(chunk, dict):
+        return None
+    if chunk.get("error"):
+        return (
+            f"HTTP 200 流内错误：{str(chunk.get('error'))[:300]}",
+            "stream_error")
+    if chunk.get("model"):
+        state["model"] = str(chunk["model"])
+    if chunk.get("id"):
+        state["id"] = str(chunk["id"])
+    if isinstance(chunk.get("usage"), dict) and chunk["usage"]:
+        state["usage"] = chunk["usage"]
+    choices = chunk.get("choices")
+    if not isinstance(choices, list) or not choices:
+        return None
+    ch = choices[0] if isinstance(choices[0], dict) else {}
+    if ch.get("finish_reason"):
+        state["finish"] = str(ch["finish_reason"])
+    delta = ch.get("delta") if isinstance(ch.get("delta"), dict) else {}
+    if isinstance(delta.get("content"), str):
+        state["content"].append(delta["content"])
+    if isinstance(delta.get("reasoning_content"), str):
+        state["reasoning"].append(delta["reasoning_content"])
+    if isinstance(delta.get("reasoning"), str):
+        state["reasoning"].append(delta["reasoning"])
+    _append_tool_calls(state, delta.get("tool_calls"))
+    return None
+
+
 def read_sse(resp, *, stall_s: float = 0.0,
              ttft_timeout_s: float = 0.0,
              reasoning_floor_s: float = _LIVE.DEFAULT_REASONING_FLOOR_S,
@@ -175,23 +265,12 @@ def read_sse(resp, *, stall_s: float = 0.0,
     try:
         while True:
             now = _now(clk)
-            if deadline is not None and now > deadline:
-                return _fail("no response: 流式请求超出总时限（timed out）",
-                             "deadline")
-            quiet = now - last_activity
-            if stall_s and stall_s > 0:
-                grace = reasoning_floor_s if monitor.activity.reasoning_chunks \
-                    else stall_s
-                if quiet > grace:
-                    return _fail(
-                        f"no response: 流式响应静默 {quiet:.1f}s（stalled，"
-                        f"无任何事件，grace={grace:g}s）", "stalled")
-            if ttft_timeout_s and ttft_timeout_s > 0 \
-                    and monitor.activity.first_output_at is None \
-                    and now - started > ttft_timeout_s:
-                return _fail(
-                    f"no first token: 首输出超过 {ttft_timeout_s:g}s"
-                    "（timed out，仅心跳/隐藏推理不算输出）", "ttft_timeout")
+            watchdog = _sse_watchdog_error(
+                now, started, last_activity, deadline=deadline,
+                ttft_timeout_s=ttft_timeout_s, stall_s=stall_s,
+                reasoning_floor_s=reasoning_floor_s, monitor=monitor)
+            if watchdog is not None:
+                return _fail(*watchdog)
             try:
                 kind, payload = q.get(timeout=poll)
             except queue.Empty:  # noqa: swallow（轮询间隔无新帧，回到循环做看门狗检查）
@@ -203,66 +282,16 @@ def read_sse(resp, *, stall_s: float = 0.0,
                 return _fail(str(payload), "error")
             now = _now(clk)
             last_activity = now
-            line = str(payload).strip()
-            if not line:
+            outcome = _sse_process_line(
+                str(payload).strip(), now, monitor, state, finished)
+            if outcome is None:
                 continue
-            if line.startswith(":"):
-                monitor.feed(": " + line.lstrip(":").strip(), now=now)
-                continue
-            if not line.startswith("data:"):
-                # event: ping 等非 data 帧也算活动
-                monitor.feed(line, now=now)
-                continue
-            body = line[5:].strip()
-            if body == "[DONE]":
-                finished["clean"] = True
+            err, reason = outcome
+            if reason == "done":
                 break
-            monitor.feed(body, now=now)
-            try:
-                chunk = json.loads(body)
-            except ValueError:  # noqa: swallow（坏 JSON 帧跳过，保住流里其它有效帧）
-                continue
-            if not isinstance(chunk, dict):
-                continue
-            if chunk.get("error"):
-                return _fail(
-                    f"HTTP 200 流内错误：{str(chunk.get('error'))[:300]}",
-                    "stream_error")
-            if chunk.get("model"):
-                state["model"] = str(chunk["model"])
-            if chunk.get("id"):
-                state["id"] = str(chunk["id"])
-            if isinstance(chunk.get("usage"), dict) and chunk["usage"]:
-                state["usage"] = chunk["usage"]
-            choices = chunk.get("choices")
-            if not isinstance(choices, list) or not choices:
-                continue
-            ch = choices[0] if isinstance(choices[0], dict) else {}
-            if ch.get("finish_reason"):
-                state["finish"] = str(ch["finish_reason"])
-            delta = ch.get("delta") if isinstance(ch.get("delta"), dict) else {}
-            if isinstance(delta.get("content"), str):
-                state["content"].append(delta["content"])
-            if isinstance(delta.get("reasoning_content"), str):
-                state["reasoning"].append(delta["reasoning_content"])
-            if isinstance(delta.get("reasoning"), str):
-                state["reasoning"].append(delta["reasoning"])
-            _append_tool_calls(state, delta.get("tool_calls"))
+            return _fail(err, reason)
     finally:
-        aborted = not finished["clean"]
-        if aborted:
-            _abort(resp)
-            # Windows 上 shutdown 不保证唤醒阻塞在 recv 的读线程；此时
-            # resp.close() 会等读线程持有的 BufferedReader 锁直到对端
-            # 断开（实测 4s，远晚于事件级早断窗口）。底层 socket 已由
-            # _abort 关闭，daemon 读线程会随对端断开退出——不等它，
-            # 否则"早断"在 Windows 上退化成等满整段静默。
-            pump.join(timeout=0.2)
-        if not aborted or not pump.is_alive():
-            try:
-                resp.close()
-            except Exception:  # noqa: BLE001  # noqa: swallow（关闭已断连接失败无可挽回）
-                pass
+        _sse_cleanup(resp, pump, not finished["clean"])
 
     data, err = _finalize(state)
     meta = _meta("")

@@ -547,60 +547,91 @@ class Handler(BaseHTTPRequestHandler):
         进本路由前，不进账本。
         """
         from agent_stack.gateways.external import triggers as TR
+        cfg, ok = self._trigger_resolve(name)
+        if not ok:
+            return
+        if form_encoded and cfg.signature_scheme != "slack":
+            reason = ("form-encoded 只认 Slack slash command，"
+                      f"触发源 {name} 不是 slack 源，拒绝受理")
+            if not self._trigger_reject_invalid(cfg, payload, reason):
+                return
+            self._send(415, {"ok": False, "error": reason})
+            return
+        # 签名头按源声明的 scheme 选（triggers.SIGNATURE_HEADERS
+        # 单一事实源）：声明了平台变体就只认该平台的头，不跨头兜底。
+        signature, timestamp = self._trigger_signature(cfg)
+        if (cfg.secret_env or cfg.signature_scheme) and \
+                not TR.verify_webhook_signature(
+                    cfg, raw, signature, timestamp=timestamp):
+            # 已知源的验签拒绝进受理账本（第三十四批）：不进
+            # dispatch_event 的拒绝也不能漏账；账本写失败回
+            # 500 明说，不用 401 糊弄账本故障。
+            if not self._trigger_signature_reject(cfg, payload):
+                return
+            self._send(401, {"ok": False,
+                             "error": "webhook 签名校验失败，拒绝受理"})
+            return
+        if form_encoded:
+            self._trigger_slack_form(cfg, payload, raw, signature, timestamp)
+            return
+        if self._trigger_challenge(cfg, payload, name):
+            return
+        payload = self._trigger_inject(payload)
+        self._trigger_dispatch(cfg, payload, raw, signature, timestamp)
 
-        def _entry(outcome: str, reason: str, cfg=None) -> bool:
-            """入口层落账；写失败回 500 并返回 False。"""
-            try:
-                TR.record_entry_outcome(name, outcome=outcome,
-                                        reason=reason, cfg=cfg)
-            except OSError as exc:
-                self._send(500, {"ok": False,
-                                 "error": f"受理账本写失败：{exc}"})
-                return False
-            return True
+    def _trigger_entry(self, name: str, outcome: str, reason: str,
+                       cfg=None) -> bool:
+        """入口层落账；写失败回 500 并返回 False。"""
+        from agent_stack.gateways.external import triggers as TR
+        try:
+            TR.record_entry_outcome(name, outcome=outcome,
+                                    reason=reason, cfg=cfg)
+        except OSError as exc:
+            self._send(500, {"ok": False,
+                             "error": f"受理账本写失败：{exc}"})
+            return False
+        return True
 
-        def _rejected_invalid(cfg, reason: str) -> bool:
-            """已知源入口拒绝落账（rejected/invalid 既有词表）。"""
-            try:
-                TR.record_ledger_outcome(
-                    cfg, outcome="rejected", reason_code="invalid",
-                    reason=reason, payload=payload)
-            except OSError as exc:
-                self._send(500, {"ok": False,
-                                 "error": f"受理账本写失败：{exc}"})
-                return False
-            return True
+    def _trigger_reject_invalid(self, cfg, payload: dict, reason: str) -> bool:
+        """已知源入口拒绝落账（rejected/invalid 既有词表）。"""
+        from agent_stack.gateways.external import triggers as TR
+        try:
+            TR.record_ledger_outcome(
+                cfg, outcome="rejected", reason_code="invalid",
+                reason=reason, payload=payload)
+        except OSError as exc:
+            self._send(500, {"ok": False,
+                             "error": f"受理账本写失败：{exc}"})
+            return False
+        return True
 
+    def _trigger_resolve(self, name: str):
+        """加载触发源配置并定位 name；返回 (cfg, ok)，ok=False 时已回包。"""
+        from agent_stack.gateways.external import triggers as TR
         cfg_path = str(getattr(self.server, "triggers_config", "") or "")
         try:
             configs = TR.load_triggers(cfg_path or None)
         except TR.TriggerError as exc:
-            if not _entry("config_error", f"触发配置非法：{exc}"):
-                return
+            if not self._trigger_entry(name, "config_error",
+                                       f"触发配置非法：{exc}"):
+                return None, False
             self._send(500, {"ok": False, "error": f"触发配置非法：{exc}"})
-            return
+            return None, False
         cfg = next((c for c in configs if c.name == name), None)
         if cfg is None or cfg.kind not in (TR.WEBHOOK, TR.GITHUB_ISSUE):
             reason = (f"没有这个触发源：{name}" if cfg is None else
                       f"触发源 {name} 是 {cfg.kind} 类，"
                       "不认 HTTP 路由，拒绝受理")
-            if not _entry("unknown_trigger", reason, cfg=cfg):
-                return
+            if not self._trigger_entry(name, "unknown_trigger", reason,
+                                       cfg=cfg):
+                return None, False
             self._send(404, {"ok": False,
                              "error": f"没有这个触发源：{name}"})
-            return
-        if form_encoded and cfg.signature_scheme != "slack":
-            if not _rejected_invalid(
-                    cfg, "form-encoded 只认 Slack slash command，"
-                         f"触发源 {name} 不是 slack 源，拒绝受理"):
-                return
-            self._send(415, {"ok": False,
-                             "error": "form-encoded 只认 Slack slash "
-                                      f"command，触发源 {name} 不是 "
-                                      "slack 源，拒绝受理"})
-            return
-        # 签名头按源声明的 scheme 选（triggers.SIGNATURE_HEADERS
-        # 单一事实源）：声明了平台变体就只认该平台的头，不跨头兜底。
+            return None, False
+        return cfg, True
+
+    def _trigger_signature(self, cfg) -> tuple[str, str]:
+        from agent_stack.gateways.external import triggers as TR
         signature = ""
         for header in TR.SIGNATURE_HEADERS.get(cfg.signature_scheme, ()):
             signature = str(self.headers.get(header) or "")
@@ -608,78 +639,83 @@ class Handler(BaseHTTPRequestHandler):
                 break
         timestamp = str(
             self.headers.get("X-Slack-Request-Timestamp") or "")
-        if (cfg.secret_env or cfg.signature_scheme) and \
-                not TR.verify_webhook_signature(
-                    cfg, raw, signature, timestamp=timestamp):
-            # 已知源的验签拒绝进受理账本（第三十四批）：不进
-            # dispatch_event 的拒绝也不能漏账；账本写失败回
-            # 500 明说，不用 401 糊弄账本故障。
-            try:
-                TR.record_ledger_outcome(
-                    cfg, outcome="rejected", reason_code="signature",
-                    reason="webhook 签名校验失败，拒绝受理",
-                    payload=payload)
-            except OSError as exc:
-                self._send(500, {"ok": False,
-                                 "error": f"受理账本写失败：{exc}"})
-                return
-            self._send(401, {"ok": False,
-                             "error": "webhook 签名校验失败，拒绝受理"})
+        return signature, timestamp
+
+    def _trigger_signature_reject(self, cfg, payload: dict) -> bool:
+        from agent_stack.gateways.external import triggers as TR
+        try:
+            TR.record_ledger_outcome(
+                cfg, outcome="rejected", reason_code="signature",
+                reason="webhook 签名校验失败，拒绝受理",
+                payload=payload)
+        except OSError as exc:
+            self._send(500, {"ok": False,
+                             "error": f"受理账本写失败：{exc}"})
+            return False
+        return True
+
+    def _trigger_slack_form(self, cfg, payload: dict, raw: bytes,
+                            signature: str, timestamp: str) -> None:
+        from agent_stack.gateways.external import triggers as TR
+        # slash 应答面：ephemeral 明说受理结果，不回发
+        # response_url（归一化也不落账该字段）。
+        try:
+            req, result = TR.dispatch_event(
+                cfg, payload, body=raw, signature=signature,
+                timestamp=timestamp)
+        except TR.TriggerError as exc:
+            self._send(400, {"ok": False, "error": str(exc)})
             return
-        if form_encoded:
-            # slash 应答面：ephemeral 明说受理结果，不回发
-            # response_url（归一化也不落账该字段）。
-            try:
-                req, result = TR.dispatch_event(
-                    cfg, payload, body=raw, signature=signature,
-                    timestamp=timestamp)
-            except TR.TriggerError as exc:
-                self._send(400, {"ok": False, "error": str(exc)})
-                return
-            except OSError as exc:
-                # 受理账本写失败：500 明说让 Slack 重投，
-                # 幂等键 trigger_id 兜底不重复建 topic。
-                self._send(500, {"ok": False,
-                                 "error": f"受理账本写失败：{exc}"})
-                return
-            if req is None:
-                self._send(200, {
-                    "response_type": "ephemeral",
-                    "text": TR.filter_reason(cfg, payload)
-                    or "该 slash command 已过滤，未建 topic"})
-                return
-            if not result.ok:
-                self._send(200, {
-                    "response_type": "ephemeral",
-                    "text": f"未受理，未建 topic：{result.error}"})
-                return
-            state = "已受理并新建 topic" if result.created else \
-                "已受理过（同一次调用重投），未重复建 topic"
+        except OSError as exc:
+            # 受理账本写失败：500 明说让 Slack 重投，
+            # 幂等键 trigger_id 兜底不重复建 topic。
+            self._send(500, {"ok": False,
+                             "error": f"受理账本写失败：{exc}"})
+            return
+        if req is None:
             self._send(200, {
                 "response_type": "ephemeral",
-                "text": f"{state}：{result.topic}"
-                        f"（request_id {req.request_id}）。"
-                        "结果不会回发到 Slack，"
-                        "请在控制台/交付 outbox 取回。"})
+                "text": TR.filter_reason(cfg, payload)
+                or "该 slash command 已过滤，未建 topic"})
             return
+        if not result.ok:
+            self._send(200, {
+                "response_type": "ephemeral",
+                "text": f"未受理，未建 topic：{result.error}"})
+            return
+        state = "已受理并新建 topic" if result.created else \
+            "已受理过（同一次调用重投），未重复建 topic"
+        self._send(200, {
+            "response_type": "ephemeral",
+            "text": f"{state}：{result.topic}"
+                    f"（request_id {req.request_id}）。"
+                    "结果不会回发到 Slack，"
+                    "请在控制台/交付 outbox 取回。"})
+
+    def _trigger_challenge(self, cfg, payload: dict, name: str) -> bool:
+        """Slack 端点验证：返回 True 表示已回包（含 challenge 应答/拒绝）。"""
+        from agent_stack.gateways.external import triggers as TR
         # Slack 端点验证：验签通过后才应答 challenge，不建 topic；
         # 形状坏掉（缺 challenge）400 明说。
         try:
             challenge = TR.platform_challenge(cfg, payload)
         except TR.TriggerError as exc:
-            if not _rejected_invalid(cfg, str(exc)):
-                return
-            self._send(400, {"ok": False, "error": str(exc)})
-            return
+            if self._trigger_reject_invalid(cfg, payload, str(exc)):
+                self._send(400, {"ok": False, "error": str(exc)})
+            return True
         if challenge is not None:
             # 先落账再应答：账本故障回 500 让 Slack 重验，
             # 不应答了却没留痕。challenge 值本身不进账本。
-            if not _entry("challenge",
-                          "Slack url_verification 验签通过，"
-                          "已应答 challenge，未建 topic", cfg=cfg):
-                return
+            if not self._trigger_entry(
+                    name, "challenge",
+                    "Slack url_verification 验签通过，"
+                    "已应答 challenge，未建 topic", cfg=cfg):
+                return True
             self._send(200, {"challenge": challenge})
-            return
+            return True
+        return False
+
+    def _trigger_inject(self, payload: dict) -> dict:
         payload = dict(payload)
         delivery = str(self.headers.get("X-GitHub-Delivery")
                        or self.headers.get("Linear-Delivery") or "")
@@ -693,6 +729,11 @@ class Handler(BaseHTTPRequestHandler):
         event_id = str(self.headers.get("X-Event-Id") or delivery)
         if event_id and not (payload.get("id") or payload.get("event_id")):
             payload["event_id"] = event_id
+        return payload
+
+    def _trigger_dispatch(self, cfg, payload: dict, raw: bytes,
+                          signature: str, timestamp: str) -> None:
+        from agent_stack.gateways.external import triggers as TR
         try:
             req, result = TR.dispatch_event(
                 cfg, payload, body=raw, signature=signature,

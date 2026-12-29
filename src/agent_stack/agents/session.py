@@ -327,6 +327,7 @@ def _run_via_driver(driver, *, role: str, prompt: str, cwd: Path,
     if sandbox:
         log(f"  ! {role} 走壳内外部 agent {label}："
             f"隔离由对方运行时提供，本机不再套 bwrap")
+
     # 本地化身句柄：无状态外部驱动（如 OpenAI/Anthropic API）不返回服务端
     # session_id，用化身句柄让同一任 agent 跨轮稳定（`local-...`），交接时
     # 换成新句柄。远端只收它自己认的原生 resume id，不塞 `local-` 句柄。

@@ -2096,6 +2096,96 @@ def _unit_session_info(key: str, unit_id: str) -> dict | None:
     return {"role": role, "task_id": task_id}
 
 
+def _unit_feedback_rows(root: Path, json_file, read_errors: list[str]
+                        ) -> tuple[list[dict], bool]:
+    feedback: list[dict] = []
+    feedback_dir = root / "task_feedback"
+    feedback_truncated = False
+    try:
+        feedback_files = sorted(feedback_dir.glob("*.json"))
+        feedback_truncated = len(feedback_files) > 100
+        for path in feedback_files[-100:]:
+            if path.is_symlink() or not path.is_file():
+                continue
+            data = json_file(path.relative_to(root).as_posix(), limit=256 * 1024)
+            if isinstance(data, dict):
+                feedback.append({"file": path.name, **data})
+    except OSError as exc:
+        read_errors.append(f"task_feedback: {type(exc).__name__}")
+    return feedback, feedback_truncated
+
+
+def _unit_events(root: Path, unit_id: str, read_errors: list[str]
+                 ) -> tuple[list[dict], bool]:
+    events: list[dict] = []
+    events_truncated = False
+    event_path = root / "events.jsonl"
+    try:
+        raw_events = event_path.read_bytes()
+        if len(raw_events) > 256 * 1024:
+            raw_events = raw_events[-256 * 1024:]
+            events_truncated = True
+        for line in raw_events.decode("utf-8", "replace").splitlines()[-200:]:
+            try:
+                event = json.loads(line)
+            except ValueError:  # noqa: swallow（损坏的单行事件跳过，其余事件仍可读）
+                continue
+            if isinstance(event, dict):
+                events.append({"unit_id": unit_id, **event})
+    except FileNotFoundError:  # noqa: swallow（刚创建的 Unit 尚无事件文件是合法空态）
+        pass
+    except OSError as exc:
+        read_errors.append(f"events.jsonl: {type(exc).__name__}")
+    return events, events_truncated
+
+
+def _unit_interventions(root: Path, unit_id: str, read_errors: list[str]
+                        ) -> tuple[list[dict], bool]:
+    interventions: list[dict] = []
+    iv_dir = root / "interventions"
+    interventions_truncated = False
+    try:
+        intervention_files = sorted(iv_dir.glob("*/request.json"))
+        interventions_truncated = len(intervention_files) > 100
+        for path in intervention_files[-100:]:
+            if path.is_symlink() or not path.is_file():
+                continue
+            try:
+                request = json.loads(path.read_text(encoding="utf-8"))
+            except (OSError, ValueError):  # noqa: swallow（记录不可读路径后跳过该介入请求）
+                read_errors.append(f"interventions/{path.parent.name}/request.json: unreadable")
+                continue
+            if (isinstance(request, dict)
+                    and (request.get("unit_id") == unit_id
+                         or unit_id in (request.get("affected_unit_ids") or []))):
+                interventions.append(request)
+    except OSError as exc:
+        read_errors.append(f"interventions: {type(exc).__name__}")
+    return interventions, interventions_truncated
+
+
+def _unit_session_rows(session_file, unit_id: str, unit) -> list[dict]:
+    unit_sessions: list[dict] = []
+    usage = unit.session_usage or {}
+    session_rows = session_file.get("sessions") if isinstance(session_file, dict) else {}
+    for key, history in (session_rows or {}).items():
+        key = str(key)
+        info = _unit_session_info(key, unit_id)
+        if info is None:
+            continue
+        history = [item for item in (history or []) if isinstance(item, dict)]
+        unit_sessions.append({
+            "key": key,
+            "role": info["role"],
+            "task_id": info["task_id"],
+            "count": len(history),
+            "current": history[-1] if history else {},
+            "history": [{**h, "usage": usage.get(str(h.get("id") or ""), {})}
+                        for h in history],
+        })
+    return unit_sessions
+
+
 def quad_unit_detail(store: TopicStore | None = None, name: str = "",
                      unit_id: str = "") -> dict:
     """Read one Quad Unit's plan, task receipts, events, interventions and sessions."""
@@ -2156,83 +2246,12 @@ def quad_unit_detail(store: TopicStore | None = None, name: str = "",
         read_errors.append("task_runs.json: invalid task map")
         runs = {"tasks": {}}
 
-    feedback = []
-    feedback_dir = root / "task_feedback"
-    feedback_files = []
-    feedback_truncated = False
-    try:
-        feedback_files = sorted(feedback_dir.glob("*.json"))
-        feedback_truncated = len(feedback_files) > 100
-        for path in feedback_files[-100:]:
-            if path.is_symlink() or not path.is_file():
-                continue
-            data = json_file(path.relative_to(root).as_posix(), limit=256 * 1024)
-            if isinstance(data, dict):
-                feedback.append({"file": path.name, **data})
-    except OSError as exc:
-        read_errors.append(f"task_feedback: {type(exc).__name__}")
-
-    events = []
-    events_truncated = False
-    event_path = root / "events.jsonl"
-    try:
-        raw_events = event_path.read_bytes()
-        if len(raw_events) > 256 * 1024:
-            raw_events = raw_events[-256 * 1024:]
-            events_truncated = True
-        for line in raw_events.decode("utf-8", "replace").splitlines()[-200:]:
-            try:
-                event = json.loads(line)
-            except ValueError:  # noqa: swallow（损坏的单行事件跳过，其余事件仍可读）
-                continue
-            if isinstance(event, dict):
-                events.append({"unit_id": unit_id, **event})
-    except FileNotFoundError:  # noqa: swallow（刚创建的 Unit 尚无事件文件是合法空态）
-        pass
-    except OSError as exc:
-        read_errors.append(f"events.jsonl: {type(exc).__name__}")
-
-    interventions = []
-    iv_dir = root / "interventions"
-    intervention_files = []
-    interventions_truncated = False
-    try:
-        intervention_files = sorted(iv_dir.glob("*/request.json"))
-        interventions_truncated = len(intervention_files) > 100
-        for path in intervention_files[-100:]:
-            if path.is_symlink() or not path.is_file():
-                continue
-            try:
-                request = json.loads(path.read_text(encoding="utf-8"))
-            except (OSError, ValueError):  # noqa: swallow（记录不可读路径后跳过该介入请求）
-                read_errors.append(f"interventions/{path.parent.name}/request.json: unreadable")
-                continue
-            if (isinstance(request, dict)
-                    and (request.get("unit_id") == unit_id
-                         or unit_id in (request.get("affected_unit_ids") or []))):
-                interventions.append(request)
-    except OSError as exc:
-        read_errors.append(f"interventions: {type(exc).__name__}")
-
-    unit_sessions = []
-    usage = unit.session_usage or {}
+    feedback, feedback_truncated = _unit_feedback_rows(root, json_file, read_errors)
+    events, events_truncated = _unit_events(root, unit_id, read_errors)
+    interventions, interventions_truncated = _unit_interventions(
+        root, unit_id, read_errors)
     session_file = read_json(store.dir(name) / "sessions.json", {}) or {}
-    session_rows = session_file.get("sessions") if isinstance(session_file, dict) else {}
-    for key, history in (session_rows or {}).items():
-        key = str(key)
-        info = _unit_session_info(key, unit_id)
-        if info is None:
-            continue
-        history = [item for item in (history or []) if isinstance(item, dict)]
-        unit_sessions.append({
-            "key": key,
-            "role": info["role"],
-            "task_id": info["task_id"],
-            "count": len(history),
-            "current": history[-1] if history else {},
-            "history": [{**h, "usage": usage.get(str(h.get("id") or ""), {})}
-                        for h in history],
-        })
+    unit_sessions = _unit_session_rows(session_file, unit_id, unit)
 
     phase_feedback_files = sorted(root.glob("*_feedback.txt"))
     return {

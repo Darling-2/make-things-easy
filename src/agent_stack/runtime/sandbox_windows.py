@@ -307,7 +307,7 @@ def default_system_read_paths() -> list[str]:
 
 def _add_grant(grants: dict[str, dict[str, Any]], path: str, mask: int,
                *, inherit: bool, expected_kind: str = "auto",
-               required: bool = False) -> None:
+               required: bool = False, no_propagate: bool = False) -> None:
     key = path_key(path)
     entry = grants.get(key)
     if entry is None:
@@ -321,6 +321,8 @@ def _add_grant(grants: dict[str, dict[str, Any]], path: str, mask: int,
         grants[key] = entry
     entry["mask"] |= mask
     entry["required"] = entry.get("required", False) or required
+    if no_propagate:
+        entry["no_propagate"] = True
     # 目录继承标记一旦需要就不能被文件条目覆盖成 False。
     entry["inherit"] = entry["inherit"] or inherit
     if expected_kind == "dir" or entry.get("expected_kind") == "dir":
@@ -346,7 +348,7 @@ def _add_ancestor_traverse(
     while current and not is_drive_root(current):
         _add_grant(
             grants, current, ANCESTOR_TRAVERSE_MASK,
-            inherit=False, expected_kind="dir",
+            inherit=False, expected_kind="dir", no_propagate=True,
         )
         parent = ntpath.dirname(current)
         if parent == current:

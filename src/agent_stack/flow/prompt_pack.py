@@ -250,6 +250,72 @@ def compact_context(u, *, field_limit: int = 0, total_limit: int = 0,
 # ------------------------------------------------------------ 证据紧凑视图
 
 
+def _compact_manifest(out: dict, manifest) -> None:
+    if isinstance(manifest, list):
+        out["manifest"] = manifest[:40]
+    elif manifest is not None:
+        out["manifest"] = manifest
+
+
+def _compact_task_run_row(row, task_verify_limit: int,
+                          task_output_limit: int) -> dict:
+    if not isinstance(row, dict):
+        return cap_text(row, task_verify_limit)
+    item = {
+        "status": row.get("status"),
+        "verify": cap_text(row.get("verify"), task_verify_limit),
+        "output": cap_text(row.get("output"), task_output_limit),
+        "model": row.get("model"),
+    }
+    for k, v in row.items():
+        if k not in item and (v is None or isinstance(v, (str, int, float, bool))):
+            item[k] = cap_text(v, 160) if isinstance(v, str) else v
+    return item
+
+
+def _compact_task_runs(task_runs: dict, task_verify_limit: int,
+                       task_output_limit: int) -> dict:
+    runs: dict = {}
+    for tid, row in list(task_runs.items())[:24]:
+        runs[str(tid)] = _compact_task_run_row(
+            row, task_verify_limit, task_output_limit)
+    return runs
+
+
+def _compact_phase2(out: dict, data: dict, phase2_limit: int) -> None:
+    if isinstance(data.get("phase2"), str):
+        out["phase2"] = cap_text(data["phase2"], phase2_limit)
+    elif "phase2" in data:
+        out["phase2"] = data["phase2"]
+
+
+def _compact_extra_fields(out: dict, data: dict, drop_handoff: bool) -> None:
+    for k, v in data.items():
+        if k in {"scope", "manifest", "task_runs", "child_deliverables",
+                 "phase2"}:
+            continue
+        if k == "handoff" and drop_handoff:
+            continue
+        out[k] = cap_text(v, 400) if isinstance(v, str) else v
+
+
+def _compact_shrink(out: dict, s: str, limit: int) -> str:
+    if limit > 0 and len(s) > limit and isinstance(out.get("phase2"), str):
+        overflow = len(s) - limit
+        cur = out["phase2"]
+        out["phase2"] = cap_text(cur, max(200, len(cur) - overflow - 40))
+        s = json.dumps(out, ensure_ascii=False, sort_keys=True)
+    if limit > 0 and len(s) > limit and isinstance(out.get("task_runs"), dict):
+        for row in out["task_runs"].values():
+            if isinstance(row, dict):
+                row["output"] = cap_text(row.get("output"), 120)
+                row["verify"] = cap_text(row.get("verify"), 120)
+        s = json.dumps(out, ensure_ascii=False, sort_keys=True)
+    if limit > 0 and len(s) > limit:
+        s = cap_text(s, limit)
+    return s
+
+
 def compact_evidence_text(
         text: str, *, limit: int = 2600, phase2_limit: int = 1200,
         task_verify_limit: int = 400, task_output_limit: int = 400,
@@ -272,56 +338,17 @@ def compact_evidence_text(
     out: dict = {}
     if "scope" in data:
         out["scope"] = data["scope"]
-    manifest = data.get("manifest")
-    if isinstance(manifest, list):
-        out["manifest"] = manifest[:40]
-    elif manifest is not None:
-        out["manifest"] = manifest
+    _compact_manifest(out, data.get("manifest"))
     if include_runs and isinstance(data.get("task_runs"), dict):
-        runs: dict = {}
-        for tid, row in list(data["task_runs"].items())[:24]:
-            if isinstance(row, dict):
-                item = {
-                    "status": row.get("status"),
-                    "verify": cap_text(row.get("verify"), task_verify_limit),
-                    "output": cap_text(row.get("output"), task_output_limit),
-                    "model": row.get("model"),
-                }
-                for k, v in row.items():
-                    if k not in item and (v is None or isinstance(v, (str, int, float, bool))):
-                        item[k] = cap_text(v, 160) if isinstance(v, str) else v
-                runs[str(tid)] = item
-            else:
-                runs[str(tid)] = cap_text(row, task_verify_limit)
-        out["task_runs"] = runs
+        out["task_runs"] = _compact_task_runs(
+            data["task_runs"], task_verify_limit, task_output_limit)
     if "child_deliverables" in data:
         cd = data["child_deliverables"]
         out["child_deliverables"] = cd[:24] if isinstance(cd, list) else cd
-    if isinstance(data.get("phase2"), str):
-        out["phase2"] = cap_text(data["phase2"], phase2_limit)
-    elif "phase2" in data:
-        out["phase2"] = data["phase2"]
-    for k, v in data.items():
-        if k in {"scope", "manifest", "task_runs", "child_deliverables", "phase2"}:
-            continue
-        if k == "handoff" and drop_handoff:
-            continue
-        out[k] = cap_text(v, 400) if isinstance(v, str) else v
+    _compact_phase2(out, data, phase2_limit)
+    _compact_extra_fields(out, data, drop_handoff)
     s = json.dumps(out, ensure_ascii=False, sort_keys=True)
-    if limit > 0 and len(s) > limit and isinstance(out.get("phase2"), str):
-        overflow = len(s) - limit
-        cur = out["phase2"]
-        out["phase2"] = cap_text(cur, max(200, len(cur) - overflow - 40))
-        s = json.dumps(out, ensure_ascii=False, sort_keys=True)
-    if limit > 0 and len(s) > limit and isinstance(out.get("task_runs"), dict):
-        for row in out["task_runs"].values():
-            if isinstance(row, dict):
-                row["output"] = cap_text(row.get("output"), 120)
-                row["verify"] = cap_text(row.get("verify"), 120)
-        s = json.dumps(out, ensure_ascii=False, sort_keys=True)
-    if limit > 0 and len(s) > limit:
-        s = cap_text(s, limit)
-    return s
+    return _compact_shrink(out, s, limit)
 
 
 def compact_tree_text(units, *, limit: int = 2500) -> str:

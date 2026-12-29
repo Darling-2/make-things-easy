@@ -377,6 +377,38 @@ def _uniq(items, cap: int = 60) -> list[str]:
     return out
 
 
+def _merge_streams(scopes: list[dict], findings: list[Finding]) -> list[dict]:
+    streams = []
+    for scope, f in zip(scopes, findings):
+        if f is None:
+            continue
+        streams.append({
+            "key": scope.get("key") or "",
+            "scope": scope.get("title") or "",
+            "model": f.producer_model or "",
+            "problem": f.problem,
+            "proposal": f.proposal,
+            "expected_benefit": f.expected_benefit,
+            "evidence": list(f.evidence or [])[:20],
+            "risks": list(f.risks or [])[:12],
+        })
+    return streams
+
+
+def _merge_effort(findings: list[Finding]) -> str:
+    effort_order = {"small": 0, "medium": 1, "large": 2}
+    effort = max((f.effort for f in findings if f.effort),
+                 key=lambda x: effort_order.get(str(x), 1), default="medium")
+    return str(effort or "medium")
+
+
+def _merge_extras(findings: list[Finding]) -> list:
+    extras = []
+    for f in findings:
+        extras.extend(f.extra_proposals or [])
+    return extras
+
+
 def _merge_findings(findings: list[Finding], scopes: list[dict], *,
                     seed: str = "") -> Finding | None:
     """把多个分片合并成一份可审查的 Finding（不丢出处、不选边）。"""
@@ -393,26 +425,7 @@ def _merge_findings(findings: list[Finding], scopes: list[dict], *,
     alts = _uniq([a for f in good for a in f.alternatives], cap=60)
     paths = _uniq([p for f in good for p in f.touched_paths], cap=80)
     evidence = _uniq([e for f in good for e in f.evidence], cap=120)
-    extras = []
-    for f in good:
-        extras.extend(f.extra_proposals or [])
-    effort_order = {"small": 0, "medium": 1, "large": 2}
-    effort = max((f.effort for f in good if f.effort),
-                 key=lambda x: effort_order.get(str(x), 1), default="medium")
-    streams = []
-    for scope, f in zip(scopes, findings):
-        if f is None:
-            continue
-        streams.append({
-            "key": scope.get("key") or "",
-            "scope": scope.get("title") or "",
-            "model": f.producer_model or "",
-            "problem": f.problem,
-            "proposal": f.proposal,
-            "expected_benefit": f.expected_benefit,
-            "evidence": list(f.evidence or [])[:20],
-            "risks": list(f.risks or [])[:12],
-        })
+    extras = _merge_extras(good)
     return Finding(
         id=f"f-{datetime.now().strftime('%Y%m%d-%H%M%S')}-{uuid.uuid4().hex[:6]}",
         source=("multi" if len(good) > 1
@@ -423,13 +436,13 @@ def _merge_findings(findings: list[Finding], scopes: list[dict], *,
         expected_benefit="；".join(benefits)[:1200],
         risks=risks,
         alternatives=alts,
-        effort=str(effort or "medium"),
+        effort=_merge_effort(good),
         touched_paths=paths,
         created_at=datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
         author="explorer",
         producer_model=(by_model[0] if by_model else ""),
         extra_proposals=extras[:2],
-        streams=streams,
+        streams=_merge_streams(scopes, findings),
     )
 
 

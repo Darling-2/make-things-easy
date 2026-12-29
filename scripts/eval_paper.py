@@ -304,40 +304,40 @@ def _escaped(row: dict) -> bool:
     return False
 
 
-def arm_metrics(rows: list[dict]) -> dict:
-    """按臂汇总（R4）：first_pass 率、缺陷逃逸率、单位交付 token。"""
-    n = len(rows)
+def _arm_rates(rows: list[dict], n: int, deliv: list[dict]) -> dict:
     fp = sum(1 for r in rows if r.get("first_pass"))
     esc = sum(1 for r in rows if _escaped(r))
-    deliv = [r for r in rows if _passed(r)]
-    toks = sorted(int(r.get("in_tok") or 0) + int(r.get("out_tok") or 0)
-                  for r in rows)
-    dtoks = sorted(int(r.get("in_tok") or 0) + int(r.get("out_tok") or 0)
-                   for r in deliv)
-    fp_lo, fp_hi = wilson_ci(fp, n)
-    esc_lo, esc_hi = wilson_ci(esc, len(deliv))
-    return {
-        "arm": str(rows[0].get("arm")) if rows else "",
-        "n": n,
-        "delivered": len(deliv),
-        "censored": sum(1 for r in rows if r.get("censored")),
-        "first_pass": round(fp / n, 4) if n else None,
-        "first_pass_ci": [round(fp_lo, 4), round(fp_hi, 4)],
-        "escaped_rate": round(esc / len(deliv), 4) if deliv else None,
-        "escaped_ci": [round(esc_lo, 4), round(esc_hi, 4)],
-        "tok_all_mean": round(statistics.fmean(toks), 1) if toks else None,
-        "tok_all_median": statistics.median(toks) if toks else None,
-        "tok_deliv_mean": round(statistics.fmean(dtoks), 1) if dtoks else None,
-        "tok_deliv_median": statistics.median(dtoks) if dtoks else None,
-        "cache_read_total": sum(int(r.get("cache_read") or 0) for r in rows),
-        "calls_total": sum(int(r.get("calls") or 0) for r in rows),
-        "hidden_pass_rate": (round(
-            sum(1 for r in rows if r.get("passed")) / n, 4) if n else None),
-        "tokens_per_success": (
-            round(sum(toks) / sum(1 for r in rows if r.get("passed")), 1)
-            if toks and any(r.get("passed") for r in rows) else None),
-        "usage_unknown": sum(1 for r in rows if r.get("usage_unknown")),
-    }
+    lo, hi = wilson_ci(fp, n); elo, ehi = wilson_ci(esc, len(deliv))
+    return {"first_pass": round(fp / n, 4) if n else None,
+            "first_pass_ci": [round(lo, 4), round(hi, 4)],
+            "escaped_rate": round(esc / len(deliv), 4) if deliv else None,
+            "escaped_ci": [round(elo, 4), round(ehi, 4)]}
+
+
+def _arm_tokens(rows: list[dict], deliv: list[dict]) -> dict:
+    tok = lambda r: int(r.get("in_tok") or 0) + int(r.get("out_tok") or 0)
+    toks = sorted(map(tok, rows)); dtoks = sorted(map(tok, deliv))
+    return {"tok_all_mean": round(statistics.fmean(toks), 1) if toks else None,
+            "tok_all_median": statistics.median(toks) if toks else None,
+            "tok_deliv_mean": round(statistics.fmean(dtoks), 1) if dtoks else None,
+            "tok_deliv_median": statistics.median(dtoks) if dtoks else None}
+
+
+def arm_metrics(rows: list[dict]) -> dict:
+    """按臂汇总（R4）：first_pass 率、缺陷逃逸率、单位交付 token。"""
+    n = len(rows); deliv = [r for r in rows if _passed(r)]
+    hidden = sum(1 for r in rows if r.get("passed"))
+    tok = lambda r: int(r.get("in_tok") or 0) + int(r.get("out_tok") or 0)
+    out = {"arm": str(rows[0].get("arm")) if rows else "", "n": n,
+           "delivered": len(deliv), "censored": sum(1 for r in rows if r.get("censored"))}
+    out.update(_arm_rates(rows, n, deliv))
+    out.update(_arm_tokens(rows, deliv))
+    out.update({"cache_read_total": sum(int(r.get("cache_read") or 0) for r in rows),
+                "calls_total": sum(int(r.get("calls") or 0) for r in rows),
+                "hidden_pass_rate": round(hidden / n, 4) if n else None,
+                "tokens_per_success": round(sum(tok(r) for r in rows) / hidden, 1) if hidden else None,
+                "usage_unknown": sum(1 for r in rows if r.get("usage_unknown"))})
+    return out
 
 
 def pass_k(rows: list[dict], k: int) -> dict:

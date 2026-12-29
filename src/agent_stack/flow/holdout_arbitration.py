@@ -58,6 +58,75 @@ def _failed_holdout_indices(final_verify: dict) -> list[int]:
     return list(dict.fromkeys(out))
 
 
+def _arbitration_meta(ctx: QuadContext,
+                      topic: str) -> tuple[Path, dict]:
+    meta_path = ctx.topics.dir(topic) / HOLDOUT_ARBITRATION_JSON
+    meta = _read_json(meta_path, {}) if meta_path.exists() else {}
+    return meta_path, meta if isinstance(meta, dict) else {}
+
+
+def _arbitration_prompt(u: QuadUnit, brief_text: str, failed_idx: list[int],
+                        cmds: list) -> str:
+    numbered = "\n".join(f"[{i}]\n{cmd}" for i, cmd in enumerate(cmds))
+    return (
+        "你是独立 holdout 仲裁者，与 executor/复核者隔离。下面这些隐藏"
+        "验收命令在终审干净快照复验中失败（执行者始终看不到它们）；"
+        "交付物已通过其它确定性检查。请逐条判断：失败是因为产物未达标，"
+        "还是命令本身的断言与任务书矛盾/超出任务书规定/期望值算错。\n"
+        f"目标：{u.goal}\n"
+        "【任务书（交付合同，唯一判准）】\n" + brief_text
+        + f"\n【复验失败的命令序号】{failed_idx}\n"
+        "【全部 holdout 命令（编号）】\n" + numbered + "\n\n"
+        "审查方法：对失败序号对应的每条命令，逐个 assert 按任务书规则"
+        "重新计算（并列/等长取哪个、先后、大小写、空白、排序、空输入、"
+        "异常、输出格式）；任务书没有唯一规定的期望值视为越界。"
+        "只有确证断言与任务书矛盾才列入 reject_indexes；无法确证或"
+        "产物可能只是没做到时不要剔除。\n"
+        '只输出 JSON：{"verdict":"holdout_wrong|holdout_right",'
+        '"reject_indexes":[0],"why":"逐条重算依据"}'
+    )
+
+
+def _rejected_indexes(raw_idx: list, cmds: list,
+                      failed_idx: list[int]) -> set[int]:
+    bad: set[int] = set()
+    for raw in raw_idx:
+        try:
+            idx = int(raw)
+        except (TypeError, ValueError):  # noqa: swallow（坏索引忽略，不据此删命令）
+            continue
+        if 0 <= idx < len(cmds) and idx in failed_idx:
+            bad.add(idx)
+    return bad
+
+
+def _amend_and_record(ctx: QuadContext, u: QuadUnit, TB, cmds: list,
+                      bad: set[int], failed_idx: list[int], res: dict,
+                      verdict: str, meta: dict, meta_path: Path) -> bool:
+    kept = [cmd for i, cmd in enumerate(cmds) if i not in bad]
+    try:
+        amended = TB.amend_generated_holdout(
+            ctx.topics, ctx.topic, kept,
+            reason="arbitration_rejected_all",
+            arbitration={"removed_indexes": sorted(bad),
+                         "failed_indexes": failed_idx,
+                         "why": str(res.get("why") or "")[:400]})
+    except Exception:  # noqa: BLE001 # noqa: swallow（修正落盘失败按不可用处理，不阻断走原打回）
+        return False
+    meta.update({"done": not kept, "last_verdict": verdict,
+                 "removed_indexes": sorted(bad),
+                 "remaining": len(amended.get("commands") or [])})
+    _write_json(meta_path, meta)
+    ctx.store.append_event(u.unit_id, {
+        "event": "unit.holdout.arbitrated",
+        "verdict": verdict,
+        "removed": len(bad),
+        "remaining": len(amended.get("commands") or []),
+        "degraded": bool(amended.get("degraded")),
+        "sha256": str(amended.get("sha256") or "")})
+    return not amended.get("degraded")
+
+
 def _maybe_arbitrate_holdout(ctx: QuadContext, u: QuadUnit,
                              final_verify: dict) -> bool:
     """F1 失败归属 holdout 时做一次独立仲裁，剔除与任务书矛盾的断言。
@@ -83,34 +152,14 @@ def _maybe_arbitrate_holdout(ctx: QuadContext, u: QuadUnit,
     cmds = list(holdout.get("commands") or [])
     if not cmds:
         return False
-    meta_path = ctx.topics.dir(ctx.topic) / HOLDOUT_ARBITRATION_JSON
-    meta = _read_json(meta_path, {}) if meta_path.exists() else {}
-    if not isinstance(meta, dict):
-        meta = {}
+    meta_path, meta = _arbitration_meta(ctx, ctx.topic)
     attempts = int(meta.get("attempts") or 0)
     if meta.get("done") or attempts >= 2:
         return False
     meta["attempts"] = attempts + 1
     _write_json(meta_path, meta)
     brief_text = _brief_text(ctx, limit=1800) or "（无）"
-    numbered = "\n".join(f"[{i}]\n{cmd}" for i, cmd in enumerate(cmds))
-    prompt = (
-        "你是独立 holdout 仲裁者，与 executor/复核者隔离。下面这些隐藏"
-        "验收命令在终审干净快照复验中失败（执行者始终看不到它们）；"
-        "交付物已通过其它确定性检查。请逐条判断：失败是因为产物未达标，"
-        "还是命令本身的断言与任务书矛盾/超出任务书规定/期望值算错。\n"
-        f"目标：{u.goal}\n"
-        "【任务书（交付合同，唯一判准）】\n" + brief_text
-        + f"\n【复验失败的命令序号】{failed_idx}\n"
-        "【全部 holdout 命令（编号）】\n" + numbered + "\n\n"
-        "审查方法：对失败序号对应的每条命令，逐个 assert 按任务书规则"
-        "重新计算（并列/等长取哪个、先后、大小写、空白、排序、空输入、"
-        "异常、输出格式）；任务书没有唯一规定的期望值视为越界。"
-        "只有确证断言与任务书矛盾才列入 reject_indexes；无法确证或"
-        "产物可能只是没做到时不要剔除。\n"
-        '只输出 JSON：{"verdict":"holdout_wrong|holdout_right",'
-        '"reject_indexes":[0],"why":"逐条重算依据"}'
-    )
+    prompt = _arbitration_prompt(u, brief_text, failed_idx, cmds)
     kw = {"kind": "holdout_arbitration", "agent": "checker",
           "timeout": 150, "max_tokens": 2048}
     excluded = _producer_families([ctx.planner_model])
@@ -132,41 +181,14 @@ def _maybe_arbitrate_holdout(ctx: QuadContext, u: QuadUnit,
         meta["last_verdict"] = verdict or "invalid"
         _write_json(meta_path, meta)
         return False
-    bad: set[int] = set()
-    for raw in raw_idx:
-        try:
-            idx = int(raw)
-        except (TypeError, ValueError):  # noqa: swallow（坏索引忽略，不据此删命令）
-            continue
-        if 0 <= idx < len(cmds) and idx in failed_idx:
-            bad.add(idx)
+    bad = _rejected_indexes(raw_idx, cmds, failed_idx)
     if not bad:
         meta["done"] = True
         meta["last_verdict"] = "no_valid_index"
         _write_json(meta_path, meta)
         return False
-    kept = [cmd for i, cmd in enumerate(cmds) if i not in bad]
-    try:
-        amended = TB.amend_generated_holdout(
-            ctx.topics, ctx.topic, kept,
-            reason="arbitration_rejected_all",
-            arbitration={"removed_indexes": sorted(bad),
-                         "failed_indexes": failed_idx,
-                         "why": str(res.get("why") or "")[:400]})
-    except Exception:  # noqa: BLE001 # noqa: swallow（修正落盘失败按不可用处理，不阻断走原打回）
-        return False
-    meta.update({"done": not kept, "last_verdict": verdict,
-                 "removed_indexes": sorted(bad),
-                 "remaining": len(amended.get("commands") or [])})
-    _write_json(meta_path, meta)
-    ctx.store.append_event(u.unit_id, {
-        "event": "unit.holdout.arbitrated",
-        "verdict": verdict,
-        "removed": len(bad),
-        "remaining": len(amended.get("commands") or []),
-        "degraded": bool(amended.get("degraded")),
-        "sha256": str(amended.get("sha256") or "")})
-    return not amended.get("degraded")
+    return _amend_and_record(ctx, u, TB, cmds, bad, failed_idx, res, verdict,
+                             meta, meta_path)
 
 
 def _degrade_holdout(ctx: QuadContext, u: QuadUnit, reason: str) -> dict:

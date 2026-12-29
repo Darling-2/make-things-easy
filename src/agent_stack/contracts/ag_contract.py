@@ -521,6 +521,75 @@ def _validate_check(d: dict) -> list[str]:
     return out
 
 
+def _contract_key_problems(d: dict) -> list[str]:
+    key = d.get("key")
+    if "key" not in d or key == {}:
+        # 未携带（字段默认 {}）或显式空 dict：无 key 快照，B5 一致性无从
+        # 校验，放行；T2 落盘 payload 时才要求携带与三元组全等的 key
+        return []
+    if not isinstance(key, dict):
+        # None/[]/""/0/[dict…]/False：不是「没带 key」，是「带了个坏 key」。
+        # 原来的 `if key:` 真值判断把这类假值形状短路成「未携带」静默放行
+        # （T3 D1：篡改者把 key 换成任意假值即可绕过 B5 一致性闸），所以
+        # fail-closed 按形状判：除缺失与 {} 外的一切非 dict 一律拒
+        return ["contract.key_not_a_dict"]
+    expect_key = contract_key(d.get("provider_id"), d.get("consumer_id"),
+                              d.get("interface_name"))
+    if _nfc(key) != _nfc(expect_key):
+        # B5：key 快照与三元组不符 = 落盘时 key 与正文来自两次不同的
+        # 构造。T2 按 key-dir 寻址，这里不拦就会「文件名说是 A，
+        # 内容说是 B」
+        return ["contract.key_mismatch"]
+    return []
+
+
+def _contract_entries_problems(d: dict, fname: str) -> list[str]:
+    entries = d.get(fname)
+    if not isinstance(entries, list):
+        return [f"contract.{fname}_not_a_list"]
+    out: list[str] = []
+    for i, e in enumerate(entries):
+        if isinstance(e, str):
+            if not e.strip():
+                out.append(f"contract.{fname}[{i}].empty_entry")
+            continue
+        if not isinstance(e, dict):
+            out.append(f"contract.{fname}[{i}].bad_entry_type")
+            continue
+        if "provider_id" in e or "proposal_owner_id" in e:
+            # 契约嵌契约：递归校验不收敛，属建模错误，直接拒
+            out.append(f"contract.{fname}[{i}].nested_contract")
+            continue
+        out.extend(_prefixed(validate_spec(e), f"contract.{fname}[{i}]"))
+    return out
+
+
+def _contract_checks_problems(d: dict) -> list[str]:
+    checks = d.get("checks")
+    if not isinstance(checks, list):
+        return ["contract.checks_not_a_list"]
+    out: list[str] = []
+    for i, c in enumerate(checks):
+        if not isinstance(c, dict):
+            out.append(f"contract.checks[{i}].bad_entry_type")
+            continue
+        out.extend(_prefixed(validate_spec(c), f"contract.checks[{i}]"))
+    return out
+
+
+def _contract_evidence_problems(d: dict) -> list[str]:
+    ev = d.get("evidence_sha256", "")
+    if not isinstance(ev, str):
+        return ["contract.evidence_not_a_string"]
+    if ev and not SHA256_RE.match(ev):
+        return ["contract.evidence_format"]
+    if ev and ev != compute_evidence_sha256(d):
+        # 证据哈希与正文不符：要么正文被改过，要么哈希算在另一份正文上。
+        # 提交期不拦，篡改就要等到 T2 读回来才发现
+        return ["contract.evidence_mismatch"]
+    return []
+
+
 def _validate_ag_contract(d: dict) -> list[str]:
     out: list[str] = []
     unknown = sorted(set(d) - CONTRACT_KEYS - {"unit"})
@@ -538,52 +607,10 @@ def _validate_ag_contract(d: dict) -> list[str]:
         out.append(f"contract.bad_layer:{_safe(d.get('layer'))}")
     if d.get("status") not in CONTRACT_STATUSES:
         out.append(f"contract.bad_status:{_safe(d.get('status'))}")
-    key = d.get("key")
-    if "key" not in d or key == {}:
-        # 未携带（字段默认 {}）或显式空 dict：无 key 快照，B5 一致性无从
-        # 校验，放行；T2 落盘 payload 时才要求携带与三元组全等的 key
-        pass
-    elif not isinstance(key, dict):
-        # None/[]/""/0/[dict…]/False：不是「没带 key」，是「带了个坏 key」。
-        # 原来的 `if key:` 真值判断把这类假值形状短路成「未携带」静默放行
-        # （T3 D1：篡改者把 key 换成任意假值即可绕过 B5 一致性闸），所以
-        # fail-closed 按形状判：除缺失与 {} 外的一切非 dict 一律拒
-        out.append("contract.key_not_a_dict")
-    else:
-        expect_key = contract_key(d.get("provider_id"), d.get("consumer_id"),
-                                  d.get("interface_name"))
-        if _nfc(key) != _nfc(expect_key):
-            # B5：key 快照与三元组不符 = 落盘时 key 与正文来自两次不同的
-            # 构造。T2 按 key-dir 寻址，这里不拦就会「文件名说是 A，
-            # 内容说是 B」
-            out.append("contract.key_mismatch")
+    out.extend(_contract_key_problems(d))
     for fname in ("assumes", "guarantees"):
-        entries = d.get(fname)
-        if not isinstance(entries, list):
-            out.append(f"contract.{fname}_not_a_list")
-            continue
-        for i, e in enumerate(entries):
-            if isinstance(e, str):
-                if not e.strip():
-                    out.append(f"contract.{fname}[{i}].empty_entry")
-                continue
-            if not isinstance(e, dict):
-                out.append(f"contract.{fname}[{i}].bad_entry_type")
-                continue
-            if "provider_id" in e or "proposal_owner_id" in e:
-                # 契约嵌契约：递归校验不收敛，属建模错误，直接拒
-                out.append(f"contract.{fname}[{i}].nested_contract")
-                continue
-            out.extend(_prefixed(validate_spec(e), f"contract.{fname}[{i}]"))
-    checks = d.get("checks")
-    if not isinstance(checks, list):
-        out.append("contract.checks_not_a_list")
-    else:
-        for i, c in enumerate(checks):
-            if not isinstance(c, dict):
-                out.append(f"contract.checks[{i}].bad_entry_type")
-                continue
-            out.extend(_prefixed(validate_spec(c), f"contract.checks[{i}]"))
+        out.extend(_contract_entries_problems(d, fname))
+    out.extend(_contract_checks_problems(d))
     if not isinstance(d.get("supersedes", ""), str):
         out.append("contract.bad_supersedes")
     cf = d.get("changed_fields", [])
@@ -592,15 +619,7 @@ def _validate_ag_contract(d: dict) -> list[str]:
         out.append("contract.bad_changed_fields")
     if not isinstance(d.get("producer_model", ""), str):
         out.append("contract.bad_producer_model")
-    ev = d.get("evidence_sha256", "")
-    if not isinstance(ev, str):
-        out.append("contract.evidence_not_a_string")
-    elif ev and not SHA256_RE.match(ev):
-        out.append("contract.evidence_format")
-    elif ev and ev != compute_evidence_sha256(d):
-        # 证据哈希与正文不符：要么正文被改过，要么哈希算在另一份正文上。
-        # 提交期不拦，篡改就要等到 T2 读回来才发现
-        out.append("contract.evidence_mismatch")
+    out.extend(_contract_evidence_problems(d))
     return out
 
 

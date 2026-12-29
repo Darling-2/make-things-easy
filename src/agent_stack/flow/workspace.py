@@ -1003,6 +1003,55 @@ def _verify_neutralize(text: str) -> str:
     return str(text or "").replace("||VERIFY_ENV", "|| VERIFY_ENV")
 
 
+def _verify_heredoc_step(s: str, i: int,
+                         heredoc: str) -> tuple[str, int, bool]:
+    n = len(s)
+    j = s.find("\n", i)
+    line = s[i:] if j == -1 else s[i:j + 1]
+    ended = line.strip().rstrip("\r") == heredoc
+    return line, (n if j == -1 else j + 1), ended
+
+
+def _verify_quote_step(s: str, i: int,
+                       quote: str) -> tuple[str, int, str | None]:
+    ch = s[i]
+    if ch == "\\" and quote == '"' and i + 1 < len(s):
+        return s[i:i + 2], i + 2, quote
+    if ch == quote:
+        return ch, i + 1, None
+    return ch, i + 1, quote
+
+
+def _verify_heredoc_open(s: str, i: int) -> tuple[str, str] | None:
+    if not (s.startswith("<<", i) and not s.startswith("<<<", i)):
+        return None
+    m = re.match(
+        r"<<-?\s*(?:(['\"])([A-Za-z_][A-Za-z0-9_]*)\1|([A-Za-z_][A-Za-z0-9_]*))",
+        s[i:])
+    if not m:
+        return None
+    return m.group(0), m.group(2) or m.group(3)
+
+
+def _verify_word_step(s: str, i: int,
+                      n: int) -> tuple[str, int, str]:
+    m = re.match(r"[A-Za-z_][A-Za-z0-9_]*", s[i:])
+    if not m:
+        return "none", i + 1, s[i]
+    word = m.group(0)
+    end = i + len(word)
+    if end < n and s[end] == "=":
+        j = end + 1
+        while j < n and s[j] not in " \t\r\n;|&()":
+            j += 1
+        return "assign", j, s[i:j]
+    if word == "python" and (end == n or s[end] in " \t\r\n;|&()<>"):
+        return "replace", end, "python3"
+    if word == "pytest" and (end == n or s[end] in " \t\r\n;|&()<>"):
+        return "replace", end, "python3 -m pytest"
+    return "word", end, word
+
+
 def _normalize_verify_command(c: str) -> str:
     """把模型判据里作为命令调用的 ``python`` / ``pytest`` 归一为本机可用形式。
 
@@ -1022,23 +1071,15 @@ def _normalize_verify_command(c: str) -> str:
     while i < n:
         ch = s[i]
         if heredoc is not None:
-            j = s.find("\n", i)
-            line = s[i:] if j == -1 else s[i:j + 1]
+            line, i, ended = _verify_heredoc_step(s, i, heredoc)
             out.append(line)
-            if line.strip().rstrip("\r") == heredoc:
+            if ended:
                 heredoc = None
                 cmd_pos = True
-            i = n if j == -1 else j + 1
             continue
         if quote is not None:
-            out.append(ch)
-            if ch == "\\" and quote == '"' and i + 1 < n:
-                out.append(s[i + 1])
-                i += 2
-                continue
-            if ch == quote:
-                quote = None
-            i += 1
+            chunk, i, quote = _verify_quote_step(s, i, quote)
+            out.append(chunk)
             continue
         if ch in ("'", '"'):
             quote = ch
@@ -1050,15 +1091,12 @@ def _normalize_verify_command(c: str) -> str:
             out.append(s[i:i + 2])
             i += 2
             continue
-        if s.startswith("<<", i) and not s.startswith("<<<", i):
-            m = re.match(
-                r"<<-?\s*(?:(['\"])([A-Za-z_][A-Za-z0-9_]*)\1|([A-Za-z_][A-Za-z0-9_]*))",
-                s[i:])
-            if m:
-                out.append(m.group(0))
-                i += len(m.group(0))
-                heredoc = m.group(2) or m.group(3)
-                continue
+        opened = _verify_heredoc_open(s, i)
+        if opened is not None:
+            out.append(opened[0])
+            i += len(opened[0])
+            heredoc = opened[1]
+            continue
         if ch == "\n":
             out.append(ch)
             i += 1
@@ -1079,34 +1117,9 @@ def _normalize_verify_command(c: str) -> str:
             cmd_pos = True
             continue
         if cmd_pos:
-            m = re.match(r"[A-Za-z_][A-Za-z0-9_]*", s[i:])
-            if m:
-                word = m.group(0)
-                end = i + len(word)
-                if end < n and s[end] == "=":
-                    j = end + 1
-                    while j < n and s[j] not in " \t\r\n;|&()":
-                        j += 1
-                    out.append(s[i:j])
-                    i = j
-                    continue
-                if word == "python" and (end == n or s[end] in " \t\r\n;|&()<>"):
-                    out.append("python3")
-                    i = end
-                    cmd_pos = False
-                    continue
-                if word == "pytest" and (end == n or s[end] in " \t\r\n;|&()<>"):
-                    out.append("python3 -m pytest")
-                    i = end
-                    cmd_pos = False
-                    continue
-                out.append(word)
-                i = end
-                cmd_pos = False
-                continue
-            out.append(ch)
-            i += 1
-            cmd_pos = False
+            kind, i, chunk = _verify_word_step(s, i, n)
+            out.append(chunk)
+            cmd_pos = kind == "assign"
             continue
         out.append(ch)
         i += 1

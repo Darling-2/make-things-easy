@@ -176,16 +176,9 @@ def parent_context(handoff: dict, *, from_unit: str = "",
     return filtered.context, trace
 
 
-def build_handoff(report: str, *, manifest: list[dict] | None = None,
-                  task_runs: dict | None = None,
-                  from_unit: str = "", to_unit: str = "") -> dict:
-    """从报告/清单/任务运行记录构建有界 typed handoff。
-
-    附加 ``payload`` 键（协议层投影，见 build_payload）；既有字段
-    语义与形状不变。
-    """
-    sections = _sections(report)
-    handoff: dict[str, object] = {"schema": HANDOFF_SCHEMA}
+def _handoff_fields(sections: dict) -> tuple[dict[str, object],
+                                             dict[str, dict]]:
+    fields: dict[str, object] = {}
     truncation: dict[str, dict] = {}
     for field, aliases in _FIELDS.items():
         text = ""
@@ -197,46 +190,36 @@ def build_handoff(report: str, *, manifest: list[dict] | None = None,
             if text:
                 break
         items, trace = _clean_items_traced(text)
-        handoff[field] = items
+        fields[field] = items
         if trace:
             truncation[field] = trace
+    return fields, truncation
+
+
+def _handoff_deliverables(manifest: list[dict] | None) -> list[dict]:
     deliverables = []
     for row in manifest or []:
         if not isinstance(row, dict):
             continue
         path = str(row.get("path") or "").strip()
-        if path:
-            try:
-                size = int(row.get("bytes") or 0)
-            except (TypeError, ValueError):
-                size = 0
-            deliverables.append({
-                "path": path,
-                "sha256": str(row.get("sha256") or "")[:64],
-                "bytes": max(0, size),
-                # snapshot 是内容与原路径不一致时的真实落点，丢掉它
-                # 父级按 path 找文件会拿到另一份内容还不自知。
-                "snapshot": str(row.get("snapshot") or "")[:300],
-            })
-    if len(deliverables) > 24:
-        truncation["deliverables"] = {"dropped": len(deliverables) - 24}
-    handoff["deliverables"] = deliverables[:24]
-    # 指纹完整性：sha256 已给出就必须像 sha256（64 位 hex）。
-    # 格式坏的指纹比没有指纹更危险——父级会拿它做校验并误判
-    # 内容一致。缺指纹只计数留痕，不冒充已校验。
-    integrity_errors: list[str] = []
-    fingerprint_missing = 0
-    for row in handoff["deliverables"]:
-        sha = str(row.get("sha256") or "")
-        if not sha:
-            fingerprint_missing += 1
-        elif not re.fullmatch(r"[0-9a-fA-F]{64}", sha):
-            integrity_errors.append(
-                f"invalid_artifact_fingerprint:{row.get('path') or '?'}")
-    if fingerprint_missing:
-        handoff["fingerprint_missing"] = fingerprint_missing
-    if integrity_errors:
-        handoff["integrity_errors"] = integrity_errors
+        if not path:
+            continue
+        try:
+            size = int(row.get("bytes") or 0)
+        except (TypeError, ValueError):
+            size = 0
+        deliverables.append({
+            "path": path,
+            "sha256": str(row.get("sha256") or "")[:64],
+            "bytes": max(0, size),
+            # snapshot 是内容与原路径不一致时的真实落点，丢掉它
+            # 父级按 path 找文件会拿到另一份内容还不自知。
+            "snapshot": str(row.get("snapshot") or "")[:300],
+        })
+    return deliverables
+
+
+def _handoff_verification(task_runs: dict | None) -> list[dict]:
     verification = []
     for task_id, row in sorted((task_runs or {}).items()):
         if not isinstance(row, dict):
@@ -251,15 +234,23 @@ def build_handoff(report: str, *, manifest: list[dict] | None = None,
             "model": str(row.get("model") or "")[:120],
             "error": str(row.get("error") or "")[:300],
         })
-    if len(verification) > 24:
-        truncation["verification"] = {"dropped": len(verification) - 24}
-    handoff["verification"] = verification[:24]
-    if truncation:
-        handoff["truncation"] = truncation
-    # complete 更严：decisions + 交付/验证证据之外，risks 与
-    # open_questions 必须显式出现（没有就写“无”，assembler 提示
-    # 已如此要求）；缺失或指纹坏都标 incomplete_reasons，
-    # outcome 随之 in_progress，不把没交代风险的交接冒充完成。
+    return verification
+
+
+def _handoff_integrity(deliverables: list[dict]) -> tuple[int, list[str]]:
+    fingerprint_missing = 0
+    integrity_errors: list[str] = []
+    for row in deliverables:
+        sha = str(row.get("sha256") or "")
+        if not sha:
+            fingerprint_missing += 1
+        elif not re.fullmatch(r"[0-9a-fA-F]{64}", sha):
+            integrity_errors.append(
+                f"invalid_artifact_fingerprint:{row.get('path') or '?'}")
+    return fingerprint_missing, integrity_errors
+
+
+def _handoff_incomplete(handoff: dict, integrity_errors: list[str]) -> list[str]:
     incomplete: list[str] = []
     if not handoff["decisions"]:
         incomplete.append("missing_decisions")
@@ -270,6 +261,41 @@ def build_handoff(report: str, *, manifest: list[dict] | None = None,
     if not handoff["open_questions"]:
         incomplete.append("missing_open_questions")
     incomplete.extend(integrity_errors)
+    return incomplete
+
+
+def build_handoff(report: str, *, manifest: list[dict] | None = None,
+                  task_runs: dict | None = None,
+                  from_unit: str = "", to_unit: str = "") -> dict:
+    """从报告/清单/任务运行记录构建有界 typed handoff。
+
+    附加 ``payload`` 键（协议层投影，见 build_payload）；既有字段
+    语义与形状不变。
+    """
+    sections = _sections(report)
+    fields, truncation = _handoff_fields(sections)
+    handoff: dict[str, object] = {"schema": HANDOFF_SCHEMA, **fields}
+    deliverables = _handoff_deliverables(manifest)
+    if len(deliverables) > 24:
+        truncation["deliverables"] = {"dropped": len(deliverables) - 24}
+    handoff["deliverables"] = deliverables[:24]
+    fingerprint_missing, integrity_errors = _handoff_integrity(
+        handoff["deliverables"])
+    if fingerprint_missing:
+        handoff["fingerprint_missing"] = fingerprint_missing
+    if integrity_errors:
+        handoff["integrity_errors"] = integrity_errors
+    verification = _handoff_verification(task_runs)
+    if len(verification) > 24:
+        truncation["verification"] = {"dropped": len(verification) - 24}
+    handoff["verification"] = verification[:24]
+    if truncation:
+        handoff["truncation"] = truncation
+    # complete 更严：decisions + 交付/验证证据之外，risks 与
+    # open_questions 必须显式出现（没有就写“无”，assembler 提示
+    # 已如此要求）；缺失或指纹坏都标 incomplete_reasons，
+    # outcome 随之 in_progress，不把没交代风险的交接冒充完成。
+    incomplete = _handoff_incomplete(handoff, integrity_errors)
     handoff["complete"] = not incomplete
     if incomplete:
         handoff["incomplete_reasons"] = incomplete

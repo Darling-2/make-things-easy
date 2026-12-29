@@ -61,14 +61,7 @@ def _expected_units() -> list[str]:
     return names
 
 
-def _gather() -> dict:
-    """每个数据源各自容错：失败写 None/说明，不让一个坑拖垮整份摘要。"""
-    d: dict = {"at": datetime.now().strftime("%m-%d %H:%M"),
-               "down": None, "up_n": 0, "total_n": 0,
-               "phases": None, "needs_human": None,
-               "mem_avail_gb": None, "disk_free_gb": None, "load1": None,
-               "backup": None, "offsite": None}
-
+def _gather_services(d: dict) -> None:
     # ① 服务（来源：systemctl --user，同控制台）
     try:
         res = CONSOLE.units(refresh=True)
@@ -86,6 +79,8 @@ def _gather() -> dict:
         d["down"] = None
         d["_svc_why"] = f"（{type(exc).__name__}）"
 
+
+def _gather_topics(d: dict) -> None:
     # ② 任务（来源：topics 账本）
     try:
         counts: dict[str, int] = {}
@@ -101,7 +96,6 @@ def _gather() -> dict:
     except Exception as exc:  # noqa: swallow（同上）
         d["needs_human"] = None
         d["_nh_why"] = f"（{type(exc).__name__}）"
-
     from agent_stack.store.outbox import Outbox
     from agent_stack.store.topic import TopicStore
     store = TopicStore()
@@ -109,6 +103,8 @@ def _gather() -> dict:
                               if r.get("state") == "awaiting_approval")
     d["quarantined"] = len(store.list(phase="quarantined"))
 
+
+def _gather_device(d: dict) -> None:
     # ③ 设备（来源：平台资源遥测、shutil，同控制台 _device）
     try:
         dev = CONSOLE._device()
@@ -125,53 +121,77 @@ def _gather() -> dict:
     except Exception:  # noqa: BLE001  # noqa: swallow（无 loadavg 的平台/读不到：不编 0）
         pass
 
+
+def _backup_age_h(path: Path) -> float:
+    # 年龄从**目录名**解析（YYYYMMDD-HHMMSS 就是备份时刻）——
+    # 目录 mtime 会被目录内任何文件的一瞬创建/删除重置（实测：
+    # 对 state.db 跑一次只读 integrity_check 都会留下一瞬
+    # journal，目录 mtime 变成「现在」，备份年龄变 0.0h——
+    # 死人开关当场瞎掉）。
+    import re as _re
+    m = _re.match(r"(\d{8})-(\d{6})$", path.name)
+    if m:
+        from datetime import datetime as _dt
+        bt = _dt.strptime(m.group(1) + m.group(2), "%Y%m%d%H%M%S")
+        return (time.time() - bt.timestamp()) / 3600.0
+    return (time.time() - path.stat().st_mtime) / 3600.0
+
+
+def _gather_backup(d: dict) -> None:
     # ④ 备份新鲜度（来源：~/backups/auto/，同 backup.py 落点）
     try:
-        subs = sorted((p for p in HOME.joinpath("backups", "auto").iterdir()
-                       if p.is_dir()), reverse=True) \
-            if HOME.joinpath("backups", "auto").is_dir() else []
+        base = HOME.joinpath("backups", "auto")
+        subs = sorted((p for p in base.iterdir() if p.is_dir()),
+                      reverse=True) if base.is_dir() else []
         if subs:
-            # 年龄从**目录名**解析（YYYYMMDD-HHMMSS 就是备份时刻）——
-            # 目录 mtime 会被目录内任何文件的一瞬创建/删除重置（实测：
-            # 对 state.db 跑一次只读 integrity_check 都会留下一瞬
-            # journal，目录 mtime 变成「现在」，备份年龄变 0.0h——
-            # 死人开关当场瞎掉）。
-            import re as _re
-            _m = _re.match(r"(\d{8})-(\d{6})$", subs[0].name)
-            if _m:
-                from datetime import datetime as _dt
-                _bt = _dt.strptime(_m.group(1) + _m.group(2), "%Y%m%d%H%M%S")
-                age_h = (time.time() - _bt.timestamp()) / 3600.0
-            else:
-                age_h = (time.time() - subs[0].stat().st_mtime) / 3600.0
+            age_h = _backup_age_h(subs[0])
             d["backup"] = {"name": subs[0].name, "age_h": round(age_h, 1)}
         else:
             d["backup"] = {"name": None, "age_h": None}
     except OSError as exc:  # noqa: swallow（备份目录读不到：同上）
         d["_bk_why"] = f"（{type(exc).__name__}）"
 
+
+def _offsite_conclusion(text: str) -> str:
+    # 摘要要的是**结论行**（Archive created / FATAL），tar 转发与
+    # 脚本中间行（socket ignored / Backing up / Creating archive）
+    # 整类剔除。找不到结论行就明说——拿絮叨行充数等于把"异地
+    # 备份没跑完"这个最高级别信号藏起来（实测 2026-11-09 起日志
+    # 只剩中间行：脚本没跑到结论）。
+    rows = [x.strip() for x in text.splitlines()
+            if x.strip() and "tar:" not in x
+            and "Backing up" not in x and "Creating archive" not in x]
+    concl = [x for x in rows
+             if ("FATAL" in x or "created" in x or "失败" in x
+                 or "成功" in x or "completed" in x)]
+    return (concl[-1] if concl
+            else "（日志无结论行——最近一次没跑到结论）")[-160:]
+
+
+def _gather_offsite(d: dict) -> None:
     # ⑤ 异地备份最近一次结果（来源：offsite-backup.log 末行；它由 02:30 cron 写）
     try:
         if OFFSITE_LOG.is_file():
-            # 摘要要的是**结论行**（Archive created / FATAL），tar 转发与
-            # 脚本中间行（socket ignored / Backing up / Creating archive）
-            # 整类剔除。找不到结论行就明说——拿絮叨行充数等于把"异地
-            # 备份没跑完"这个最高级别信号藏起来（实测 2026-11-09 起日志
-            # 只剩中间行：脚本没跑到结论）。
-            rows = [x.strip() for x in
-                    OFFSITE_LOG.read_text(encoding="utf-8", errors="replace")
-                    .splitlines()
-                    if x.strip() and "tar:" not in x
-                    and "Backing up" not in x and "Creating archive" not in x]
-            concl = [x for x in rows
-                     if ("FATAL" in x or "created" in x or "失败" in x
-                         or "成功" in x or "completed" in x)]
-            d["offsite"] = (concl[-1] if concl
-                            else "（日志无结论行——最近一次没跑到结论）")[-160:]
+            d["offsite"] = _offsite_conclusion(
+                OFFSITE_LOG.read_text(encoding="utf-8", errors="replace"))
         else:
             d["offsite"] = "无日志（脚本从未跑成或未配置）"
     except OSError as exc:  # noqa: swallow（同上）
         d["offsite"] = f"读不到（{type(exc).__name__}）"
+
+
+def _gather() -> dict:
+    """每个数据源各自容错：失败写 None/说明，不让一个坑拖垮整份摘要。"""
+    d: dict = {"at": datetime.now().strftime("%m-%d %H:%M"),
+               "down": None, "up_n": 0, "total_n": 0,
+               "phases": None, "needs_human": None,
+               "mem_avail_gb": None, "disk_free_gb": None, "load1": None,
+               "backup": None, "offsite": None}
+    _gather_services(d)
+    _gather_topics(d)
+    _gather_device(d)
+    _gather_backup(d)
+    _gather_offsite(d)
     return d
 
 

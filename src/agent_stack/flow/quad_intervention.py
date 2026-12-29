@@ -974,6 +974,108 @@ def _apply_surgery(store: TopicStore, topic: str, request: dict) -> dict:
     return {"request_id": rid, "action": action, "status": "applied",
             "result": result}
 
+def _gov_write_applied(path, request: dict, result=None) -> None:
+    row = {**request, "status": "applied", "applied_at": now()}
+    if result is not None:
+        row["result"] = result
+    _atomic_json(path, row)
+
+
+def _gov_handle_surgery(store: TopicStore, topic: str, request: dict,
+                        path, uid: str, action: str) -> dict:
+    out = _apply_surgery(store, topic, request)
+    _gov_write_applied(path, request, out.get("result") or {})
+    return out
+
+
+def _gov_handle_inject(qs: QuadStore, uid: str, rid, payload: dict,
+                       request: dict, path) -> dict:
+    unit = qs.load(uid)
+    context = dict(unit.inherit_context or {})
+    directives = list(context.get("governance_directives") or [])
+    directives.append({
+        "request_id": rid, "who": request.get("who"),
+        "instruction": str(payload.get("instruction") or "")[:2000],
+        "at": now()})
+    context["governance_directives"] = directives[-20:]
+    qs.update(uid, expected_rev=unit.rev, inherit_context=context)
+    qs.append_event(uid, {"event": "unit.governance.injected",
+                          "request_id": rid})
+    _gov_write_applied(path, request)
+    return {"request_id": rid, "action": "inject_directive",
+            "status": "applied"}
+
+
+def _gov_handle_arbitrate(qs: QuadStore, uid: str, rid, payload: dict,
+                          request: dict, path, action: str) -> dict:
+    from agent_stack.flow import quad_contracts as QC
+    parent_id = str(payload.get("parent_id") or uid)
+    cr_id = str(payload.get("cr_id") or "")
+    saved = QC.resolve_contract_cr(
+        qs, parent_id, cr_id,
+        approve=bool(payload.get("approve", True)),
+        reason=str(payload.get("instruction") or "Topic Manager 拍板"),
+        actor=str(request.get("who") or "topic-manager"))
+    _gov_write_applied(path, request,
+                       {"new_version": saved.get("new_version")})
+    return {"request_id": rid, "action": action, "status": "applied"}
+
+
+def _gov_build_instruction(action: str, payload: dict, qs: QuadStore,
+                           uid: str) -> str:
+    instruction = str(payload.get("instruction") or "").strip()
+    if action == "force_split":
+        split = payload.get("split")
+        if split:
+            instruction += ("\n强制拆分粒度：" +
+                            json.dumps(split, ensure_ascii=False)[:800])
+    if action == "force_merge":
+        merge_units = [str(x) for x in (payload.get("merge_units") or [])]
+        if merge_units:
+            retired = _retire_children(qs, uid, merge_units)
+            instruction += f"\n强制合并（已退役子单元：{retired}），重新规划父级整合。"
+    if action == "prune_and_replan":
+        prune = [str(x) for x in (payload.get("target_units") or [])]
+        if prune:
+            retired = _retire_children(qs, uid, prune)
+            instruction += f"\n局部剪枝（已退役子单元：{retired}）。"
+    if not instruction:
+        instruction = "Topic Manager 要求重规划并修正当前失败。"
+    return instruction
+
+
+def _gov_handle_replan(store: TopicStore, topic: str, qs: QuadStore,
+                       uid: str, rid, action: str, request: dict, path,
+                       instruction: str) -> dict | None:
+    unit = qs.load(uid)
+    who = str(request.get("who") or "topic-manager")
+    if request.get("status") == "pausing":
+        if (unit.control_state == ControlState.PAUSED.value
+                and unit.pause_id == rid):
+            _resume(store, topic, uid, request_id=rid,
+                    expected_epoch=int(unit.epoch), steer=instruction,
+                    who=who)
+            _gov_write_applied(path, request)
+            return {"request_id": rid, "action": action, "status": "applied"}
+        return None
+    # pending：安全点暂停（discard=True 带 instruction）；无活跃会话时
+    # 立即 pause → resume 触发重规划，有活跃会话时下一拍再收口。
+    status_row = _request_pause(
+        store, topic, uid, instruction=instruction,
+        request_id=rid, who=who)
+    fresh = qs.load(uid)
+    if (fresh.control_state == ControlState.PAUSED.value
+            and fresh.pause_id == rid):
+        _resume(store, topic, uid, request_id=rid,
+                expected_epoch=int(fresh.epoch), steer=instruction,
+                who=who)
+        _gov_write_applied(path, request)
+        return {"request_id": rid, "action": action, "status": "applied"}
+    _atomic_json(path, {**request, "status": "pausing",
+                        "pause_state": status_row.get("control_state")})
+    return {"request_id": rid, "action": action, "status": "pausing"}
+
+
 def apply_pending_governance(store: TopicStore, topic: str) -> list[dict]:
     """在安全点执行 Topic Manager 的治理指令（由 flow step 调用）。"""
     qs = QuadStore(store, topic)
@@ -988,95 +1090,24 @@ def apply_pending_governance(store: TopicStore, topic: str) -> list[dict]:
             path = _governance_path(store, topic, uid, rid)
             payload = request.get("payload") or {}
             try:
-                if action in {"rebalance_shares", "prune_subtree", "reparent_subtree", "merge_siblings"}:
-                    out = _apply_surgery(store, topic, request)
-                    _atomic_json(path, {**request, "status": "applied",
-                                        "applied_at": now(),
-                                        "result": out.get("result") or {}})
-                    results.append(out)
+                if action in {"rebalance_shares", "prune_subtree",
+                              "reparent_subtree", "merge_siblings"}:
+                    results.append(_gov_handle_surgery(
+                        store, topic, request, path, uid, action))
                     continue
                 if action == "inject_directive":
-                    unit = qs.load(uid)
-                    context = dict(unit.inherit_context or {})
-                    directives = list(context.get("governance_directives") or [])
-                    directives.append({
-                        "request_id": rid, "who": request.get("who"),
-                        "instruction": str(payload.get("instruction") or "")[:2000],
-                        "at": now()})
-                    context["governance_directives"] = directives[-20:]
-                    qs.update(uid, expected_rev=unit.rev, inherit_context=context)
-                    qs.append_event(uid, {"event": "unit.governance.injected",
-                                          "request_id": rid})
-                    _atomic_json(path, {**request, "status": "applied",
-                                        "applied_at": now()})
-                    results.append({"request_id": rid, "action": action,
-                                    "status": "applied"})
+                    results.append(_gov_handle_inject(
+                        qs, uid, rid, payload, request, path))
                     continue
                 if action == "arbitrate_contract":
-                    from agent_stack.flow import quad_contracts as QC
-                    parent_id = str(payload.get("parent_id") or uid)
-                    cr_id = str(payload.get("cr_id") or "")
-                    saved = QC.resolve_contract_cr(
-                        qs, parent_id, cr_id,
-                        approve=bool(payload.get("approve", True)),
-                        reason=str(payload.get("instruction") or "Topic Manager 拍板"),
-                        actor=str(request.get("who") or "topic-manager"))
-                    _atomic_json(path, {**request, "status": "applied",
-                                        "applied_at": now(),
-                                        "result": {"new_version": saved.get("new_version")}})
-                    results.append({"request_id": rid, "action": action,
-                                    "status": "applied"})
+                    results.append(_gov_handle_arbitrate(
+                        qs, uid, rid, payload, request, path, action))
                     continue
-                instruction = str(payload.get("instruction") or "").strip()
-                if action == "force_split":
-                    split = payload.get("split")
-                    if split:
-                        instruction += ("\n强制拆分粒度：" +
-                                        json.dumps(split, ensure_ascii=False)[:800])
-                if action == "force_merge":
-                    merge_units = [str(x) for x in (payload.get("merge_units") or [])]
-                    if merge_units:
-                        retired = _retire_children(qs, uid, merge_units)
-                        instruction += f"\n强制合并（已退役子单元：{retired}），重新规划父级整合。"
-                if action == "prune_and_replan":
-                    prune = [str(x) for x in (payload.get("target_units") or [])]
-                    if prune:
-                        retired = _retire_children(qs, uid, prune)
-                        instruction += f"\n局部剪枝（已退役子单元：{retired}）。"
-                if not instruction:
-                    instruction = "Topic Manager 要求重规划并修正当前失败。"
-                unit = qs.load(uid)
-                if request.get("status") == "pausing":
-                    if (unit.control_state == ControlState.PAUSED.value
-                            and unit.pause_id == rid):
-                        _resume(store, topic, uid, request_id=rid,
-                                expected_epoch=int(unit.epoch), steer=instruction,
-                                who=str(request.get("who") or "topic-manager"))
-                        _atomic_json(path, {**request, "status": "applied",
-                                            "applied_at": now()})
-                        results.append({"request_id": rid, "action": action,
-                                        "status": "applied"})
-                    continue
-                # pending：安全点暂停（discard=True 带 instruction）；无活跃会话时
-                # 立即 pause → resume 触发重规划，有活跃会话时下一拍再收口。
-                status_row = _request_pause(
-                    store, topic, uid, instruction=instruction,
-                    request_id=rid, who=str(request.get("who") or "topic-manager"))
-                fresh = qs.load(uid)
-                if (fresh.control_state == ControlState.PAUSED.value
-                        and fresh.pause_id == rid):
-                    _resume(store, topic, uid, request_id=rid,
-                            expected_epoch=int(fresh.epoch), steer=instruction,
-                            who=str(request.get("who") or "topic-manager"))
-                    _atomic_json(path, {**request, "status": "applied",
-                                        "applied_at": now()})
-                    results.append({"request_id": rid, "action": action,
-                                    "status": "applied"})
-                else:
-                    _atomic_json(path, {**request, "status": "pausing",
-                                        "pause_state": status_row.get("control_state")})
-                    results.append({"request_id": rid, "action": action,
-                                    "status": "pausing"})
+                instruction = _gov_build_instruction(action, payload, qs, uid)
+                row = _gov_handle_replan(store, topic, qs, uid, rid, action,
+                                         request, path, instruction)
+                if row is not None:
+                    results.append(row)
             except Exception as exc:  # noqa: BLE001（治理指令失败留痕，不阻断 flow 推进）
                 _atomic_json(path, {**request, "status": "failed",
                                     "error": f"{type(exc).__name__}: {exc}"[:300],

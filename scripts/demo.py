@@ -292,9 +292,16 @@ def main(argv: list[str] | None = None) -> int:
                 _copy_keep(workspace, args.keep, result)
             ok = _demo_succeeded(final_topic, unit, workspace)
             if not ok:
+                summary = {
+                    "topic_phase": final_topic.phase,
+                    "unit_phase": unit.phase,
+                    "steps": steps,
+                    "verify_output": verify_text,
+                    "events_tail": events[-16:],
+                    "diagnostics": result.get("diagnostics", []),
+                }
                 print("demo failure diagnostics: " + json.dumps(
-                    result.get("diagnostics", []), ensure_ascii=False),
-                    file=sys.stderr)
+                    summary, ensure_ascii=False), file=sys.stderr)
             if args.json:
                 print(json.dumps(result, ensure_ascii=False, indent=2))
             else:

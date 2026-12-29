@@ -829,10 +829,19 @@ class TopicStore:
         """
         p = self.dir(name) / "events.jsonl"
         row = {"ts": now(), **ev}
+        payload = json.dumps(row, ensure_ascii=False) + "\n"
         try:
             p.parent.mkdir(parents=True, exist_ok=True)
+            # 与 quad_contracts.append_event 同口径：文件锁 + flush + fsync，
+            # 掉电最多丢未落盘的末尾行，不出现并发追加交错/半行持久化。
             with open(p, "a", encoding="utf-8") as f:
-                f.write(json.dumps(row, ensure_ascii=False) + "\n")
+                FILELOCK.lock(f)
+                try:
+                    f.write(payload)
+                    f.flush()
+                    os.fsync(f.fileno())
+                finally:
+                    FILELOCK.unlock(f)
         except OSError as exc:
             print(f"! 事件写不进 {p}（{type(exc).__name__}: {exc}）",
                   file=sys.stderr, flush=True)

@@ -55,13 +55,25 @@ def _project_topic(ctx: QuadContext) -> None:
         phase, outcome = TopicPhase.FAILED.value, "failed"
     else:
         phase, outcome = TopicPhase.RUNNING.value, ""
+    terminal = phase in (TopicPhase.CLOSED.value, TopicPhase.FAILED.value)
+    if terminal:
+        # 先落收口意图再翻相位：若在 set_phase 之后、finalize_topic 之前
+        # 进程被 kill -9，没有异常路径可写 pending；预写 marker 让下一拍
+        # retry_pending_finalize 自动补齐交付收口与回执。
+        try:
+            from agent_stack.flow import delivery_dispatch as DD
+            DD.mark_finalize_pending(ctx.topics, ctx.topic)
+        except Exception as exc:  # noqa: BLE001  # fail-open
+            ctx.store.append_event(ctx.root_id, {
+                "event": "delivery.finalize_pending_failed",
+                "why": f"{type(exc).__name__}: {exc}"[:240]})
     ctx.topics.set_phase(
         ctx.topic, phase, engine_version="quad_step_v1", unit_id=ctx.root_id,
         root_topic_id=ctx.root_id, unit_kind="container", depth=0,
         control_state="active", terminal_outcome=outcome,
         total_units=len(ctx.store.list()),
     )
-    if phase in (TopicPhase.CLOSED.value, TopicPhase.FAILED.value):
+    if terminal:
         # 关单即收口 + 外部回执：Quad 此前只改 Topic 相位，交付包与回执
         # 要等维护任务/人工补发。这里把收口放进同一拍，失败只留痕，
         # 不反向影响 Unit 终态。

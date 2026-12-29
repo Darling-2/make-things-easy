@@ -382,6 +382,28 @@ def finalize_topic(store: TopicStore, topic: str, *, force: bool = False,
     return out
 
 
+def mark_finalize_pending(store: TopicStore, topic: str, *,
+                          collect: bool = True,
+                          reason: str = "topic_terminal") -> None:
+    """Topic 翻入终态之前先落持久收口意图，覆盖「改相位后、收口前」的崩溃窗口。
+
+    异常路径有 `_mark_pending`，但进程被 kill -9 时不经过 except；先写
+    marker 让下一拍的 `retry_pending_finalize` 自动把收口补齐。收口成功由
+    `finalize_topic` 的 `_clear_pending` 清掉；重复调用幂等。
+    """
+    path = _pending_path(store, topic)
+    previous = _read_marker(path)
+    _write_marker(path, {
+        "topic": topic,
+        "collect": bool(collect),
+        "state": "pending",
+        "reason": str(reason or "topic_terminal")[:80],
+        "attempts": int(previous.get("attempts") or 0),
+        "first_pending_at": previous.get("first_pending_at") or now(),
+        "updated_at": now(),
+    })
+
+
 def _mark_pending(store: TopicStore, topic: str, *, collect: bool,
                   error: BaseException) -> None:
     path = _pending_path(store, topic)
@@ -635,4 +657,5 @@ def dispatch_due(store: TopicStore | None = None, *, limit: int = 16,
 
 __all__ = ["build_payload", "clear_topic_closed_hooks", "default_sink",
            "dispatch_due", "dispatch_one", "finalize_topic",
-           "register_topic_closed_hook", "retry_pending_finalize"]
+           "mark_finalize_pending", "register_topic_closed_hook",
+           "retry_pending_finalize"]

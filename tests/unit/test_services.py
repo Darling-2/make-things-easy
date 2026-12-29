@@ -456,6 +456,7 @@ class WindowsBackendTests(unittest.TestCase):
         self.home = mock.patch.object(S, "_home", return_value=self.tmp)
         self.home.start()
         self.addCleanup(self.home.stop)
+        self._real_windows_user = S._windows_user
         self.user = mock.patch.object(
             S, "_windows_user", return_value=r"DOMAIN\alice"
         )
@@ -628,10 +629,12 @@ class WindowsBackendTests(unittest.TestCase):
         workdir = self.tmp / "repo"
         workdir.mkdir()
         base = "agent-stack-svc-test"
-        ok, message = S._windows_install(
-            base, [sys.executable, "-c", "pass"],
-            cwd=workdir, restart=False,
-        )
+        # Real Task Scheduler must see the real account, not DOMAIN\alice.
+        with mock.patch.object(S, "_windows_user", self._real_windows_user):
+            ok, message = S._windows_install(
+                base, [sys.executable, "-c", "pass"],
+                cwd=workdir, restart=False,
+            )
         try:
             self.assertTrue(ok, message)
             query = S._windows_query(base)

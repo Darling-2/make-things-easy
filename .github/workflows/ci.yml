@@ -267,8 +267,11 @@ jobs:
         run: bin/agent-stack --help >/dev/null
       - name: 原生能力负向 smoke（run-local 按 family 真跑）
         shell: bash
+        # Run every family even if an earlier one fails, then fail the step:
+        # one broken family must not hide the state of the others.
         run: |
-          set -euo pipefail
+          set -uo pipefail
+          failed=""
           for pat in \
             filelock \
             process_port \
@@ -278,5 +281,11 @@ jobs:
             sandbox; do
             echo "::group::cross-platform family: $pat"
             python tests/run-local.py "$pat"
+            rc=$?
             echo "::endgroup::"
+            if [ "$rc" -ne 0 ]; then failed="$failed $pat(rc=$rc)"; fi
           done
+          if [ -n "$failed" ]; then
+            echo "failed families:$failed"
+            exit 1
+          fi

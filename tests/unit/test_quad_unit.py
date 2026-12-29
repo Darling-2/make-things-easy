@@ -2013,6 +2013,18 @@ class QuadStepTests(unittest.TestCase):
         QR._settle_reservation(ctx, root, third, active_s=0.5)
         self.assertEqual(ctx.store.load("root").usage["reserved_tokens"], 0)
 
+    def test_reservation_expiry_wall_clock_edges(self):
+        """预留租约过期：时钟回拨不误判、过 TTL 回收、死 owner 立即回收。"""
+        import os as _os
+        from agent_stack.store import quad_common as QC
+        live = {"created_at": 1000.0, "owner_pid": _os.getpid()}
+        self.assertFalse(QC._reservation_expired(live, 1000.0 + 10))
+        self.assertFalse(QC._reservation_expired(live, 1000.0 - 50))
+        self.assertTrue(QC._reservation_expired(
+            live, 1000.0 + QC.RESERVATION_TTL_S + 1))
+        dead = {"created_at": 1000.0, "owner_pid": 99999999}
+        self.assertTrue(QC._reservation_expired(dead, 1000.0 + 1))
+
     def test_settle_over_estimate_records_actual_and_pauses(self):
         """实际超过估算并越过硬上限：实际如实入账 + QuadBudgetExceeded，
         不藏账；预留同时释放干净。"""

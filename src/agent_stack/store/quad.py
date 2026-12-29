@@ -37,6 +37,22 @@ from agent_stack.store.topic import TopicStore, now
 
 _BATCH_TX = ".batch-transaction.json"
 
+
+def _lca_payload_valid(pending: object) -> bool:
+    """children 事务 marker 里的 lca_contracts 形状校验（dict[list[contract]]）。"""
+    if not isinstance(pending, dict):
+        return False
+    for rows in pending.values():
+        if not isinstance(rows, list):
+            return False
+        for contract in rows:
+            if not isinstance(contract, dict) or not (
+                    contract.get("provider_id") and contract.get("consumer_id")
+                    and contract.get("interface_name")):
+                return False
+    return True
+
+
 class QuadStore(QuadChildrenMixin, QuadBudgetMixin, QuadEscalationMixin,
                 QuadContractsMixin):
     def __init__(self, topics: TopicStore, topic: str):
@@ -231,29 +247,29 @@ class QuadStore(QuadChildrenMixin, QuadBudgetMixin, QuadEscalationMixin,
         else:
             # 子节点已提交：若事务还带着未落地的 LCA 契约，按 marker 幂等重放，
             # 覆盖「children 已写入、契约合并前崩溃」的窗口。
-            pending_lca = journal.get("lca_contracts")
-            if pending_lca is not None:
-                bad = (not isinstance(pending_lca, dict) or any(
-                    not isinstance(rows, list) or any(
-                        not isinstance(c, dict)
-                        or not c.get("provider_id")
-                        or not c.get("consumer_id")
-                        or not c.get("interface_name")
-                        for c in rows)
-                    for rows in pending_lca.values()))
-                if bad:
-                    self._quarantine_child_tx_marker_locked(
-                        marker, "事务标记 lca_contracts 形状非法")
-                    return
-                if pending_lca:
-                    try:
-                        self._merge_lca_contracts(pending_lca)
-                    except Exception as exc:  # noqa: BLE001
-                        raise RuntimeError(
-                            f"子 Unit 事务契约重放失败：{type(exc).__name__}: "
-                            f"{exc}；事务标记保留，下次恢复重试") from exc
+            if not self._replay_children_tx_lca_locked(marker, journal):
+                return
         marker.unlink(missing_ok=True)
         fsync_dir(self.root)
+
+    def _replay_children_tx_lca_locked(self, marker: Path,
+                                       journal: dict) -> bool:
+        """子节点已提交后按 marker 幂等重放 LCA 契约；False=marker 已隔离。"""
+        pending_lca = journal.get("lca_contracts")
+        if pending_lca is None:
+            return True
+        if not _lca_payload_valid(pending_lca):
+            self._quarantine_child_tx_marker_locked(
+                marker, "事务标记 lca_contracts 形状非法")
+            return False
+        if pending_lca:
+            try:
+                self._merge_lca_contracts(pending_lca)
+            except Exception as exc:  # noqa: BLE001
+                raise RuntimeError(
+                    f"子 Unit 事务契约重放失败：{type(exc).__name__}: "
+                    f"{exc}；事务标记保留，下次恢复重试") from exc
+        return True
 
     def _quarantine_batch_tx_marker_locked(self, marker: Path,
                                            reason: str) -> None:

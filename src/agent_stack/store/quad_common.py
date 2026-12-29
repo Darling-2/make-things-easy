@@ -68,11 +68,19 @@ def _pid_alive(pid: object) -> bool:
 
 
 def _reservation_expired(entry: dict, now_ts: float) -> bool:
+    """预留租约是否过期（TTL 或 owner 进程已死）。
+
+    时钟假设：`created_at` 与 `now_ts` 都是 wall clock（time.time()）。
+    NTP 回拨会造成负年龄——这里夹到 0，不因回拨误判提前过期；向前跳跃
+    仍可能提前触发 TTL（已知取舍：跨进程无法读单调钟；owner_pid 存活 +
+    续期/结算在正常路径下很快释放）。PID 复用导致的延迟回收交给 TTL。
+    """
     try:
         created = float(entry.get("created_at") or 0)
     except (TypeError, ValueError):
         created = 0.0
-    if created > 0 and now_ts - created > RESERVATION_TTL_S:
+    age = max(0.0, float(now_ts) - created) if created > 0 else 0.0
+    if created > 0 and age > RESERVATION_TTL_S:
         return True
     return not _pid_alive(entry.get("owner_pid"))
 

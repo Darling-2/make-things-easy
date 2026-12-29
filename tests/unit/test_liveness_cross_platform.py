@@ -160,7 +160,7 @@ class RssSamplingTests(unittest.TestCase):
 
 
 class ResolveHolderPortableTests(unittest.TestCase):
-    @unittest.skipUnless(os.name != "linux",
+    @unittest.skipUnless(sys.platform != "linux",
                          "Linux 走 pid namespace 扫描，行为不同")
     def test_alive_holder_returns_pid_without_proc_ns(self):
         """macOS/Windows 没有 pid namespace：holder 里的 pid 仍活着时直接

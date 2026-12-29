@@ -140,7 +140,7 @@ class FileLockCrossProcessTests(unittest.TestCase):
         holder.wait(timeout=5)
 
     def test_lock_does_not_rewrite_existing_content(self):
-        """加锁/解锁不得破坏锁文件已有字节（只允许空文件补零）。"""
+        """加锁/解锁不得改写或增删锁文件任何字节（空文件也保持为空）。"""
         marker = b"agent-stack-lock-content\n"
         self.path.write_bytes(marker)
         fh = open(self.path, "a+")
@@ -160,20 +160,27 @@ class FileLockCrossProcessTests(unittest.TestCase):
         finally:
             fh.close()
 
-    def test_empty_file_lockable_and_extended_on_windows(self):
-        """空锁文件也能加锁；Windows 字节区间锁要求先补到 1 字节。
+    def test_empty_file_lockable_without_writing_bytes(self):
+        """空锁文件可加锁，且锁后仍为 0 字节。
 
-        POSIX flock 是整文件锁，空文件无需补字节；Windows LockFileEx 锁的是
-        0 偏移起 1 字节区间，实现会在空文件时 ftruncate 补零（不改写已有
-        内容）。
+        Windows LockFileEx 允许锁定 EOF 之外的字节区间；若为凑 1 字节而
+        ftruncate 补 0x00，追加式 JSONL 的首行会被写成 ``\x00{...}``，
+        整条记录被 JSON 解析静默丢弃。这里钉死“锁不写数据”。
         """
         self.path.write_bytes(b"")
-        fh = open(self.path, "a+")
+        fh = open(self.path, "a", encoding="utf-8")
         filelock.lock(fh, exclusive=True)
         filelock.unlock(fh)
         fh.close()
-        if sys.platform == "win32":
-            self.assertGreaterEqual(self.path.stat().st_size, 1)
+        self.assertEqual(self.path.read_bytes(), b"")
+        # 空文件锁后首次追加必须是干净 JSON 行（无 NUL 前缀）。
+        with open(self.path, "a", encoding="utf-8") as fh:
+            filelock.lock(fh, exclusive=True)
+            try:
+                fh.write('{"ts": 0, "event": "unit.phase"}\n')
+            finally:
+                filelock.unlock(fh)
+        self.assertEqual(self.path.read_bytes()[:1], b"{")
 
 
 @unittest.skipUnless(sys.platform == "win32",

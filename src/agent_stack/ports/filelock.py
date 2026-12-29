@@ -15,9 +15,10 @@
 Windows 注意
 ------------
 1. 锁区域固定为文件第 0 字节起的 1 字节（``OVERLAPPED`` 偏移 0、长度 1）。
-   锁前若文件长度为 0，用 ``ftruncate`` 补到 1 字节——只在空文件尾部补零，
-   不移动/不改写已有内容；只读句柄无法扩展时不报错，交由 LockFileEx 对
-   EOF 外区域加锁（Windows 允许锁定超出 EOF 的区间），真失败再抛。
+   Windows 允许锁定超出 EOF 的区间，因此**绝不预写任何字节**：早先实现在
+   空文件上 ``ftruncate`` 补 1 字节 0x00，会让追加式 JSONL（首个 append 打开
+   时 size=0）的首行变成 ``\x00{...}``，Windows 上第一条事件/记录被静默
+   损坏（demo 的 INIT→MICRO_PLANNING 事件就是这样丢的）。
 2. Windows 字节范围锁是**强制锁**：另一进程持锁时，对该区间的读写也会
    失败。因此锁文件的业务内容不要在持锁期间被其它进程按字节改写。
 3. Windows 的锁归属是**进程级**：同一进程内用第二个句柄锁同一区域，
@@ -29,7 +30,6 @@ Windows 注意
 from __future__ import annotations
 
 import errno
-import os
 from typing import IO
 
 __all__ = ["lock", "unlock"]
@@ -90,6 +90,50 @@ except ImportError:  # Windows
             raise OSError("无法取得文件句柄（get_osfhandle 失败）")
         return handle
 
+    def lock(fh: IO, *, exclusive: bool = True, blocking: bool = True) -> None:
+        op = fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH
+        if not blocking:
+            op |= fcntl.LOCK_NB
+        fcntl.flock(fh.fileno(), op)
+
+    def unlock(fh: IO) -> None:
+        fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+
+except ImportError:  # Windows
+    import ctypes
+    import msvcrt
+    from ctypes import wintypes
+
+    class _OVERLAPPED(ctypes.Structure):
+        # 同步文件句柄（未带 FILE_FLAG_OVERLAPPED）下 hEvent 可空，
+        # 偏移通过 Offset/OffsetHigh 显式给出，不依赖文件当前指针。
+        _fields_ = [
+            ("Internal", ctypes.c_void_p),
+            ("InternalHigh", ctypes.c_void_p),
+            ("Offset", wintypes.DWORD),
+            ("OffsetHigh", wintypes.DWORD),
+            ("hEvent", wintypes.HANDLE),
+        ]
+
+    _k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    # LockFileEx(HANDLE, DWORD flags, DWORD reserved,
+    #            DWORD bytes_low, DWORD bytes_high, LPOVERLAPPED)
+    _k32.LockFileEx.argtypes = [
+        wintypes.HANDLE, wintypes.DWORD, wintypes.DWORD,
+        wintypes.DWORD, wintypes.DWORD, ctypes.POINTER(_OVERLAPPED)]
+    _k32.LockFileEx.restype = wintypes.BOOL
+    _k32.UnlockFileEx.argtypes = [
+        wintypes.HANDLE, wintypes.DWORD, wintypes.DWORD,
+        wintypes.DWORD, ctypes.POINTER(_OVERLAPPED)]
+    _k32.UnlockFileEx.restype = wintypes.BOOL
+
+    def _os_handle(fh: IO) -> int:
+        """CRT 文件描述符 → Win32 HANDLE（LockFileEx 需要 HANDLE 而非 fd）。"""
+        handle = msvcrt.get_osfhandle(fh.fileno())
+        if handle == -1:
+            raise OSError("无法取得文件句柄（get_osfhandle 失败）")
+        return handle
+
     def _ensure_one_byte(fh: IO) -> None:
         """空文件补到 1 字节（只追加零填充，不改写已有内容）。
 
@@ -104,7 +148,6 @@ except ImportError:  # Windows
             pass
 
     def lock(fh: IO, *, exclusive: bool = True, blocking: bool = True) -> None:
-        _ensure_one_byte(fh)
         flags = 0
         if exclusive:
             flags |= _LOCKFILE_EXCLUSIVE_LOCK

@@ -300,6 +300,33 @@ def _add_parent_traverse(grants: dict[str, dict[str, Any]], path: str) -> None:
         )
 
 
+def _protected_system_roots() -> tuple[str, ...]:
+    """OS-owned dirs whose default DACL already grants AppContainer read.
+
+    Writing an inheritable ACE on ``C:\Windows`` or ``C:\Program Files``
+    triggers NTFS auto-inheritance propagation over hundreds of thousands of
+    files (minutes of hang) and unnecessarily mutates OS ACLs. Windows ships
+    ALL APPLICATION PACKAGES read access on those trees; skip explicit ACL
+    edits there and only grant precise paths we actually own (toolchain,
+    workspace, temp, pydeps).
+    """
+    roots: list[str] = []
+    for name in (
+        "SystemRoot", "windir", "ProgramFiles", "ProgramFiles(x86)",
+        "ProgramW6432",
+    ):
+        value = os.environ.get(name)
+        if not value:
+            continue
+        try:
+            normalized = normalize_windows_path(value)
+        except ValueError:  # noqa: swallow（非法环境变量路径忽略）
+            continue
+        if not is_drive_root(normalized) and normalized not in roots:
+            roots.append(normalized)
+    return tuple(roots)
+
+
 def build_path_plan(
     *,
     wd: str,
@@ -321,9 +348,12 @@ def build_path_plan(
     """
     grants: dict[str, dict[str, Any]] = {}
     denies: dict[str, dict[str, Any]] = {}
+    protected_roots = _protected_system_roots()
 
     def add_read(raw: str, what: str, *, is_file: bool = False) -> None:
         path = validate_named_path(raw, wd, what)
+        if any(is_within_path(path, root) for root in protected_roots):
+            return
         if is_file:
             _add_parent_traverse(grants, path)
             _add_grant(

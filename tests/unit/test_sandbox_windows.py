@@ -435,6 +435,24 @@ sys.exit(7)
         self.assertIn("ok", proc.stdout)
         self.assertTrue((self.wd / "hello.txt").exists())
 
+    def test_shell_cmd_executes_absolute_executable_path(self):
+        """cmd /c 用绝对路径启动外部 exe 必须成功（祖先 traverse ACE 回归）。
+
+        没有祖先目录非继承 traverse ACE 时 AppContainer 下 cmd.exe 报
+        "Access is denied."，demo 的 verify 命令（sys.executable 绝对路径）
+        由此失败。
+        """
+        cmd = subprocess.list2cmdline(
+            [sys.executable, "-c", "print('ABS_OK')"]
+        )
+        argv, _note = SW.wrap_shell(cmd, self.wd, writable_wd=True)
+        proc = subprocess.run(
+            argv, capture_output=True, text=True, cwd=str(self.wd),
+            timeout=45,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr[-3000:])
+        self.assertIn("ABS_OK", proc.stdout)
+
     def test_readonly_file_inside_wd_is_not_writable(self):
         readonly = self.wd / "readonly.txt"
         readonly.write_text("original", encoding="utf-8")

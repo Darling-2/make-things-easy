@@ -57,6 +57,7 @@ try:  # POSIX
 
 except ImportError:  # Windows
     import ctypes
+    import msvcrt
     from ctypes import wintypes
 
     class _OVERLAPPED(ctypes.Structure):
@@ -81,6 +82,13 @@ except ImportError:  # Windows
         wintypes.HANDLE, wintypes.DWORD, wintypes.DWORD,
         wintypes.DWORD, ctypes.POINTER(_OVERLAPPED)]
     _k32.UnlockFileEx.restype = wintypes.BOOL
+
+    def _os_handle(fh: IO) -> int:
+        """CRT 文件描述符 → Win32 HANDLE（LockFileEx 需要 HANDLE 而非 fd）。"""
+        handle = msvcrt.get_osfhandle(fh.fileno())
+        if handle == -1:
+            raise OSError("无法取得文件句柄（get_osfhandle 失败）")
+        return handle
 
     def _ensure_one_byte(fh: IO) -> None:
         """空文件补到 1 字节（只追加零填充，不改写已有内容）。
@@ -107,7 +115,7 @@ except ImportError:  # Windows
         overlapped.OffsetHigh = 0
         overlapped.hEvent = None
         ok = _k32.LockFileEx(
-            fh.fileno(), flags, 0,
+            _os_handle(fh), flags, 0,
             _LOCK_REGION_LEN, 0, ctypes.byref(overlapped))
         if ok:
             return
@@ -126,7 +134,7 @@ except ImportError:  # Windows
         overlapped.hEvent = None
         # UnlockFileEx 只解锁与加锁时相同的区域（0 偏移、1 字节）。
         ok = _k32.UnlockFileEx(
-            fh.fileno(), 0, _LOCK_REGION_LEN, 0, ctypes.byref(overlapped))
+            _os_handle(fh), 0, _LOCK_REGION_LEN, 0, ctypes.byref(overlapped))
         if not ok:
             win_err = ctypes.get_last_error()
             # 重复解锁/锁已随句柄释放：收尾路径幂等，不掩盖真实错误。

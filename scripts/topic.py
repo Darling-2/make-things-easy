@@ -206,15 +206,12 @@ def _count_jsonl(path: Path) -> int:
         return 0
 
 
-def _quad_snapshot(d: Path, meta: dict) -> dict:
-    """Quad topic 的 state 事实来自 meta.json + nodes/*/unit.json，而不是
-    legacy 的 ledger.json（Quad topic 根本没有账本文件，旧读法会误报
-    "运行中 / 任务 0"）。"""
-    nodes: list[dict] = []
+def _quad_nodes(d: Path) -> list[dict]:
     try:
         paths = sorted((d / "nodes").glob("*/unit.json"))
     except OSError:  # noqa: swallow（无 nodes 目录=没有 Unit）
         paths = []
+    nodes: list[dict] = []
     for path in paths:
         try:
             data = json.loads(path.read_text(encoding="utf-8"))
@@ -222,16 +219,28 @@ def _quad_snapshot(d: Path, meta: dict) -> dict:
             continue
         if isinstance(data, dict):
             nodes.append(data)
-    active = [u for u in nodes
-              if str(u.get("control_state") or "") != "retired"
-              and not str(u.get("superseded_by") or "")]
+    return nodes
+
+
+def _quad_active_nodes(nodes: list[dict]) -> list[dict]:
+    return [u for u in nodes
+            if str(u.get("control_state") or "") != "retired"
+            and not str(u.get("superseded_by") or "")]
+
+
+def _quad_phase_counts(active: list[dict]) -> tuple[dict[str, int], int, int, int]:
     by_phase: dict[str, int] = {}
     for u in active:
         ph = str(u.get("phase") or "?")
         by_phase[ph] = by_phase.get(ph, 0) + 1
-    root_id = str(meta.get("unit_id") or meta.get("root_topic_id") or "")
-    root = next((u for u in nodes
-                 if str(u.get("unit_id") or "") == root_id), None)
+    completed = sum(1 for u in active
+                    if str(u.get("phase") or "") == "COMPLETED")
+    failed = sum(1 for u in active if str(u.get("phase") or "") == "FAILED")
+    pending = max(0, len(active) - completed - failed)
+    return by_phase, completed, failed, pending
+
+
+def _quad_event_count(d: Path) -> int:
     events = _count_jsonl(d / "events.jsonl")
     try:
         node_events = sorted((d / "nodes").glob("*/events.jsonl"))
@@ -239,22 +248,38 @@ def _quad_snapshot(d: Path, meta: dict) -> dict:
         node_events = []
     for path in node_events:
         events += _count_jsonl(path)
-    phase = str(meta.get("phase") or ("running" if nodes else "unknown"))
-    outcome = str(meta.get("terminal_outcome") or "")
-    root_phase = str((root or {}).get("phase") or "")
+    return events
+
+
+def _quad_state(meta: dict, phase: str, root_phase: str,
+                outcome: str) -> tuple[bool, str, str]:
     paused_by = str(meta.get("paused_by") or "")
     paused = (bool(meta.get("paused")) or phase in ("paused", "pausing")
               or bool(paused_by))
-    completed = sum(1 for u in active
-                    if str(u.get("phase") or "") == "COMPLETED")
-    failed = sum(1 for u in active if str(u.get("phase") or "") == "FAILED")
-    pending = max(0, len(active) - completed - failed)
     if paused:
         state = "paused" + (f"/{root_phase}" if root_phase else "")
     elif phase in ("closed", "failed"):
         state = f"{phase}/{outcome or root_phase or '?'}"
     else:
         state = f"{phase}/{root_phase or '?'}"
+    return paused, paused_by, state
+
+
+def _quad_snapshot(d: Path, meta: dict) -> dict:
+    """Quad topic 的 state 事实来自 meta.json + nodes/*/unit.json，而不是
+    legacy 的 ledger.json（Quad topic 根本没有账本文件，旧读法会误报
+    "运行中 / 任务 0"）。"""
+    nodes = _quad_nodes(d)
+    active = _quad_active_nodes(nodes)
+    by_phase, completed, failed, pending = _quad_phase_counts(active)
+    root_id = str(meta.get("unit_id") or meta.get("root_topic_id") or "")
+    root = next((u for u in nodes
+                 if str(u.get("unit_id") or "") == root_id), None)
+    events = _quad_event_count(d)
+    phase = str(meta.get("phase") or ("running" if nodes else "unknown"))
+    outcome = str(meta.get("terminal_outcome") or "")
+    root_phase = str((root or {}).get("phase") or "")
+    paused, paused_by, state = _quad_state(meta, phase, root_phase, outcome)
     return {
         "phase": phase, "terminal_outcome": outcome,
         "root_id": root_id, "root_phase": root_phase,

@@ -314,6 +314,150 @@ def _accept(ctx, stage: Path, commands: list[str], state: JsonState,
     return evidence
 
 
+def _import_check(ctx, child_ctx, view, roster: list, plan_pin: str,
+                  files: list, stage: Path) -> None:
+    _unchanged(ctx, child_ctx, view, roster, plan_pin)
+    _check_files(WS.topic_workspace(child_ctx.unit), files)
+    _check_files(stage, files)
+
+
+def _import_copy_file(child_wt: Path, stage: Path, item: dict) -> None:
+    rel = item["path"]
+    data = _read(child_wt, rel)
+    if hashlib.sha256(data).hexdigest() != item["sha256"]:
+        raise ValueError(f"child_export_sha_mismatch:{rel}")
+    dest = _path(stage, rel)
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    if dest.exists():
+        _read(stage, rel)  # reject pre-existing hardlinks/devices
+        dest.unlink()
+    with dest.open("xb") as stream:
+        stream.write(data)
+        stream.flush()
+        os.fsync(stream.fileno())
+    fsync_dir(dest.parent)
+
+
+def _import_new_record(ctx, child_ctx, view, files: list, manifests: list,
+                       commands: list, plan_pin: str, roster: list,
+                       uid: str, key: str, contract: str, task: dict,
+                       transaction: Path, tid: str, state: JsonState,
+                       stage: Path, parent: Path, paths: list, check,
+                       spec: dict) -> dict:
+    record = None
+    try:
+        if stage.exists():
+            raise ValueError("orphan_staging_preserved")
+        parent.mkdir(parents=True, exist_ok=True)
+        if parent.is_symlink() or (parent / ".git").is_symlink():
+            raise ValueError("parent_workspace_symlink")
+        if not (parent / ".git").exists() and any(parent.iterdir()):
+            raise ValueError("parent_non_git_workspace_not_empty")
+        if (parent / ".git").exists() and WS.changed_files(parent):
+            raise ValueError("parent_workspace_dirty")
+        _check_destinations(parent, paths)
+        WS.ensure_git(parent)
+        record = {"phase": "building", "key": key, "contract": contract,
+                  "parent_head": _git(parent, "rev-parse", "HEAD"),
+                  "stage": str(stage)}
+        _save(state, record)
+        WS.make_worktree(parent, ctx.unit, tid, base=transaction)
+        child_wt = WS.topic_workspace(child_ctx.unit)
+        for item in files:
+            _import_copy_file(child_wt, stage, item)
+        evidence = _accept(ctx, stage, commands, state, record, check)
+        check()
+        models = sorted({m.get("model") for m in manifests if m.get("model")})
+        summary = (f"## 结论\n导入已验收子容器 {child_ctx.unit}，证据 pin "
+                   + view["snapshot"]["pin"] + "\n\n## 变更\n"
+                   + "\n".join(paths) + "\n\n## 验证\n"
+                   + "\n".join(commands) + "\n\n## 限制\n仅导出父计划声明的文件。\n"
+                   + "\n\n".join(m["summary"] for m in manifests))
+        env = DeliveryEnvelope(
+            unit_id=uid, unit_kind="topic", summary=summary, files=files,
+            evidence=evidence, tests=commands, produced_at=CLOCK.now().isoformat(),
+            model=models[0] if len(models) == 1 else "",
+            notes=[{"child_topic": child_ctx.unit, "evidence_pin": view["snapshot"]["pin"],
+                    "import_key": key, "producer_models": models}]).to_dict()
+        result = WorkstreamResult(
+            id=uid, part=spec.get("name") or child_ctx.unit, agent="assembler",
+            state="succeeded", duration=sum(e["duration_s"] for e in evidence),
+            files=paths, model=env["model"], note=summary + "\n\n"
+            + WS.collect_changes(stage, paths)).to_dict()
+        record.update(phase="verified", envelope=env, result=result)
+        _save(state, record)
+        return record
+    except (OSError, ValueError, RuntimeError, KeyError, TypeError) as exc:
+        if record is not None and not isinstance(exc, OSError):
+            record.update(phase="failed", failure=str(exc))
+            _save(state, record)
+        raise
+
+
+def _import_finish(ctx, child_ctx, view, roster: list, plan_pin: str,
+                   uid: str, key: str, contract: str, task: dict, parent: Path,
+                   paths: list, files: list, state: JsonState, stage: Path,
+                   check, record: dict) -> WorkstreamResult:
+    if record["contract"] != contract:
+        raise ValueError("import_replay_contract_changed")
+    if record["phase"] in ("building", "accepting", "failed"):
+        raise ValueError("import_interrupted_or_failed_staging_preserved")
+    env = record["envelope"]
+    if record["phase"] == "complete":
+        _check_files(parent, files)
+        if ctx.bb.read_delivery(uid) != env:
+            raise ValueError("import_replay_delivery_changed")
+        _unchanged(ctx, child_ctx, view, roster, plan_pin)
+        return WorkstreamResult.from_dict(record["result"])
+    check()
+    # No allowance for journal/pycache files here: only exact declared files
+    # may enter this branch, including changes committed by a command/hook.
+    changed = set(WS.changed_files(stage))
+    introduced = set(_git(stage, "diff", "--name-only", record["parent_head"],
+                          "HEAD").splitlines())
+    if (changed | introduced) - set(paths):
+        raise ValueError("staging_write_set_escape")
+    if record["phase"] == "verified":
+        ok, detail = WS.commit_worktree(stage, task)
+        if not ok:
+            raise ValueError("staging_commit_failed:" + detail)
+        check()
+        if WS.changed_files(stage):
+            raise ValueError("staging_changed_after_commit")
+        record.update(phase="committed", commit=_git(stage, "rev-parse", "HEAD"))
+        record["result"]["commit"] = record["commit"]
+        _save(state, record)
+    if record["phase"] not in ("committed", "merging"):
+        raise ValueError("unknown_import_phase")
+    if _git(stage, "rev-parse", "HEAD") != record["commit"]:
+        raise ValueError("staging_commit_changed")
+    _check_commit(stage, files, record["parent_head"])
+    landed = GITCMD.run(["merge-base", "--is-ancestor", record["commit"], "HEAD"],
+                      cwd=str(parent), capture_output=True, text=True)
+    if landed.returncode not in (0, 1):
+        raise ValueError("cannot_determine_import_merge")
+    if landed.returncode == 1:
+        if WS.changed_files(parent) or _git(parent, "rev-parse", "HEAD") != record["parent_head"]:
+            raise ValueError("parent_workspace_changed_before_merge")
+        check()
+        _check_destinations(parent, paths)
+        record["phase"] = "merging"
+        _save(state, record)
+        ok, detail = WS.merge(ctx.unit, task, parent)
+        if not ok:
+            raise ValueError("child_merge_failed:" + detail)
+    _check_files(parent, files)
+    _unchanged(ctx, child_ctx, view, roster, plan_pin)
+    delivery_path = ctx.bb.root / "deliveries" / f"{uid}.json"
+    if not delivery_path.exists() or ctx.bb.read_delivery(uid) != env:
+        ctx.bb.write_delivery(env, base_dir=parent)
+    _check_files(parent, files)
+    _unchanged(ctx, child_ctx, view, roster, plan_pin)
+    record["phase"] = "complete"
+    _save(state, record)
+    return WorkstreamResult.from_dict(record["result"])
+
+
 def _import_one(ctx, plan: dict, roster: list, uid: str) -> WorkstreamResult:
     spec, paths, commands = _spec(plan, uid)
     child_ctx = _child_context(ctx, uid)
@@ -333,122 +477,17 @@ def _import_one(ctx, plan: dict, roster: list, uid: str) -> WorkstreamResult:
     task = {"id": tid, "goal": f"import child {uid}", "write_set": paths}
 
     def check():
-        _unchanged(ctx, child_ctx, view, roster, plan_pin)
-        _check_files(WS.topic_workspace(child_ctx.unit), files)
-        _check_files(stage, files)
+        _import_check(ctx, child_ctx, view, roster, plan_pin, files, stage)
 
     try:
         if record is None:
-            if stage.exists():
-                raise ValueError("orphan_staging_preserved")
-            parent.mkdir(parents=True, exist_ok=True)
-            if parent.is_symlink() or (parent / ".git").is_symlink():
-                raise ValueError("parent_workspace_symlink")
-            if not (parent / ".git").exists() and any(parent.iterdir()):
-                raise ValueError("parent_non_git_workspace_not_empty")
-            if (parent / ".git").exists() and WS.changed_files(parent):
-                raise ValueError("parent_workspace_dirty")
-            _check_destinations(parent, paths)
-            WS.ensure_git(parent)
-            record = {"phase": "building", "key": key, "contract": contract,
-                      "parent_head": _git(parent, "rev-parse", "HEAD"),
-                      "stage": str(stage)}
-            _save(state, record)
-            WS.make_worktree(parent, ctx.unit, tid, base=transaction)
-            for item in files:
-                rel = item["path"]
-                data = _read(WS.topic_workspace(child_ctx.unit), rel)
-                if hashlib.sha256(data).hexdigest() != item["sha256"]:
-                    raise ValueError(f"child_export_sha_mismatch:{rel}")
-                dest = _path(stage, rel)
-                dest.parent.mkdir(parents=True, exist_ok=True)
-                if dest.exists():
-                    _read(stage, rel)  # reject pre-existing hardlinks/devices
-                    dest.unlink()
-                with dest.open("xb") as stream:
-                    stream.write(data)
-                    stream.flush()
-                    os.fsync(stream.fileno())
-                fsync_dir(dest.parent)
-            evidence = _accept(ctx, stage, commands, state, record, check)
-            check()
-            models = sorted({m.get("model") for m in manifests if m.get("model")})
-            summary = (f"## 结论\n导入已验收子容器 {child_ctx.unit}，证据 pin "
-                       + view["snapshot"]["pin"] + "\n\n## 变更\n"
-                       + "\n".join(paths) + "\n\n## 验证\n"
-                       + "\n".join(commands) + "\n\n## 限制\n仅导出父计划声明的文件。\n"
-                       + "\n\n".join(m["summary"] for m in manifests))
-            env = DeliveryEnvelope(
-                unit_id=uid, unit_kind="topic", summary=summary, files=files,
-                evidence=evidence, tests=commands, produced_at=CLOCK.now().isoformat(),
-                model=models[0] if len(models) == 1 else "",
-                notes=[{"child_topic": child_ctx.unit, "evidence_pin": view["snapshot"]["pin"],
-                        "import_key": key, "producer_models": models}]).to_dict()
-            result = WorkstreamResult(
-                id=uid, part=spec.get("name") or child_ctx.unit, agent="assembler",
-                state="succeeded", duration=sum(e["duration_s"] for e in evidence),
-                files=paths, model=env["model"], note=summary + "\n\n"
-                + WS.collect_changes(stage, paths)).to_dict()
-            record.update(phase="verified", envelope=env, result=result)
-            _save(state, record)
-        if record["contract"] != contract:
-            raise ValueError("import_replay_contract_changed")
-        if record["phase"] in ("building", "accepting", "failed"):
-            raise ValueError("import_interrupted_or_failed_staging_preserved")
-        env = record["envelope"]
-        if record["phase"] == "complete":
-            _check_files(parent, files)
-            if ctx.bb.read_delivery(uid) != env:
-                raise ValueError("import_replay_delivery_changed")
-            _unchanged(ctx, child_ctx, view, roster, plan_pin)
-            return WorkstreamResult.from_dict(record["result"])
-        check()
-        # No allowance for journal/pycache files here: only exact declared files
-        # may enter this branch, including changes committed by a command/hook.
-        changed = set(WS.changed_files(stage))
-        introduced = set(_git(stage, "diff", "--name-only", record["parent_head"],
-                              "HEAD").splitlines())
-        if (changed | introduced) - set(paths):
-            raise ValueError("staging_write_set_escape")
-        if record["phase"] == "verified":
-            ok, detail = WS.commit_worktree(stage, task)
-            if not ok:
-                raise ValueError("staging_commit_failed:" + detail)
-            check()
-            if WS.changed_files(stage):
-                raise ValueError("staging_changed_after_commit")
-            record.update(phase="committed", commit=_git(stage, "rev-parse", "HEAD"))
-            record["result"]["commit"] = record["commit"]
-            _save(state, record)
-        if record["phase"] not in ("committed", "merging"):
-            raise ValueError("unknown_import_phase")
-        if _git(stage, "rev-parse", "HEAD") != record["commit"]:
-            raise ValueError("staging_commit_changed")
-        _check_commit(stage, files, record["parent_head"])
-        landed = GITCMD.run(["merge-base", "--is-ancestor", record["commit"], "HEAD"],
-                          cwd=str(parent), capture_output=True, text=True)
-        if landed.returncode not in (0, 1):
-            raise ValueError("cannot_determine_import_merge")
-        if landed.returncode == 1:
-            if WS.changed_files(parent) or _git(parent, "rev-parse", "HEAD") != record["parent_head"]:
-                raise ValueError("parent_workspace_changed_before_merge")
-            check()
-            _check_destinations(parent, paths)
-            record["phase"] = "merging"
-            _save(state, record)
-            ok, detail = WS.merge(ctx.unit, task, parent)
-            if not ok:
-                raise ValueError("child_merge_failed:" + detail)
-        _check_files(parent, files)
-        _unchanged(ctx, child_ctx, view, roster, plan_pin)
-        delivery_path = ctx.bb.root / "deliveries" / f"{uid}.json"
-        if not delivery_path.exists() or ctx.bb.read_delivery(uid) != env:
-            ctx.bb.write_delivery(env, base_dir=parent)
-        _check_files(parent, files)
-        _unchanged(ctx, child_ctx, view, roster, plan_pin)
-        record["phase"] = "complete"
-        _save(state, record)
-        return WorkstreamResult.from_dict(record["result"])
+            record = _import_new_record(
+                ctx, child_ctx, view, files, manifests, commands, plan_pin,
+                roster, uid, key, contract, task, transaction, tid, state,
+                stage, parent, paths, check, spec)
+        return _import_finish(
+            ctx, child_ctx, view, roster, plan_pin, uid, key, contract, task,
+            parent, paths, files, state, stage, check, record)
     except (OSError, ValueError, RuntimeError, KeyError, TypeError) as exc:
         # Preserve the last recoverable phase on IO failure (e.g. publication
         # after merge). Validation failures are terminal for this evidence pin.

@@ -1400,6 +1400,228 @@ def _guardrail_window_payload(names: list, topics_with_transcripts: int,
     }
 
 
+def _guardrail_new_acc() -> dict:
+    return {
+        "scanned": 0, "bad": 0,
+        "hits": {kind: 0 for kind in _GUARDRAIL_KINDS},
+        "by_reason": {}, "by_role": {}, "rows": [],
+        "entries_with_hits": 0,
+        "combinations": {}, "by_guardrail": {},
+        "by_category": {c: 0 for c in _GUARDRAIL_CATEGORIES},
+        "by_driver": {}, "by_topic": {},
+        "kind_ledger": {kind: {
+            "hits": 0, "reasons": 0, "present_entries": 0,
+            "checked_entries": None, "clean_entries": None,
+            "errors": 0, "bad_shapes": 0, "bad_reason_items": 0,
+        } for kind in _GUARDRAIL_KINDS},
+        "replay_state": {
+            "replay_checked": 0, "replay_clean": 0, "replay_errors": 0,
+            "replay_bad_shapes": 0, "markers_total": 0, "markers_known": 0,
+            "markers_unknown": 0,
+            "markers_dist": {"0": 0, "1": 0, "2": 0, "3+": 0, "unknown": 0},
+            "markers_tripped_known": 0, "markers_tripped_total": 0,
+            "tripped_without_markers": 0, "clean_with_markers": 0,
+            "replay_error_types": {},
+        },
+        "adjudicated": 0, "marked_fp": 0, "confirmed": 0,
+        "unknown_verdict": 0, "adjudication_bad": 0,
+        "adjudication_orphan": 0, "adjudication_entries": 0,
+        "adj_ledger_rows": 0, "adj_ledger_bad": 0, "adj_ledger_applied": 0,
+        "adj_meta_events": 0, "adj_ledger_events": 0,
+        "adj_ledger_unapplied": 0,
+        "topics_with_transcripts": 0, "keys_scanned": 0,
+        "truncated_keys": 0, "omitted_entries": 0,
+    }
+
+
+def _guardrail_apply_entry(entry: dict, topic: str, key: str, result: dict,
+                           acc: dict, adj_applied_targets: set) -> None:
+    acc["scanned"] += 1
+    kind_ledger = acc["kind_ledger"]
+    found = result["found"]
+    hit_kinds = result["hit_kinds"]
+    verdicts = result["verdicts"]
+    acc["adjudication_bad"] += result["adj_bad"]
+    acc["adjudication_orphan"] += result["adj_orphan"]
+    acc["adj_meta_events"] += result["meta_events"]
+    acc["adj_ledger_events"] += result["ledger_events"]
+    if result["applied_target"] is not None:
+        adj_applied_targets.add(result["applied_target"])
+    if verdicts:
+        acc["adjudication_entries"] += 1
+        for word in verdicts.values():
+            acc["adjudicated"] += 1
+            if word == "false_positive":
+                acc["marked_fp"] += 1
+            elif word == "confirmed":
+                acc["confirmed"] += 1
+            else:
+                acc["unknown_verdict"] += 1
+    if found:
+        acc["entries_with_hits"] += 1
+        combo = "+".join(
+            k for k in _GUARDRAIL_KINDS if k in hit_kinds)
+        acc["combinations"][combo] = acc["combinations"].get(combo, 0) + 1
+    role = _guardrail_label(entry.get("role"), 80) or "(未知)"
+    driver = _guardrail_label(entry.get("driver"), 80) or "(未知)"
+    for kind, reasons, markers in found:
+        acc["hits"][kind] += 1
+        kind_ledger[kind]["hits"] += 1
+        kind_ledger[kind]["reasons"] += len(reasons)
+        acc["by_role"][role] = acc["by_role"].get(role, 0) + 1
+        acc["by_driver"][driver] = acc["by_driver"].get(driver, 0) + 1
+        acc["by_topic"][topic] = acc["by_topic"].get(topic, 0) + 1
+        names_here = []
+        cats_here = []
+        for r in reasons:
+            acc["by_reason"][r] = acc["by_reason"].get(r, 0) + 1
+            gname = _guardrail_name(r, kind)
+            category = _guardrail_category(gname, r, kind)
+            acc["by_guardrail"][gname] = \
+                acc["by_guardrail"].get(gname, 0) + 1
+            acc["by_category"][category] += 1
+            if category == "guardrail_error":
+                kind_ledger[kind]["errors"] += 1
+            if gname not in names_here:
+                names_here.append(gname)
+            if category not in cats_here:
+                cats_here.append(category)
+        acc["rows"].append({
+            "topic": topic, "key": key,
+            "at": entry.get("at", ""), "role": role,
+            "driver": driver,
+            "kind": kind, "reasons": reasons,
+            "guardrails": names_here,
+            "categories": cats_here,
+            "markers": markers,
+            "adjudication": verdicts.get(kind),
+        })
+
+
+def _guardrail_scan_slot(store, topic: str, slot: dict, per_key_limit: int,
+                         acc: dict, adj_latest: dict, GA,
+                         adj_applied_targets: set) -> None:
+    from agent_stack.store import transcripts as TR
+    acc["keys_scanned"] += 1
+    slot_entries = slot.get("entries")
+    if isinstance(slot_entries, int) \
+            and slot_entries > per_key_limit:
+        acc["truncated_keys"] += 1
+        acc["omitted_entries"] += slot_entries - per_key_limit
+    key = str(slot.get("key") or "")
+    rows_in = TR.entries(store.root, topic, key,
+                         limit=per_key_limit)
+    # _rows 把 serde 坏行跳过并记在 corrupt_count（每次调用
+    # 重置），紧跟读一次才是这个文件的坏行数。
+    acc["bad"] += int(getattr(TR, "corrupt_count", 0) or 0)
+    index_offset = (slot_entries - len(rows_in)
+                    if isinstance(slot_entries, int) else 0)
+    for pos, entry in enumerate(rows_in):
+        result = _guardrail_scan_entry(
+            entry, key, index_offset + pos, acc["kind_ledger"],
+            acc["replay_state"], adj_latest, GA)
+        if result["bad"]:
+            acc["bad"] += 1
+            continue
+        _guardrail_apply_entry(entry, topic, key, result, acc,
+                               adj_applied_targets)
+
+
+def _guardrail_scan_topic(store, topic: str, per_key_limit: int,
+                          acc: dict, GA) -> None:
+    from agent_stack.store import transcripts as TR
+    adj_rows, adj_bad_rows = GA.read_adjudications(store.root, topic)
+    adj_latest = GA.latest_verdicts(adj_rows)
+    acc["adj_ledger_rows"] += len(adj_rows)
+    acc["adj_ledger_bad"] += adj_bad_rows
+    adj_applied_targets: set = set()
+    slots = TR.keys(store.root, topic)
+    if slots:
+        acc["topics_with_transcripts"] += 1
+    for slot in slots:
+        _guardrail_scan_slot(store, topic, slot, per_key_limit, acc,
+                             adj_latest, GA, adj_applied_targets)
+    acc["adj_ledger_applied"] += len(adj_applied_targets)
+    acc["adj_ledger_unapplied"] += (
+        len(adj_latest) - len(adj_applied_targets))
+
+
+def _guardrail_build_ledger(acc: dict, names: list,
+                            per_key_limit: int) -> dict:
+    hits = acc["hits"]
+    scanned = acc["scanned"]
+    kind_ledger = acc["kind_ledger"]
+    replay_state = acc["replay_state"]
+    total_hits = sum(hits.values())
+    replay_ledger = kind_ledger["replay_prescreen"]
+    replay_ledger["checked_entries"] = replay_state["replay_checked"]
+    replay_ledger["clean_entries"] = replay_state["replay_clean"]
+    replay_ledger["errors"] = replay_state["replay_errors"]
+    replay_ledger["bad_shapes"] = replay_state["replay_bad_shapes"]
+    for kind in _GUARDRAIL_KINDS:
+        entry_ledger = kind_ledger[kind]
+        entry_ledger["hit_share"] = (
+            round(entry_ledger["hits"] / total_hits, 4)
+            if total_hits else None)
+        entry_ledger["hits_per_scanned_entry"] = (
+            round(entry_ledger["hits"] / scanned, 4) if scanned else None)
+    reason_top, reason_other, reason_trunc = _guardrail_capped(acc["by_reason"])
+    guardrail_top, guardrail_other, guardrail_trunc = \
+        _guardrail_capped(acc["by_guardrail"])
+    driver_top, driver_other, driver_trunc = _guardrail_capped(acc["by_driver"])
+    topic_top, topic_other, topic_trunc = _guardrail_capped(acc["by_topic"])
+    role_top, role_other, role_trunc = _guardrail_capped(acc["by_role"])
+    return {
+        "entries_with_hits": acc["entries_with_hits"],
+        "entries_without_hits": scanned - acc["entries_with_hits"],
+        "entry_hit_rate": (round(acc["entries_with_hits"] / scanned, 4)
+                           if scanned else None),
+        "hit_events": total_hits,
+        "hit_events_per_scanned_entry": (
+            round(total_hits / scanned, 4) if scanned else None),
+        "reasons_total": sum(acc["by_reason"].values()),
+        "by_kind": kind_ledger,
+        "combinations": acc["combinations"],
+        "by_guardrail": guardrail_top,
+        "by_guardrail_other": guardrail_other,
+        "by_guardrail_truncated": guardrail_trunc,
+        "by_category": acc["by_category"],
+        "by_reason": reason_top,
+        "by_reason_other": reason_other,
+        "by_reason_truncated": reason_trunc,
+        "by_role": role_top, "by_role_other": role_other,
+        "by_role_truncated": role_trunc,
+        "by_driver": driver_top, "by_driver_other": driver_other,
+        "by_driver_truncated": driver_trunc,
+        "by_topic": topic_top, "by_topic_other": topic_other,
+        "by_topic_truncated": topic_trunc,
+        "replay": _guardrail_replay_payload(
+            replay_state, hits["replay_prescreen"]),
+        "adjudication": _guardrail_adjudication_payload({
+            "adjudicated": acc["adjudicated"],
+            "marked_fp": acc["marked_fp"],
+            "adjudication_entries": acc["adjudication_entries"],
+            "confirmed": acc["confirmed"],
+            "unknown_verdict": acc["unknown_verdict"],
+            "adjudication_bad": acc["adjudication_bad"],
+            "adjudication_orphan": acc["adjudication_orphan"],
+            "adj_meta_events": acc["adj_meta_events"],
+            "adj_ledger_events": acc["adj_ledger_events"],
+            "adj_ledger_rows": acc["adj_ledger_rows"],
+            "adj_ledger_bad": acc["adj_ledger_bad"],
+            "adj_ledger_applied": acc["adj_ledger_applied"],
+            "adj_ledger_unapplied": acc["adj_ledger_unapplied"],
+        }, total_hits),
+        "window": _guardrail_window_payload(
+            names, acc["topics_with_transcripts"], acc["keys_scanned"],
+            per_key_limit, acc["truncated_keys"], acc["omitted_entries"]),
+        "note": ("input/output 只在命中时落 meta，检查分母未知"
+                 "（checked_entries=None），hits_per_scanned_entry "
+                 "不是检查命中率；回放面 checked/clean/errors 是真数；"
+                 "命中是预筛信号不是误报判定"),
+    }
+
+
 def guardrail_summary(store: TopicStore | None = None, name: str = "",
                       *, recent: int = 10,
                       per_key_limit: int = 200) -> dict:
@@ -1432,232 +1654,25 @@ def guardrail_summary(store: TopicStore | None = None, name: str = "",
       计数，分布封顶 20 + other 明说截断；每 key 只读尾部
       per_key_limit 条，窗口截断的 key 数与省略条数明说。
     """
-    from agent_stack.store import transcripts as TR
-
     store = store or TopicStore()
     names = [name] if name else [t.name for t in store.list()]
-    scanned = 0
-    bad = 0
-    hits = {kind: 0 for kind in _GUARDRAIL_KINDS}
-    by_reason: dict[str, int] = {}
-    by_role: dict[str, int] = {}
-    rows = []
-    # ledger 累加器
-    entries_with_hits = 0
-    combinations: dict[str, int] = {}
-    by_guardrail: dict[str, int] = {}
-    by_category = {c: 0 for c in _GUARDRAIL_CATEGORIES}
-    by_driver: dict[str, int] = {}
-    by_topic: dict[str, int] = {}
-    kind_ledger = {kind: {
-        "hits": 0, "reasons": 0, "present_entries": 0,
-        "checked_entries": None, "clean_entries": None,
-        "errors": 0, "bad_shapes": 0, "bad_reason_items": 0,
-    } for kind in _GUARDRAIL_KINDS}
-    replay_state = {
-        "replay_checked": 0, "replay_clean": 0, "replay_errors": 0,
-        "replay_bad_shapes": 0, "markers_total": 0, "markers_known": 0,
-        "markers_unknown": 0,
-        "markers_dist": {"0": 0, "1": 0, "2": 0, "3+": 0, "unknown": 0},
-        "markers_tripped_known": 0, "markers_tripped_total": 0,
-        "tripped_without_markers": 0, "clean_with_markers": 0,
-        "replay_error_types": {},
-    }
-    adjudicated = marked_fp = confirmed = unknown_verdict = 0
-    adjudication_bad = adjudication_orphan = 0
-    adjudication_entries = 0
-    # 第六十八批旁路裁决账本合并计数：来源分开、未应用明说
-    adj_ledger_rows = adj_ledger_bad = adj_ledger_applied = 0
-    adj_meta_events = adj_ledger_events = 0
-    adj_ledger_unapplied = 0
-    topics_with_transcripts = keys_scanned = 0
-    truncated_keys = omitted_entries = 0
     from agent_stack.agents import guardrail_adjudication as GA
-
+    acc = _guardrail_new_acc()
     for topic in names:
-        adj_rows, adj_bad_rows = GA.read_adjudications(store.root, topic)
-        adj_latest = GA.latest_verdicts(adj_rows)
-        adj_ledger_rows += len(adj_rows)
-        adj_ledger_bad += adj_bad_rows
-        adj_applied_targets: set = set()
-        slots = TR.keys(store.root, topic)
-        if slots:
-            topics_with_transcripts += 1
-        for slot in slots:
-            keys_scanned += 1
-            slot_entries = slot.get("entries")
-            if isinstance(slot_entries, int) \
-                    and slot_entries > per_key_limit:
-                truncated_keys += 1
-                omitted_entries += slot_entries - per_key_limit
-            key = str(slot.get("key") or "")
-            rows_in = TR.entries(store.root, topic, key,
-                                 limit=per_key_limit)
-            # _rows 把 serde 坏行跳过并记在 corrupt_count（每次调用
-            # 重置），紧跟读一次才是这个文件的坏行数。
-            bad += int(getattr(TR, "corrupt_count", 0) or 0)
-            index_offset = (slot_entries - len(rows_in)
-                            if isinstance(slot_entries, int) else 0)
-            for pos, entry in enumerate(rows_in):
-                result = _guardrail_scan_entry(
-                    entry, key, index_offset + pos, kind_ledger,
-                    replay_state, adj_latest, GA)
-                if result["bad"]:
-                    bad += 1
-                    continue
-                scanned += 1
-                found = result["found"]
-                hit_kinds = result["hit_kinds"]
-                verdicts = result["verdicts"]
-                adjudication_bad += result["adj_bad"]
-                adjudication_orphan += result["adj_orphan"]
-                adj_meta_events += result["meta_events"]
-                adj_ledger_events += result["ledger_events"]
-                if result["applied_target"] is not None:
-                    adj_applied_targets.add(result["applied_target"])
-                if verdicts:
-                    adjudication_entries += 1
-                for word in verdicts.values():
-                    adjudicated += 1
-                    if word == "false_positive":
-                        marked_fp += 1
-                    elif word == "confirmed":
-                        confirmed += 1
-                    else:
-                        unknown_verdict += 1
-                if found:
-                    entries_with_hits += 1
-                    combo = "+".join(
-                        k for k in _GUARDRAIL_KINDS if k in hit_kinds)
-                    combinations[combo] = combinations.get(combo, 0) + 1
-                role = _guardrail_label(entry.get("role"), 80) or "(未知)"
-                driver = _guardrail_label(entry.get("driver"), 80) \
-                    or "(未知)"
-                for kind, reasons, markers in found:
-                    hits[kind] += 1
-                    kind_ledger[kind]["hits"] += 1
-                    kind_ledger[kind]["reasons"] += len(reasons)
-                    by_role[role] = by_role.get(role, 0) + 1
-                    by_driver[driver] = by_driver.get(driver, 0) + 1
-                    by_topic[topic] = by_topic.get(topic, 0) + 1
-                    names_here = []
-                    cats_here = []
-                    for r in reasons:
-                        by_reason[r] = by_reason.get(r, 0) + 1
-                        gname = _guardrail_name(r, kind)
-                        category = _guardrail_category(gname, r, kind)
-                        by_guardrail[gname] = \
-                            by_guardrail.get(gname, 0) + 1
-                        by_category[category] += 1
-                        if category == "guardrail_error":
-                            kind_ledger[kind]["errors"] += 1
-                        if gname not in names_here:
-                            names_here.append(gname)
-                        if category not in cats_here:
-                            cats_here.append(category)
-                    rows.append({
-                        "topic": topic, "key": key,
-                        "at": entry.get("at", ""), "role": role,
-                        "driver": driver,
-                        "kind": kind, "reasons": reasons,
-                        "guardrails": names_here,
-                        "categories": cats_here,
-                        "markers": markers,
-                        "adjudication": verdicts.get(kind),
-                    })
-        adj_ledger_applied += len(adj_applied_targets)
-        adj_ledger_unapplied += (
-            len(adj_latest) - len(adj_applied_targets))
-    replay_checked = replay_state["replay_checked"]
-    replay_clean = replay_state["replay_clean"]
-    replay_errors = replay_state["replay_errors"]
-    replay_bad_shapes = replay_state["replay_bad_shapes"]
-    markers_total = replay_state["markers_total"]
-    markers_known = replay_state["markers_known"]
-    markers_unknown = replay_state["markers_unknown"]
-    markers_dist = replay_state["markers_dist"]
-    markers_tripped_known = replay_state["markers_tripped_known"]
-    markers_tripped_total = replay_state["markers_tripped_total"]
-    tripped_without_markers = replay_state["tripped_without_markers"]
-    clean_with_markers = replay_state["clean_with_markers"]
-    replay_error_types = replay_state["replay_error_types"]
-    total_hits = sum(hits.values())
-    replay_ledger = kind_ledger["replay_prescreen"]
-    replay_ledger["checked_entries"] = replay_checked
-    replay_ledger["clean_entries"] = replay_clean
-    replay_ledger["errors"] = replay_errors
-    replay_ledger["bad_shapes"] = replay_bad_shapes
-    for kind in _GUARDRAIL_KINDS:
-        entry_ledger = kind_ledger[kind]
-        entry_ledger["hit_share"] = (
-            round(entry_ledger["hits"] / total_hits, 4)
-            if total_hits else None)
-        entry_ledger["hits_per_scanned_entry"] = (
-            round(entry_ledger["hits"] / scanned, 4) if scanned else None)
-    reason_top, reason_other, reason_trunc = _guardrail_capped(by_reason)
-    guardrail_top, guardrail_other, guardrail_trunc = \
-        _guardrail_capped(by_guardrail)
-    driver_top, driver_other, driver_trunc = _guardrail_capped(by_driver)
-    topic_top, topic_other, topic_trunc = _guardrail_capped(by_topic)
-    role_top, role_other, role_trunc = _guardrail_capped(by_role)
-    ledger = {
-        "entries_with_hits": entries_with_hits,
-        "entries_without_hits": scanned - entries_with_hits,
-        "entry_hit_rate": (round(entries_with_hits / scanned, 4)
-                           if scanned else None),
-        "hit_events": total_hits,
-        "hit_events_per_scanned_entry": (
-            round(total_hits / scanned, 4) if scanned else None),
-        "reasons_total": sum(by_reason.values()),
-        "by_kind": kind_ledger,
-        "combinations": combinations,
-        "by_guardrail": guardrail_top,
-        "by_guardrail_other": guardrail_other,
-        "by_guardrail_truncated": guardrail_trunc,
-        "by_category": by_category,
-        "by_reason": reason_top,
-        "by_reason_other": reason_other,
-        "by_reason_truncated": reason_trunc,
-        "by_role": role_top, "by_role_other": role_other,
-        "by_role_truncated": role_trunc,
-        "by_driver": driver_top, "by_driver_other": driver_other,
-        "by_driver_truncated": driver_trunc,
-        "by_topic": topic_top, "by_topic_other": topic_other,
-        "by_topic_truncated": topic_trunc,
-        "replay": _guardrail_replay_payload(
-            replay_state, hits["replay_prescreen"]),
-        "adjudication": _guardrail_adjudication_payload({
-            "adjudicated": adjudicated, "marked_fp": marked_fp,
-            "adjudication_entries": adjudication_entries,
-            "confirmed": confirmed, "unknown_verdict": unknown_verdict,
-            "adjudication_bad": adjudication_bad,
-            "adjudication_orphan": adjudication_orphan,
-            "adj_meta_events": adj_meta_events,
-            "adj_ledger_events": adj_ledger_events,
-            "adj_ledger_rows": adj_ledger_rows,
-            "adj_ledger_bad": adj_ledger_bad,
-            "adj_ledger_applied": adj_ledger_applied,
-            "adj_ledger_unapplied": adj_ledger_unapplied,
-        }, total_hits),
-        "window": _guardrail_window_payload(
-            names, topics_with_transcripts, keys_scanned, per_key_limit,
-            truncated_keys, omitted_entries),
-        "note": ("input/output 只在命中时落 meta，检查分母未知"
-                 "（checked_entries=None），hits_per_scanned_entry "
-                 "不是检查命中率；回放面 checked/clean/errors 是真数；"
-                 "命中是预筛信号不是误报判定"),
-    }
+        _guardrail_scan_topic(store, topic, per_key_limit, acc, GA)
+    ledger = _guardrail_build_ledger(acc, names, per_key_limit)
+    scanned = acc["scanned"]
+    total_hits = sum(acc["hits"].values())
     return {
-        "scanned_entries": scanned, "bad_rows": bad,
-        **hits, "total_hits": total_hits,
+        "scanned_entries": scanned, "bad_rows": acc["bad"],
+        **acc["hits"], "total_hits": total_hits,
         "hit_rate": (round(total_hits / scanned, 4) if scanned else None),
-        "by_reason": by_reason, "by_role": by_role,
+        "by_reason": acc["by_reason"], "by_role": acc["by_role"],
         "ledger": ledger,
-        "recent": rows[-recent:],
+        "recent": acc["rows"][-recent:],
         "source": "转录 meta（input_prescreen/guardrail_tripped/"
                   "session_items_guardrail）",
     }
-
 
 # ── Orca task/worker 查询面（显式开关才调 CLI）──────────────────────
 

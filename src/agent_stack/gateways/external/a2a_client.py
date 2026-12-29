@@ -503,16 +503,7 @@ def _str_list(value, field_name: str) -> list[str]:
     return [v.strip() for v in value if v.strip()]
 
 
-def validate_card(raw: dict, *, source_url: str = "") -> RemoteCard:
-    """远端 card dict → RemoteCard。形状从严：宁可拒，不猜。"""
-    if not isinstance(raw, dict):
-        raise A2AClientError("bad_shape", "agent card 不是 JSON 对象")
-    name = _text(raw.get("name"))
-    if not name:
-        raise A2AClientError("bad_shape", "agent card 缺 name，拒绝采用")
-    url = _text(raw.get("url"))
-    if url:
-        _validate_url(url, "card.url")
+def _validate_skills(raw: dict) -> list[dict]:
     skills_raw = raw.get("skills")
     skills: list[dict] = []
     if skills_raw is not None:
@@ -527,6 +518,10 @@ def validate_card(raw: dict, *, source_url: str = "") -> RemoteCard:
                 "name": _text(s.get("name")) or _text(s["id"]),
                 "tags": _str_list(s.get("tags"), f"skills[{i}].tags"),
             })
+    return skills
+
+
+def _validate_capabilities(raw: dict) -> dict:
     caps_raw = raw.get("capabilities")
     capabilities: dict = {}
     if caps_raw is not None:
@@ -537,6 +532,45 @@ def validate_card(raw: dict, *, source_url: str = "") -> RemoteCard:
                 raise A2AClientError(
                     "bad_shape", f"card.capabilities.{k} 必须是布尔值")
             capabilities[str(k)] = v
+    return capabilities
+
+
+def _validate_oauth_flow(scheme_name: str, flow_name: str, flow) -> None:
+    if not isinstance(flow, dict):
+        raise A2AClientError(
+            "bad_shape",
+            f"card.securitySchemes.{scheme_name}.flows."
+            f"{flow_name} 必须是对象")
+    if flow_name == "clientCredentials":
+        token_url = _text(flow.get("tokenUrl"))
+        if not token_url:
+            raise A2AClientError(
+                "bad_shape",
+                f"card.securitySchemes.{scheme_name}.flows."
+                "clientCredentials 缺 tokenUrl，拒绝采用")
+        _validate_url(token_url, "oauth tokenUrl")
+        scopes = flow.get("scopes")
+        if scopes is not None and (
+                not isinstance(scopes, dict) or not all(
+                    isinstance(k, str) and isinstance(v, str)
+                    for k, v in scopes.items())):
+            raise A2AClientError(
+                "bad_shape",
+                f"card.securitySchemes.{scheme_name}.flows."
+                "clientCredentials.scopes 必须是字符串映射")
+
+
+def _validate_oauth_scheme(scheme_name: str, scheme: dict) -> None:
+    flows = scheme.get("flows")
+    if flows is not None and not isinstance(flows, dict):
+        raise A2AClientError(
+            "bad_shape",
+            f"card.securitySchemes.{scheme_name}.flows 必须是对象")
+    for flow_name, flow in (flows or {}).items():
+        _validate_oauth_flow(scheme_name, flow_name, flow)
+
+
+def _validate_security_schemes(raw: dict) -> dict:
     schemes_raw = raw.get("securitySchemes")
     security_schemes: dict = {}
     if schemes_raw is not None:
@@ -549,36 +583,12 @@ def validate_card(raw: dict, *, source_url: str = "") -> RemoteCard:
                     "bad_shape",
                     f"card.securitySchemes.{scheme_name} 缺 type，拒绝采用")
             if _text(scheme["type"]).lower() == "oauth2":
-                flows = scheme.get("flows")
-                if flows is not None and not isinstance(flows, dict):
-                    raise A2AClientError(
-                        "bad_shape",
-                        f"card.securitySchemes.{scheme_name}.flows 必须是对象")
-                for flow_name, flow in (flows or {}).items():
-                    if not isinstance(flow, dict):
-                        raise A2AClientError(
-                            "bad_shape",
-                            f"card.securitySchemes.{scheme_name}.flows."
-                            f"{flow_name} 必须是对象")
-                    if flow_name == "clientCredentials":
-                        token_url = _text(flow.get("tokenUrl"))
-                        if not token_url:
-                            raise A2AClientError(
-                                "bad_shape",
-                                f"card.securitySchemes.{scheme_name}.flows."
-                                "clientCredentials 缺 tokenUrl，拒绝采用")
-                        _validate_url(token_url, "oauth tokenUrl")
-                        scopes = flow.get("scopes")
-                        if scopes is not None and (
-                                not isinstance(scopes, dict) or not all(
-                                    isinstance(k, str)
-                                    and isinstance(v, str)
-                                    for k, v in scopes.items())):
-                            raise A2AClientError(
-                                "bad_shape",
-                                f"card.securitySchemes.{scheme_name}.flows."
-                                "clientCredentials.scopes 必须是字符串映射")
+                _validate_oauth_scheme(scheme_name, scheme)
             security_schemes[str(scheme_name)] = scheme
+    return security_schemes
+
+
+def _validate_security(raw: dict, security_schemes: dict) -> list[dict]:
     security_raw = raw.get("security")
     security: list[dict] = []
     if security_raw is not None:
@@ -598,6 +608,23 @@ def validate_card(raw: dict, *, source_url: str = "") -> RemoteCard:
                 parsed_req[str(scheme_name)] = _str_list(
                     req_scopes, f"security[{i}].{scheme_name}")
             security.append(parsed_req)
+    return security
+
+
+def validate_card(raw: dict, *, source_url: str = "") -> RemoteCard:
+    """远端 card dict → RemoteCard。形状从严：宁可拒，不猜。"""
+    if not isinstance(raw, dict):
+        raise A2AClientError("bad_shape", "agent card 不是 JSON 对象")
+    name = _text(raw.get("name"))
+    if not name:
+        raise A2AClientError("bad_shape", "agent card 缺 name，拒绝采用")
+    url = _text(raw.get("url"))
+    if url:
+        _validate_url(url, "card.url")
+    skills = _validate_skills(raw)
+    capabilities = _validate_capabilities(raw)
+    security_schemes = _validate_security_schemes(raw)
+    security = _validate_security(raw, security_schemes)
     return RemoteCard(
         name=name, url=url,
         description=_text(raw.get("description")),

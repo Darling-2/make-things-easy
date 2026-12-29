@@ -439,7 +439,7 @@ Quad 单元的主路径是 `INIT → MICRO_PLANNING → EXPLORING → AGGREGATIN
 
 ## 附：独立测试与拼接
 
-### 14.1 单测清单（277 个，[A14] 会核对这张表）
+### 14.1 单测清单（275 个，[A14] 会核对这张表）
 
 | 文件 | 钉住什么 |
 |---|---|
@@ -462,7 +462,6 @@ Quad 单元的主路径是 `INIT → MICRO_PLANNING → EXPLORING → AGGREGATIN
 | `test_b1_negative.py` | B1 独立负向：攻击契约与黑板 |
 | `test_backup_snapshot.py` | state.db 在线快照可打开 |
 | `test_blackboard.py` | 黑板：零模型、真 kill-9 崩溃矩阵 |
-| `test_budget_active.py` | budget active 真口径 |
 | `test_cancel_queue.py` | cancel-subtree 持久队列 |
 | `test_checker_readonly.py` | 检查者复核会话只读且换人仍只读 |
 | `test_child_context_budget.py` | 子交付上下文硬预算 |
@@ -479,9 +478,7 @@ Quad 单元的主路径是 `INIT → MICRO_PLANNING → EXPLORING → AGGREGATIN
 | `test_demo.py` | 零密钥 demo：真控制面 closed/COMPLETED、真跑 unittest verify、scorecard 100、两次运行确定、mode=fake 诚实标注 |
 | `test_depgraph.py` | 依赖图三种形状 |
 | `test_due_dispatch.py` | 到期维护派发形状 |
-| `test_dynamic_route.py` | 检查者动态路由留痕 |
 | `test_engine.py` | 引擎判定与跨引擎租约 |
-| `test_escalation.py` | 升级闭环七函数 |
 | `test_eval_paper.py` | paper 评测器零真额度 |
 | `test_burn_rate_rebalance.py` | burn-rate 投影超支事前调剂/无数据不编造/守恒冻结 |
 | `test_context_allocation.py` | 上下文预算权重分配/保底/截断标注 |
@@ -503,7 +500,7 @@ Quad 单元的主路径是 `INIT → MICRO_PLANNING → EXPLORING → AGGREGATIN
 | `test_external_intake.py` | 外部接入打标签/抢占/幂等 |
 | `test_external_projection.py` | Quad 树投影、回执 API、提交关联 |
 | `test_external_tools.py` | 外部 Hermes 工具面 |
-| `test_features_budget.py` | features 去噪 + budget 僵尸护栏 |
+| `test_features_budget.py` | features 事件去噪 |
 | `test_flow_logic.py` | 计划校验/调度/优先级/topic 存储 |
 | `test_fresh_attempt.py` | 重建 worktree 同时换会话记忆 |
 | `test_intake_cutover.py` | 入口路由 |
@@ -535,6 +532,7 @@ Quad 单元的主路径是 `INIT → MICRO_PLANNING → EXPLORING → AGGREGATIN
 | `test_privacy_scan.py` | 发布卫生扫描：密钥/个人信息/敏感文件命中、占位符放行、证据脱敏、真实仓库干净 |
 | `test_process_port.py` | ports.process 跨平台原语：判活、终止子进程、负载形态、磁盘余量 |
 | `test_proposal_lineage.py` | 提案血统账幂等 |
+| `test_proposal_fidelity.py` | 提案/Finding 字段贯通、治理全局上报、申辩复核、保留键 denylist |
 | `test_quad_artifacts.py` | SQLite FTS 工件检索与带审计的 inspect_artifact 逃生舱 |
 | `test_quad_cross_deps.py` | Quad 跨父级依赖：已有 Unit 可依赖，祖先/未知/失败/退役拒绝 |
 | `test_quad_decomposition.py` | C1 族内 task 分解 / C4 族间树覆盖契约：双轨验收、软提示 warnings、孤儿分支、验收责任、兄弟契约与早发布声明 |
@@ -562,6 +560,7 @@ Quad 单元的主路径是 `INIT → MICRO_PLANNING → EXPLORING → AGGREGATIN
 | `test_tree_surgery_scoring.py` | 树手术纯函数（rebalance 守恒/终态冻结、真 prune 不伤兄弟、份额失衡）与多候选计划评分（硬问题淘汰、接地防刷分） |
 | `test_capability_ceiling.py` | 能力上限线：计量缝未知不免费、接地信号压自报、份额真分配、校准词表/成本护栏、bench 预算执法与 claim 门槛、S1 基线臂与 passed 主指标 |
 | `test_quad_delegation.py` | 自适应委派经济学、动态单子节点委派与父级恢复、探索后 replan、typed spec/handoff、预算预留、失败子隔离/替代重试、验绿才合入 |
+| `test_security_interaction_closure.py` | 交互安全闭环：原生 tool_calls 过审批、A2A origin/https/元数据绑定、委派总 deadline 与 input-required 转 gate、迟批 allow 原子消费、deny 负缓存、needs-human 直达 gate |
 | `test_prompt_pack.py` | 能力感知提示词文件包：角色能力探测与环境覆盖、短提示词 + TASK.md/反馈/可见性/召回文件、内联回退、继承上下文去重截断、evidence 紧凑 JSON 与 Unit 树紧凑文本、角色模板收敛 |
 | `test_quad_escalation.py` | Quad 升级/重开负向闸 |
 | `test_quad_targeted_rework.py` | 任意层严格逐层 reject_child（禁止跨层穿透）、影响闭包、原子/幂等重开、崩溃恢复、旧证据失效与调度 |
@@ -580,7 +579,6 @@ Quad 单元的主路径是 `INIT → MICRO_PLANNING → EXPLORING → AGGREGATIN
 | `test_secrets_partition.py` | 敏感文件分区：config.secret 优先级、权限体检、沙箱遮罩参数 |
 | `test_session_failover.py` | 会话级模型故障转移 |
 | `test_skills_audit.py` | skill 资产盘点 |
-| `test_slots.py` | role_caps 槽位 |
 | `test_store_handoff.py` | 交接包存储层 |
 | `test_supply.py` | 模型供给自优化 |
 | `test_swarm_drivers.py` | Orca 可选 driver 契约（假 CLI）+ scripted 脚本驱动 |

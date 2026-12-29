@@ -198,7 +198,61 @@ def test_advisory_alias_and_text_coercion():
     assert len(row["ui_impact"]) == 4000, row
 
 
+def test_field_contract_passthrough_and_unknown_extra():
+    """planner 语义字段不静默丢；未知字段进 extra 有界透传。"""
+    build = task("build", kind="executor", writes=["out.txt"])
+    build.update({"read_set": ["src/a.py"], "inputs": ["in"],
+                  "outputs": ["out"], "ports": [{"name": "api"}],
+                  "approval": "external_contact",
+                  "requirement_ids": ["r1"], "custom_semantic": "keep-me",
+                  "huge": "x" * 9000})
+    row = normalize_plan({"tasks": [build]})[0]
+    assert row["read_set"] == ["src/a.py"], row
+    assert row["inputs"] == ["in"] and row["outputs"] == ["out"], row
+    assert row["ports"] and row["approval"] == "external_contact", row
+    assert row["requirement_ids"] == ["r1"], row
+    assert row["extra"]["custom_semantic"] == "keep-me", row
+    assert len(row["extra"]["huge"]) <= 1000, row
+
+
+def test_build_rubric_cannot_escape_verify_and_design_rubric_ok():
+    from agent_stack.flow.plan_check import deterministic_plan_problems
+    raw = task("build", kind="executor", writes=["out.txt"])
+    raw.update({"purpose": "build", "rubric": ["看起来对"]})
+    build = normalize_plan({"tasks": [raw]})[0]
+    problems = deterministic_plan_problems([build], frozen=[])
+    assert any("verify_commands" in p for p in problems["build"]), problems
+    raw = task("design", kind="executor", writes=["design.md"])
+    raw.update({"purpose": "design", "rubric": ["方案完整"]})
+    design = normalize_plan({"tasks": [raw]})[0]
+    assert deterministic_plan_problems([design], frozen=[]) == {}
+
+
+def test_deterministic_subset_frozen_cross_slice_license_approval():
+    from agent_stack.flow.plan_check import deterministic_plan_problems
+    rows = []
+    for tid, writes, verify in (
+            ("a", ["src/agent_stack/flow/x.py"], ["true"]),
+            ("b", ["b.txt"], ["cat src/agent_stack/flow/x.py"]),
+            ("c", ["c.txt"], ["true"]),
+            ("d", ["requirements.txt"], ["true"])):
+        row = task(tid, kind="executor", writes=writes)
+        row.update({"purpose": "build", "verify_commands": verify})
+        rows.append(row)
+    rows[2]["approval"] = "external_contact"
+    bad = normalize_plan({"tasks": rows})
+    problems = deterministic_plan_problems(
+        bad, frozen=["src/agent_stack/flow/**"], stack=[])
+    assert any("冻结" in p for p in problems["a"]), problems
+    assert any("depends_on" in p for p in problems["b"]), problems
+    assert any("external_contact" in p for p in problems["c"]), problems
+    assert problems.get("__stack__"), problems
+
+
 if __name__ == "__main__":
+    test_field_contract_passthrough_and_unknown_extra()
+    test_build_rubric_cannot_escape_verify_and_design_rubric_ok()
+    test_deterministic_subset_frozen_cross_slice_license_approval()
     test_plan_rejects_missing_dependency_and_cycle()
     test_plan_rejects_unsafe_write_paths()
     test_parallel_wave_obeys_switch_dependencies_and_write_conflicts()

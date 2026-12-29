@@ -681,6 +681,40 @@ def _digest_events(store: TopicStore, topics: list) -> str:
     return "# 最近事件\n" + ("\n".join(evs[-16:]) or "（无）")
 
 
+
+def _digest_proposal_outcomes() -> str:
+    """自己提案的结局与被否原因：manager 不看结局就会重复提已被否的
+    问题（靠 dedup 静默抑制，质量无法靠裁决改进）。账本是事实源，
+    这里只投影最近终局 + 待选完整性，不编造。
+    """
+    try:
+        rows = _evolution().proposals()
+        terminal = [p for p in rows if p.get("state") in (
+            "landed", "failed", "evaluation_failed", "expired",
+            "rejected_knowledge")]
+        terminal.sort(key=lambda p: float(p.get("closed_ts") or 0),
+                      reverse=True)
+        out_lines = []
+        for p in terminal[:8]:
+            outcome = p.get("outcome") or {}
+            note = str(outcome.get("note") or outcome.get("why")
+                       or outcome.get("reason") or "")[:200]
+            out_lines.append(
+                f"- [{p.get('state')}] {str(p.get('problem') or '')[:100]}"
+                + (f"｜结局：{note}" if note else "")
+                + (f"｜topic={p.get('topic')}" if p.get("topic") else ""))
+        pending_rows = [p for p in rows if p.get("state") == "proposed"]
+        incomplete = [p for p in pending_rows
+                      if (p.get("completeness") or {}).get("missing")]
+        return ("# 自己提案的结局（勿重复已被否方向）\n" + (
+            "\n".join(out_lines) if out_lines else "- 暂无终局提案")
+            + f"\n- 待选 {len(pending_rows)} 条，其中字段不完整 "
+              f"{len(incomplete)} 条（缺 evidence/risks/alternatives/"
+              "touched_paths/expected_benefit 之一）")
+    except Exception as exc:  # noqa: BLE001  # noqa: swallow（账本读不到写明，不猜结局）
+        return f"# 自己提案的结局\n- 读不到：{type(exc).__name__}: {exc}"
+
+
 def _digest_module_sizes() -> str:
     # 代码规模（架构漂移的粗信号）
     try:
@@ -709,6 +743,7 @@ def digest(store: TopicStore, *, max_chars: int = 7000) -> str:
     topics = [t for t in store.list() if t.phase != TopicPhase.LEGACY.value]
     lines.extend(_digest_topic_sections(store, topics))
     lines.append(_digest_events(store, topics))
+    lines.append(_digest_proposal_outcomes())
     lines.append(_digest_module_sizes())
     return "\n\n".join(lines)[:max_chars]
 
@@ -765,8 +800,32 @@ def manager_tick(store: TopicStore, *, log=None) -> dict:
         ("attempts", "failure_modes", "checker_disagreements",
          "tokens_per_attempt", "code", "window_recent", "window_prior")}
     raw = []
+    # to_findings 把 alternatives/touched_paths 写死为空、effort 写死
+    # medium（agents/manager.py）；原始报告 proposals/problems 里
+    # 模型若给了这些字段，在这里按 problem 对回补齐，不让影响面在
+    # 入队前被抹掉。补不到的由 completeness 显式标注缺失。
+    _raw_by_problem = {}
+    for _src in list(rep.get("proposals") or []) + list(
+            rep.get("problems") or []):
+        if isinstance(_src, dict):
+            _key = str(_src.get("problem") or "").strip()
+            if _key:
+                _raw_by_problem.setdefault(_key, _src)
+            _where = str(_src.get("where") or "").strip()
+            _what = str(_src.get("what") or "").strip()
+            if _where and _what:
+                _raw_by_problem.setdefault(f"{_where}：{_what}", _src)
     for f in findings:
         d = f.to_dict()
+        _raw = _raw_by_problem.get(str(d.get("problem") or "").strip()) or {}
+        for _k in ("alternatives", "touched_paths", "risks", "evidence",
+                   "new_dimensions"):
+            if not d.get(_k) and _raw.get(_k):
+                d[_k] = _raw[_k]
+        if _raw.get("effort"):
+            d["effort"] = _raw["effort"]
+        if not d.get("touched_paths") and _raw.get("where"):
+            d["touched_paths"] = [str(_raw["where"]).split(":")[0]]
         d.setdefault("root_cause", "")
         d.setdefault("analyzer", "model")
         p = AR.normalize_proposal(d, origin_kind="internal", author="manager")
@@ -890,6 +949,15 @@ def _proposal_seed(p: dict) -> tuple[str, str, str, str]:
             + (f"\n预期收益：{p.get('expected_benefit')}" if p.get("expected_benefit") else "")
             + (f"\n成本：{p.get('cost')}" if p.get("cost") else "")
             + (f"\n风险：{'；'.join(p.get('risks') or [])}" if p.get("risks") else "")
+            + (f"\n备选方案：{'；'.join(p.get('alternatives') or [])}"
+               if p.get("alternatives") else "")
+            + (f"\n预计触及路径：{'；'.join(p.get('touched_paths') or [])}"
+               if p.get("touched_paths") else "")
+            + (f"\n新维度：{'；'.join(p.get('new_dimensions') or [])}"
+               if p.get("new_dimensions") else "")
+            + (f"\n字段完整性缺失：{'、'.join((p.get('completeness') or {}).get('missing') or [])}"
+               "（探索时补齐，不要当作已查过）"
+               if (p.get("completeness") or {}).get("missing") else "")
             + "\n请核实这条提议：它是否真的成立、有没有更简单的做法、"
               "会不会弄坏现有系统。落地统一经 Quad intake；"
               "验收标准必须能判定预期收益是否兑现（结局会回写进化账本复盘）。")
@@ -1057,6 +1125,31 @@ def _consume_personal_proposals(store: TopicStore, *, log=None) -> int:
     return done
 
 
+def _recent_evaluation_feedback(*, limit: int = 3) -> str:
+    """最近被检查者否决的提案与理由 → 下一轮探索的 seed_feedback。
+
+    以前 discover_tick 不传 seed_feedback：探索者每次从同一句种子
+    重新想一遍，正是检查者已经判过"不行"的方向；evaluation_failed
+    的 note 只入账不喂任何人。这里把账本终局理由回流。
+    """
+    try:
+        rows = [p for p in _evolution().proposals()
+                if p.get("state") == "evaluation_failed"
+                and str((p.get("outcome") or {}).get("note") or "").strip()]
+    except Exception:  # noqa: BLE001  # noqa: swallow（账本读不到=无反馈，不编造）
+        return ""
+    rows.sort(key=lambda p: float(p.get("closed_ts") or 0), reverse=True)
+    lines = []
+    for p in rows[:limit]:
+        note = str((p.get("outcome") or {}).get("note") or "")[:500]
+        lines.append(f"- 已否决方向：{str(p.get('problem') or '')[:120]}"
+                     f"\n  否决理由：{note}")
+    if not lines:
+        return ""
+    return ("上一轮检查者已否决以下方向（不要原样重提；若重提必须"
+            "带来新证据并正面回应否决理由）：\n" + "\n".join(lines))
+
+
 def discover_tick(store: TopicStore, *, log=None) -> dict:
     """探索者调研 → 检查者评估 → （通过则）立项。"""
     from agent_stack.flow import discovery as DISC
@@ -1100,7 +1193,8 @@ def discover_tick(store: TopicStore, *, log=None) -> dict:
     r = DISC.run(seed=seed, context=knowledge_context(seed), store=store,
                  cwd=_research_cwd(),
                  max_rounds=int(cfg["discovery_rounds"]),
-                 create_topic=True, origin=origin, log=log)
+                 create_topic=True, origin=origin, log=log,
+                 seed_feedback=_recent_evaluation_feedback())
     topic = r.topic.name if r.topic else ""
     ok = bool(r.ok and r.topic)
     if ok and topic:
@@ -1124,7 +1218,17 @@ def discover_tick(store: TopicStore, *, log=None) -> dict:
         if ok and topic:
             EV.mark_selected(pid, topic)
         else:
-            EV.mark_evaluation_failed(pid, note=str(r.note or "")[:300])
+            # 否决理由全文回流：r.note 常为空/一句话，检查者结构化
+            # 反馈在 loop.verdict 里——只记 note 等于把理由丢掉，
+            # 下一轮 seed_feedback 无从喂回。
+            feedback = ""
+            try:
+                if r.loop is not None:
+                    feedback = r.loop.verdict.feedback_text()
+            except Exception:  # noqa: BLE001  # noqa: swallow（反馈渲染失败退回 note）
+                feedback = ""
+            EV.mark_evaluation_failed(
+                pid, note=(feedback or str(r.note or ""))[:1000])
     if pid and ok and topic:
         # 血统账（lineage.jsonl）兼容保留；结局由 tick 对账回写
         # （reconcile_evolution），不再等不存在的关闭路径通知。

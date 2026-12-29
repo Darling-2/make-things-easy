@@ -46,6 +46,7 @@ from __future__ import annotations
 
 import base64
 import http.client
+import ipaddress
 import json
 import os
 import threading
@@ -187,6 +188,35 @@ def _check_enabled() -> None:
             "disabled", f"A2A client 已被 {_KILL_SWITCH}={v} 拉闸，拒绝联网")
 
 
+#: 云元数据端点：任何来源声明指向它都拒绝（SSRF 硬线，用户配置
+#: 的 base_url 也不例外——把凭据/请求发给元数据服务没有合法用途）。
+_METADATA_HOSTS = frozenset({
+    "169.254.169.254", "169.254.170.2", "fd00:ec2::254",
+    "metadata.google.internal", "metadata.goog"})
+
+
+def _host_of(parts) -> str:
+    return (parts.hostname or "").strip().lower().rstrip(".")
+
+
+def _is_loopback_host(host: str) -> bool:
+    if host in ("localhost",):
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
+
+
+
+
+def _origin(url: str) -> tuple[str, str, int]:
+    parts = urllib.parse.urlsplit(str(url or ""))
+    scheme = parts.scheme.lower()
+    port = parts.port or (443 if scheme == "https" else 80)
+    return scheme, _host_of(parts), port
+
+
 def _validate_url(url: str, what: str) -> str:
     url = str(url or "").strip()
     parts = urllib.parse.urlsplit(url)
@@ -196,7 +226,57 @@ def _validate_url(url: str, what: str) -> str:
     if parts.username or parts.password:
         raise A2AClientError(
             "bad_url", f"{what} 带 userinfo 凭据，拒绝（凭据走 token_env）")
+    if _host_of(parts) in _METADATA_HOSTS:
+        raise A2AClientError(
+            "bad_url", f"{what} 指向云元数据端点，拒绝（SSRF 硬线）")
     return url
+
+
+def _require_same_origin(url: str, reference_url: str, what: str) -> None:
+    """card 自报端点必须与拉 card 的 origin 一致。
+
+    card 是远端未清洗输入：它自报的 url/tokenUrl 若可指向任意
+    origin，等于让远端决定我方 bearer token / OAuth client_secret
+    发给谁（凭据重定向），也能借我方进程打私网（SSRF）。同 origin
+    是硬线；跨 origin 部署须由用户改配置 card_url 指向新 origin
+    重新拉卡，不由远端一句话搬走凭据。reference 为空（手工构造
+    card、无拉取来源）时不做 origin 判定，凭据面另有 https 硬线。
+    """
+    if not reference_url:
+        return
+    if _origin(url) != _origin(reference_url):
+        raise A2AClientError(
+            "bad_url",
+            f"{what} 与 card 来源不同 origin（{url[:120]!r} vs "
+            f"{reference_url[:120]!r}），拒绝把凭据/请求发往远端"
+            "自报的异地端点；跨 origin 请改配置 card_url 重新拉卡")
+    # 同 origin 但私网：origin 本身是用户配置的 card_url，属显式
+    # 本地/LAN 部署，放行；元数据已在 _validate_url 硬拒。
+
+
+def _require_credential_transport(url: str, what: str) -> None:
+    """带凭据（bearer/OAuth secret）的请求只走 https 或回环 http。"""
+    parts = urllib.parse.urlsplit(str(url or ""))
+    if parts.scheme == "https" or _is_loopback_host(_host_of(parts)):
+        return
+    raise A2AClientError(
+        "bad_url",
+        f"{what} 是明文 http 且非回环地址，拒绝发送凭据"
+        f"（{url[:120]!r}）；请改 https 或本机回环")
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    """拒绝跟随重定向：302 能把带 Authorization 的请求搬到异地
+    origin（urllib 默认跟随且可能转发头）。A2A 端点应直接应答；
+    真要搬家由用户改配置，不由远端响应决定凭据去向。"""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+def _urlopen(req, timeout: float):
+    return urllib.request.build_opener(_NoRedirect).open(
+        req, timeout=timeout)
 
 
 def _auth_headers(token_env: str) -> dict:
@@ -262,9 +342,14 @@ def _oauth_requirement(card: "RemoteCard") -> dict | None:
             f"card {card.name!r} 的 oauth2 scheme {chosen!r} 未声明 "
             "clientCredentials flow（tokenUrl），本 client 只支持 "
             "client-credentials，拒绝降级匿名发送")
-    return {"scheme": chosen,
-            "token_url": _validate_url(flow["tokenUrl"], "oauth tokenUrl"),
-            "scopes": scopes}
+    token_url = _validate_url(flow["tokenUrl"], "oauth tokenUrl")
+    # client_secret 只发给与 card 来源同 origin 的 token 端点；
+    # 无来源时至少与 card.url 同 origin（两者都是远端自报时，
+    # https 硬线在发送前再挡明文外发）。
+    _require_same_origin(
+        token_url, card.source_url or card.url, "oauth tokenUrl")
+    _require_credential_transport(token_url, "oauth tokenUrl")
+    return {"scheme": chosen, "token_url": token_url, "scopes": scopes}
 
 
 class _OAuthTokenProvider:
@@ -319,7 +404,9 @@ class _OAuthTokenProvider:
                      "Content-Type": "application/x-www-form-urlencoded",
                      "Authorization": f"Basic {basic}"})
         try:
-            with urllib.request.urlopen(req, timeout=self._timeout) as resp:
+            _require_credential_transport(self._token_url,
+                                          "oauth tokenUrl")
+            with _urlopen(req, timeout=self._timeout) as resp:
                 body = resp.read(MAX_RESPONSE_BYTES + 1)
         except urllib.error.HTTPError as exc:
             raise A2AClientError(
@@ -445,6 +532,8 @@ def _request_json_once(url: str, *, method: str = "GET",
     _validate_url(url, "请求地址")
     if timeout <= 0:
         raise A2AClientError("bad_url", f"timeout 必须为正数：{timeout}")
+    if oauth_provider is not None or token_env:
+        _require_credential_transport(url, "带凭据的 A2A 请求地址")
     if oauth_provider is not None:
         auth = {"Authorization": "Bearer " + oauth_provider.get(
             force_refresh=force_oauth_refresh)}
@@ -458,7 +547,7 @@ def _request_json_once(url: str, *, method: str = "GET",
     req = urllib.request.Request(url, data=data, headers=headers,
                                  method=method)
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
+        with _urlopen(req, timeout=timeout) as resp:
             body = resp.read(MAX_RESPONSE_BYTES + 1)
     except urllib.error.HTTPError as exc:
         raise A2AClientError(
@@ -513,6 +602,7 @@ def validate_card(raw: dict, *, source_url: str = "") -> RemoteCard:
     url = _text(raw.get("url"))
     if url:
         _validate_url(url, "card.url")
+        _require_same_origin(url, source_url, "card.url")
     skills_raw = raw.get("skills")
     skills: list[dict] = []
     if skills_raw is not None:
@@ -568,6 +658,9 @@ def validate_card(raw: dict, *, source_url: str = "") -> RemoteCard:
                                 f"card.securitySchemes.{scheme_name}.flows."
                                 "clientCredentials 缺 tokenUrl，拒绝采用")
                         _validate_url(token_url, "oauth tokenUrl")
+                        _require_same_origin(
+                            token_url, source_url or url,
+                            "oauth tokenUrl")
                         scopes = flow.get("scopes")
                         if scopes is not None and (
                                 not isinstance(scopes, dict) or not all(
@@ -632,6 +725,10 @@ def _rpc(card: RemoteCard, method: str, params: dict, *,
         raise A2AClientError(
             "bad_shape",
             f"card {card.name!r} 没声明 url 端点，只能发现不能发任务")
+    _validate_url(card.url, "card.url")
+    _require_same_origin(card.url, card.source_url, "card.url")
+    if token_env:
+        _require_credential_transport(card.url, "card.url")
     provider = _resolve_oauth(
         card, token_env=token_env,
         oauth_client_id_env=oauth_client_id_env,
@@ -781,6 +878,10 @@ def send_task(card: RemoteCard, text: str, *, skill_id: str = "",
     取不到 token 明确报错，不降级匿名。
     """
     params, message_id = _message_params(card, text, skill_id)
+    if push_notification is not None and _text(
+            push_notification.get("token_env")):
+        # push token 会随请求发给远端，同样只走 https/回环。
+        _require_credential_transport(card.url, "card.url（push token）")
     if push_notification is not None:
         params["configuration"] = {
             "pushNotificationConfig": _push_config(card, push_notification)}
@@ -852,7 +953,7 @@ def _stream_connect(card: RemoteCard, provider, token_env: str,
         headers={"Accept": "text/event-stream",
                  "Content-Type": "application/json", **auth},
         data=body_bytes)
-    return urllib.request.urlopen(req, timeout=timeout)
+    return _urlopen(req, timeout=timeout)
 
 
 def _open_stream_response(card: RemoteCard, provider, token_env: str,
@@ -1081,6 +1182,10 @@ def send_task_stream(card: RemoteCard, text: str, *, skill_id: str = "",
             f"card {card.name!r} 没声明 url 端点，只能发现不能发任务")
     if timeout <= 0:
         raise A2AClientError("bad_url", f"timeout 必须为正数：{timeout}")
+    _validate_url(card.url, "card.url")
+    _require_same_origin(card.url, card.source_url, "card.url")
+    if token_env:
+        _require_credential_transport(card.url, "card.url")
     params, message_id = _message_params(card, text, skill_id)
     provider = _resolve_oauth(
         card, token_env=token_env,

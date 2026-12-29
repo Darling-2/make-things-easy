@@ -88,8 +88,88 @@ def dynamic_max_chars(model: str = "", *, soft_cap: int | None = None,
     return max(256, min(int(window * max(0.01, float(ratio))), soft_cap))
 
 
+#: typed handoff 进父级 prompt 的字段（顺序即保真优先级）。
+HANDOFF_FIELDS = ("decisions", "risks", "open_questions",
+                  "assumptions", "evidence_refs", "verification")
+
+
+def _handoff_source(row: dict) -> dict:
+    """handoff 来源：优先 row["handoff"]，兼容顶层同名字段的直调方。"""
+    src = row.get("handoff")
+    if isinstance(src, dict) and any(src.get(k) for k in HANDOFF_FIELDS):
+        return src
+    if any(row.get(k) for k in HANDOFF_FIELDS):
+        return row
+    return src if isinstance(src, dict) else {}
+
+
+def _bounded_handoff(row: dict, item_limit: int, item_chars: int,
+                     verification_limit: int) -> tuple[dict, dict]:
+    """有界 typed handoff + 截断留痕（dropped/truncated 不静默）。
+
+    每字段独立预算：条数上限 + 单条字符上限；verification 保留
+    task_id/status/verify/commit/model/error 的有界投影。被裁条数与
+    被截字符数按字段记入 trace，父级据此知道去 child_deliverables.json
+    取全量，而不是误以为子级没有风险/未决。
+    """
+    src = _handoff_source(row)
+    if not src:
+        return {}, {}
+    out: dict = {}
+    trace: dict = {}
+    for field_name in HANDOFF_FIELDS:
+        raw = src.get(field_name) or []
+        if isinstance(raw, (str, dict)):
+            raw = [raw]
+        if not isinstance(raw, list):
+            raw = [raw]
+        limit = verification_limit if field_name == "verification" else item_limit
+        kept: list = []
+        truncated_chars = 0
+        for item in raw[:max(0, limit)]:
+            if field_name == "verification" and isinstance(item, dict):
+                entry = {}
+                for key, cap in (("task_id", 60), ("status", 40),
+                                 ("verify", item_chars), ("commit", 64),
+                                 ("model", 80), ("error", item_chars)):
+                    value = str(item.get(key) or "")
+                    if value:
+                        if len(value) > cap:
+                            truncated_chars += len(value) - cap
+                        entry[key] = _clip(value, cap)
+                kept.append(entry)
+            else:
+                text = item if isinstance(item, str) else json.dumps(
+                    item, ensure_ascii=False, sort_keys=True, default=str)
+                if len(text) > item_chars:
+                    truncated_chars += len(text) - item_chars
+                kept.append(_clip(text, item_chars))
+        if kept:
+            out[field_name] = kept
+        dropped = max(0, len(raw) - len(kept))
+        if dropped or truncated_chars:
+            trace[field_name] = {}
+            if dropped:
+                trace[field_name]["dropped"] = dropped
+            if truncated_chars:
+                trace[field_name]["truncated_chars"] = truncated_chars
+    # complete/incomplete 口径随行：父级不能把未 complete 的交接
+    # 当成已完成整合（缺 risks/open_questions 等由 incomplete_reasons 说明）。
+    if "complete" in src and (out or src.get("incomplete_reasons")
+                              or src.get("incomplete_reason")):
+        # 只有 complete 一个布尔、语义字段全被裁时不单独占预算；
+        # incomplete 原因在场时必须保留（父级要知道不能当完成）。
+        out["complete"] = bool(src.get("complete"))
+    reasons = src.get("incomplete_reasons") or (
+        [src["incomplete_reason"]] if src.get("incomplete_reason") else [])
+    if reasons:
+        out["incomplete_reasons"] = [_clip(str(r), 120) for r in reasons[:6]]
+    return out, trace
+
 def _shape(row: dict, goal_max: int, artifacts_max: int | None,
-           files_max: int | None, models_max: int | None) -> dict:
+           files_max: int | None, models_max: int | None,
+           handoff_items: int = 8, handoff_chars: int = 300,
+           verification_max: int = 8) -> dict:
     artifacts = list(row.get("artifacts") or [])
     files = list(row.get("deliverable_files") or [])
     models = list(row.get("producer_models") or [])
@@ -112,6 +192,25 @@ def _shape(row: dict, goal_max: int, artifacts_max: int | None,
         out["phase"] = str(row["phase"])
     if str(row.get("failure_reason") or "").strip():
         out["failure_reason"] = _clip(str(row["failure_reason"]), 160)
+    handoff, handoff_trace = _bounded_handoff(
+        row, handoff_items, handoff_chars, verification_max)
+    if handoff:
+        out["handoff"] = handoff
+    if handoff_trace:
+        # 紧凑留痕（与 truncated 的 s/a/f 同口径）：字段首字母=
+        # dropped 条数，<首字母>c=truncated_chars。详细留痕在
+        # child_deliverables.json 的 handoff.truncation 里；这里
+        # 用长键名会让留痕本身把小预算撑破、把语义字段全挤掉。
+        compact = {}
+        for field_name, detail in handoff_trace.items():
+            key = {"decisions": "d", "risks": "r", "open_questions": "q",
+                   "assumptions": "a", "evidence_refs": "e",
+                   "verification": "v"}.get(field_name, field_name[:1])
+            if detail.get("dropped"):
+                compact[key] = detail["dropped"]
+            if detail.get("truncated_chars"):
+                compact[key + "c"] = detail["truncated_chars"]
+        out["handoff_truncated"] = compact
     return out
 
 
@@ -144,12 +243,17 @@ def bounded_child_results(results: list[dict], *,
         per_child_max = max(200, min(4000, max_chars // max(1, min(len(rows), 8))))
     per_child_max = int(per_child_max)
     # 从完整元数据开始；超预算就逐级压：目标→工件/文件/模型数量→只留身份。
+    # 每级同时压 handoff 条数/单条长：decisions/risks 等语义字段
+    # 与 summary 同为父级决策输入，不能只压 summary 保元数据、或
+    # 反过来让 handoff 把硬预算撑破。最后一级只留截断留痕。
     stages = (
-        (GOAL_MAX, None, None, None),
-        (60, 1, 1, 1),
-        (0, 1, 0, 1),
-        (0, 1, 0, 0),
-        (0, 0, 0, 0),
+        (GOAL_MAX, None, None, None, 8, 300, 8),
+        (60, 1, 1, 1, 4, 160, 4),
+        (0, 1, 0, 1, 2, 100, 2),
+        (0, 1, 0, 0, 1, 80, 1),
+        (0, 0, 0, 0, 1, 40, 1),
+        (0, 0, 0, 0, 1, 24, 0),
+        (0, 0, 0, 0, 0, 0, 0),
     )
     base: list[dict] = []
     base_len = 0

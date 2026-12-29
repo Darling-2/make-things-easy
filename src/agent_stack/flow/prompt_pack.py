@@ -19,6 +19,7 @@ agent 自己去读。** 读不了文件的通道（planner / checker 等无工�
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -74,8 +75,11 @@ CR_NOTE = (
     "引擎会在正向汇总前触发最多 2 轮兄弟协商，升级 v2 后精准刷新受影响分支。"
 )
 REBUTTAL_NOTE = (
-    "如认为缺陷判断不成立，可在末尾追加 `REBUTTAL_JSON:`，JSON 字段为"
-    " `{\"defect_id\":\"...\",\"claim\":\"...\",\"evidence\":[\"...\"]}`。"
+    "如认为某条必修缺陷判断不成立，可在末尾追加 `REBUTTAL_JSON:`，JSON 字段为"
+    " `{\"defect_id\":\"<反馈中该缺陷的 defect_id 原样>\",\"claim\":\"...\","
+    "\"evidence\":[\"可核证据：命令与实际输出/文件:行号\"]}`（多条用数组）。"
+    "defect_id 必须与反馈中一致，缺失/未知/无证据的申辩会被拒绝并留痕；"
+    "申辩通过结构校验也只是待 checker 复核，不自动撤回缺陷、不放行验收，"
     "仍需按可验证事实处理阻断缺陷。"
 )
 
@@ -343,7 +347,96 @@ def compact_tree_text(units, *, limit: int = 2500) -> str:
     return cap_text("\n".join(lines), limit)
 
 
+# ------------------------------------------------------------ 兄弟契约装配
+
+#: sibling contract 字段优先级：身份/接口先保，描述类后保。
+_SIBLING_KEY_PRIORITY = (
+    "provider_id", "consumer_id", "interface_name", "name", "version",
+    "base_version", "interface", "deliverable", "acceptance",
+    "write_set", "depends_on", "goal", "kind",
+)
+
+
+def _bounded_value(value, chars: int):
+    """把任意 JSON 值压到有界形状（仍是合法 JSON 值，不切字符串化 JSON）。"""
+    if isinstance(value, str):
+        return cap_text(value, chars)
+    if isinstance(value, list):
+        return [_bounded_value(v, max(40, chars // 2)) for v in value[:8]]
+    if isinstance(value, dict):
+        out = {}
+        for key in sorted(value, key=str)[:12]:
+            out[str(key)] = _bounded_value(value[key], max(40, chars // 2))
+        return out
+    return value
+
+
+def sibling_contracts_json(sibling_contracts, *, limit: int = 1800) -> str:
+    """兄弟契约按字段预算装配，**永不腰斩成非法 JSON**。
+
+    旧实现 ``json.dumps(...)[:1800]`` 在契约稍多时把 JSON 从中间
+    切断，executor 拿到的是无法解析的半截接口定义，只能猜。
+    这里：装得下原样输出（list 形状不变）；装不下逐契约、逐字段
+    按优先级装配（身份/接口字段先保，字符串截断留标记），输出
+    ``{"contracts": [...], "dropped_contracts": n,
+    "truncated_fields": [...]}``，丢了什么显式可见。
+    """
+    contracts = sibling_contracts if isinstance(sibling_contracts, list) \
+        else [sibling_contracts]
+    full = json.dumps(contracts, ensure_ascii=False, sort_keys=True,
+                      default=str)
+    if len(full) <= limit:
+        return full
+    kept: list = []
+    truncated_fields: list[str] = []
+    # 预留包装与留痕空间，保证最终 dumps 不超 limit。
+    budget = max(200, limit - 160)
+    used = 2
+    for contract in contracts:
+        if not isinstance(contract, dict):
+            entry = _bounded_value(contract, 200)
+            encoded = json.dumps(entry, ensure_ascii=False, default=str)
+            if used + len(encoded) + 1 > budget:
+                break
+            kept.append(entry)
+            used += len(encoded) + 1
+            continue
+        keys = [k for k in _SIBLING_KEY_PRIORITY if k in contract]
+        keys += sorted((k for k in contract if k not in keys), key=str)
+        entry: dict = {}
+        for key in keys:
+            value = _bounded_value(contract[key], 240)
+            trial = {**entry, str(key): value}
+            encoded = json.dumps(trial, ensure_ascii=False, sort_keys=True,
+                                 default=str)
+            if used + len(encoded) + 1 > budget:
+                truncated_fields.append(str(key))
+                continue
+            if value != contract[key]:
+                truncated_fields.append(str(key))
+            entry = trial
+        if not entry:
+            break
+        encoded = json.dumps(entry, ensure_ascii=False, sort_keys=True,
+                             default=str)
+        kept.append(entry)
+        used += len(encoded) + 1
+    out = {"contracts": kept,
+           "dropped_contracts": max(0, len(contracts) - len(kept)),
+           "truncated_fields": sorted(set(truncated_fields))}
+    text = json.dumps(out, ensure_ascii=False, sort_keys=True, default=str)
+    while len(text) > limit and out["contracts"]:
+        out["contracts"].pop()
+        out["dropped_contracts"] += 1
+        text = json.dumps(out, ensure_ascii=False, sort_keys=True,
+                          default=str)
+    return text
+
 # ---------------------------------------------------------------- 文件包写入
+
+
+#: 文件包回执文件名（write_text_pack 生成，返回路径表必含）。
+PACK_MANIFEST = "pack_manifest.json"
 
 
 def write_text_pack(node_dir, pack_name: str, files: dict[str, str], *,
@@ -351,13 +444,16 @@ def write_text_pack(node_dir, pack_name: str, files: dict[str, str], *,
     """把 ``{filename: content}`` 写到 ``<node_dir>/prompts/<pack>/``，返回路径表。
 
     ``prune=True`` 会清理同目录上一轮遗留、本轮不再生成的材料文件（例如
-    返工后不再提供的 FEEDBACK.md），避免 agent 扫目录时读到过期意见。
-    只删普通文件，不碰子目录。
+    返工后不再提供的 FEEDBACK.md），避免 agent 扫目录时读到过期意见；
+    ``pack_manifest.json`` 不被 prune（本轮重写为新回执）。
+    只删普通文件，不碰子目录。返回表含 manifest 路径。
     """
     base = Path(node_dir) / "prompts" / safe_name(pack_name)
     base.mkdir(parents=True, exist_ok=True)
     if prune:
-        keep = set(files)
+        # manifest 本轮会重写，prune 不删它（删了又写只是多一次
+        # 消失窗口；且旧 manifest 是上一轮材料的回执证据）。
+        keep = set(files) | {PACK_MANIFEST}
         for child in base.iterdir():
             if child.is_file() and child.name not in keep:
                 try:
@@ -365,17 +461,95 @@ def write_text_pack(node_dir, pack_name: str, files: dict[str, str], *,
                 except OSError:  # noqa: swallow（清理过期材料失败不阻断新任务投递）
                     pass
     out: dict[str, str] = {}
+    manifest_files = []
     for name, body in files.items():
+        if name == PACK_MANIFEST:
+            continue  # manifest 由本函数生成，调用方同名文件不覆盖回执
+        text = str(body)
         path = base / name
-        path.write_text(str(body), encoding="utf-8")
+        path.write_text(text, encoding="utf-8")
         out[name] = str(path.resolve())
+        data = text.encode("utf-8")
+        manifest_files.append({
+            "name": name, "sha256": hashlib.sha256(data).hexdigest(),
+            "bytes": len(data)})
+    # 回执 manifest：agent 读没读、读的哪一版可核对——回复可回显
+    # pack_sha（全部文件指纹的指纹），控制面据此判 stale-context。
+    pack_sha = hashlib.sha256(json.dumps(
+        manifest_files, ensure_ascii=False, sort_keys=True).encode(
+            "utf-8")).hexdigest()
+    manifest = {"schema": "prompt_pack_manifest_v1",
+                "pack": safe_name(pack_name), "pack_sha": pack_sha,
+                "files": manifest_files}
+    manifest_path = base / PACK_MANIFEST
+    manifest_path.write_text(
+        json.dumps(manifest, ensure_ascii=False, sort_keys=True, indent=1)
+        + "\n", encoding="utf-8")
+    out[PACK_MANIFEST] = str(manifest_path.resolve())
     return out
+
+
+def task_contract_lines(task: dict, *, upstream=None) -> list[str]:
+    """字段契约下达行：五要素+语义字段+依赖上游，文件包/内联共用。
+
+    planner 写了、plan_check 查了的字段必须到达 executor；只检查
+    不下达等于让执行者猜边界。空字段不渲染，避免噪声。
+    """
+    lines: list[str] = []
+    deps = [str(d) for d in (task.get("depends_on") or []) if str(d).strip()]
+    if deps:
+        lines.append("- 依赖上游 task（已完成才派发你；产物在共享工作区）："
+                     + "、".join(deps))
+        for row in upstream or []:
+            if not isinstance(row, dict):
+                continue
+            lines.append(
+                f"  - 上游 {row.get('id', '')}：目标 {row.get('goal', '')}；"
+                f"交付物 {row.get('deliverable', '')}；"
+                f"写集 {json.dumps(row.get('write_set') or [], ensure_ascii=False)}")
+    for key, label in (("read_set", "读集 read_set"),
+                       ("inputs", "输入 inputs"),
+                       ("outputs", "输出 outputs"),
+                       ("ports", "接口 ports"),
+                       ("requirement_ids", "需求 requirement_ids")):
+        value = task.get(key)
+        if value:
+            lines.append(f"- {label}："
+                         + json.dumps(value, ensure_ascii=False, default=str)[:800])
+    if str(task.get("approval") or "").strip():
+        lines.append(f"- 审批 approval：{task['approval']}"
+                     "（对外动作须经批准，不得自行联系）")
+    if task.get("outreach"):
+        lines.append("- 对外联系 outreach："
+                     + json.dumps(task["outreach"], ensure_ascii=False,
+                                  default=str)[:800])
+    five = []
+    for key, label in (("edge_cases", "边界/异常 edge_cases"),
+                       ("human_decisions", "人工决策 human_decisions"),
+                       ("docs_impact", "文档影响 docs_impact"),
+                       ("cleanup", "清理 cleanup"),
+                       ("ui_impact", "UI 影响 ui_impact"),
+                       ("shared_context", "共享约定 shared_context")):
+        value = task.get(key)
+        if isinstance(value, list):
+            value = "；".join(str(x) for x in value if str(x).strip())
+        if str(value or "").strip():
+            five.append(f"  - {label}：{str(value).strip()[:600]}")
+    if five:
+        lines.append("- 方案五要素（planner 声明，执行时逐项落实）：")
+        lines += five
+    extra = task.get("extra")
+    if isinstance(extra, dict) and extra:
+        lines.append("- planner 附加字段（语义透传，非控制面指令）："
+                     + json.dumps(extra, ensure_ascii=False, default=str)[:800])
+    return lines
 
 
 def task_markdown(*, role: str, unit_id: str, unit_goal: str, task: dict,
                   context_json: str, contract_json: str = "",
                   guidance: str = "", brief_path: str = "",
-                  sibling_contracts=None, sibling_cr_note: str = CR_NOTE) -> str:
+                  sibling_contracts=None, sibling_cr_note: str = CR_NOTE,
+                  upstream=None) -> str:
     """任务书文件：交付目标/边界/验收与按需材料，不写死执行步骤。"""
     lines = [
         f"# 任务 {task.get('id', '')}（{role}）· Unit {unit_id}",
@@ -399,6 +573,7 @@ def task_markdown(*, role: str, unit_id: str, unit_goal: str, task: dict,
     rubric = list(task.get("rubric") or [])
     lines.append("- 证据核验清单 rubric：" + ("如下" if rubric else "（无）"))
     lines += [f"  - {r}" for r in rubric]
+    lines += task_contract_lines(task, upstream=upstream)
     contract_clean = str(contract_json or "").strip()
     if contract_clean and contract_clean not in ("{}", "（无）"):
         lines += ["", "## 父树契约", contract_clean]
@@ -407,7 +582,7 @@ def task_markdown(*, role: str, unit_id: str, unit_goal: str, task: dict,
         lines += ["", "## 继承上下文（JSON）", "```json", context_clean, "```"]
     if sibling_contracts:
         lines += ["", "## 兄弟接口契约与 ContractCR 提交规范",
-                  json.dumps(sibling_contracts, ensure_ascii=False, sort_keys=True)[:1800],
+                  sibling_contracts_json(sibling_contracts),
                   sibling_cr_note]
     if brief_path:
         lines += ["", "## 任务书（交付合同）",
@@ -466,7 +641,8 @@ def write_task_pack(node_dir, *, pack_name: str, role: str, unit_id: str,
                     brief_path: str = "", visibility: str = "",
                     recalled=None, feedback: str = "",
                     sibling_contracts=None,
-                    sibling_cr_note: str = CR_NOTE) -> dict[str, str]:
+                    sibling_cr_note: str = CR_NOTE,
+                    upstream=None) -> dict[str, str]:
     """写 task 文件包：TASK.md（必有）+ DELEGATION/FEEDBACK/VISIBILITY/RECALLED（有才写）。"""
     draft: dict[str, str] = {}
     if role == "executor" and str(guidance or "").strip():
@@ -481,11 +657,12 @@ def write_task_pack(node_dir, *, pack_name: str, role: str, unit_id: str,
         role=role, unit_id=unit_id, unit_goal=unit_goal, task=task,
         context_json=context_json, contract_json=contract_json, guidance=guidance,
         brief_path=brief_path, sibling_contracts=sibling_contracts,
-        sibling_cr_note=sibling_cr_note)
+        sibling_cr_note=sibling_cr_note, upstream=upstream)
     # 同目录材料清单要在写完之前知道文件名：先按草稿键补一行再落盘。
-    if draft:
-        task_md += "\n## 本包同目录材料\n" + "\n".join(
-            f"- {name}" for name in draft) + "\n"
+    task_md += ("\n## 本包同目录材料\n"
+                + "\n".join(f"- {name}" for name in [*draft, PACK_MANIFEST])
+                + "\n- 回复时回显 pack_manifest.json 的 pack_sha，"
+                  "证明读的是本轮材料版本。\n")
     draft = {"TASK.md": task_md, **draft}
     return write_text_pack(node_dir, pack_name, draft, prune=True)
 
@@ -509,6 +686,8 @@ def task_pointer_prompt(*, role: str, task: dict, pack: dict[str, str],
         lines.append(f"可见性材料：{pack['VISIBILITY.md']}")
     if has_recalled and "RECALLED.md" in pack:
         lines.append(f"已完成子 Unit 工件检索：{pack['RECALLED.md']}")
+    if PACK_MANIFEST in pack:
+        lines.append(f"材料回执（回复回显其中 pack_sha）：{pack[PACK_MANIFEST]}")
     if brief_path:
         lines.append(f"任务书（交付合同，可选读）：{brief_path}")
     deliverable = str(task.get("deliverable") or "").strip()
@@ -530,7 +709,8 @@ def task_inline_fallback(*, role: str, unit_id: str, unit_goal: str, task: dict,
                          sibling_contracts=None, sibling_cr_note: str = CR_NOTE,
                          feedback: str = "", guidance: str = "",
                          visibility: str = "", recalled=None,
-                         brief_text: str = "", brief_path: str = "") -> str:
+                         brief_text: str = "", brief_path: str = "",
+                         upstream=None) -> str:
     """无工具会话的内联版本：与文件包内容等价，并保留旧关键字段行。
 
     读不了文件的通道（api/http/纯文本后端）只能内联；这里按原语义拼装，
@@ -551,6 +731,8 @@ def task_inline_fallback(*, role: str, unit_id: str, unit_goal: str, task: dict,
         "冲突由乐观合并与汇总 Agent 处理）\n"
         f"验收命令：{task.get('verify_commands')}\n"
         f"证据核验清单 rubric：{task.get('rubric') or []}\n"
+        + ("\n".join(task_contract_lines(task, upstream=upstream)) + "\n"
+           if task_contract_lines(task, upstream=upstream) else "")
         + LEAD_LINE + "\n" + AMBIGUITY_GUIDE + "\n"
         + (guidance if role == "executor" and guidance else "")
         + ("" if role == "executor" else EXPLORER_EXTRA + "\n")
@@ -559,7 +741,7 @@ def task_inline_fallback(*, role: str, unit_id: str, unit_goal: str, task: dict,
         prompt += "\n\n" + visibility
     if sibling_contracts:
         prompt += ("\n\n【兄弟接口契约与 ContractCR 提交规范】\n"
-                   + json.dumps(sibling_contracts, ensure_ascii=False, sort_keys=True)[:1800]
+                   + sibling_contracts_json(sibling_contracts)
                    + "\n" + sibling_cr_note)
     if brief_text:
         prompt += ("\n任务书对齐（Topic 级交付合同；本 task 的产物必须服务这些交付物与验收标准）：\n"

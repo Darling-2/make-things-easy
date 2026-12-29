@@ -278,7 +278,7 @@ def run(*, topic: str, goal: str, workspace: Path, report: str = "",
         f"（家族={pick['family'] or '?'} rank={pick['score']:.0f}，"
         f"生产者={_rep or '未知'}）")
 
-    from agent_stack.flow.workstream import impl_budget
+    from agent_stack.flow.budget_envelope import impl_budget
     budget = impl_budget()
     task = AgentTask(
         goal="对本次 topic 的全部改动做终审",

@@ -260,6 +260,59 @@ def _supported_interfaces(descriptor: dict) -> list[dict]:
     return interfaces
 
 
+_CARD_REQUIRED_FIELDS = (
+    "supportedInterfaces", "capabilities",
+    "defaultInputModes", "defaultOutputModes", "skills")
+
+
+def _interface_problems(interfaces) -> list[str]:
+    if not isinstance(interfaces, list):
+        return ["supportedInterfaces 必须是数组"]
+    problems: list[str] = []
+    for i, item in enumerate(interfaces):
+        if not isinstance(item, dict) or not _text(item.get("url")):
+            problems.append(f"supportedInterfaces[{i}] 缺 url")
+        elif not _text(item.get("protocolBinding")):
+            problems.append(f"supportedInterfaces[{i}] 缺 protocolBinding")
+        elif not _text(item.get("protocolVersion")):
+            problems.append(f"supportedInterfaces[{i}] 缺 protocolVersion")
+    return problems
+
+
+def _mode_field_problems(card: dict) -> list[str]:
+    problems: list[str] = []
+    for field in ("defaultInputModes", "defaultOutputModes"):
+        value = card.get(field)
+        if field in card and (not isinstance(value, list)
+                              or not all(isinstance(x, str) and x
+                                         for x in value)):
+            problems.append(f"{field} 必须是非空字符串数组")
+    return problems
+
+
+def _security_requirement_problems(card: dict) -> list[str]:
+    requirements = card.get("securityRequirements")
+    if requirements is None and card.get("security") is not None:
+        requirements = card.get("security")
+    if requirements is None:
+        return []
+    if not isinstance(requirements, list):
+        return ["securityRequirements 必须是数组"]
+    schemes = card.get("securitySchemes")
+    scheme_names = set(schemes) if isinstance(schemes, dict) else set()
+    problems: list[str] = []
+    for i, requirement in enumerate(requirements):
+        if not isinstance(requirement, dict):
+            problems.append(f"securityRequirements[{i}] 必须是对象")
+            continue
+        for name in requirement:
+            if scheme_names and name not in scheme_names:
+                problems.append(
+                    f"securityRequirements[{i}] 引用未声明的 "
+                    f"securityScheme {name!r}")
+    return problems
+
+
 def card_field_consistency_problems(card: dict) -> list[str]:
     """检查 v1.0.1 必填字段、接口与安全要求引用是否自洽。
 
@@ -268,53 +321,18 @@ def card_field_consistency_problems(card: dict) -> list[str]:
     """
     if not isinstance(card, dict):
         return ["agent card 不是对象"]
-    problems: list[str] = []
-    for field in ("supportedInterfaces", "capabilities",
-                  "defaultInputModes", "defaultOutputModes", "skills"):
-        if field not in card:
-            problems.append(f"缺少必填字段 {field}")
-    interfaces = card.get("supportedInterfaces")
-    if "supportedInterfaces" in card and not isinstance(interfaces, list):
-        problems.append("supportedInterfaces 必须是数组")
-    elif isinstance(interfaces, list):
-        for i, item in enumerate(interfaces):
-            if not isinstance(item, dict) or not _text(item.get("url")):
-                problems.append(f"supportedInterfaces[{i}] 缺 url")
-            elif not _text(item.get("protocolBinding")):
-                problems.append(
-                    f"supportedInterfaces[{i}] 缺 protocolBinding")
-            elif not _text(item.get("protocolVersion")):
-                problems.append(
-                    f"supportedInterfaces[{i}] 缺 protocolVersion")
-    for field in ("defaultInputModes", "defaultOutputModes"):
-        value = card.get(field)
-        if field in card and (not isinstance(value, list)
-                              or not all(isinstance(x, str) and x for x in value)):
-            problems.append(f"{field} 必须是非空字符串数组")
+    problems = [f"缺少必填字段 {field}"
+                for field in _CARD_REQUIRED_FIELDS if field not in card]
+    if "supportedInterfaces" in card:
+        problems.extend(_interface_problems(card.get("supportedInterfaces")))
+    problems.extend(_mode_field_problems(card))
     skills = card.get("skills")
     if "skills" in card and not isinstance(skills, list):
         problems.append("skills 必须是数组")
     capabilities = card.get("capabilities")
     if "capabilities" in card and not isinstance(capabilities, dict):
         problems.append("capabilities 必须是对象")
-    requirements = card.get("securityRequirements")
-    old_security = card.get("security")
-    if requirements is None and old_security is not None:
-        requirements = old_security
-    if requirements is not None and not isinstance(requirements, list):
-        problems.append("securityRequirements 必须是数组")
-    elif isinstance(requirements, list):
-        schemes = card.get("securitySchemes")
-        scheme_names = set(schemes) if isinstance(schemes, dict) else set()
-        for i, requirement in enumerate(requirements):
-            if not isinstance(requirement, dict):
-                problems.append(f"securityRequirements[{i}] 必须是对象")
-                continue
-            for name in requirement:
-                if scheme_names and name not in scheme_names:
-                    problems.append(
-                        f"securityRequirements[{i}] 引用未声明的 "
-                        f"securityScheme {name!r}")
+    problems.extend(_security_requirement_problems(card))
     # 旧字段与新字段同时出现时，安全要求必须一致，避免客户端选到另一套。
     if isinstance(card.get("securityRequirements"), list) \
             and isinstance(card.get("security"), list) \

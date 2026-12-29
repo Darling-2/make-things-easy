@@ -355,8 +355,7 @@ def run_a2a_checks(gw_url: str, remote_url: str, token: str) -> None:
     check("push 账本只留一行", len(rows) == 1, str(len(rows)))
 
 
-def run_outbox_checks() -> None:
-    print("[5] outbox 幂等/退避/死信")
+def _outbox_backoff_and_dead_checks() -> None:
     row = OUTBOX.enqueue("topic-h", outcome="succeeded", request_id="r1",
                          reply_to="local", summary="done", max_attempts=3)
     check("首次入队 queued attempts=0",
@@ -390,6 +389,8 @@ def run_outbox_checks() -> None:
           and r3.get("last_error") == "boom3" and r3.get("dead_at"),
           str(r3))
 
+
+def _outbox_error_classification_checks() -> None:
     rate_row = OUTBOX.enqueue(
         "topic-h-rate", outcome="failed", request_id="r-rate",
         reply_to="local", summary="rate", max_attempts=5)
@@ -429,6 +430,8 @@ def run_outbox_checks() -> None:
           and "oldest_dead_age_s" in metrics
           and "clock_jumps" in metrics, str(metrics))
 
+
+def _outbox_clock_jump_check() -> None:
     OUTBOX.detect_wall_clock_jump(
         reset=True, now=1000.0, monotonic_now=100.0)
     jump = OUTBOX.detect_wall_clock_jump(
@@ -443,6 +446,13 @@ def run_outbox_checks() -> None:
           and clock_claim.get("state") == OUTBOX.SENDING
           and clock_claim.get("clock_jump_count") == 1,
           f"{jump} {clock_claim}")
+
+
+def run_outbox_checks() -> None:
+    print("[5] outbox 幂等/退避/死信")
+    _outbox_backoff_and_dead_checks()
+    _outbox_error_classification_checks()
+    _outbox_clock_jump_check()
 
 
 def run_protocol_compat_checks() -> None:

@@ -175,6 +175,7 @@ def _collect_demo_events(ev_file: Path) -> dict:
     verify_text = ""
     scorecard: dict = {}
     final_verify: dict = {}
+    diagnostics: list[dict] = []
     if ev_file.exists():
         for line in ev_file.read_text(encoding="utf-8").splitlines():
             try:
@@ -192,8 +193,11 @@ def _collect_demo_events(ev_file: Path) -> dict:
                 scorecard = row
             elif ev == "unit.delivery.final_verify":
                 final_verify = row
+            elif ev in ("unit.infra", "unit.error", "unit.task.policy_rejected"):
+                diagnostics.append(row)
     return {"events": events, "phases": phases, "verify_text": verify_text,
-            "scorecard": scorecard, "final_verify": final_verify}
+            "scorecard": scorecard, "final_verify": final_verify,
+            "diagnostics": diagnostics}
 
 
 def _copy_keep(workspace: Path, keep_dir: str, result: dict) -> None:
@@ -282,14 +286,20 @@ def main(argv: list[str] | None = None) -> int:
                 "wall_s": round(time.time() - t0, 2),
                 "api_keys": 0,
                 "network_calls": 0,
+                "diagnostics": collected.get("diagnostics", [])[-6:],
             }
             if args.keep:
                 _copy_keep(workspace, args.keep, result)
+            ok = _demo_succeeded(final_topic, unit, workspace)
+            if not ok:
+                print("demo failure diagnostics: " + json.dumps(
+                    result.get("diagnostics", []), ensure_ascii=False),
+                    file=sys.stderr)
             if args.json:
                 print(json.dumps(result, ensure_ascii=False, indent=2))
             else:
                 _print_human(result)
-            return 0 if _demo_succeeded(final_topic, unit, workspace) else 1
+            return 0 if ok else 1
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
 

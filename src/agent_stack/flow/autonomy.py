@@ -856,72 +856,48 @@ def explorer_tick(store: TopicStore, *, fetcher=None, analyzer=None,
 
 
 
-def _pick_seed(store: TopicStore, st: dict) -> tuple[str, str, str, str]:
-    """选一个探索方向。返回 `(seed, 来源, proposal_id, 用掉的失败 topic)`。
+def _latest_failed_topic(store: TopicStore, st: dict):
+    tried = set(st.get("failure_seed") or [])
+    failed = [t for t in store.list(phase=TopicPhase.FAILED.value)
+              if t.name not in tried]
+    if not failed:
+        return None
+    # 按**最近一次更新**取，不是按名字字典序取最后一条：字典序选中的
+    # 永远是"名字排在最后的旧 topic"，新失败反而永远排不上。
+    return sorted(failed, key=lambda x: (x.updated_at or "", x.name))[-1]
 
-    优先级：进化账本评分最高的合格提案 > 增量探索 > 失败模式 >
-    轮换的默认方向（评分含来源战绩，管理者证据型提案天然占优）。
-    提议带着证据，比默认方向具体得多；默认方向是"没有具体线索时看什么"。
 
-    **每条失败只当一次种子**（第 4 个返回值会落进 `st["failure_seed"]`）。
-    原来这里每次都取 `failed[-1]`，而 FAILED 是一条不会自己消失的账：
-    实测 2026-11-04 的 `~/life/autonomy.jsonl` 六行里有五行是同一条
-    「wp7e-ops-kit 规划多轮未通过」——自主线对着一条三周前的旧失败打了
-    五夜转，既没搜网页也没看 github，完全偏离了"发现问题"这条线的设计。
-    退休它，而不是把它当成永久的作业。
-    """
-    # 提案选择走进化账本评分（价值/成本/风险/证据/战绩/老化），
-    # 不再 FIFO；reject 负知识与冻结触碰提案永不自动选中。
-    _sync_proposals(st)
-    EV = _evolution()
-    try:
-        from agent_stack.flow import autonomy_roles as _AR
-        weak = set(_AR.collect_internal_metrics(
-            store, stack_root=_stack()).get("weak_themes") or [])
-    except Exception:  # noqa: BLE001  # noqa: swallow（指标读不到就不加弱主题分，评分其余分项照常）
-        weak = set()
-    p = EV.select_next(weak_themes=weak)
-    if p and str(p.get("analyzer") or "") == "deterministic":
-        # 确定性阈值提案（最大文件这类卫生信号）让位于具体的新
-        # 失败：失败现场有根因可查，卫生信号下轮还在。模型综合
-        # 提案与外部提案不受此限（证据更具体）。
-        tried0 = set(st.get("failure_seed") or [])
-        failed0 = [t for t in store.list(phase=TopicPhase.FAILED.value)
-                   if t.name not in tried0]
-        if failed0:
-            t = sorted(failed0,
-                       key=lambda x: (x.updated_at or "", x.name))[-1]
-            return (f"topic `{t.name}` 以「{t.closed_reason or '未知原因'}」"
-                    f"失败在 {t.failed_at_phase or '未知阶段'}。查清根因："
-                    "是模型能力、提示词、流程闸门还是环境限制？"
-                    "给出一个可验证的改进。",
-                    "failure", "", t.name)
-    if p:
-        src = str(p.get("source") or "explorer")
-        srcs = "；".join(str(x.get("url") or "") for x in
-                         (p.get("sources") or []) if isinstance(x, dict))
-        seed = (f"{p.get('problem', '')}\n\n"
-                f"提议：{p.get('proposal', '')}\n"
-                f"来源类型：{p.get('origin_kind') or src}"
-                + (f"｜复用方式：{p.get('reuse_mode')}" if p.get("reuse_mode") else "")
-                + f"\n选择评分：{p.get('score')}（{p.get('score_why', '')}）"
-                + (f"\n与自身差异：{p.get('diff_vs_self')}" if p.get("diff_vs_self") else "")
-                + (f"\n根因假设：{p.get('root_cause')}" if p.get("root_cause") else "")
-                + f"\n证据：{'；'.join(p.get('evidence') or [])}"
-                + (f"\n外部来源：{srcs}" if srcs else "")
-                + (f"\n预期收益：{p.get('expected_benefit')}" if p.get("expected_benefit") else "")
-                + (f"\n成本：{p.get('cost')}" if p.get("cost") else "")
-                + (f"\n风险：{'；'.join(p.get('risks') or [])}" if p.get("risks") else "")
-                + "\n请核实这条提议：它是否真的成立、有没有更简单的做法、"
-                  "会不会弄坏现有系统。落地统一经 Quad intake；"
-                  "验收标准必须能判定预期收益是否兑现（结局会回写进化账本复盘）。")
-        return seed, src, str(p.get("id") or ""), ""
+def _failure_seed(t) -> tuple[str, str, str, str]:
+    return (f"topic `{t.name}` 以「{t.closed_reason or '未知原因'}」失败在"
+            f" {t.failed_at_phase or '未知阶段'}。查清根因：是模型能力、"
+            f"提示词、流程闸门还是环境限制？给出一个可验证的改进。",
+            "failure", "", t.name)
 
-    # ── 交付后增量探索（2026-11-14 用户维度类比）────────────────
-    # 刚交付的 topic 是已知地基；自主线再探索它——找新维度/改进空间/
-    # 下一最优。新发现会让目标本身进化，全流程再跑可能达到新的全局最优。
-    # 防打转：一个交付物只增量探索一次（发现行 source=increment 的
-    # topic 字段做排除集，账本自证不新增 state 键）。
+
+def _proposal_seed(p: dict) -> tuple[str, str, str, str]:
+    src = str(p.get("source") or "explorer")
+    srcs = "；".join(str(x.get("url") or "") for x in
+                     (p.get("sources") or []) if isinstance(x, dict))
+    seed = (f"{p.get('problem', '')}\n\n"
+            f"提议：{p.get('proposal', '')}\n"
+            f"来源类型：{p.get('origin_kind') or src}"
+            + (f"｜复用方式：{p.get('reuse_mode')}" if p.get("reuse_mode") else "")
+            + f"\n选择评分：{p.get('score')}（{p.get('score_why', '')}）"
+            + (f"\n与自身差异：{p.get('diff_vs_self')}" if p.get("diff_vs_self") else "")
+            + (f"\n根因假设：{p.get('root_cause')}" if p.get("root_cause") else "")
+            + f"\n证据：{'；'.join(p.get('evidence') or [])}"
+            + (f"\n外部来源：{srcs}" if srcs else "")
+            + (f"\n预期收益：{p.get('expected_benefit')}" if p.get("expected_benefit") else "")
+            + (f"\n成本：{p.get('cost')}" if p.get("cost") else "")
+            + (f"\n风险：{'；'.join(p.get('risks') or [])}" if p.get("risks") else "")
+            + "\n请核实这条提议：它是否真的成立、有没有更简单的做法、"
+              "会不会弄坏现有系统。落地统一经 Quad intake；"
+              "验收标准必须能判定预期收益是否兑现（结局会回写进化账本复盘）。")
+    return seed, src, str(p.get("id") or ""), ""
+
+
+def _increment_seed() -> tuple[str, str, str, str] | None:
+    """交付后增量探索：返回种子元组；无候选/读账失败返回 None。"""
     try:
         done_inc = set()
         for line in reversed(Path(life_dir()).joinpath("autonomy.jsonl")
@@ -960,23 +936,52 @@ def _pick_seed(store: TopicStore, st: dict) -> tuple[str, str, str, str]:
                 return seed, "increment", "", ""
     except Exception:  # noqa: BLE001  # noqa: swallow（增量探索读账失败=退回常规种子）
         pass
+    return None
 
-    tried = set(st.get("failure_seed") or [])
-    failed = [t for t in store.list(phase=TopicPhase.FAILED.value)
-              if t.name not in tried]
-    if failed:
-        # 按**最近一次更新**取，不是按名字字典序取最后一条：字典序选中的
-        # 永远是"名字排在最后的旧 topic"，新失败反而永远排不上。
-        t = sorted(failed, key=lambda x: (x.updated_at or "", x.name))[-1]
-        return (f"topic `{t.name}` 以「{t.closed_reason or '未知原因'}」失败在"
-                f" {t.failed_at_phase or '未知阶段'}。查清根因：是模型能力、"
-                f"提示词、流程闸门还是环境限制？给出一个可验证的改进。",
-                "failure", "", t.name)
 
+def _pick_seed(store: TopicStore, st: dict) -> tuple[str, str, str, str]:
+    """选一个探索方向。返回 `(seed, 来源, proposal_id, 用掉的失败 topic)`。
+
+    优先级：进化账本评分最高的合格提案 > 增量探索 > 失败模式 >
+    轮换的默认方向（评分含来源战绩，管理者证据型提案天然占优）。
+    提议带着证据，比默认方向具体得多；默认方向是"没有具体线索时看什么"。
+
+    **每条失败只当一次种子**（第 4 个返回值会落进 `st["failure_seed"]`）。
+    原来这里每次都取 `failed[-1]`，而 FAILED 是一条不会自己消失的账：
+    实测 2026-11-04 的 `~/life/autonomy.jsonl` 六行里有五行是同一条
+    「wp7e-ops-kit 规划多轮未通过」——自主线对着一条三周前的旧失败打了
+    五夜转，既没搜网页也没看 github，完全偏离了"发现问题"这条线的设计。
+    退休它，而不是把它当成永久的作业。
+    """
+    # 提案选择走进化账本评分（价值/成本/风险/证据/战绩/老化），
+    # 不再 FIFO；reject 负知识与冻结触碰提案永不自动选中。
+    _sync_proposals(st)
+    EV = _evolution()
+    try:
+        from agent_stack.flow import autonomy_roles as _AR
+        weak = set(_AR.collect_internal_metrics(
+            store, stack_root=_stack()).get("weak_themes") or [])
+    except Exception:  # noqa: BLE001  # noqa: swallow（指标读不到就不加弱主题分，评分其余分项照常）
+        weak = set()
+    p = EV.select_next(weak_themes=weak)
+    if p and str(p.get("analyzer") or "") == "deterministic":
+        # 确定性阈值提案（最大文件这类卫生信号）让位于具体的新
+        # 失败：失败现场有根因可查，卫生信号下轮还在。模型综合
+        # 提案与外部提案不受此限（证据更具体）。
+        t = _latest_failed_topic(store, st)
+        if t is not None:
+            return _failure_seed(t)
+    if p:
+        return _proposal_seed(p)
+    inc = _increment_seed()
+    if inc is not None:
+        return inc
+    t = _latest_failed_topic(store, st)
+    if t is not None:
+        return _failure_seed(t)
     seeds = list(DEFAULT_SEEDS)
     i = int(st.get("seed_cursor") or 0) % len(seeds)
     return seeds[i], "rotation", "", ""
-
 
 def _personal_due() -> bool:
     """个人上下文探索的闸：没有未决的同类请示行即可再跑。
@@ -1576,6 +1581,111 @@ def reconcile_evolution(store: TopicStore, *, log=None) -> dict:
 
 
 # ── 主入口 ──────────────────────────────────────────────────
+def _tick_retrial(store: TopicStore, log) -> dict | None:
+    try:
+        rt = retrial_tick(store, log=log)
+        if rt.get("topic"):
+            st = load_state()
+            st["last_retry_at"] = now()
+            st["last_retry_topic"] = rt["topic"]
+            st["last_retry_kind"] = rt.get("kind", "auto_retry")
+            _save(st)
+            OBS.log_event(OBS.get_logger(__name__), "autonomy.tick",
+                          kind="retrial", topic=str(rt.get("topic") or ""))
+            OBS.counter("autonomy_ticks", {"kind": "retrial"})
+            return rt
+    except Exception as exc:  # noqa: BLE001  # noqa: swallow（自动重试坏了不该拖死整条自主线，下一轮再来）
+        log(f"  ! 自动重试失败：{type(exc).__name__}: {exc}")
+    return None
+
+
+def _tick_governance(store: TopicStore, log) -> dict | None:
+    try:
+        from agent_stack.flow import quad_governance as QG
+        governed = QG.poll_pending_requests(store, limit=2, who="autonomy")
+        if governed:
+            st = load_state()
+            st["last_at"] = now()
+            st["last_kind"] = "governance"
+            st["last_result"] = f"治理请求 {len(governed)} 条"
+            _save(st)
+            return {"kind": "governance", "results": governed}
+    except Exception as exc:  # noqa: BLE001  # noqa: swallow（治理轮询失败不阻断自主线）
+        log(f"  ! 治理轮询失败：{type(exc).__name__}: {exc}")
+    return None
+
+
+def _tick_disk_low(force: bool, log) -> dict | None:
+    disk_flag = life_dir() / "DISK-LOW"
+    if not disk_flag.exists() or force:
+        return None
+    detail = ""
+    try:
+        detail = disk_flag.read_text(encoding="utf-8")[:200]
+    except OSError:  # noqa: swallow（旗内容读不到不影响暂停判定）
+        pass
+    OBS.log_event(OBS.get_logger(__name__), "autonomy.disk_low",
+                  level=OBS.WARNING, flag=str(disk_flag),
+                  detail=detail)
+    OBS.counter("autonomy_ticks", {"kind": "disk_low"})
+    log("  · 磁盘低水位（DISK-LOW 旗在），暂停自主新活；"
+        "在飞工作与自动重试不受影响")
+    return {"skipped": "DISK-LOW（磁盘低水位，暂停自主新活）"}
+
+
+def _tick_strategy(store: TopicStore, log) -> dict | None:
+    try:
+        from agent_stack.flow import strategy as STRAT
+        sp = STRAT.tick(store, log=log)
+        if sp.get("proposed"):
+            st = load_state()
+            st["last_at"] = now()
+            st["last_kind"] = "strategy"
+            st["last_result"] = f"{sp['proposed']} 条战略提案"
+            st["count_today"] = int(st.get("count_today") or 0) + 1
+            _save(st)
+            OBS.log_event(OBS.get_logger(__name__), "autonomy.tick",
+                          kind="strategy", proposals=int(sp["proposed"]))
+            OBS.counter("autonomy_ticks", {"kind": "strategy"})
+            OBS.counter("autonomy_proposals", {"kind": "strategy"},
+                        value=int(sp["proposed"]))
+            return {"kind": "strategy", **sp}
+    except Exception as exc:  # noqa: BLE001  # noqa: swallow（提案坏了继续探索）
+        log(f"  ! 战略提案失败：{type(exc).__name__}: {exc}")
+    return None
+
+
+def _tick_interval_skip(st: dict, cfg: dict, force: bool) -> dict | None:
+    last = st.get("last_at") or ""
+    if not last or force:
+        return None
+    try:
+        age = time.time() - datetime.strptime(
+            last, "%Y-%m-%d %H:%M:%S").timestamp()
+    except ValueError:
+        age = 1e9
+    if age < int(cfg["interval_s"]):
+        return {"skipped": f"距上轮 {int(age)}s < {cfg['interval_s']}s"}
+    return None
+
+
+def _tick_due(cfg: dict, st: dict, last_key: str, every_key: str) -> bool:
+    last = st.get(last_key) or ""
+    if not last:
+        return True
+    try:
+        return (time.time() - datetime.strptime(
+            last, "%Y-%m-%d %H:%M:%S").timestamp()
+            >= int(cfg.get(every_key) or 0))
+    except ValueError:
+        return True
+
+
+def _tick_quota(cfg: dict, st: dict, count_key: str, cap_key: str) -> bool:
+    cap = int(cfg.get(cap_key) or 0)
+    return not cap or int(st.get(count_key) or 0) < cap
+
+
 def tick(*, store: TopicStore | None = None, force: bool = False,
          log=None) -> dict:
     """跑一轮自主（最多一次探索或一次体检）。返回一句话结论。"""
@@ -1609,54 +1719,21 @@ def tick(*, store: TopicStore | None = None, force: bool = False,
         # 失败自动重试先于探索/体检：这是"收拾自己搞砸的事"，不该排在
         # 新方向后面，也不该被 interval_s 节律绑住（它自己有 per-topic
         # 冷却）。没东西可重试时静默继续走原流程。
-        try:
-            rt = retrial_tick(store, log=log)
-            if rt.get("topic"):
-                st = load_state()
-                st["last_retry_at"] = now()
-                st["last_retry_topic"] = rt["topic"]
-                st["last_retry_kind"] = rt.get("kind", "auto_retry")
-                _save(st)
-                OBS.log_event(OBS.get_logger(__name__), "autonomy.tick",
-                              kind="retrial", topic=str(rt.get("topic") or ""))
-                OBS.counter("autonomy_ticks", {"kind": "retrial"})
-                return rt
-        except Exception as exc:  # noqa: BLE001  # noqa: swallow（自动重试坏了不该拖死整条自主线，下一轮再来）
-            log(f"  ! 自动重试失败：{type(exc).__name__}: {exc}")
-
+        rt = _tick_retrial(store, log)
+        if rt is not None:
+            return rt
         # 树外治理待审请求轮询：不依赖 2h 巡检节律，每轮自主先消费。
-        try:
-            from agent_stack.flow import quad_governance as QG
-            governed = QG.poll_pending_requests(store, limit=2, who="autonomy")
-            if governed:
-                st = load_state()
-                st["last_at"] = now()
-                st["last_kind"] = "governance"
-                st["last_result"] = f"治理请求 {len(governed)} 条"
-                _save(st)
-                return {"kind": "governance", "results": governed}
-        except Exception as exc:  # noqa: BLE001  # noqa: swallow（治理轮询失败不阻断自主线）
-            log(f"  ! 治理轮询失败：{type(exc).__name__}: {exc}")
-
+        governed = _tick_governance(store, log)
+        if governed is not None:
+            return governed
         # 磁盘低水位旗（supervisor 写 ~/life/DISK-LOW）：暂停开新活
         # （战略提案/探索者/管理者/discover 立项），在飞的收拾工作
         # （自动重试、治理轮询，上面已跑）不受影响；旗撤下自动续。
         # 真闸在 intake 磁盘水位，这里是自治侧的显式信号消费——
         # 不读旗的话自治会每轮空转尝试立项再被 intake 拒。
-        disk_flag = life_dir() / "DISK-LOW"
-        if disk_flag.exists() and not force:
-            detail = ""
-            try:
-                detail = disk_flag.read_text(encoding="utf-8")[:200]
-            except OSError:  # noqa: swallow（旗内容读不到不影响暂停判定）
-                pass
-            OBS.log_event(OBS.get_logger(__name__), "autonomy.disk_low",
-                          level=OBS.WARNING, flag=str(disk_flag),
-                          detail=detail)
-            OBS.counter("autonomy_ticks", {"kind": "disk_low"})
-            log("  · 磁盘低水位（DISK-LOW 旗在），暂停自主新活；"
-                "在飞工作与自动重试不受影响")
-            return {"skipped": "DISK-LOW（磁盘低水位，暂停自主新活）"}
+        low = _tick_disk_low(force, log)
+        if low is not None:
+            return low
 
         idle, why = _idle(store, cfg)
         if not idle and not force:
@@ -1668,59 +1745,24 @@ def tick(*, store: TopicStore | None = None, force: bool = False,
         # 战略提案：空闲时先问"下一步最值得做的大事是什么"。它有自己的
         # 每日节律；不到期就跳过，不占用探索/体检的轮次。提案只进待批准
         # 队列，不自动开工。
-        try:
-            from agent_stack.flow import strategy as STRAT
-            sp = STRAT.tick(store, log=log)
-            if sp.get("proposed"):
-                st = load_state()
-                st["last_at"] = now()
-                st["last_kind"] = "strategy"
-                st["last_result"] = f"{sp['proposed']} 条战略提案"
-                st["count_today"] = int(st.get("count_today") or 0) + 1
-                _save(st)
-                OBS.log_event(OBS.get_logger(__name__), "autonomy.tick",
-                              kind="strategy", proposals=int(sp["proposed"]))
-                OBS.counter("autonomy_ticks", {"kind": "strategy"})
-                OBS.counter("autonomy_proposals", {"kind": "strategy"},
-                            value=int(sp["proposed"]))
-                return {"kind": "strategy", **sp}
-        except Exception as exc:  # noqa: BLE001  # noqa: swallow（提案坏了继续探索）
-            log(f"  ! 战略提案失败：{type(exc).__name__}: {exc}")
-
-        last = st.get("last_at") or ""
-        if last and not force:
-            try:
-                age = time.time() - datetime.strptime(
-                    last, "%Y-%m-%d %H:%M:%S").timestamp()
-            except ValueError:
-                age = 1e9
-            if age < int(cfg["interval_s"]):
-                return {"skipped": f"距上轮 {int(age)}s < {cfg['interval_s']}s"}
+        sp = _tick_strategy(store, log)
+        if sp is not None:
+            return sp
+        skip = _tick_interval_skip(st, cfg, force)
+        if skip is not None:
+            return skip
 
         # 双角色各自节奏与每日配额：管理者向内（稀疏）、探索者向外
         # （高强度）、discover 立项消费提议队列。到期且未超配额者先跑；
         # 都不到期时跑 discover 消费已有提议。
-        def _due(last_key, every_key):
-            last = st.get(last_key) or ""
-            if not last:
-                return True
-            try:
-                return (time.time() - datetime.strptime(
-                    last, "%Y-%m-%d %H:%M:%S").timestamp()
-                    >= int(cfg.get(every_key) or 0))
-            except ValueError:
-                return True
-
-        def _quota(count_key, cap_key):
-            cap = int(cfg.get(cap_key) or 0)
-            return not cap or int(st.get(count_key) or 0) < cap
-
-        if _due("last_manager_at", "manager_every_s") and \
-                _quota("manager_count_today", "manager_max_per_day"):
+        if _tick_due(cfg, st, "last_manager_at", "manager_every_s") and \
+                _tick_quota(cfg, st, "manager_count_today",
+                            "manager_max_per_day"):
             kind = "manager"
         elif "explorer_every_s" in cfg and \
-                _due("last_explorer_at", "explorer_every_s") and \
-                _quota("explorer_count_today", "explorer_max_per_day"):
+                _tick_due(cfg, st, "last_explorer_at", "explorer_every_s") and \
+                _tick_quota(cfg, st, "explorer_count_today",
+                            "explorer_max_per_day"):
             kind = "explorer"
         else:
             kind = "discover"
@@ -1762,7 +1804,6 @@ def tick(*, store: TopicStore | None = None, force: bool = False,
             OBS.counter("autonomy_proposals", {"kind": kind},
                         value=_n_proposals)
         return out
-
 
 def main_loop(*, interval: int = 60, log=None) -> int:
     """常驻循环。每 `interval` 秒问一次 `tick()`；它自己会判节流。"""

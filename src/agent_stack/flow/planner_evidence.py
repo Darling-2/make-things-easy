@@ -174,6 +174,79 @@ def _covers(prefix: str, path: str) -> bool:
     return path == prefix or path.startswith(prefix + "/")
 
 
+def _analyze_coupling(graph: dict, owners: list, signals: dict,
+                      evidence: dict) -> None:
+    covered = [(src, dst) for src, dsts in graph["out_edges"].items()
+               for dst in dsts
+               if any(_covers(p, src) for ps in owners for p in ps)]
+    if covered:
+        crossing = 0
+        for src, dst in covered:
+            src_owner = next((i for i, ps in enumerate(owners)
+                              if any(_covers(p, src) for p in ps)), None)
+            dst_owner = next((i for i, ps in enumerate(owners)
+                              if any(_covers(p, dst) for p in ps)), None)
+            if dst_owner is None or dst_owner != src_owner:
+                crossing += 1
+        signals["coupling"] = round(crossing / len(covered), 4)
+        evidence["coupling_basis"] = (
+            f"{crossing}/{len(covered)} edges cross child boundary")
+    else:
+        hub_dependents = sum(h["dependents"] for h in graph["hubs"])
+        signals["shared_state"] = round(min(
+            1.0, hub_dependents / max(1, graph["edges"])), 4)
+        evidence["coupling_basis"] = "no child write_set covers source"
+    if "shared_state" not in signals:
+        hub_paths = {h["path"] for h in graph["hubs"]
+                     if h["dependents"] >= 3}
+        if hub_paths:
+            shared = sum(
+                1 for hub in hub_paths
+                if sum(1 for ps in owners
+                       if any(_covers(p, hub) for p in ps)) != 1)
+            signals["shared_state"] = round(shared / len(hub_paths), 4)
+            evidence["shared_hubs"] = (
+                f"{shared}/{len(hub_paths)} hubs not owned by "
+                "exactly one child")
+
+
+def _interface_clarity_signals(rows: list, signals: dict,
+                               evidence: dict) -> None:
+    complete = sum(
+        1 for c in rows
+        if str(c.get("deliverable") or "").strip()
+        and str(c.get("acceptance") or "").strip()
+        and str(c.get("interface") or "").strip())
+    signals["interface_clarity"] = round(complete / len(rows), 4)
+    evidence["contract_complete"] = f"{complete}/{len(rows)}"
+
+
+def _verifiability_signals(rows: list, signals: dict) -> None:
+    verifiable = sum(
+        1 for c in rows
+        if c.get("verify_commands") or c.get("rubric")
+        or any(mark in str(c.get("acceptance") or "")
+               for mark in ("test", "pytest", "命令", "验收命令", "exit")))
+    signals["verifiability"] = round(verifiable / len(rows), 4)
+
+
+def _independent_slices_signals(rows: list, signals: dict,
+                                evidence: dict) -> None:
+    path_sets = [set(_child_paths(c)) for c in rows]
+    disjoint = 1.0
+    if len(rows) > 1 and any(path_sets):
+        pairs = overlap = 0
+        for i in range(len(rows)):
+            for j in range(i + 1, len(rows)):
+                pairs += 1
+                if path_sets[i] & path_sets[j]:
+                    overlap += 1
+        disjoint = 1.0 - (overlap / pairs if pairs else 0.0)
+    signals["independent_slices"] = round(
+        min(1.0, 0.35 + 0.13 * len(rows)) * (0.5 + 0.5 * disjoint), 4)
+    evidence["write_set_disjoint"] = round(disjoint, 4)
+
+
 def grounded_signals(workspace: Path, children: list) -> dict:
     """确定性接地信号：程序能测的量，不靠 planner 自报。
 
@@ -198,70 +271,14 @@ def grounded_signals(workspace: Path, children: list) -> dict:
         signals["shared_state"] = 0.10
         evidence["coupling_basis"] = "empty-workspace"
     elif graph["edges"]:
-        owners = [_child_paths(c) for c in rows]
-        covered = [(src, dst) for src, dsts in graph["out_edges"].items()
-                   for dst in dsts
-                   if any(_covers(p, src) for ps in owners for p in ps)]
-        if covered:
-            crossing = 0
-            for src, dst in covered:
-                src_owner = next((i for i, ps in enumerate(owners)
-                                  if any(_covers(p, src) for p in ps)), None)
-                dst_owner = next((i for i, ps in enumerate(owners)
-                                  if any(_covers(p, dst) for p in ps)), None)
-                if dst_owner is None or dst_owner != src_owner:
-                    crossing += 1
-            signals["coupling"] = round(crossing / len(covered), 4)
-            evidence["coupling_basis"] = (
-                f"{crossing}/{len(covered)} edges cross child boundary")
-        else:
-            hub_dependents = sum(h["dependents"] for h in graph["hubs"])
-            signals["shared_state"] = round(min(
-                1.0, hub_dependents / max(1, graph["edges"])), 4)
-            evidence["coupling_basis"] = "no child write_set covers source"
-        if "shared_state" not in signals:
-            hub_paths = {h["path"] for h in graph["hubs"]
-                         if h["dependents"] >= 3}
-            if hub_paths:
-                owners = [_child_paths(c) for c in rows]
-                shared = sum(
-                    1 for hub in hub_paths
-                    if sum(1 for ps in owners
-                           if any(_covers(p, hub) for p in ps)) != 1)
-                signals["shared_state"] = round(shared / len(hub_paths), 4)
-                evidence["shared_hubs"] = (
-                    f"{shared}/{len(hub_paths)} hubs not owned by "
-                    "exactly one child")
+        _analyze_coupling(graph, [_child_paths(c) for c in rows],
+                          signals, evidence)
     if rows:
-        complete = sum(
-            1 for c in rows
-            if str(c.get("deliverable") or "").strip()
-            and str(c.get("acceptance") or "").strip()
-            and str(c.get("interface") or "").strip())
-        signals["interface_clarity"] = round(complete / len(rows), 4)
-        evidence["contract_complete"] = f"{complete}/{len(rows)}"
-        verifiable = sum(
-            1 for c in rows
-            if c.get("verify_commands") or c.get("rubric")
-            or any(mark in str(c.get("acceptance") or "")
-                   for mark in ("test", "pytest", "命令", "验收命令", "exit")))
-        signals["verifiability"] = round(verifiable / len(rows), 4)
-        path_sets = [set(_child_paths(c)) for c in rows]
-        disjoint = 1.0
-        if len(rows) > 1 and any(path_sets):
-            pairs = overlap = 0
-            for i in range(len(rows)):
-                for j in range(i + 1, len(rows)):
-                    pairs += 1
-                    if path_sets[i] & path_sets[j]:
-                        overlap += 1
-            disjoint = 1.0 - (overlap / pairs if pairs else 0.0)
-        signals["independent_slices"] = round(
-            min(1.0, 0.35 + 0.13 * len(rows)) * (0.5 + 0.5 * disjoint), 4)
-        evidence["write_set_disjoint"] = round(disjoint, 4)
+        _interface_clarity_signals(rows, signals, evidence)
+        _verifiability_signals(rows, signals)
+        _independent_slices_signals(rows, signals, evidence)
     signals["_evidence"] = evidence
     return signals
-
 
 def evidence_pack(workspace: Path, siblings: list, failures: list) -> dict:
     sib = []

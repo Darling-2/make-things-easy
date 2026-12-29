@@ -2245,6 +2245,74 @@ def _visible_verify(task: dict, workspace: Path) -> tuple[bool, str]:
     return True, ""
 
 
+def _single_budget_stop(cap, in_tok: int, out_tok: int, budget_wall,
+                        t0: float, budget_tools, turns: int) -> str:
+    if cap is not None and in_tok + out_tok >= cap:
+        return f"token 预算帽触发（{in_tok + out_tok} ≥ {cap}）"
+    if budget_wall and time.time() - t0 >= float(budget_wall):
+        return f"wall 预算帽触发（≥{budget_wall}s）"
+    if budget_tools and turns >= int(budget_tools):
+        return f"tool_calls 预算帽触发（{turns} ≥ {budget_tools}）"
+    return ""
+
+
+def _single_prompt(goal: str, verifies: list, feedback: str) -> str:
+    return (
+        "你是单 lead agent，独立完成以下任务。你可以调查、改代码、"
+        "跑测试、自检迭代；不要拆分给其他 agent。\n"
+        f"目标：{goal}\n"
+        + (f"可见验收命令：{verifies}\n" if verifies else "")
+        + (f"上一轮验收反馈：\n{feedback}\n" if feedback else "")
+        + "完成后输出结论、证据和 DONE。")
+
+
+def _single_fake_turn(task: dict, task_id: str, workspace: Path) -> tuple:
+    for a in (task.get("artifacts") or
+              [{"path": "report.md",
+                "content": f"# {task_id} 交付\n\n正文。\n"}]):
+        f = workspace / str(a["path"])
+        f.parent.mkdir(parents=True, exist_ok=True)
+        f.write_text(str(a.get("content") or ""), encoding="utf-8")
+    return (_Q1_FAKE_SESSION_TOKENS[0], _Q1_FAKE_SESSION_TOKENS[1],
+            "S1 fake 剧本：产物已写出\nDONE")
+
+
+def _single_live_turn(spec: dict, task_id: str, k: int, home: Path,
+                      workspace: Path, prompt: str, turn: int,
+                      budget_wall, t0: float, prev_cum: tuple) -> dict:
+    from agent_stack.agents import session as SESS
+    from agent_stack.ports import session as PSESSION
+    remaining = (int(float(budget_wall) - (time.time() - t0))
+                 if budget_wall else 900)
+    result = SESS.run(
+        "executor", prompt, workspace,
+        timeout=max(30, min(900, remaining)),
+        session=(f"paper-{task_id}-s1-k{k}", "single-lead"),
+        store=PSESSION.SessionStore(home / "topics"),
+        fresh=(turn == 1), sandbox=True,
+        model=str(spec.get("model") or ""))
+    cum = (int(getattr(result, "input_tokens", 0) or 0),
+           int(getattr(result, "output_tokens", 0) or 0))
+    # Hermes 用量是会话累计、外部驱动是单轮 delta：取
+    # max(累计增量, 本轮值) 的保守口径并标注来源。
+    in_delta = (max(cum[0] - prev_cum[0], 0)
+                if cum[0] >= prev_cum[0] else cum[0])
+    out_delta = (max(cum[1] - prev_cum[1], 0)
+                 if cum[1] >= prev_cum[1] else cum[1])
+    out_text = str(getattr(result, "out", "") or "")
+    info = {
+        "usage_unknown": cum == (0, 0), "in_delta": in_delta,
+        "out_delta": out_delta,
+        "prev_cum": (max(prev_cum[0], cum[0]), max(prev_cum[1], cum[1])),
+        "model": str(getattr(result, "model", "") or ""),
+        "out_text": out_text, "ok": True, "why": "",
+    }
+    if int(getattr(result, "rc", 0) or 0) != 0:
+        info["ok"] = False
+        info["why"] = f"session rc={result.rc}: {out_text[:200]}"
+    return info
+
+
 def _run_one_single(spec: dict, task: dict, *, executor: str,
                     budget_tokens, repo_root: Path, task_id: str,
                     k: int, log, preflight: dict | None = None) -> dict:
@@ -2283,60 +2351,31 @@ def _run_one_single(spec: dict, task: dict, *, executor: str,
         feedback = ""
         done = False
         for turn in range(1, max_turns + 1):
-            if cap is not None and in_tok + out_tok >= cap:
-                censored, why = True, f"token 预算帽触发（{in_tok + out_tok} ≥ {cap}）"
+            why_stop = _single_budget_stop(
+                cap, in_tok, out_tok, budget_wall, t0, budget_tools, turns)
+            if why_stop:
+                censored, why = True, why_stop
                 break
-            if budget_wall and time.time() - t0 >= float(budget_wall):
-                censored, why = True, f"wall 预算帽触发（≥{budget_wall}s）"
-                break
-            if budget_tools and turns >= int(budget_tools):
-                censored, why = True, f"tool_calls 预算帽触发（{turns} ≥ {budget_tools}）"
-                break
-            prompt = (
-                "你是单 lead agent，独立完成以下任务。你可以调查、改代码、"
-                "跑测试、自检迭代；不要拆分给其他 agent。\n"
-                f"目标：{goal}\n"
-                + (f"可见验收命令：{verifies}\n" if verifies else "")
-                + (f"上一轮验收反馈：\n{feedback}\n" if feedback else "")
-                + "完成后输出结论、证据和 DONE。")
+            prompt = _single_prompt(goal, verifies, feedback)
             turns += 1
             if executor == "fake":
-                for a in (task.get("artifacts") or
-                          [{"path": "report.md",
-                            "content": f"# {task_id} 交付\n\n正文。\n"}]):
-                    f = workspace / str(a["path"])
-                    f.parent.mkdir(parents=True, exist_ok=True)
-                    f.write_text(str(a.get("content") or ""),
-                                 encoding="utf-8")
-                in_tok += _Q1_FAKE_SESSION_TOKENS[0]
-                out_tok += _Q1_FAKE_SESSION_TOKENS[1]
-                out_text = "S1 fake 剧本：产物已写出\nDONE"
+                in_delta, out_delta, out_text = _single_fake_turn(
+                    task, task_id, workspace)
+                in_tok += in_delta
+                out_tok += out_delta
             else:
-                from agent_stack.agents import session as SESS
-                from agent_stack.ports import session as PSESSION
-                remaining = (int(float(budget_wall) - (time.time() - t0))
-                             if budget_wall else 900)
-                result = SESS.run(
-                    "executor", prompt, workspace,
-                    timeout=max(30, min(900, remaining)),
-                    session=(f"paper-{task_id}-s1-k{k}", "single-lead"),
-                    store=PSESSION.SessionStore(home / "topics"),
-                    fresh=(turn == 1), sandbox=True,
-                    model=str(spec.get("model") or ""))
-                cum = (int(getattr(result, "input_tokens", 0) or 0),
-                       int(getattr(result, "output_tokens", 0) or 0))
-                if cum == (0, 0):
+                info = _single_live_turn(
+                    spec, task_id, k, home, workspace, prompt, turn,
+                    budget_wall, t0, prev_cum)
+                if info["usage_unknown"]:
                     usage_unknown = True
-                # Hermes 用量是会话累计、外部驱动是单轮 delta：取
-                # max(累计增量, 本轮值) 的保守口径并标注来源。
-                in_tok += max(cum[0] - prev_cum[0], 0) if cum[0] >= prev_cum[0] else cum[0]
-                out_tok += max(cum[1] - prev_cum[1], 0) if cum[1] >= prev_cum[1] else cum[1]
-                prev_cum = (max(prev_cum[0], cum[0]),
-                            max(prev_cum[1], cum[1]))
-                model = str(getattr(result, "model", "") or model)
-                out_text = str(getattr(result, "out", "") or "")
-                if int(getattr(result, "rc", 0) or 0) != 0:
-                    why = f"session rc={result.rc}: {out_text[:200]}"
+                in_tok += info["in_delta"]
+                out_tok += info["out_delta"]
+                prev_cum = info["prev_cum"]
+                model = info["model"] or model
+                out_text = info["out_text"]
+                if not info["ok"]:
+                    why = info["why"]
                     break
             ok, feedback = _visible_verify(task, workspace)
             if ok and "DONE" in out_text:
@@ -3089,25 +3128,8 @@ def pilot_preflight(tasks: list[dict], arms: list[str], k: int, *,
             "estimate": estimate}
 
 
-def pilot_verdict(rows: list[dict], *, base: str = "S1",
-                  arm: str = "Q1") -> dict:
-    """按预注册标准机械判读（go/no-go/inconclusive/not_claimable）。
-
-    capability_claim 门槛：全部行 live（非 fake）、用量全已知、
-    配对题数 ≥10、两臂格子齐全（同题同 k 数）。门槛不满足 =
-    not_claimable（数字照报，结论不许宣称）。go 三条件全满足才 go；
-    点估计 ≤0 = no-go；其余 inconclusive（加题不加 k）。
-    """
-    rep = build_report(rows, base, 1)
-    diff = next((d for d in rep["paired_bootstrap"]
-                 if d["metric"] == "passed" and d["arm"] == arm), None)
-    perm = next((d for d in rep["permutation"] if d["arm"] == arm), None)
-    m_arm = rep["arms"].get(arm) or {}
-    m_base = rep["arms"].get(base) or {}
-    cps_arm = m_arm.get("tokens_per_success")
-    cps_base = m_base.get("tokens_per_success")
-    cost_ratio = (round(cps_arm / cps_base, 4)
-                  if cps_arm and cps_base else None)
+def _pilot_claim_blockers(rows: list[dict], diff, arm: str,
+                          base: str) -> list:
     reasons: list[str] = []
     if not rows:
         reasons.append("无 runs 数据")
@@ -3135,21 +3157,24 @@ def pilot_verdict(rows: list[dict], *, base: str = "S1",
             if not r.get("fake")}
     if len(shas) > 1:
         reasons.append("供给表 config_sha 不一致（跑中供给漂移）")
-    claimable = not reasons
-    mean_diff = (diff or {}).get("mean_diff")
-    ci = (diff or {}).get("ci") or [None, None]
+    return reasons
+
+
+def _pilot_verdict_word(claimable: bool, mean_diff, ci: list,
+                        cost_ratio) -> str:
     if not claimable:
-        verdict = "not_claimable"
-    elif (mean_diff is not None and mean_diff >= PILOT_GO_DIFF
-          and ci[0] is not None and ci[0] > PILOT_GO_CI_LO
-          and cost_ratio is not None
-          and cost_ratio <= PILOT_MAX_COST_RATIO):
-        verdict = "go"
-    elif mean_diff is not None and mean_diff <= 0:
-        verdict = "no-go"
-    else:
-        verdict = "inconclusive"
-    # 分 family 配对差（任务行带 family 时才有；没有不编造）
+        return "not_claimable"
+    if (mean_diff is not None and mean_diff >= PILOT_GO_DIFF
+            and ci[0] is not None and ci[0] > PILOT_GO_CI_LO
+            and cost_ratio is not None
+            and cost_ratio <= PILOT_MAX_COST_RATIO):
+        return "go"
+    if mean_diff is not None and mean_diff <= 0:
+        return "no-go"
+    return "inconclusive"
+
+
+def _pilot_per_family(rows: list[dict], base: str, arm: str) -> dict:
     fam_rows: dict[str, list[dict]] = {}
     for r in rows:
         if r.get("family"):
@@ -3160,6 +3185,35 @@ def pilot_verdict(rows: list[dict], *, base: str = "S1",
                   if x["arm"] == arm), None)
         if d:
             per_family[fam] = d
+    return per_family
+
+
+def pilot_verdict(rows: list[dict], *, base: str = "S1",
+                  arm: str = "Q1") -> dict:
+    """按预注册标准机械判读（go/no-go/inconclusive/not_claimable）。
+
+    capability_claim 门槛：全部行 live（非 fake）、用量全已知、
+    配对题数 ≥10、两臂格子齐全（同题同 k 数）。门槛不满足 =
+    not_claimable（数字照报，结论不许宣称）。go 三条件全满足才 go；
+    点估计 ≤0 = no-go；其余 inconclusive（加题不加 k）。
+    """
+    rep = build_report(rows, base, 1)
+    diff = next((d for d in rep["paired_bootstrap"]
+                 if d["metric"] == "passed" and d["arm"] == arm), None)
+    perm = next((d for d in rep["permutation"] if d["arm"] == arm), None)
+    m_arm = rep["arms"].get(arm) or {}
+    m_base = rep["arms"].get(base) or {}
+    cps_arm = m_arm.get("tokens_per_success")
+    cps_base = m_base.get("tokens_per_success")
+    cost_ratio = (round(cps_arm / cps_base, 4)
+                  if cps_arm and cps_base else None)
+    reasons = _pilot_claim_blockers(rows, diff, arm, base)
+    claimable = not reasons
+    n_tasks = int((diff or {}).get("n_tasks") or 0)
+    mean_diff = (diff or {}).get("mean_diff")
+    ci = (diff or {}).get("ci") or [None, None]
+    verdict = _pilot_verdict_word(claimable, mean_diff, ci, cost_ratio)
+    per_family = _pilot_per_family(rows, base, arm)
     return {"verdict": verdict, "capability_claim": claimable,
             "claim_blockers": reasons, "arm": arm, "base": base,
             "n_rows": len(rows), "n_tasks_paired": n_tasks,

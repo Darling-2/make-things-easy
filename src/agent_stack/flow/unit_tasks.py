@@ -224,111 +224,113 @@ def normalize_execution_mode(plan: dict, tasks: list[dict]) -> str:
     return mode
 
 
-def normalize_plan(plan: dict) -> list[dict]:
-    """标准化并验证 C1 tasks。
+def _normalize_task_id(item: dict, i: int, ids: set) -> str:
+    raw_id = item.get("id") or item.get("name") or item.get("part") or f"t{i}"
+    task_id = _plain(raw_id, field="id", task_id=f"第 {i} 个 task")
+    if not task_id or not re.fullmatch(r"[A-Za-z0-9_.-]{1,96}", task_id) \
+            or task_id in ids:
+        raise TaskPlanError(f"task id 为空或重复：{task_id!r}")
+    ids.add(task_id)
+    return task_id
 
-    正向期允许只规划探索任务（或简单任务直通）；不再强制每个 Unit 在 C1
-    就同时写死 explorer 与 executor。父级容器的反向整合 executor 在子 Unit
-    交付、父级唤醒进入反向阶段后由引擎按真实产出动态生成。
-    """
-    if not isinstance(plan, dict):
-        raise TaskPlanError("plan 必须是 JSON object")
-    raw = plan.get("tasks") or plan.get("units") or plan.get("parts") or []
-    if not isinstance(raw, list) or not raw:
-        raise TaskPlanError("计划必须包含非空 tasks/units/parts")
-    if len(raw) > _MAX_TASKS:
-        raise TaskPlanError(f"单个 Unit 最多 {_MAX_TASKS} 个 task；更细的拆法应下沉到子 Unit")
-    tasks, ids = [], set()
-    for i, item in enumerate(raw, 1):
-        if not isinstance(item, dict):
-            raise TaskPlanError(f"第 {i} 个 task 不是 object")
-        raw_id = item.get("id") or item.get("name") or item.get("part") or f"t{i}"
-        task_id = _plain(raw_id, field="id", task_id=f"第 {i} 个 task")
-        if not task_id or not re.fullmatch(r"[A-Za-z0-9_.-]{1,96}", task_id) or task_id in ids:
-            raise TaskPlanError(f"task id 为空或重复：{task_id!r}")
-        ids.add(task_id)
-        kind = _plain(item.get("kind") or item.get("role_phase")
-                      or item.get("agent") or "executor",
-                      field="kind", task_id=task_id).lower()
-        kind = "explorer" if kind in {"explore", "research", "explorer"} else "executor"
-        goal = _plain(item.get("goal") or item.get("part"), field="goal", task_id=task_id)
-        if not goal:
-            raise TaskPlanError(f"{task_id}: 缺少 goal")
-        raw_deps = item.get("depends_on")
-        if raw_deps is None:
-            deps = []
-        elif not isinstance(raw_deps, list):
-            raise TaskPlanError(f"{task_id}: depends_on 必须是列表")
-        else:
-            if len(raw_deps) > _MAX_DEPS:
-                raise TaskPlanError(f"{task_id}: depends_on 最多 {_MAX_DEPS} 项")
-            deps = []
-            for j, dep in enumerate(raw_deps, 1):
-                if not isinstance(dep, str):
-                    raise TaskPlanError(
-                        f"{task_id}: depends_on 第 {j} 项必须是字符串")
-                dep = dep.strip()
-                if dep and dep not in deps:
-                    deps.append(dep)
-        raw_verify = item.get("verify_commands")
-        if raw_verify is None:
-            raw_verify = item.get("acceptance")
-        if raw_verify is None:
-            verify = []
-        elif not isinstance(raw_verify, list):
-            raise TaskPlanError(f"{task_id}: verify_commands 必须是列表")
-        else:
-            if len(raw_verify) > _MAX_VERIFY:
-                raise TaskPlanError(f"{task_id}: verify_commands 最多 {_MAX_VERIFY} 条")
-            verify = []
-            for j, cmd in enumerate(raw_verify, 1):
-                if not isinstance(cmd, str):
-                    raise TaskPlanError(
-                        f"{task_id}: verify_commands 第 {j} 条必须是字符串")
-                cmd = cmd.strip()
-                if len(cmd) > _MAX_TEXT:
-                    # 验收命令不能静默截断：截断后的 shell 片段可能少引号/少
-                    # heredoc 结束符，从“一条长断言”变成“另一条错误命令”。
-                    # 与 holdout 的 command_too_long 一致，明确拒绝让规划者拆短。
-                    raise TaskPlanError(
-                        f"{task_id}: verify_commands 第 {j} 条超过 "
-                        f"{_MAX_TEXT} 字符，请拆短或提炼成可独立执行的断言")
-                if cmd and cmd not in verify:
-                    verify.append(cmd)
-        rubric = _rubric(item.get("rubric") or item.get("evidence_checklist")
-                         or item.get("acceptance_rubric"), task_id)
-        write_set = _relative_write_set(item.get("write_set"), task_id)
-        if kind == "explorer" and not write_set:
-            # 调查结论不能只藏在被截断的会话回复里：没有声明写集时给一个
-            # 默认调查文档，让 C2/下游能读到完整证据（真实 e2e 2026-12-28：
-            # explorer write_set 为空，输出在验收材料里被截断导致证据覆盖降级）。
-            write_set = [f"INVESTIGATION-{task_id}.md"]
-        tasks.append({
-            "id": task_id, "kind": kind, "goal": goal[:_MAX_TEXT],
-            # purpose/deliverable 不参与调度，但 C1 的拆分契约要检查：
-            # 这一块是调研、环境准备还是实现，最终交什么可检查的东西。
-            "purpose": _plain(item.get("purpose"), field="purpose",
-                              task_id=task_id).lower(),
-            "deliverable": _plain(item.get("deliverable"), field="deliverable",
-                                  task_id=task_id)[:_MAX_TEXT],
-            "write_set": write_set,
-            "verify_commands": verify,
-            "rubric": rubric,
-            "depends_on": deps,
-            # 默认允许并行；显式 parallel:false 才串行。
-            "parallel": _flag(item.get("parallel", True)),
-            # 方案五要素字段原样保留：`plan_check.plan_advisories` 要读它们；
-            # 以前在这里丢掉，导致补充检查项对所有计划都报"没写"。
-            "edge_cases": _text_list(item.get("edge_cases")),
-            "human_decisions": _text_list(item.get("human_decisions")),
-            "docs_impact": _advisory_text(item.get("docs_impact")),
-            "cleanup": _advisory_text(item.get("cleanup")),
-            "ui_impact": _advisory_text(item.get("ui_impact")),
-            # shared_contract 是 planner 词表（agents/planner.py），
-            # plan_advisories 读 shared_context；别名不接等于写了也报没写。
-            "shared_context": _advisory_text(
-                item.get("shared_context") or item.get("shared_contract")),
-        })
+
+def _normalize_deps(task_id: str, raw_deps) -> list[str]:
+    if raw_deps is None:
+        return []
+    if not isinstance(raw_deps, list):
+        raise TaskPlanError(f"{task_id}: depends_on 必须是列表")
+    if len(raw_deps) > _MAX_DEPS:
+        raise TaskPlanError(f"{task_id}: depends_on 最多 {_MAX_DEPS} 项")
+    deps = []
+    for j, dep in enumerate(raw_deps, 1):
+        if not isinstance(dep, str):
+            raise TaskPlanError(
+                f"{task_id}: depends_on 第 {j} 项必须是字符串")
+        dep = dep.strip()
+        if dep and dep not in deps:
+            deps.append(dep)
+    return deps
+
+
+def _normalize_verify(task_id: str, item: dict) -> list[str]:
+    raw_verify = item.get("verify_commands")
+    if raw_verify is None:
+        raw_verify = item.get("acceptance")
+    if raw_verify is None:
+        return []
+    if not isinstance(raw_verify, list):
+        raise TaskPlanError(f"{task_id}: verify_commands 必须是列表")
+    if len(raw_verify) > _MAX_VERIFY:
+        raise TaskPlanError(f"{task_id}: verify_commands 最多 {_MAX_VERIFY} 条")
+    verify = []
+    for j, cmd in enumerate(raw_verify, 1):
+        if not isinstance(cmd, str):
+            raise TaskPlanError(
+                f"{task_id}: verify_commands 第 {j} 条必须是字符串")
+        cmd = cmd.strip()
+        if len(cmd) > _MAX_TEXT:
+            # 验收命令不能静默截断：截断后的 shell 片段可能少引号/少
+            # heredoc 结束符，从“一条长断言”变成“另一条错误命令”。
+            # 与 holdout 的 command_too_long 一致，明确拒绝让规划者拆短。
+            raise TaskPlanError(
+                f"{task_id}: verify_commands 第 {j} 条超过 "
+                f"{_MAX_TEXT} 字符，请拆短或提炼成可独立执行的断言")
+        if cmd and cmd not in verify:
+            verify.append(cmd)
+    return verify
+
+
+def _normalize_task(item, i: int, ids: set) -> dict:
+    if not isinstance(item, dict):
+        raise TaskPlanError(f"第 {i} 个 task 不是 object")
+    task_id = _normalize_task_id(item, i, ids)
+    kind = _plain(item.get("kind") or item.get("role_phase")
+                  or item.get("agent") or "executor",
+                  field="kind", task_id=task_id).lower()
+    kind = "explorer" if kind in {"explore", "research", "explorer"} else "executor"
+    goal = _plain(item.get("goal") or item.get("part"),
+                  field="goal", task_id=task_id)
+    if not goal:
+        raise TaskPlanError(f"{task_id}: 缺少 goal")
+    deps = _normalize_deps(task_id, item.get("depends_on"))
+    verify = _normalize_verify(task_id, item)
+    rubric = _rubric(item.get("rubric") or item.get("evidence_checklist")
+                     or item.get("acceptance_rubric"), task_id)
+    write_set = _relative_write_set(item.get("write_set"), task_id)
+    if kind == "explorer" and not write_set:
+        # 调查结论不能只藏在被截断的会话回复里：没有声明写集时给一个
+        # 默认调查文档，让 C2/下游能读到完整证据（真实 e2e 2026-12-28：
+        # explorer write_set 为空，输出在验收材料里被截断导致证据覆盖降级）。
+        write_set = [f"INVESTIGATION-{task_id}.md"]
+    return {
+        "id": task_id, "kind": kind, "goal": goal[:_MAX_TEXT],
+        # purpose/deliverable 不参与调度，但 C1 的拆分契约要检查：
+        # 这一块是调研、环境准备还是实现，最终交什么可检查的东西。
+        "purpose": _plain(item.get("purpose"), field="purpose",
+                          task_id=task_id).lower(),
+        "deliverable": _plain(item.get("deliverable"), field="deliverable",
+                              task_id=task_id)[:_MAX_TEXT],
+        "write_set": write_set,
+        "verify_commands": verify,
+        "rubric": rubric,
+        "depends_on": deps,
+        # 默认允许并行；显式 parallel:false 才串行。
+        "parallel": _flag(item.get("parallel", True)),
+        # 方案五要素字段原样保留：`plan_check.plan_advisories` 要读它们；
+        # 以前在这里丢掉，导致补充检查项对所有计划都报"没写"。
+        "edge_cases": _text_list(item.get("edge_cases")),
+        "human_decisions": _text_list(item.get("human_decisions")),
+        "docs_impact": _advisory_text(item.get("docs_impact")),
+        "cleanup": _advisory_text(item.get("cleanup")),
+        "ui_impact": _advisory_text(item.get("ui_impact")),
+        # shared_contract 是 planner 词表（agents/planner.py），
+        # plan_advisories 读 shared_context；别名不接等于写了也报没写。
+        "shared_context": _advisory_text(
+            item.get("shared_context") or item.get("shared_contract")),
+    }
+
+
+def _validate_task_graph(tasks: list[dict]) -> None:
     # 正向期只规划探索任务或简单任务直通都是合法的；不再硬性要求
     # 同时存在 explorer + executor。只保留 task DAG 的结构安全校验。
     by_id = {t["id"]: t for t in tasks}
@@ -338,8 +340,8 @@ def normalize_plan(plan: dict) -> list[dict]:
             raise TaskPlanError(f"{task['id']}: 依赖不存在：{unknown}")
         if task["id"] in task["depends_on"]:
             raise TaskPlanError(f"{task['id']}: 不允许自依赖")
-        if task["kind"] == "explorer" and any(by_id[d]["kind"] == "executor"
-                                                   for d in task["depends_on"]):
+        if task["kind"] == "explorer" and any(
+                by_id[d]["kind"] == "executor" for d in task["depends_on"]):
             raise TaskPlanError(f"{task['id']}: 探索 task 不能依赖后续执行 task")
     visiting, visited = set(), set()
 
@@ -356,8 +358,27 @@ def normalize_plan(plan: dict) -> list[dict]:
 
     for task in tasks:
         visit(task["id"])
-    return tasks
 
+
+def normalize_plan(plan: dict) -> list[dict]:
+    """标准化并验证 C1 tasks。
+
+    正向期允许只规划探索任务（或简单任务直通）；不再强制每个 Unit 在 C1
+    就同时写死 explorer 与 executor。父级容器的反向整合 executor 在子 Unit
+    交付、父级唤醒进入反向阶段后由引擎按真实产出动态生成。
+    """
+    if not isinstance(plan, dict):
+        raise TaskPlanError("plan 必须是 JSON object")
+    raw = plan.get("tasks") or plan.get("units") or plan.get("parts") or []
+    if not isinstance(raw, list) or not raw:
+        raise TaskPlanError("计划必须包含非空 tasks/units/parts")
+    if len(raw) > _MAX_TASKS:
+        raise TaskPlanError(f"单个 Unit 最多 {_MAX_TASKS} 个 task；更细的拆法应下沉到子 Unit")
+    tasks, ids = [], set()
+    for i, item in enumerate(raw, 1):
+        tasks.append(_normalize_task(item, i, ids))
+    _validate_task_graph(tasks)
+    return tasks
 
 def ready_wave(tasks: list[dict], *, kind: str, completed: set[str],
                parallel_enabled: bool = True,

@@ -1095,16 +1095,13 @@ def _transcript_checks(checks: list[dict], topics: list[dict]) -> None:
                "没有『有会话无转录』的主题", source="sessions.json ↔ transcripts/*.jsonl")
 
 
-def _delivery_checks(checks: list[dict], topics: list[dict]) -> None:
-    from agent_stack.flow import deliverables as DLV
-    from agent_stack.store import delivery_outbox as OUT
-
-    root = DLV.root()
+def _delivery_manifest_check(checks: list[dict], root, DLV) -> list:
     manifests: list[tuple[str, dict]] = []
     bad_manifests: list[tuple[str, str]] = []
     if root.is_dir():
         try:
-            dirs = sorted(p for p in root.iterdir() if p.is_dir() and not p.is_symlink())
+            dirs = sorted(p for p in root.iterdir()
+                          if p.is_dir() and not p.is_symlink())
         except OSError as exc:  # noqa: swallow（交付根读不到：下面按"没有交付包"之外的错误报）
             dirs = []
             bad_manifests.append(("<root>", f"{type(exc).__name__}: {exc}"))
@@ -1130,7 +1127,10 @@ def _delivery_checks(checks: list[dict], topics: list[dict]) -> None:
     else:
         _check(checks, "delivery.manifest", "delivery", "交付清单", "ok",
                "还没有交付包（不是错误）", source="~/deliverables/*/manifest.json")
+    return manifests
 
+
+def _delivery_file_scan(root, manifests: list) -> tuple:
     missing: list[str] = []
     size_bad: list[str] = []
     hash_bad: list[str] = []
@@ -1154,12 +1154,14 @@ def _delivery_checks(checks: list[dict], topics: list[dict]) -> None:
                 continue
             declared = item.get("bytes")
             if isinstance(declared, int) and declared != st.st_size:
-                size_bad.append(f"{name}/{rel}（清单 {declared}，磁盘 {st.st_size}）")
+                size_bad.append(
+                    f"{name}/{rel}（清单 {declared}，磁盘 {st.st_size}）")
                 continue
             if checked >= DELIVERY_HASH_FILES:
                 skipped += 1
                 continue
-            if st.st_size > DELIVERY_HASH_FILE_BYTES or total_bytes + st.st_size > DELIVERY_HASH_TOTAL_BYTES:
+            if st.st_size > DELIVERY_HASH_FILE_BYTES \
+                    or total_bytes + st.st_size > DELIVERY_HASH_TOTAL_BYTES:
                 skipped += 1
                 continue
             want = str(item.get("sha256") or "")
@@ -1175,6 +1177,12 @@ def _delivery_checks(checks: list[dict], topics: list[dict]) -> None:
             total_bytes += st.st_size
             if got != want:
                 hash_bad.append(f"{name}/{rel}")
+    return missing, size_bad, hash_bad, checked, skipped, total_bytes
+
+
+def _delivery_files_check(checks: list[dict], root, manifests: list) -> None:
+    missing, size_bad, hash_bad, checked, skipped, total_bytes = \
+        _delivery_file_scan(root, manifests)
     if missing or size_bad or hash_bad:
         _check(checks, "delivery.files", "delivery", "交付文件校验", "error",
                f"缺失 {len(missing)}、字节不符 {len(size_bad)}、哈希不符 {len(hash_bad)}"
@@ -1191,6 +1199,8 @@ def _delivery_checks(checks: list[dict], topics: list[dict]) -> None:
                evidence=[_ev("校验字节", f"{total_bytes} B")] if checked else [],
                source="~/deliverables/*/manifest.json + 磁盘文件")
 
+
+def _delivery_outbox_check(checks: list[dict], OUT) -> None:
     try:
         stats = OUT.stats()
     except Exception as exc:  # noqa: BLE001  # noqa: swallow（回执箱读不到：检查项 unknown，不写 0）
@@ -1229,6 +1239,15 @@ def _delivery_checks(checks: list[dict], topics: list[dict]) -> None:
                f"queued={queued} sending={sending} delivered={stats.get('delivered')} acked={stats.get('acked')}",
                source="store/delivery_outbox.stats()")
 
+
+def _delivery_checks(checks: list[dict], topics: list[dict]) -> None:
+    from agent_stack.flow import deliverables as DLV
+    from agent_stack.store import delivery_outbox as OUT
+
+    root = DLV.root()
+    manifests = _delivery_manifest_check(checks, root, DLV)
+    _delivery_files_check(checks, root, manifests)
+    _delivery_outbox_check(checks, OUT)
 
 def _state_checks(checks: list[dict], topics: list[dict]) -> None:
     open_iv = [(t["name"], (t.get("units") or {}).get("open_interventions") or 0)

@@ -125,6 +125,157 @@ class ExternalIntakeResult:
         return bool(self.topic.name)
 
 
+def _prior_submission_topic(store: TopicStore, prior: dict, rid: str,
+                            goal: str, tname: str, REQ):
+    if prior.get("goal_sha256") != REQ.goal_digest(goal):
+        raise ValueError(
+            f"request_id {rid!r} 已用于另一个目标，拒绝覆盖原请求")
+    tname = str(prior.get("topic") or tname)
+    if not store.exists(tname):
+        raise RuntimeError(
+            f"request_id {rid!r} 关联的 Topic 不存在：{tname}")
+    return tname, store.load(tname)
+
+
+def _prepare_new_submission(store: TopicStore, goal: str, name: str,
+                            quota_check):
+    tname = resolve_topic_name(store, goal, name)
+    created = not store.exists(tname)
+    # 受理 journal 与 flow 入口同一份：未完成且目标不一致
+    # fail-closed 拒绝覆盖；同目标崩溃续提以 journal 的
+    # created 事实为准，未尽步骤（init_root/pause_lower）补完。
+    goal_sha = hashlib.sha256(goal.encode("utf-8")).hexdigest()
+    journal = read_json_object(store.dir(tname) / INTAKE_JOURNAL)
+    resuming = bool(journal) and not journal.get("complete") \
+        and str(journal.get("goal_sha") or "") == goal_sha
+    if journal and not journal.get("complete") and not resuming:
+        raise RuntimeError(
+            f"topic {tname} 有未完成的受理 journal 且目标不一致；"
+            "拒绝覆盖，先人工核对 intake-journal.json")
+    if resuming:
+        created = bool(journal.get("created"))
+    else:
+        journal = {"version": 1, "goal_sha": goal_sha,
+                   "created": created, "stage": "started",
+                   "preempt_done": not created, "preempted": [],
+                   "complete": False, "idempotency_key": ""}
+        atomic_json(store.dir(tname) / INTAKE_JOURNAL, journal)
+    if created and not resuming:
+        _disk_gate(store, candidate=tname)
+    if created and quota_check is not None:
+        quota_error = str(quota_check() or "")
+        if quota_error:
+            raise PermissionError(quota_error)
+    return tname, created, journal, resuming
+
+
+def _check_existing_external(store: TopicStore, tname: str, created: bool,
+                             request_id: str, reply_to: str,
+                             submitted_by: str, index: dict, REQ):
+    existing = None if created else store.load(tname)
+    if existing is not None and not str(existing.unit_id or "").strip() \
+            and str(existing.tag.origin or "") != Origin.EXTERNAL.value:
+        # 同名撞上非容器的旧账（旧系统遗留，且不是外部来源的历史
+        # 请求）：外部入口不能把它的归属改写成 external，也不能给它
+        # 挂上回执身份。外部来源的旧账不在此列——下方兼容路径继续
+        # 迁移请求索引（多请求 / 旧 reply_to 的回执身份要延续）。
+        raise ValueError(
+            f"目标名 {tname} 撞上非容器的旧账（旧系统已退役，旧账在"
+            " ~/topics-archive/）：换名字或先归档清理。")
+    if existing is not None and str(existing.tag.reply_to or "") \
+            and not str(existing.tag.request_id or ""):
+        REQ.add_legacy_reply(
+            index, topic=tname, goal=existing.goal,
+            reply_to=existing.tag.reply_to,
+            submitted_by=existing.tag.submitted_by)
+    if existing is not None and str(existing.tag.request_id or ""):
+        # 升级前的 Topic 只有 tag 上的最后一个请求；第一次走新索引时
+        # 先把它补回来，不能在接入多请求支持时把旧回执身份丢掉。
+        old_rid = str(existing.tag.request_id)
+        if REQ.get(index, old_rid) is None:
+            REQ.add(index, request_id=old_rid, topic=tname,
+                    goal=existing.goal,
+                    reply_to=existing.tag.reply_to,
+                    submitted_by=existing.tag.submitted_by)
+    return existing
+
+
+def _create_external_topic(store: TopicStore, tname: str, goal: str,
+                           tag, ul: dict, journal: dict):
+    topic = store.create(tname, goal, tag)
+    store.ensure_workspace(tname)
+    uid = uuid4().hex
+    topic = store.set_phase(
+        tname, TopicPhase.RECEIVED.value, engine_version="quad_step_v1",
+        unit_id=uid, root_topic_id=uid, unit_kind="container", depth=0,
+        budget=unit_budget(ul))
+    journal.update(stage="stamped")
+    atomic_json(store.dir(tname) / INTAKE_JOURNAL, journal)
+    from agent_stack.store.quad import QuadStore
+    QuadStore(store, tname).init_root(uid, goal, {"root_goal": goal})
+    journal.update(stage="rooted")
+    atomic_json(store.dir(tname) / INTAKE_JOURNAL, journal)
+    # external 与人同档 P0：提交即抢占在飞工作流（同一优先队列）。
+    # 抢占语义与 flow/intake.submit 完全一致（store 层同一份实现）。
+    preempted = store.pause_lower(tname, topic.priority)
+    journal.update(preempt_done=True, preempted=preempted)
+    return topic
+
+
+def _resume_existing_topic(store: TopicStore, tname: str, topic,
+                           created: bool, resuming: bool, journal: dict,
+                           goal: str):
+    if resuming and created and not journal.get("preempt_done"):
+        # 崩溃续提：受理没走完就崩了，补完 init_root 与抢占，
+        # 不能因为 meta 已存在就把 pause_lower 永久漏掉。
+        uid = str(topic.unit_id or "").strip()
+        if uid:
+            from agent_stack.store.quad import QuadStore
+            QuadStore(store, tname).init_root(
+                uid, goal, {"root_goal": goal})
+        preempted = store.pause_lower(tname, topic.priority)
+        journal.update(stage="rooted", preempt_done=True,
+                       preempted=preempted)
+        topic = store.load(tname)
+    return topic
+
+
+def _refresh_existing_external(store: TopicStore, tname: str, topic,
+                               created: bool, resuming: bool, journal: dict,
+                               goal: str, tag, submitted_by: str, note: str):
+    # 已存在的 Topic 不重写 goal/相位/交付账——运行中与终态的是
+    # 审计记录，不能被后来同名请求改写。只有还没开跑（received/
+    # tagged）的才刷新来源标签（发起人/备注）；已有请求的回执
+    # 身份（request_id/reply_to）也不允许被后来的同名请求抹掉，
+    # 完整多请求关系以 external_requests 索引为准。
+    store.ensure_workspace(tname)
+    topic = _resume_existing_topic(
+        store, tname, topic, created, resuming, journal, goal)
+    if topic.phase in (TopicPhase.RECEIVED.value,
+                       TopicPhase.TAGGED.value):
+        old = topic.tag
+        if str(old.request_id or ""):
+            tag = tag_for(
+                Origin.EXTERNAL.value, submitted_by=submitted_by,
+                channel="external-hermes", note=note,
+                request_id=old.request_id, reply_to=old.reply_to)
+        topic = store.set_tag(tname, tag)
+    return topic
+
+
+def _record_external_request(index: dict, rid: str, reply_to: str,
+                             tname: str, goal: str, submitted_by: str,
+                             REQ) -> None:
+    if rid:
+        REQ.add(index, request_id=rid, topic=tname, goal=goal,
+                reply_to=reply_to, submitted_by=submitted_by)
+    elif str(reply_to or "").strip():
+        # 匿名调用没有 request_id：按 reply_to 稳定归并，连续提交
+        # 不会只保留最后一个地址，也不会在 finalize 时丢失当前请求。
+        REQ.add_legacy_reply(index, topic=tname, goal=goal,
+                             reply_to=reply_to, submitted_by=submitted_by)
+
+
 def submit(goal: str, *, submitted_by: str = "external-hermes",
            note: str = "", name: str = "", request_id: str = "",
            reply_to: str = "", quota_check=None,
@@ -162,128 +313,29 @@ def submit(goal: str, *, submitted_by: str = "external-hermes",
     with _candidate_lock(store, candidate), REQ.locked(store) as index:
         prior = REQ.get(index, rid)
         if prior is not None:
-            if prior.get("goal_sha256") != REQ.goal_digest(goal):
-                raise ValueError(
-                    f"request_id {rid!r} 已用于另一个目标，拒绝覆盖原请求")
-            tname = str(prior.get("topic") or tname)
-            if not store.exists(tname):
-                raise RuntimeError(
-                    f"request_id {rid!r} 关联的 Topic 不存在：{tname}")
-            topic = store.load(tname)
+            tname, topic = _prior_submission_topic(
+                store, prior, rid, goal, tname, REQ)
             created = False
         else:
             # 撞名保护放在临界区内：显式 name 撞不同目标 → ValueError；
             # 自动 slug 撞不同目标（24 字截断等）→ 稳定后缀另开新 topic。
-            tname = resolve_topic_name(store, goal, name)
-            created = not store.exists(tname)
-            # 受理 journal 与 flow 入口同一份：未完成且目标不一致
-            # fail-closed 拒绝覆盖；同目标崩溃续提以 journal 的
-            # created 事实为准，未尽步骤（init_root/pause_lower）补完。
-            goal_sha = hashlib.sha256(goal.encode("utf-8")).hexdigest()
-            journal = read_json_object(store.dir(tname) / INTAKE_JOURNAL)
-            resuming = bool(journal) and not journal.get("complete") \
-                and str(journal.get("goal_sha") or "") == goal_sha
-            if journal and not journal.get("complete") and not resuming:
-                raise RuntimeError(
-                    f"topic {tname} 有未完成的受理 journal 且目标不一致；"
-                    "拒绝覆盖，先人工核对 intake-journal.json")
-            if resuming:
-                created = bool(journal.get("created"))
-            else:
-                journal = {"version": 1, "goal_sha": goal_sha,
-                           "created": created, "stage": "started",
-                           "preempt_done": not created, "preempted": [],
-                           "complete": False, "idempotency_key": ""}
-                atomic_json(store.dir(tname) / INTAKE_JOURNAL, journal)
-            if created and not resuming:
-                _disk_gate(store, candidate=tname)
-            if created and quota_check is not None:
-                quota_error = str(quota_check() or "")
-                if quota_error:
-                    raise PermissionError(quota_error)
-            existing = None if created else store.load(tname)
-            if existing is not None and not str(existing.unit_id or "").strip() \
-                    and str(existing.tag.origin or "") != Origin.EXTERNAL.value:
-                # 同名撞上非容器的旧账（旧系统遗留，且不是外部来源的历史
-                # 请求）：外部入口不能把它的归属改写成 external，也不能给它
-                # 挂上回执身份。外部来源的旧账不在此列——下方兼容路径继续
-                # 迁移请求索引（多请求 / 旧 reply_to 的回执身份要延续）。
-                raise ValueError(
-                    f"目标名 {tname} 撞上非容器的旧账（旧系统已退役，旧账在"
-                    " ~/topics-archive/）：换名字或先归档清理。")
-            if existing is not None and str(existing.tag.reply_to or "") \
-                    and not str(existing.tag.request_id or ""):
-                REQ.add_legacy_reply(
-                    index, topic=tname, goal=existing.goal,
-                    reply_to=existing.tag.reply_to,
-                    submitted_by=existing.tag.submitted_by)
-            if existing is not None and str(existing.tag.request_id or ""):
-                # 升级前的 Topic 只有 tag 上的最后一个请求；第一次走新索引时
-                # 先把它补回来，不能在接入多请求支持时把旧回执身份丢掉。
-                old_rid = str(existing.tag.request_id)
-                if REQ.get(index, old_rid) is None:
-                    REQ.add(index, request_id=old_rid, topic=tname,
-                            goal=existing.goal,
-                            reply_to=existing.tag.reply_to,
-                            submitted_by=existing.tag.submitted_by)
+            tname, created, journal, resuming = _prepare_new_submission(
+                store, goal, name, quota_check)
+            existing = _check_existing_external(
+                store, tname, created, request_id, reply_to,
+                submitted_by, index, REQ)
             tag = tag_for(Origin.EXTERNAL.value, submitted_by=submitted_by,
                           channel="external-hermes", note=note,
                           request_id=request_id, reply_to=reply_to)
             if created:
-                topic = store.create(tname, goal, tag)
-                store.ensure_workspace(tname)
-                uid = uuid4().hex
-                topic = store.set_phase(
-                    tname, TopicPhase.RECEIVED.value, engine_version="quad_step_v1",
-                    unit_id=uid, root_topic_id=uid, unit_kind="container", depth=0,
-                    budget=unit_budget(ul))
-                journal.update(stage="stamped")
-                atomic_json(store.dir(tname) / INTAKE_JOURNAL, journal)
-                from agent_stack.store.quad import QuadStore
-                QuadStore(store, tname).init_root(uid, goal, {"root_goal": goal})
-                journal.update(stage="rooted")
-                atomic_json(store.dir(tname) / INTAKE_JOURNAL, journal)
-                # external 与人同档 P0：提交即抢占在飞工作流（同一优先队列）。
-                # 抢占语义与 flow/intake.submit 完全一致（store 层同一份实现）。
-                preempted = store.pause_lower(tname, topic.priority)
-                journal.update(preempt_done=True, preempted=preempted)
+                topic = _create_external_topic(
+                    store, tname, goal, tag, ul, journal)
             else:
-                # 已存在的 Topic 不重写 goal/相位/交付账——运行中与终态的是
-                # 审计记录，不能被后来同名请求改写。只有还没开跑（received/
-                # tagged）的才刷新来源标签（发起人/备注）；已有请求的回执
-                # 身份（request_id/reply_to）也不允许被后来的同名请求抹掉，
-                # 完整多请求关系以 external_requests 索引为准。
-                topic = existing
-                store.ensure_workspace(tname)
-                if resuming and created and not journal.get("preempt_done"):
-                    # 崩溃续提：受理没走完就崩了，补完 init_root 与抢占，
-                    # 不能因为 meta 已存在就把 pause_lower 永久漏掉。
-                    uid = str(topic.unit_id or "").strip()
-                    if uid:
-                        from agent_stack.store.quad import QuadStore
-                        QuadStore(store, tname).init_root(
-                            uid, goal, {"root_goal": goal})
-                    preempted = store.pause_lower(tname, topic.priority)
-                    journal.update(stage="rooted", preempt_done=True,
-                                   preempted=preempted)
-                    topic = store.load(tname)
-                if topic.phase in (TopicPhase.RECEIVED.value,
-                                   TopicPhase.TAGGED.value):
-                    old = topic.tag
-                    if str(old.request_id or ""):
-                        tag = tag_for(
-                            Origin.EXTERNAL.value, submitted_by=submitted_by,
-                            channel="external-hermes", note=note,
-                            request_id=old.request_id, reply_to=old.reply_to)
-                    topic = store.set_tag(tname, tag)
-            if rid:
-                REQ.add(index, request_id=rid, topic=tname, goal=goal,
-                        reply_to=reply_to, submitted_by=submitted_by)
-            elif str(reply_to or "").strip():
-                # 匿名调用没有 request_id：按 reply_to 稳定归并，连续提交
-                # 不会只保留最后一个地址，也不会在 finalize 时丢失当前请求。
-                REQ.add_legacy_reply(index, topic=tname, goal=goal,
-                                     reply_to=reply_to, submitted_by=submitted_by)
+                topic = _refresh_existing_external(
+                    store, tname, existing, created, resuming, journal,
+                    goal, tag, submitted_by, note)
+            _record_external_request(
+                index, rid, reply_to, tname, goal, submitted_by, REQ)
         if prior is None:
             journal.update(stage="complete", complete=True,
                            preempt_done=True)
@@ -297,6 +349,5 @@ def submit(goal: str, *, submitted_by: str = "external-hermes",
                                "replayed": prior is not None})
     return ExternalIntakeResult(topic=topic, created=created,
                                 priority=topic.priority)
-
 
 __all__ = ["ExternalIntakeResult", "submit"]

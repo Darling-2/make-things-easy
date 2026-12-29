@@ -482,6 +482,104 @@ def _find_link_key(doc: dict, *, task_id: str = "",
     return ""
 
 
+def _ingest_orca_messages(msgs: list, doc: dict, rid: str):
+    cursors = doc.setdefault("cursors", {})
+    cur = cursors.get(rid)
+    if not isinstance(cur, dict):
+        cur = {"seq": 0, "seen": []}
+        cursors[rid] = cur
+    seen = [str(x) for x in (cur.get("seen") or [])]
+    seen_set = set(seen)
+    events: list[dict] = []
+    duplicates = 0
+    for msg in msgs:
+        ev = normalize_message(msg)
+        mid = ev.get("message_id") or _fingerprint(ev)
+        ev["message_id"] = mid
+        if mid in seen_set:
+            duplicates += 1
+            continue
+        seen_set.add(mid)
+        seen.append(mid)
+        events.append(ev)
+        if ev["kind"] == "worker_done":
+            lk = _find_link_key(doc, task_id=ev.get("task_id") or "",
+                                dispatch_id=ev.get("dispatch_id") or "")
+            link = (doc.get("links") or {}).get(lk) if lk else None
+            if isinstance(link, dict):
+                link["status"] = "worker_done"
+                link["outcome"] = ev.get("outcome") or "unknown"
+                link["evidence"] = {
+                    "subject": ev.get("subject") or "",
+                    "body": (ev.get("body") or "")[:500],
+                    "files": list(ev.get("files") or []),
+                    "message_id": mid,
+                }
+                link["updated_at"] = time.time()
+                ev["link_key"] = lk
+    cur["seq"] = int(cur.get("seq") or 0) + 1
+    cur["seen"] = seen[-2000:]
+    cur["updated_at"] = time.time()
+    cursor_view = {"seq": cur["seq"], "seen": len(cur["seen"])}
+    return events, duplicates, cursor_view
+
+
+def _attach_orca_gate(ev: dict, topic_id: str, unit_id: str, life) -> None:
+    try:
+        from agent_stack.flow import decision_gate as _DG
+        notice = {
+            "type": ev["raw_type"], "subject": ev.get("subject") or "",
+            "body": ev.get("body") or "",
+            "task_id": ev.get("task_id") or "",
+            "dispatch_id": ev.get("dispatch_id") or "",
+            "approval_id": ev.get("approval_id") or "",
+            "allowed_actions": list(ev.get("allowed_actions") or []),
+            "person_only": bool(ev.get("person_only")),
+            "message_id": ev.get("message_id") or "",
+            "thread_id": ev.get("thread_id") or "",
+        }
+        gate = _DG.gate_from_orca_notice(
+            notice, topic=topic_id, unit_id=unit_id, life=life)
+        g = (gate or {}).get("gate")
+        gid = (getattr(g, "gate_id", "")
+               or (g.get("gate_id") if isinstance(g, dict) else ""))
+        ev["gate_id"] = str(gid or "")
+        ev["gate_result"] = str((gate or {}).get("result") or "")
+        ev["gate_status"] = str(
+            getattr(g, "status", "")
+            or (g.get("status") if isinstance(g, dict) else "") or "")
+        ev["awaiting_decision"] = True
+    except Exception as exc:  # noqa: BLE001（建 gate 失败留痕，不吞事件）
+        ev["gate_error"] = f"{type(exc).__name__}: {exc}"[:200]
+
+
+def _record_orca_transcript(ev: dict, topics_root, topic_id: str,
+                            unit_id: str, rid: str) -> None:
+    from agent_stack.store import transcripts as _TR
+    try:
+        out_text = (ev.get("subject") or "") + "\n" + (ev.get("body") or "")
+        _TR.record(
+            Path(topics_root), topic_id or "_adhoc",
+            unit_id or f"orca:{ev.get('task_id') or rid}",
+            role="worker", driver="orca",
+            prompt=f"Orca {ev['kind']} task={ev.get('task_id') or '?'}",
+            output=out_text.strip(), rc=0,
+            session_id=ev.get("dispatch_id") or "",
+            note=f"orca:{ev['kind']}",
+            meta={"orca_event": ev})
+    except Exception as exc:  # noqa: BLE001（转录是旁路，失败留痕）
+        ev["transcript_error"] = f"{type(exc).__name__}: {exc}"[:200]
+
+
+def _enrich_orca_events(events: list, *, topic_id: str, unit_id: str,
+                        life, topics_root, rid: str) -> None:
+    for ev in events:
+        if ev["kind"] in ("question", "escalation"):
+            _attach_orca_gate(ev, topic_id, unit_id, life)
+        if topics_root is not None:
+            _record_orca_transcript(ev, topics_root, topic_id, unit_id, rid)
+
+
 def poll_events(driver, root=None, *, run_id: str, cwd=None,
                 topic_id: str = "", unit_id: str = "", life=None,
                 topics_root=None, peek: bool = True) -> dict:
@@ -494,7 +592,6 @@ def poll_events(driver, root=None, *, run_id: str, cwd=None,
     - 给了 `topics_root` 时把事件写进 `store.transcripts`（旁路，失败不炸）。
     """
     from agent_stack.agents.drivers import orca as ORCA
-    from agent_stack.store import transcripts as _TR
     rid = str(run_id or "").strip()
     if not rid:
         return {"ok": False, "events": [], "duplicates": 0,
@@ -510,92 +607,14 @@ def poll_events(driver, root=None, *, run_id: str, cwd=None,
         return {"ok": False, "events": [], "duplicates": 0,
                 "error": err or "Orca check 失败"}
     msgs = ORCA._messages(payload)
-    events: list[dict] = []
-    duplicates = 0
     with _locked(root):
         doc = load(root)
-        cursors = doc.setdefault("cursors", {})
-        cur = cursors.get(rid)
-        if not isinstance(cur, dict):
-            cur = {"seq": 0, "seen": []}
-            cursors[rid] = cur
-        seen = [str(x) for x in (cur.get("seen") or [])]
-        seen_set = set(seen)
-        for msg in msgs:
-            ev = normalize_message(msg)
-            mid = ev.get("message_id") or _fingerprint(ev)
-            ev["message_id"] = mid
-            if mid in seen_set:
-                duplicates += 1
-                continue
-            seen_set.add(mid)
-            seen.append(mid)
-            events.append(ev)
-            if ev["kind"] == "worker_done":
-                lk = _find_link_key(doc, task_id=ev.get("task_id") or "",
-                                    dispatch_id=ev.get("dispatch_id") or "")
-                link = (doc.get("links") or {}).get(lk) if lk else None
-                if isinstance(link, dict):
-                    link["status"] = "worker_done"
-                    link["outcome"] = ev.get("outcome") or "unknown"
-                    link["evidence"] = {
-                        "subject": ev.get("subject") or "",
-                        "body": (ev.get("body") or "")[:500],
-                        "files": list(ev.get("files") or []),
-                        "message_id": mid,
-                    }
-                    link["updated_at"] = time.time()
-                    ev["link_key"] = lk
-        cur["seq"] = int(cur.get("seq") or 0) + 1
-        cur["seen"] = seen[-2000:]
-        cur["updated_at"] = time.time()
+        events, duplicates, cursor_view = _ingest_orca_messages(msgs, doc, rid)
         save(root, doc)
-        cursor_view = {"seq": cur["seq"], "seen": len(cur["seen"])}
-    for ev in events:
-        if ev["kind"] in ("question", "escalation"):
-            try:
-                from agent_stack.flow import decision_gate as _DG
-                notice = {
-                    "type": ev["raw_type"], "subject": ev.get("subject") or "",
-                    "body": ev.get("body") or "",
-                    "task_id": ev.get("task_id") or "",
-                    "dispatch_id": ev.get("dispatch_id") or "",
-                    "approval_id": ev.get("approval_id") or "",
-                    "allowed_actions": list(ev.get("allowed_actions") or []),
-                    "person_only": bool(ev.get("person_only")),
-                    "message_id": ev.get("message_id") or "",
-                    "thread_id": ev.get("thread_id") or "",
-                }
-                gate = _DG.gate_from_orca_notice(
-                    notice, topic=topic_id, unit_id=unit_id, life=life)
-                g = (gate or {}).get("gate")
-                gid = (getattr(g, "gate_id", "")
-                       or (g.get("gate_id") if isinstance(g, dict) else ""))
-                ev["gate_id"] = str(gid or "")
-                ev["gate_result"] = str((gate or {}).get("result") or "")
-                ev["gate_status"] = str(
-                    getattr(g, "status", "")
-                    or (g.get("status") if isinstance(g, dict) else "") or "")
-                ev["awaiting_decision"] = True
-            except Exception as exc:  # noqa: BLE001（建 gate 失败留痕，不吞事件）
-                ev["gate_error"] = f"{type(exc).__name__}: {exc}"[:200]
-        if topics_root is not None:
-            try:
-                out_text = (ev.get("subject") or "") + "\n" + (ev.get("body") or "")
-                _TR.record(
-                    Path(topics_root), topic_id or "_adhoc",
-                    unit_id or f"orca:{ev.get('task_id') or rid}",
-                    role="worker", driver="orca",
-                    prompt=f"Orca {ev['kind']} task={ev.get('task_id') or '?'}",
-                    output=out_text.strip(), rc=0,
-                    session_id=ev.get("dispatch_id") or "",
-                    note=f"orca:{ev['kind']}",
-                    meta={"orca_event": ev})
-            except Exception as exc:  # noqa: BLE001（转录是旁路，失败留痕）
-                ev["transcript_error"] = f"{type(exc).__name__}: {exc}"[:200]
+    _enrich_orca_events(events, topic_id=topic_id, unit_id=unit_id,
+                        life=life, topics_root=topics_root, rid=rid)
     return {"ok": True, "events": events, "duplicates": duplicates,
             "cursor": cursor_view, "error": ""}
-
 
 # ── 存活语义与对账（只读观测，不改 Quad 状态）─────────────────
 def classify_liveness(link: dict, dispatch: dict | None = None, *,

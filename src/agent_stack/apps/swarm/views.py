@@ -1244,6 +1244,132 @@ def _guardrail_parse_replay(replay, kind_ledger: dict, state: dict):
     return None
 
 
+def _guardrail_scan_entry(entry, key: str, position: int, kind_ledger: dict,
+                          replay_state: dict, adj_latest: dict, GA) -> dict:
+    """解析单条转录的护栏命中与裁决（纯计数 helper，不改外层累计器）。"""
+    meta = entry.get("meta")
+    if meta is None:
+        meta = {}
+    if not isinstance(meta, dict):
+        return {"bad": 1}
+    found: list[tuple[str, list[str], int | None]] = []
+    for kind, field in (("input_prescreen", "input_prescreen"),
+                        ("output_tripwire", "guardrail_tripped")):
+        if field not in meta:
+            continue
+        kind_ledger[kind]["present_entries"] += 1
+        reasons, bad_items, bad_shape = _guardrail_reason_items(meta.get(field))
+        kind_ledger[kind]["bad_reason_items"] += bad_items
+        if bad_shape:
+            kind_ledger[kind]["bad_shapes"] += 1
+        if reasons:
+            found.append((kind, reasons, None))
+    replay = meta.get("session_items_guardrail")
+    if replay is not None:
+        kind_ledger["replay_prescreen"]["present_entries"] += 1
+        replay_found = _guardrail_parse_replay(
+            replay, kind_ledger, replay_state)
+        if replay_found is not None:
+            found.append(replay_found)
+    hit_kinds = [kind for kind, _r, _m in found]
+    verdicts, adj_bad, adj_orphan = _guardrail_adjudication(meta, hit_kinds)
+    meta_events = len(verdicts)
+    ledger_events = 0
+    applied_target = None
+    # 旁路账本最新裁决覆盖 meta 标记（后来的显式裁决）；指纹对不上
+    # 不应用，目标不在窗口/已漂移的行在 topic 收口计 unapplied 明说。
+    if hit_kinds and adj_latest:
+        target = (key, position, GA.entry_fingerprint(entry))
+        for kind, (word, _row) in adj_latest.get(target, {}).items():
+            if kind in hit_kinds:
+                # 来源计数：账本应用的 kind 事件数，覆盖 meta 时与
+                # meta_marked 重叠
+                ledger_events += 1
+                verdicts[kind] = word
+                applied_target = target
+            else:
+                adj_orphan += 1
+    return {"bad": 0, "found": found, "hit_kinds": hit_kinds,
+            "verdicts": verdicts, "meta_events": meta_events,
+            "adj_bad": adj_bad,
+            "adj_orphan": adj_orphan, "ledger_events": ledger_events,
+            "applied_target": applied_target}
+
+
+def _guardrail_replay_payload(replay_state: dict, replay_hits: int) -> dict:
+    checked = replay_state["replay_checked"]
+    return {
+        "checked_entries": checked,
+        "tripped_entries": replay_hits,
+        "clean_entries": replay_state["replay_clean"],
+        "error_entries": replay_state["replay_errors"],
+        "bad_shapes": replay_state["replay_bad_shapes"],
+        "trip_rate": (round(replay_hits / checked, 4) if checked else None),
+        "markers_total": replay_state["markers_total"],
+        "markers_known_entries": replay_state["markers_known"],
+        "markers_unknown_entries": replay_state["markers_unknown"],
+        "markers_distribution": replay_state["markers_dist"],
+        "avg_markers_per_checked": (
+            round(replay_state["markers_total"] / replay_state["markers_known"], 4)
+            if replay_state["markers_known"] else None),
+        "avg_markers_per_tripped": (
+            round(replay_state["markers_tripped_total"]
+                  / replay_state["markers_tripped_known"], 4)
+            if replay_state["markers_tripped_known"] else None),
+        "tripped_without_markers": replay_state["tripped_without_markers"],
+        "clean_with_markers": replay_state["clean_with_markers"],
+        "error_types": replay_state["replay_error_types"],
+    }
+
+
+def _guardrail_adjudication_payload(acc: dict, total_hits: int) -> dict:
+    adjudicated = acc["adjudicated"]
+    marked_fp = acc["marked_fp"]
+    return {
+        "adjudicated_events": adjudicated,
+        "adjudicated_entries": acc["adjudication_entries"],
+        "marked_false_positive_events": marked_fp,
+        "confirmed_events": acc["confirmed"],
+        "unknown_verdict_events": acc["unknown_verdict"],
+        "unadjudicated_events": total_hits - adjudicated,
+        "false_positive_rate": (
+            round(marked_fp / adjudicated, 4) if adjudicated else None),
+        "marked_false_positive_share_of_hits": (
+            round(marked_fp / total_hits, 4) if total_hits else None),
+        "bad_shapes": acc["adjudication_bad"],
+        "orphan_markers": acc["adjudication_orphan"],
+        "meta_marked_events": acc["adj_meta_events"],
+        "ledger_events": acc["adj_ledger_events"],
+        "ledger_rows": acc["adj_ledger_rows"],
+        "ledger_bad_rows": acc["adj_ledger_bad"],
+        "ledger_applied_targets": acc["adj_ledger_applied"],
+        "ledger_unapplied_targets": acc["adj_ledger_unapplied"],
+        "note": ("误报只认显式裁决：转录 meta 标记"
+                 "（guardrail_adjudication/guardrail_review/"
+                 "guardrail_false_positive）或旁路裁决账本"
+                 "（guardrail-adjudications.jsonl，第六十八批"
+                 "回写面，最新行覆盖 meta 标记、指纹对不上"
+                 "不应用计 unapplied）；未标记命中不推断误报"
+                 "或真阳性，无裁决样本时 false_positive_rate "
+                 "写 None"),
+    }
+
+
+def _guardrail_window_payload(names: list, topics_with_transcripts: int,
+                              keys_scanned: int, per_key_limit: int,
+                              truncated_keys: int,
+                              omitted_entries: int) -> dict:
+    return {
+        "topics_scanned": len(names),
+        "topics_with_transcripts": topics_with_transcripts,
+        "keys_scanned": keys_scanned,
+        "per_key_limit": per_key_limit,
+        "truncated_keys": truncated_keys,
+        "omitted_entries": omitted_entries,
+        "truncated": truncated_keys > 0,
+    }
+
+
 def guardrail_summary(store: TopicStore | None = None, name: str = "",
                       *, recent: int = 10,
                       per_key_limit: int = 200) -> dict:
@@ -1343,57 +1469,22 @@ def guardrail_summary(store: TopicStore | None = None, name: str = "",
             index_offset = (slot_entries - len(rows_in)
                             if isinstance(slot_entries, int) else 0)
             for pos, entry in enumerate(rows_in):
-                meta = entry.get("meta")
-                if meta is None:
-                    meta = {}
-                if not isinstance(meta, dict):
+                result = _guardrail_scan_entry(
+                    entry, key, index_offset + pos, kind_ledger,
+                    replay_state, adj_latest, GA)
+                if result["bad"]:
                     bad += 1
                     continue
                 scanned += 1
-                found: list[tuple[str, list[str], int | None]] = []
-                for kind, field in (("input_prescreen",
-                                     "input_prescreen"),
-                                    ("output_tripwire",
-                                     "guardrail_tripped")):
-                    if field not in meta:
-                        continue
-                    kind_ledger[kind]["present_entries"] += 1
-                    reasons, bad_items, bad_shape = \
-                        _guardrail_reason_items(meta.get(field))
-                    kind_ledger[kind]["bad_reason_items"] += bad_items
-                    if bad_shape:
-                        kind_ledger[kind]["bad_shapes"] += 1
-                    if reasons:
-                        found.append((kind, reasons, None))
-                replay = meta.get("session_items_guardrail")
-                if replay is not None:
-                    kind_ledger["replay_prescreen"]["present_entries"] += 1
-                    replay_found = _guardrail_parse_replay(
-                        replay, kind_ledger, replay_state)
-                    if replay_found is not None:
-                        found.append(replay_found)
-                hit_kinds = [kind for kind, _r, _m in found]
-                verdicts, adj_bad, adj_orphan = \
-                    _guardrail_adjudication(meta, hit_kinds)
-                adjudication_bad += adj_bad
-                adjudication_orphan += adj_orphan
-                adj_meta_events += len(verdicts)
-                # 旁路账本最新裁决覆盖 meta 标记（后来的显式
-                # 裁决）；指纹对不上不应用，目标不在窗口/已漂移
-                # 的行在 topic 收口计 unapplied 明说。
-                if hit_kinds and adj_latest:
-                    target = (key, index_offset + pos,
-                              GA.entry_fingerprint(entry))
-                    for kind, (word, _row) in adj_latest.get(
-                            target, {}).items():
-                        if kind in hit_kinds:
-                            # 来源计数：账本应用的 kind 事件数，
-                            # 覆盖 meta 时与 meta_marked 重叠
-                            adj_ledger_events += 1
-                            verdicts[kind] = word
-                            adj_applied_targets.add(target)
-                        else:
-                            adjudication_orphan += 1
+                found = result["found"]
+                hit_kinds = result["hit_kinds"]
+                verdicts = result["verdicts"]
+                adjudication_bad += result["adj_bad"]
+                adjudication_orphan += result["adj_orphan"]
+                adj_meta_events += result["meta_events"]
+                adj_ledger_events += result["ledger_events"]
+                if result["applied_target"] is not None:
+                    adj_applied_targets.add(result["applied_target"])
                 if verdicts:
                     adjudication_entries += 1
                 for word in verdicts.values():
@@ -1503,66 +1594,24 @@ def guardrail_summary(store: TopicStore | None = None, name: str = "",
         "by_driver_truncated": driver_trunc,
         "by_topic": topic_top, "by_topic_other": topic_other,
         "by_topic_truncated": topic_trunc,
-        "replay": {
-            "checked_entries": replay_checked,
-            "tripped_entries": hits["replay_prescreen"],
-            "clean_entries": replay_clean,
-            "error_entries": replay_errors,
-            "bad_shapes": replay_bad_shapes,
-            "trip_rate": (round(hits["replay_prescreen"]
-                                / replay_checked, 4)
-                          if replay_checked else None),
-            "markers_total": markers_total,
-            "markers_known_entries": markers_known,
-            "markers_unknown_entries": markers_unknown,
-            "markers_distribution": markers_dist,
-            "avg_markers_per_checked": (
-                round(markers_total / markers_known, 4)
-                if markers_known else None),
-            "avg_markers_per_tripped": (
-                round(markers_tripped_total / markers_tripped_known, 4)
-                if markers_tripped_known else None),
-            "tripped_without_markers": tripped_without_markers,
-            "clean_with_markers": clean_with_markers,
-            "error_types": replay_error_types,
-        },
-        "adjudication": {
-            "adjudicated_events": adjudicated,
-            "adjudicated_entries": adjudication_entries,
-            "marked_false_positive_events": marked_fp,
-            "confirmed_events": confirmed,
-            "unknown_verdict_events": unknown_verdict,
-            "unadjudicated_events": total_hits - adjudicated,
-            "false_positive_rate": (
-                round(marked_fp / adjudicated, 4) if adjudicated else None),
-            "marked_false_positive_share_of_hits": (
-                round(marked_fp / total_hits, 4) if total_hits else None),
-            "bad_shapes": adjudication_bad,
-            "orphan_markers": adjudication_orphan,
-            "meta_marked_events": adj_meta_events,
-            "ledger_events": adj_ledger_events,
-            "ledger_rows": adj_ledger_rows,
-            "ledger_bad_rows": adj_ledger_bad,
-            "ledger_applied_targets": adj_ledger_applied,
-            "ledger_unapplied_targets": adj_ledger_unapplied,
-            "note": ("误报只认显式裁决：转录 meta 标记"
-                     "（guardrail_adjudication/guardrail_review/"
-                     "guardrail_false_positive）或旁路裁决账本"
-                     "（guardrail-adjudications.jsonl，第六十八批"
-                     "回写面，最新行覆盖 meta 标记、指纹对不上"
-                     "不应用计 unapplied）；未标记命中不推断误报"
-                     "或真阳性，无裁决样本时 false_positive_rate "
-                     "写 None"),
-        },
-        "window": {
-            "topics_scanned": len(names),
-            "topics_with_transcripts": topics_with_transcripts,
-            "keys_scanned": keys_scanned,
-            "per_key_limit": per_key_limit,
-            "truncated_keys": truncated_keys,
-            "omitted_entries": omitted_entries,
-            "truncated": truncated_keys > 0,
-        },
+        "replay": _guardrail_replay_payload(
+            replay_state, hits["replay_prescreen"]),
+        "adjudication": _guardrail_adjudication_payload({
+            "adjudicated": adjudicated, "marked_fp": marked_fp,
+            "adjudication_entries": adjudication_entries,
+            "confirmed": confirmed, "unknown_verdict": unknown_verdict,
+            "adjudication_bad": adjudication_bad,
+            "adjudication_orphan": adjudication_orphan,
+            "adj_meta_events": adj_meta_events,
+            "adj_ledger_events": adj_ledger_events,
+            "adj_ledger_rows": adj_ledger_rows,
+            "adj_ledger_bad": adj_ledger_bad,
+            "adj_ledger_applied": adj_ledger_applied,
+            "adj_ledger_unapplied": adj_ledger_unapplied,
+        }, total_hits),
+        "window": _guardrail_window_payload(
+            names, topics_with_transcripts, keys_scanned, per_key_limit,
+            truncated_keys, omitted_entries),
         "note": ("input/output 只在命中时落 meta，检查分母未知"
                  "（checked_entries=None），hits_per_scanned_entry "
                  "不是检查命中率；回放面 checked/clean/errors 是真数；"

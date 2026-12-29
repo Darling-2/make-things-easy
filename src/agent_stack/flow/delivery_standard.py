@@ -126,28 +126,26 @@ def _safe_agg_file(agg: Path, rel: str) -> Path | None:
         return None
 
 
-def _evaluate_checks(store, topic: str, root_id: str) -> list[dict]:
-    tdir = store.dir(topic)
-    agg = tdir / "nodes" / root_id / "phase3_aggregated"
-    checks: list[dict] = []
-
+def _brief_check(store, topic: str) -> dict:
     brief = TB.load_brief(store, topic)
     brief_problems = validate_brief(brief) if brief else ["brief.missing"]
-    checks.append(_check(
+    return _check(
         "brief", "任务书完整（目标/交付物/验收标准/rubric/DoD）",
         bool(brief) and not brief_problems,
         "；".join(brief_problems[:3]) if brief_problems else
-        f"类型={brief.get('task_type')} 交付物={len(brief.get('deliverables') or [])}"))
+        f"类型={brief.get('task_type')} 交付物={len(brief.get('deliverables') or [])}")
 
+
+def _report_checks(agg: Path) -> list[dict]:
     report_path = agg / "report.md"
     report = ""
     try:
         report = report_path.read_text(encoding="utf-8", errors="replace")
     except OSError:
         report = ""
-    checks.append(_check("report", "汇总报告存在且非空", bool(report.strip()),
-                         f"{len(report)} 字符" if report.strip() else "缺少 report.md"))
-
+    checks = [_check("report", "汇总报告存在且非空", bool(report.strip()),
+                     f"{len(report)} 字符" if report.strip()
+                     else "缺少 report.md")]
     sections = parse_sections(report)
     missing_sections = [SECTION_LABELS[k] for k in SECTION_LABELS
                         if not _text(sections.get(k))]
@@ -156,20 +154,27 @@ def _evaluate_checks(store, topic: str, root_id: str) -> list[dict]:
         not missing_sections,
         ("缺少：" + "、".join(missing_sections)) if missing_sections
         else "四节齐全"))
+    return checks
 
+
+def _load_evidence(agg: Path):
     evidence_path = agg / "evidence.json"
-    evidence = None
     try:
-        evidence = json.loads(evidence_path.read_text(encoding="utf-8"))
+        return json.loads(evidence_path.read_text(encoding="utf-8"))
     except (OSError, ValueError):
-        evidence = None
+        return None
+
+
+def _evidence_check(evidence) -> dict:
     evidence_ok = (isinstance(evidence, dict)
                    and isinstance(evidence.get("manifest"), list)
                    and isinstance(evidence.get("scope"), dict))
-    checks.append(_check(
+    return _check(
         "evidence", "聚合证据完整（scope + manifest）", evidence_ok,
-        "evidence.json 可读" if evidence_ok else "evidence.json 缺失或形状不合法"))
+        "evidence.json 可读" if evidence_ok else "evidence.json 缺失或形状不合法")
 
+
+def _artifact_check(agg: Path, evidence) -> dict:
     manifest = evidence.get("manifest") if isinstance(evidence, dict) else None
     manifest = manifest if isinstance(manifest, list) else []
     artifact_problems: list[str] = []
@@ -199,7 +204,8 @@ def _evaluate_checks(store, topic: str, root_id: str) -> list[dict]:
         try:
             data = target.read_bytes()
         except OSError as exc:
-            artifact_problems.append(f"{rel} 读取失败：{type(exc).__name__}")
+            artifact_problems.append(
+                f"{rel} 读取失败：{type(exc).__name__}")
             continue
         if len(data) != size:
             artifact_problems.append(f"{rel} 字节数与 manifest 不一致")
@@ -207,11 +213,13 @@ def _evaluate_checks(store, topic: str, root_id: str) -> list[dict]:
             artifact_problems.append(f"{rel} sha256 与 manifest 不一致")
         if len(artifact_problems) >= 6:
             break
-    checks.append(_check(
+    return _check(
         "artifacts", "交付物已落盘且逐字节可校验", not artifact_problems,
         "；".join(artifact_problems[:4]) if artifact_problems
-        else f"{len(manifest)} 个产物 sha256 校验通过"))
+        else f"{len(manifest)} 个产物 sha256 校验通过")
 
+
+def _verification_check(evidence) -> dict:
     phase2 = str(evidence.get("phase2") or "") if isinstance(evidence, dict) else ""
     verify_text = ""
     if "## Verify Output" in phase2:
@@ -222,33 +230,41 @@ def _evaluate_checks(store, topic: str, root_id: str) -> list[dict]:
                 if isinstance(r, dict)]
     has_verify_material = bool(verify_text) or bool(run_rows)
     if not has_verify_material:
-        checks.append(_check(
+        return _check(
             "verification", "存在可复现的验收信号（运行级）", False,
             "未记录 phase2 验收输出或 task_runs（判不了，不当作已通过）",
-            required=True, applicable=False))
-    else:
-        failed_rows = [r for r in run_rows
-                       if r.get("verify_ok") is False
-                       and str(r.get("status") or "") == "completed"]
-        any_ok = bool(verify_text) or any(r.get("verify_ok") is True
-                                          for r in run_rows)
-        verify_ok = any_ok and not failed_rows
-        detail = ("phase2 验收输出存在" if verify_text else "") + (
-            ("；" if verify_text and run_rows else "")
-            + f"task_runs {len(run_rows)} 条")
-        if failed_rows:
-            detail += f"；{len(failed_rows)} 个已完成任务验收未通过"
-        checks.append(_check("verification", "存在可复现的验收信号（运行级）",
-                             verify_ok, detail))
+            required=True, applicable=False)
+    failed_rows = [r for r in run_rows
+                   if r.get("verify_ok") is False
+                   and str(r.get("status") or "") == "completed"]
+    any_ok = bool(verify_text) or any(r.get("verify_ok") is True
+                                      for r in run_rows)
+    verify_ok = any_ok and not failed_rows
+    detail = ("phase2 验收输出存在" if verify_text else "") + (
+        ("；" if verify_text and run_rows else "")
+        + f"task_runs {len(run_rows)} 条")
+    if failed_rows:
+        detail += f"；{len(failed_rows)} 个已完成任务验收未通过"
+    return _check("verification", "存在可复现的验收信号（运行级）",
+                  verify_ok, detail)
 
+
+def _evaluate_checks(store, topic: str, root_id: str) -> list[dict]:
+    tdir = store.dir(topic)
+    agg = tdir / "nodes" / root_id / "phase3_aggregated"
+    brief = TB.load_brief(store, topic)
+    evidence = _load_evidence(agg)
+    checks: list[dict] = [_brief_check(store, topic)]
+    checks.extend(_report_checks(agg))
+    checks.append(_evidence_check(evidence))
+    checks.append(_artifact_check(agg, evidence))
+    checks.append(_verification_check(evidence))
     checks.append(_final_verify_check(store, topic, root_id, brief))
-
     tree_ok, tree_detail, tree_degraded = _tree_check(store, topic, root_id)
     tree_row = _check("tree", "Unit 树无失败/未完成成员", tree_ok, tree_detail)
     tree_row["degraded"] = bool(tree_degraded)
     checks.append(tree_row)
     return checks
-
 
 def _final_verify_check(store, topic: str, root_id: str, brief: dict) -> dict:
     """干净快照复验检查项：只读 final_verify.json，不在此跑命令。

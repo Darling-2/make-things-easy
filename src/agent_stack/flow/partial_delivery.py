@@ -78,6 +78,91 @@ def parse_disposition_request(text) -> tuple[list[dict] | None, list[str]]:
     return out, []
 
 
+def _load_partial_file(path):
+    if not path.is_file():
+        return None, None, None, {
+            "applied": [],
+            "problems": ["没有 partial_delivery.json（无失败子 Unit 待处置）"]}
+    rec = read_json(path, None, errors="replace")
+    if not isinstance(rec, dict):
+        return None, None, None, {
+            "applied": [], "problems": ["partial_delivery.json 不是对象"]}
+    failed_rows = rec.get("failed")
+    if not isinstance(failed_rows, list) or not failed_rows:
+        return None, None, None, {
+            "applied": [], "problems": ["partial_delivery.json 没有 failed 记录"]}
+    rows = [dict(r) for r in failed_rows if isinstance(r, dict)]
+    idx_by_id = {str(r.get("unit_id") or ""): i
+                 for i, r in enumerate(rows)
+                 if str(r.get("unit_id") or "")}
+    return rec, rows, idx_by_id, None
+
+
+def _replacement_problem(uid: str, repl: str, by_unit: dict,
+                         parent_id: str) -> str:
+    if not repl:
+        return f"{uid}: replaced_by 缺替代 Unit ID"
+    ru = by_unit.get(repl)
+    if (ru is None or str(ru.phase or "") != "COMPLETED"
+            or ru.control_state == "retired"
+            or str(ru.superseded_by or "")
+            or str(ru.parent_id or "") != str(parent_id)
+            or repl == uid):
+        return f"{uid}: replaced_by={repl} 不是本父级活跃的已完成替代 Unit"
+    return ""
+
+
+def _validate_partial_entry(entry: dict, *, rows: list, idx_by_id: dict,
+                            by_unit: dict, parent_id: str, seen: set,
+                            problems: list[str], source: str):
+    uid = str(entry.get("unit_id") or "").strip()
+    if not uid:
+        problems.append("处置条目缺 unit_id")
+        return None
+    if uid in seen:
+        problems.append(f"重复处置同一失败子 Unit：{uid}")
+        return None
+    seen.add(uid)
+    if uid not in idx_by_id:
+        problems.append(f"不是本父级的失败子 Unit：{uid}")
+        return None
+    fu = by_unit.get(uid)
+    if fu is None:
+        problems.append(f"{uid}: Unit 账本中不存在")
+        return None
+    if str(fu.parent_id or "") != str(parent_id):
+        problems.append(f"{uid}: 归属父 Unit 不是 {parent_id}")
+        return None
+    row = rows[idx_by_id[uid]]
+    disp = str(entry.get("disposition") or "").strip()
+    if disp not in PARTIAL_DISPOSITIONS:
+        problems.append(f"{uid}: disposition 不合法：{disp!r}")
+        return None
+    unmet = [str(x).strip() for x in (entry.get("unmet_acceptance") or [])
+             if str(x).strip()]
+    if not unmet:
+        unmet = [str(x).strip() for x in
+                 (row.get("unmet_acceptance") or []) if str(x).strip()]
+    if disp in ("degraded", "pruned") and not unmet:
+        problems.append(f"{uid}: {disp} 必须列出未满足验收清单")
+        return None
+    repl = str(entry.get("replaced_by") or "").strip()
+    if disp == "replaced_by":
+        why = _replacement_problem(uid, repl, by_unit, parent_id)
+        if why:
+            problems.append(why)
+            return None
+    row.update({
+        "disposition": disp,
+        "unmet_acceptance": unmet[:20],
+        "replaced_by": repl if disp == "replaced_by" else "",
+        "disposed_at": time.strftime("%Y-%m-%d %H:%M:%S"),
+        "disposed_source": str(source or "parent")[:40],
+    })
+    return {"unit_id": uid, "disposition": disp,
+            "replaced_by": row["replaced_by"]}
+
+
 def apply_entries(store, topic: str, parent_id: str, entries: list[dict], *,
                   source: str = "parent") -> dict:
     """把处置声明写入父节点 partial_delivery.json（整批校验后一次落盘）。"""
@@ -85,19 +170,9 @@ def apply_entries(store, topic: str, parent_id: str, entries: list[dict], *,
     qs = QuadStore(store, topic)
     node = store.dir(topic) / "nodes" / parent_id
     path = node / "partial_delivery.json"
-    if not path.is_file():
-        return {"applied": [],
-                "problems": ["没有 partial_delivery.json（无失败子 Unit 待处置）"]}
-    rec = read_json(path, None, errors="replace")
-    if not isinstance(rec, dict):
-        return {"applied": [], "problems": ["partial_delivery.json 不是对象"]}
-    failed_rows = rec.get("failed")
-    if not isinstance(failed_rows, list) or not failed_rows:
-        return {"applied": [], "problems": ["partial_delivery.json 没有 failed 记录"]}
-    rows = [dict(r) for r in failed_rows if isinstance(r, dict)]
-    idx_by_id = {str(r.get("unit_id") or ""): i
-                 for i, r in enumerate(rows)
-                 if str(r.get("unit_id") or "")}
+    rec, rows, idx_by_id, early = _load_partial_file(path)
+    if early is not None:
+        return early
     try:
         by_unit = {u.unit_id: u for u in qs.list()}
     except Exception as exc:  # noqa: BLE001  # noqa: swallow（读不到账本=校验不了替代者，按拒绝上报）
@@ -107,60 +182,11 @@ def apply_entries(store, topic: str, parent_id: str, entries: list[dict], *,
     problems: list[str] = []
     seen: set[str] = set()
     for entry in entries or []:
-        uid = str(entry.get("unit_id") or "").strip()
-        if not uid:
-            problems.append("处置条目缺 unit_id")
-            continue
-        if uid in seen:
-            problems.append(f"重复处置同一失败子 Unit：{uid}")
-            continue
-        seen.add(uid)
-        if uid not in idx_by_id:
-            problems.append(f"不是本父级的失败子 Unit：{uid}")
-            continue
-        fu = by_unit.get(uid)
-        if fu is None:
-            problems.append(f"{uid}: Unit 账本中不存在")
-            continue
-        if str(fu.parent_id or "") != str(parent_id):
-            problems.append(f"{uid}: 归属父 Unit 不是 {parent_id}")
-            continue
-        row = rows[idx_by_id[uid]]
-        disp = str(entry.get("disposition") or "").strip()
-        if disp not in PARTIAL_DISPOSITIONS:
-            problems.append(f"{uid}: disposition 不合法：{disp!r}")
-            continue
-        unmet = [str(x).strip() for x in (entry.get("unmet_acceptance") or [])
-                 if str(x).strip()]
-        if not unmet:
-            unmet = [str(x).strip() for x in
-                     (row.get("unmet_acceptance") or []) if str(x).strip()]
-        if disp in ("degraded", "pruned") and not unmet:
-            problems.append(f"{uid}: {disp} 必须列出未满足验收清单")
-            continue
-        repl = str(entry.get("replaced_by") or "").strip()
-        if disp == "replaced_by":
-            if not repl:
-                problems.append(f"{uid}: replaced_by 缺替代 Unit ID")
-                continue
-            ru = by_unit.get(repl)
-            if (ru is None or str(ru.phase or "") != "COMPLETED"
-                    or ru.control_state == "retired"
-                    or str(ru.superseded_by or "")
-                    or str(ru.parent_id or "") != str(parent_id)
-                    or repl == uid):
-                problems.append(
-                    f"{uid}: replaced_by={repl} 不是本父级活跃的已完成替代 Unit")
-                continue
-        row.update({
-            "disposition": disp,
-            "unmet_acceptance": unmet[:20],
-            "replaced_by": repl if disp == "replaced_by" else "",
-            "disposed_at": time.strftime("%Y-%m-%d %H:%M:%S"),
-            "disposed_source": str(source or "parent")[:40],
-        })
-        applied.append({"unit_id": uid, "disposition": disp,
-                        "replaced_by": row["replaced_by"]})
+        item = _validate_partial_entry(
+            entry, rows=rows, idx_by_id=idx_by_id, by_unit=by_unit,
+            parent_id=parent_id, seen=seen, problems=problems, source=source)
+        if item is not None:
+            applied.append(item)
     if problems:
         return {"applied": [], "problems": problems}
     if not applied:
@@ -175,7 +201,6 @@ def apply_entries(store, topic: str, parent_id: str, entries: list[dict], *,
     except Exception:  # noqa: BLE001  # noqa: swallow（事件写入失败不回滚已落盘处置）
         pass
     return {"applied": applied, "problems": []}
-
 
 def apply_from_outputs(store, topic: str, parent_id: str, role: str,
                        tasks: list, runs: dict, *,

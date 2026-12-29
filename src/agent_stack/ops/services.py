@@ -889,9 +889,37 @@ def _mac_failed_units(*, run: _RunFn | None = None) -> list[str]:
 # ---------------------------------------------------------------------------
 
 
+def _windows_sam_user() -> str:
+    """Return the SAM account (domain/user) via Win32 GetUserNameExW.
+
+    The test harness strips USERNAME/USERDOMAIN from subprocess environments;
+    Task Scheduler needs a resolvable account for real schtasks runs, so query
+    the Win32 identity directly instead of relying on env vars.
+    """
+    if sys.platform != "win32":
+        return ""
+    try:
+        import ctypes
+
+        secur32 = ctypes.WinDLL("secur32", use_last_error=True)
+        size = ctypes.c_ulong(257)
+        buf = ctypes.create_unicode_buffer(257)
+        # NameSamCompatible = 2 -> DOMAIN\user (or MACHINE\user locally)
+        if secur32.GetUserNameExW(2, buf, ctypes.byref(size)):
+            return buf.value
+    except Exception:  # noqa: BLE001  # noqa: swallow（无 Win32 会话时回落环境变量）
+        pass
+    return ""
+
+
 def _windows_user() -> str:
     domain = os.environ.get("USERDOMAIN") or ""
-    user = os.environ.get("USERNAME") or getpass.getuser()
+    user = os.environ.get("USERNAME") or _windows_sam_user()
+    if not user:
+        try:
+            user = getpass.getuser()
+        except Exception:  # noqa: BLE001  # noqa: swallow（Windows 缺 pwd 时 getpass 不可用）
+            user = ""
     if domain and "\\" not in user and "@" not in user:
         return f"{domain}\\{user}"
     return user

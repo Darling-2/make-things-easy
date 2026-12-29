@@ -260,10 +260,14 @@ def _api():
     advapi32.SetNamedSecurityInfoW.argtypes = [
         LPCWSTR, DWORD, DWORD, c_void_p, c_void_p, c_void_p, c_void_p
     ]
-    advapi32.SetSecurityInfo.restype = DWORD
-    advapi32.SetSecurityInfo.argtypes = [
-        HANDLE, DWORD, DWORD, c_void_p, c_void_p, c_void_p, c_void_p,
+    advapi32.InitializeSecurityDescriptor.restype = BOOL
+    advapi32.InitializeSecurityDescriptor.argtypes = [c_void_p, DWORD]
+    advapi32.SetSecurityDescriptorDacl.restype = BOOL
+    advapi32.SetSecurityDescriptorDacl.argtypes = [
+        c_void_p, BOOL, c_void_p, BOOL,
     ]
+    advapi32.SetFileSecurityW.restype = BOOL
+    advapi32.SetFileSecurityW.argtypes = [LPCWSTR, DWORD, c_void_p]
     advapi32.SetEntriesInAclW.restype = DWORD
     advapi32.SetEntriesInAclW.argtypes = [
         DWORD, ctypes.POINTER(_EXPLICIT_ACCESS), c_void_p,
@@ -306,10 +310,6 @@ def _api():
     advapi32.FreeSid.restype = c_void_p
     advapi32.FreeSid.argtypes = [c_void_p]
 
-    kernel32.CreateFileW.restype = HANDLE
-    kernel32.CreateFileW.argtypes = [
-        LPCWSTR, DWORD, DWORD, c_void_p, DWORD, DWORD, HANDLE,
-    ]
     kernel32.GetCurrentProcess.restype = HANDLE
     kernel32.GetCurrentProcess.argtypes = []
     kernel32.CreateJobObjectW.restype = HANDLE
@@ -729,26 +729,37 @@ def apply_acl(
             _raise_win32(rc, f"SetEntriesInAclW({path})")
         no_propagate = bool(entry.get("no_propagate")) and not inheritance
         if no_propagate:
-            # SetNamedSecurityInfoW 会触发 NTFS 自动继承传播；祖先目录
-            # （如 C:\Users、临时目录）子树巨大，会把整个树重新扫描一遍
-            # 导致几分钟挂起。句柄版 SetSecurityInfo 只改对象自身 DACL，
-            # 不向子项传播，符合“仅给祖先补一条非继承 traverse ACE”。
-            handle = kernel32.CreateFileW(
-                _win32_path(path), 0x00040000 | 0x00020000, 7, None,
-                3, 0x02000000, None,
-            )
-            if not handle or handle == ctypes.c_void_p(-1).value:
+            # SetNamedSecurityInfoW / SetSecurityInfo 会触发自动继承传播：
+            # 给 C:\hostedtoolcache 这类祖先目录补一条非继承 ACE 也会
+            # 重新施加整棵子树继承模型，Python 工具链几万文件直接挂起。
+            # 老 API SetFileSecurityW 只写对象自身 DACL、不传播，正好用于
+            # 祖先目录的“仅遍历”ACE。
+            file_sd = ctypes.create_string_buffer(64)
+            file_sd.value = b"\x00" * 64
+            if not advapi32.InitializeSecurityDescriptor(
+                ctypes.byref(file_sd), 1
+            ):
                 err = ctypes.get_last_error()
                 if new_acl.value:
                     kernel32.LocalFree(new_acl)
                 if sd.value:
                     kernel32.LocalFree(sd)
-                _raise_win32(err, f"CreateFileW({path})")
-            rc = advapi32.SetSecurityInfo(
-                handle, 1, 0x00000004,
-                None, None, new_acl, None,
-            )
-            kernel32.CloseHandle(handle)
+                _raise_win32(err, f"InitializeSecurityDescriptor({path})")
+            if not advapi32.SetSecurityDescriptorDacl(
+                ctypes.byref(file_sd), True, new_acl, False
+            ):
+                err = ctypes.get_last_error()
+                if new_acl.value:
+                    kernel32.LocalFree(new_acl)
+                if sd.value:
+                    kernel32.LocalFree(sd)
+                _raise_win32(err, f"SetSecurityDescriptorDacl({path})")
+            if not advapi32.SetFileSecurityW(
+                _win32_path(path), 0x00000004, ctypes.byref(file_sd)
+            ):
+                rc = ctypes.get_last_error()
+            else:
+                rc = 0
         else:
             rc = advapi32.SetNamedSecurityInfoW(
                 _win32_path(path), 1, 0x00000004,

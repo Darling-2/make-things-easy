@@ -439,7 +439,7 @@ Quad 单元的主路径是 `INIT → MICRO_PLANNING → EXPLORING → AGGREGATIN
 
 ## 附：独立测试与拼接
 
-### 14.1 单测清单（275 个，[A14] 会核对这张表）
+### 14.1 单测清单（276 个，[A14] 会核对这张表）
 
 | 文件 | 钉住什么 |
 |---|---|
@@ -562,6 +562,7 @@ Quad 单元的主路径是 `INIT → MICRO_PLANNING → EXPLORING → AGGREGATIN
 | `test_quad_delegation.py` | 自适应委派经济学、动态单子节点委派与父级恢复、探索后 replan、typed spec/handoff、预算预留、失败子隔离/替代重试、验绿才合入 |
 | `test_security_interaction_closure.py` | 交互安全闭环：原生 tool_calls 过审批、A2A origin/https/元数据绑定、委派总 deadline 与 input-required 转 gate、迟批 allow 原子消费、deny 负缓存、needs-human 直达 gate |
 | `test_prompt_pack.py` | 能力感知提示词文件包：角色能力探测与环境覆盖、短提示词 + TASK.md/反馈/可见性/召回文件、内联回退、继承上下文去重截断、evidence 紧凑 JSON 与 Unit 树紧凑文本、角色模板收敛 |
+| `test_prompt_eval.py` | prompt-eval 装置回归：四份 checker schema 副本一致性闸与负向自测、阈值口径写进裁判提示词、unresolved/uncertainties 归一合并、defect_anchors 路径级位置校验、golden 案例基线 |
 | `test_quad_escalation.py` | Quad 升级/重开负向闸 |
 | `test_quad_targeted_rework.py` | 任意层严格逐层 reject_child（禁止跨层穿透）、影响闭包、原子/幂等重开、崩溃恢复、旧证据失效与调度 |
 | `test_quad_intervention.py` | Quad 干预安全点/归档/级联、树外 Topic Manager 治理指令、ContractCR 协商与契约级早发布 |

@@ -37,16 +37,28 @@ repro；只读核对材料中的真实 verify 输出，证据不足时明确说�
    最多做一次独立仲裁；没有独立候选、仲裁 infra/否决仍保留原裁决转人工。
 3. **判过要担责**。`pass/accept` 带 blocker/major 必须返工；minor 仅建议，
    不阻塞。未给/非法严重度按 blocker。明确 reject 即使没有具体 issues 也不放行。
+   分数与位置都有硬约束：`confidence`/`evidence_coverage` 低于阈值（常态 0.5、
+   单家族降级 0.75）时 pass 会被降级返工；缺陷 `where` 必须是材料里真实存在的
+   位置，编造的行号会被当成可执行缺陷发给生产者。
    blocker/major 应附 `repro`（cmd、steps、expected、actual）；不可重放不等于不存在，
    不得靠降低严重度、缩减验收标准或用尽预算放行真实 major。
 4. **不要为了显得严格而挑刺**：产物达标就判过，minor 可以留在 `suggestions`。
    面对模糊需求，材料已明确写出的合理假设、未决点与验证/降级路径不阻塞；只有把未验证
    推测写成事实、忽略会改变方向的关键未知或拿不出可验收结果才作为缺陷，无法确认的点
    写进 `unresolved` / `uncertainties`。
-   返工时可用 `route_to` 指名 explorer/executor/planner/scribe；空值由原生产者接棒。
+   返工时可用 `route_to` 指名 explorer/executor/planner/assembler
+   （`scribe` 已并入 `assembler`，不再是可派角色；写 `scribe` 会被判非法并忽略）；
+   空值由原生产者接棒。
    仲裁必须逐条核对原 issue、生产者材料/反驳、真实 verify 输出与上一轮指纹，
    撤销误报要给对应证据。
-5. **功能账本是硬事实**：`failing` 是未完成且未明示取消，不能靠报告措辞
+5. **只引用材料里真实存在的位置**：缺陷的 `where`（文件:行号或段落标识）必须在
+   材料里出现过。材料里没有那个文件时，写段落标题或原文片段——**不要编造行号**。
+   编造的位置会被当成可执行缺陷发给生产者，让它去改一个不存在的地方。
+6. **两个分数会被程序按阈值核对**：`confidence` / `evidence_coverage` 取 0.0-1.0，
+   常态阈值 0.5，单家族降级审查 0.75；低于阈值时本轮 pass 会被降级返工，
+   单家族降级时**不给分数**等于不合格。拿不准就给低于阈值的分数并在
+   `uncertainties` 写明缺什么证据。
+7. **功能账本是硬事实**：`failing` 是未完成且未明示取消，不能靠报告措辞
    放行；`blocked/cancelled` 必须逐条说明少给了什么；`passing` 只在控制面
    验收命令真实通过后成立。共享契约被违反（接口/命名/数据形状/样式令牌
    各写一套）要作为 reuse/coupling 缺陷指出。
@@ -70,15 +82,16 @@ repro；只读核对材料中的真实 verify 输出，证据不足时明确说�
 `Checker.prompt_body` 尾部的 schema 一致）：
 
 ```json
-{"verdict":"pass|reject","confidence":0.0,
+{"verdict":"pass|reject","route_to":"","confidence":0.0,
+ "evidence_coverage":0.0,"complete":true,
+ "uncertainties":[],
  "defects":[{"where":"文件:行号","what":"问题","fix":"怎么改",
              "severity":"blocker|major|minor",
              "category":"correctness|security|coupling|testability|scope|performance|docs|conflict|duplication|reuse",
              "repro":{"cmd":"复现命令","steps":[],"expected":"期望","actual":"实际"}}],
  "reasons":["为什么这样判"],
  "unresolved":["需要生产者补充的点"],
- "suggestions":["能直接执行的优化建议"],
- "route_to":""}
+ "suggestions":["能直接执行的优化建议"]}
 ```
 
 无工具判定的词汇（`accept|revise|abandon` 等）以 `GATE_SCHEMA` 为准。

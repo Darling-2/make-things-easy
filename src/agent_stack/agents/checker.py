@@ -83,6 +83,13 @@ def _as_defect(x) -> Defect:
     return Defect(what=str(x).strip()[:600])
 
 
+def _text_items(value) -> list[str]:
+    """把 list/tuple/标量统一成人读字符串列表（None/空 → []）。"""
+    if isinstance(value, (list, tuple)):
+        return [str(x) for x in value]
+    return [str(value)] if value else []
+
+
 def to_verdict(raw: dict, *, gate: str = "execute", round_no: int = 0) -> Verdict:
     """`ops/checker.judge()` 的 dict → 结构化 `Verdict`。
 
@@ -111,7 +118,11 @@ def to_verdict(raw: dict, *, gate: str = "execute", round_no: int = 0) -> Verdic
         verdict=verdict,
         defects=[str(x) for x in (raw.get("defects") or [])],
         reasons=[str(x) for x in (raw.get("reasons") or [])],
-        unresolved=[str(x) for x in (raw.get("questions") or raw.get("unresolved") or [])],
+        # uncertainties 与 unresolved 是同一件事的两种叫法（无工具判定用
+        # uncertainties，inspect 用 unresolved）：并集合并，两份都不丢。
+        unresolved=list(dict.fromkeys(
+            _text_items(raw.get("questions")) + _text_items(raw.get("unresolved"))
+            + _text_items(raw.get("uncertainties")))),
         confidence=float(raw.get("score") or 0) / 5.0 if raw.get("score")
                    else float(raw.get("confidence") or 0.0),
         auditor_model=str(raw.get("auditor_model") or ""),
@@ -424,14 +435,23 @@ class Checker(Agent):
                if executable else "- 只读核对给定 verify 输出；需要执行但证据不足就 reject\n")
             + "- 没有已知 blocker/major 且满足目标才给 pass；minor 只作建议\n"
             + ROUTE_TO_RULE + "\n"
+            + "- **只引用材料里真实存在的位置**：`where` 的文件:行号必须在材料里"
+            "出现过；没有那个文件就写段落标题或原文片段，不要编造行号\n"
+            + "- **分数会被程序按阈值核对**：confidence/evidence_coverage 取 "
+            "0.0-1.0，常态阈值 0.5、单家族降级 0.75；低于阈值 pass 会被降级返工，"
+            "降级审查里不给分数等于不合格\n"
             "- **不要为了显得严格而挑刺**：产物达标、继续改的收益小于代价时就放行\n\n"
             "# 输出\n"
-            '只输出 JSON：{"verdict":"pass|reject","confidence":0.0,'
+            "只输出 JSON（字段口径与 ops/checker.py 的 GATE_SCHEMA 一致；"
+            "本会话用 pass|reject 词汇，无工具判定用 accept|revise|abandon）：\n"
+            '{"verdict":"pass|reject","route_to":"","confidence":0.0,'
+            '"evidence_coverage":0.0,"complete":true,'
+            '"uncertainties":[],'
             '"defects":[{"where":"文件:行号","what":"问题","fix":"怎么改",'
             '"severity":"blocker|major|minor",'
-            '"category":"correctness|security|coupling|testability|scope|performance",'
+            '"category":"correctness|security|coupling|testability|scope|performance|docs|conflict|duplication|reuse",'
             '"repro":{"cmd":"复现命令","steps":[],"expected":"期望","actual":"实际"}}],'
-            '"reasons":[],"unresolved":[],"suggestions":[],"route_to":""}'
+            '"reasons":[],"unresolved":[],"suggestions":[]}'
         )
         return "\n\n".join(parts)
 

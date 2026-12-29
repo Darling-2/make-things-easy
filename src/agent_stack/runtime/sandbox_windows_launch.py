@@ -695,7 +695,8 @@ def apply_acl(
             _debug(f"acl skip existing appcontainer read {path}")
             continue
         if (readonly_grant and not entry.get("required")
-                and is_dir and not _tree_within_limit(path)):
+                and is_dir and entry.get("inherit", True)
+                and not _tree_within_limit(path)):
             print(
                 f"[agent-stack-windows] 跳过超大只读 PATH 树的 ACL 改写"
                 f"（fail-closed，不递归传播）：{path}",

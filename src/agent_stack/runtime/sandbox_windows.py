@@ -329,15 +329,34 @@ def _add_grant(grants: dict[str, dict[str, Any]], path: str, mask: int,
         entry["expected_kind"] = "file"
 
 
+ANCESTOR_TRAVERSE_MASK = GENERIC_EXECUTE | FILE_READ_ATTRIBUTES | SYNCHRONIZE
+
+
+def _add_ancestor_traverse(
+    grants: dict[str, dict[str, Any]], path: str,
+) -> None:
+    """给路径所有祖先目录补非继承的“仅遍历/读属性”ACE。
+
+    AppContainer 令牌没有 SeChangeNotifyPrivilege；用绝对路径 CreateProcess
+    时内核会对每个祖先目录做 traverse 检查，缺少 ACE 会直接
+    ERROR_ACCESS_DENIED（cmd.exe 报 "Access is denied."，即使目标文件本身
+    可读可执行）。ACE 不继承，不暴露兄弟目录内容。
+    """
+    current = ntpath.dirname(path)
+    while current and not is_drive_root(current):
+        _add_grant(
+            grants, current, ANCESTOR_TRAVERSE_MASK,
+            inherit=False, expected_kind="dir",
+        )
+        parent = ntpath.dirname(current)
+        if parent == current:
+            break
+        current = parent
+
+
 def _add_parent_traverse(grants: dict[str, dict[str, Any]], path: str) -> None:
     """精确文件的父目录只给遍历/读属性，不给列举目录内容。"""
-    parent = ntpath.dirname(path)
-    if parent and not is_drive_root(parent):
-        _add_grant(
-            grants, parent,
-            GENERIC_EXECUTE | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
-            inherit=True, expected_kind="dir",
-        )
+    _add_ancestor_traverse(grants, path)
 
 
 def _protected_system_roots() -> tuple[str, ...]:
@@ -395,8 +414,8 @@ def build_path_plan(
         path = validate_named_path(raw, wd, what)
         if any(is_within_path(path, root) for root in protected_roots):
             return
+        _add_ancestor_traverse(grants, path)
         if is_file:
-            _add_parent_traverse(grants, path)
             _add_grant(
                 grants, path,
                 READ_GRANT_MASK,
@@ -413,8 +432,8 @@ def build_path_plan(
 
     def add_write(raw: str, what: str, *, is_file: bool = False) -> None:
         path = validate_named_path(raw, wd, what)
+        _add_ancestor_traverse(grants, path)
         if is_file:
-            _add_parent_traverse(grants, path)
             _add_grant(
                 grants, path,
                 WRITE_GRANT_MASK,
@@ -478,7 +497,7 @@ def build_path_plan(
         path = validate_named_path(raw, wd, "hide_paths")
         parent = ntpath.dirname(path)
         if parent and not is_drive_root(parent):
-            _add_parent_traverse(grants, path)
+            _add_ancestor_traverse(grants, path)
         key = path_key(path)
         denies[key] = {
             "path": path,

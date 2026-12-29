@@ -16,7 +16,7 @@
 - **交付与观测**：任务书 `BRIEF.md`、转录与脱敏捕获、attempt 账本与策略阶梯、交付评分卡/RESULT.md、交付 outbox 幂等回执、控制台 `/console` 与只读驾驶舱（含 delivery-outbox 回执页）。
 
 **验证口径**：
-- 测试清单：`tests/unit/` **281** 个 `test_*.py` + `tests/` **75** 个顶层 `test*.py`（2026-12-30 实测，与 [TESTING-INVENTORY.md](TESTING-INVENTORY.md) 及 docscheck 计数闸一致）。
+- 测试清单：`tests/unit/` **282** 个 `test_*.py` + `tests/` **75** 个顶层 `test*.py`（2026-12-30 实测，与 [TESTING-INVENTORY.md](TESTING-INVENTORY.md) 及 docscheck 计数闸一致）。
 - 最新已提交基线（2026-12-30 质量优化批）本地 macOS 全量回归：**329 通过 / 0 失败 / 30 跳过**；PR/CI 以 GitHub Actions 实际结果为准。
 - 本轮（2026-12-30）复跑静态闸：`lint` 488 文件、`docscheck`、`privacy-scan` 1049 文件 0 命中、`arch-map.py --check` 0 失败、`entrypoint-check`、`test-architecture` 50/0 全绿（证据见 §7）。
 
@@ -367,7 +367,7 @@ driver/extras，缺失明确失败不伪造、不静默回退）。逐项：
 - **可靠性 attempt 账本缓存**（`b5c7ed2`）：账本读缓存消除
   O(n²) 重读（Windows CI 超时根因），`test_v273_calibration`
   增回归断言；与 Swarm 合并同批纳入。
-- 测试面：`tests/unit/test_swarm_*.py` 覆盖 Swarm 面；全仓 `tests/unit/` 280 个 + 顶层 75 个（§7）。
+- 测试面：`tests/unit/test_swarm_*.py` 覆盖 Swarm 面；全仓 `tests/unit/` 282 个 + 顶层 75 个（§7）。
 
 结构债如实标注：Swarm 视图与 doctor 已按模块拆分（入口为
 `apps/swarm_doctor.py` / `apps/swarm_views.py`，核心逻辑在 `apps/swarm/` 子模块），
@@ -459,7 +459,7 @@ driver/extras，缺失明确失败不伪造、不静默回退）。逐项：
 
 ## 7. 验证证据
 
-- 测试清单：`tests/unit/` **280** 个 `test_*.py` + `tests/` **75** 个顶层 `test*.py`
+- 测试清单：`tests/unit/` **282** 个 `test_*.py` + `tests/` **75** 个顶层 `test*.py`
   （2026-12-30 实测，与 [TESTING-INVENTORY.md](TESTING-INVENTORY.md) 及 docscheck 计数闸一致）。
 - 最新已提交基线（2026-12-30 质量优化批）本地 macOS 全量回归：`run-local`
   **329 通过 / 0 失败 / 30 跳过**；lint 487 文件、docscheck、privacy-scan

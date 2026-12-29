@@ -39,6 +39,7 @@
 - [系统审计发现：能力、缺陷与限制（6.62 时期快照）](AUDIT_FINDINGS_ZH.md)
 - [Swarm / Orca 复用对照表：adopt/adapt/reject 与功能面映射](SWARM_ORCA_REUSE_ZH.md)
 - [外部项目对照：缺点、优点与复用决策](EXTERNAL_REUSE_ZH.md)
+- [Alma 与成熟程序复用对照：ACP/herdr/magpie adopt/adapt/reject](ALMA_REUSE_ZH.md)
 - [自主进化闭环：设计记录与历史断点（feat/self-evolution）](SELF_EVOLUTION_ZH.md)
 
 ## 研究

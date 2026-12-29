@@ -1,5 +1,25 @@
 # 系统现状（STATUS）
 
+> **2026-12-29 A2A 服务端任务入口批次（本地提交，未 push）**：
+> 新增 `gateways/external/a2a_server.py`（纯 JSON-RPC 协议翻译，不 import
+> flow/apps）与 `apps/a2a_endpoint.py`（外部提交/任务视图/取消/ListTasks
+> 回调接线）；gateway 新增 `POST /v1/a2a`（兼容根路径 POST）实现 v1.0
+> `SendMessage`/`GetTask`/`CancelTask`/`ListTasks` 与旧斜杠方法
+> `message/send`、`tasks/get`、`tasks/cancel`：messageId 作幂等 request_id，
+> task id/contextId=topic 名；CancelTask 复用控制台 close（outcome=cancelled），
+> 已取消幂等、终态返回 -32002；错误码 -32700/-32600/-32601/-32602/-32603/
+> -32001/-32002；JSON-RPC 响应不盖 `schema_version` 并回 `A2A-Version` 头；
+> 流式/push 配置/扩展卡未实现（-32601，capabilities 不宣称）。
+> Agent Card 在配置 CARD_URL 时显式声明 supportedInterfaces（`/v1/a2a`，
+> 可用 `AGENT_STACK_CARD_A2A_URL` 覆盖）；`a2a_client` 修复 v1 兼容：解包
+> `SendMessageResponse` 的 `{"task"}`/`{"message"}`、v1 发送 ROLE_USER+纯
+> text part、`TASK_STATE_*` 的 completed/终态归一、StreamResponse 包装识别。
+> 测试：`test_agent_gateway` 增 A2A 服务端自环/幂等/取消/错误码/卡片声明，
+> `test_swarm_a2a_client` 增 v1 包装与请求形状断言；`integration-harness`
+> 38→43 项（A2A 服务端自环）。全量回归 **327 通过 / 0 失败 / 30 跳过**；
+> lint 478 文件、docscheck、arch-map、entrypoint、test-architecture 50/0、
+> privacy-scan 1032 文件 0 命中全绿。
+
 > **2026-12-29 四方向外部调研 P0/P1 落地批次（本地提交，未 push）**：
 > ① 可靠性（docs/research/reliability-20261229）：批量 Unit 更新（cas_many/reopen_many/
 > resume_many）引入事务 marker 崩溃回滚与坏 marker 隔离；Topic append_event 对齐文件锁

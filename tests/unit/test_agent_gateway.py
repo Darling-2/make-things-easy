@@ -202,6 +202,190 @@ def main() -> int:
                         }
                 check("外部 API 响应字段与快照一致（漂移须 bump SCHEMA_VERSION 并刷新快照）",
                       not drift, str(drift)[:400])
+
+                # ── A2A JSON-RPC 服务端入口 ─────────────────────────────
+                from agent_stack.gateways.external import a2a_client as A2AC
+                save_env = {k: os.environ.get(k) for k in (
+                    "AGENT_STACK_CARD_DESCRIPTION", "AGENT_STACK_CARD_URL",
+                    "AGENT_STACK_CARD_A2A_URL", "A2A_TEST_TOKEN")}
+                os.environ["AGENT_STACK_CARD_DESCRIPTION"] = "A2A 服务端接入测试"
+                os.environ["AGENT_STACK_CARD_URL"] = url
+                os.environ.pop("AGENT_STACK_CARD_A2A_URL", None)
+                os.environ["A2A_TEST_TOKEN"] = "tkn"
+                try:
+                    code, card = _call(
+                        url + "/.well-known/agent-card.json", token="tkn")
+                    check("Agent Card 声明 JSON-RPC 任务接口",
+                          code == 200 and card.get("supportedInterfaces") == [{
+                              "url": url + "/v1/a2a",
+                              "protocolBinding": "JSONRPC",
+                              "protocolVersion": "1.0.1",
+                          }], str(card)[:300])
+                    check("Agent Card 不宣称流式/push 能力",
+                          not (card.get("capabilities") or {}).get("streaming")
+                          and not (card.get("capabilities") or {}).get(
+                              "pushNotifications"),
+                          str(card.get("capabilities")))
+                    a2a_url = url + "/v1/a2a"
+                    code, body = _call(a2a_url, method="POST", payload={
+                        "jsonrpc": "2.0", "id": 1, "method": "SendMessage",
+                        "params": {"message": {
+                            "messageId": "a2a-msg-1", "role": "ROLE_USER",
+                            "parts": [{"text": "生成 A2A 服务端接入测试报告"}]}}})
+                    check("A2A 无 token 401", code == 401, f"{code} {body}")
+                    send_body = {
+                        "jsonrpc": "2.0", "id": 7, "method": "SendMessage",
+                        "params": {"message": {
+                            "messageId": "a2a-msg-1", "role": "ROLE_USER",
+                            "parts": [{"text": "生成 A2A 服务端接入测试报告"}]}},
+                    }
+                    code, body = _call(a2a_url, token="tkn", method="POST",
+                                       payload=send_body,
+                                       extra={"A2A-Version": "1.0"})
+                    task = (body.get("result") or {}).get("task") or {}
+                    task_id = str(task.get("id") or "")
+                    check("SendMessage 返回 v1 task 信封",
+                          code == 200 and body.get("jsonrpc") == "2.0"
+                          and body.get("id") == 7
+                          and "schema_version" not in body
+                          and task_id
+                          and (task.get("status") or {}).get("state")
+                          == "TASK_STATE_SUBMITTED", f"{code} {body}")
+                    code, body2 = _call(a2a_url, token="tkn", method="POST",
+                                        payload=send_body)
+                    dup_id = ((body2.get("result") or {}).get("task")
+                              or {}).get("id")
+                    check("同 messageId 重放幂等返回同一 task",
+                          code == 200 and dup_id == task_id, f"{body2}")
+                    code, body = _call(
+                        a2a_url, token="tkn", method="POST",
+                        payload={"jsonrpc": "2.0", "id": "g1",
+                                 "method": "GetTask",
+                                 "params": {"id": task_id}})
+                    got = body.get("result") or {}
+                    check("GetTask 直接返回 Task 且状态一致",
+                          code == 200 and got.get("id") == task_id
+                          and (got.get("status") or {}).get("state")
+                          == "TASK_STATE_SUBMITTED"
+                          and "task" not in got, f"{body}")
+                    a2a_card = A2AC.fetch_card(url, token_env="A2A_TEST_TOKEN")
+                    sent = A2AC.send_task(
+                        a2a_card, "通过 A2A 客户端提交的第二个任务",
+                        token_env="A2A_TEST_TOKEN")
+                    check("A2A client send_task 打通服务端 v1 入口",
+                          bool(sent.task_id) and sent.task_id != task_id
+                          and sent.state == "TASK_STATE_SUBMITTED",
+                          str(sent))
+                    polled = A2AC.get_task(a2a_card, sent.task_id,
+                                           token_env="A2A_TEST_TOKEN")
+                    check("A2A client get_task 归一化 TASK_STATE_*",
+                          polled.task_id == sent.task_id
+                          and polled.state == "TASK_STATE_SUBMITTED"
+                          and not polled.completed, str(polled))
+                    code, body = _call(
+                        a2a_url, token="tkn", method="POST",
+                        payload={"jsonrpc": "2.0", "id": 8,
+                                 "method": "ListTasks",
+                                 "params": {"pageSize": 100}})
+                    listed = body.get("result") or {}
+                    listed_ids = [t.get("id")
+                                  for t in listed.get("tasks") or []]
+                    check("ListTasks 返回分页字段与任务且默认不带 artifacts",
+                          code == 200 and task_id in listed_ids
+                          and sent.task_id in listed_ids
+                          and isinstance(listed.get("totalSize"), int)
+                          and listed.get("nextPageToken") == ""
+                          and all("artifacts" not in t
+                                  for t in listed.get("tasks") or []),
+                          str(listed)[:300])
+                    code, body = _call(
+                        a2a_url, token="tkn", method="POST",
+                        payload={"jsonrpc": "2.0", "id": 9,
+                                 "method": "CancelTask",
+                                 "params": {"id": task_id}})
+                    canceled = body.get("result") or {}
+                    check("CancelTask 关闭任务并返回 canceled 终态",
+                          code == 200
+                          and (canceled.get("status") or {}).get("state")
+                          == "TASK_STATE_CANCELED", str(body))
+                    code, body = _call(
+                        a2a_url, token="tkn", method="POST",
+                        payload={"jsonrpc": "2.0", "id": 10,
+                                 "method": "CancelTask",
+                                 "params": {"id": task_id}})
+                    check("CancelTask 已取消任务幂等",
+                          ((body.get("result") or {}).get("status")
+                           or {}).get("state") == "TASK_STATE_CANCELED",
+                          str(body))
+                    code, body = _call(
+                        a2a_url, token="tkn", method="POST",
+                        payload={"jsonrpc": "2.0", "id": 11,
+                                 "method": "CancelTask",
+                                 "params": {"id": "no-such-task"}})
+                    check("未知任务 CancelTask → -32001",
+                          code == 200
+                          and (body.get("error") or {}).get("code") == -32001,
+                          str(body))
+                    code, body = _call(
+                        a2a_url, token="tkn", method="POST",
+                        payload={"jsonrpc": "2.0", "id": 12,
+                                 "method": "SendMessage",
+                                 "params": {"message": {
+                                     "role": "ROLE_USER",
+                                     "parts": [{"text": "缺 messageId"}]}}})
+                    check("缺 messageId → -32602",
+                          (body.get("error") or {}).get("code") == -32602,
+                          str(body))
+                    code, body = _call(
+                        a2a_url, token="tkn", method="POST",
+                        payload={"jsonrpc": "2.0", "id": 13,
+                                 "method": "SendStreamingMessage",
+                                 "params": {}})
+                    check("未实现方法 → -32601（不假装流式）",
+                          (body.get("error") or {}).get("code") == -32601,
+                          str(body))
+                    req = urllib.request.Request(
+                        a2a_url, data=b"{bad-json",
+                        headers={"Content-Type": "application/json",
+                                 "Authorization": "Bearer tkn"},
+                        method="POST")
+                    try:
+                        with urllib.request.urlopen(req, timeout=10) as resp:
+                            raw_body = resp.read().decode("utf-8")
+                            parse_code = int(resp.status)
+                    except urllib.error.HTTPError as exc:
+                        raw_body = exc.read().decode("utf-8", "replace")
+                        parse_code = int(exc.code)
+                    try:
+                        parsed = json.loads(raw_body)
+                    except ValueError:
+                        parsed = {}
+                    check("非法 JSON 回 -32700 且不带 schema_version",
+                          parse_code == 200
+                          and (parsed.get("error") or {}).get("code") == -32700
+                          and "schema_version" not in parsed,
+                          f"{parse_code} {raw_body[:200]}")
+                    code, body = _call(
+                        a2a_url, token="tkn", method="POST",
+                        payload={"jsonrpc": "2.0", "id": 14,
+                                 "method": "message/send",
+                                 "params": {"message": {
+                                     "role": "user",
+                                     "messageId": "legacy-msg-1",
+                                     "parts": [{"kind": "text",
+                                                "text": "旧协议斜杠方法兼容任务"}]}}})
+                    legacy_task = body.get("result") or {}
+                    check("旧 message/send 兼容小写状态与 kind=task",
+                          code == 200 and legacy_task.get("id")
+                          and legacy_task.get("kind") == "task"
+                          and (legacy_task.get("status") or {}).get("state")
+                          == "submitted", str(body)[:300])
+                finally:
+                    for key, value in save_env.items():
+                        if value is None:
+                            os.environ.pop(key, None)
+                        else:
+                            os.environ[key] = value
             finally:
                 server.shutdown()
                 server.server_close()

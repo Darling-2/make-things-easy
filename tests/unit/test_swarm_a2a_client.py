@@ -370,6 +370,40 @@ check("真实 RPC 出口使用 PascalCase 方法和版本头",
       and sent_headers["A2A-Version"] == "1.0.1",
       f"{sent_payload} {sent_headers}")
 
+with _patch.object(A2A, "_request_json", return_value={
+        "result": {"task": {
+            "id": "task-v1", "contextId": "ctx-v1",
+            "status": {"state": "TASK_STATE_COMPLETED"},
+            "artifacts": [{"artifactId": "a1",
+                           "parts": [{"text": "v1 完成结果"}]}]}}}) as fake_rpc:
+    v1_result = A2A.send_task(v1_remote, "v1 任务", token_env="")
+sent_v1 = fake_rpc.call_args.kwargs["payload"]
+sent_msg = sent_v1["params"]["message"]
+check("v1 SendMessage 用 ROLE_USER 与纯 text part",
+      sent_msg["role"] == "ROLE_USER"
+      and sent_msg["parts"] == [{"text": "v1 任务"}]
+      and "kind" not in sent_msg["parts"][0]
+      and "type" not in sent_msg["parts"][0], str(sent_msg))
+check("v1 task 包装归一化且 completed 认 TASK_STATE_*",
+      v1_result.task_id == "task-v1"
+      and v1_result.state == "TASK_STATE_COMPLETED"
+      and v1_result.completed and v1_result.text == "v1 完成结果",
+      str(v1_result))
+with _patch.object(A2A, "_request_json", return_value={
+        "result": {"message": {
+            "messageId": "m-v1", "role": "ROLE_AGENT",
+            "parts": [{"text": "v1 同步回复"}]}}}):
+    msg_result = A2A.send_task(v1_remote, "v1 消息", token_env="")
+check("v1 message 包装归一化为 completed",
+      msg_result.completed and msg_result.text == "v1 同步回复",
+      str(msg_result))
+v1_event = A2A._stream_event(v1_remote, {
+    "statusUpdate": {"taskId": "task-v1",
+                     "status": {"state": "TASK_STATE_COMPLETED"}}})
+check("v1 StreamResponse statusUpdate 归一且终态识别",
+      v1_event.kind == "status" and v1_event.final,
+      str(v1_event))
+
 legacy_remote = A2A.validate_card({
     "name": "legacy-remote",
     "url": REMOTE_URL,

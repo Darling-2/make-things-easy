@@ -6,7 +6,9 @@
   2. Slack Events API / Slash Command 与 GitHub webhook 的 v0 / sha256
      验签、challenge、event_id / X-GitHub-Delivery 重放幂等；
   3. A2A client（拉卡 → message/send → tasks/get → pushNotificationConfig）
-     与 gateway /v1/a2a/push 回调接收、duplicate 判重；
+     与 gateway /v1/a2a/push 回调接收、duplicate 判重，以及 gateway
+     A2A 服务端 JSON-RPC 入口（SendMessage/GetTask/CancelTask/ListTasks）
+     的自环联调；
   4. transactional outbox 的幂等入队、claim 预增 attempts、指数退避、
      重试上限转 dead。
 无外网、无第三方依赖、不提交、不写仓库文件；运行结束清理临时目录。
@@ -191,10 +193,13 @@ def run_gateway_checks(gw_url: str, token: str) -> None:
     check("声明 bearer 且 gateway 配 token 时 card 200",
           code == 200 and body.get("securitySchemes", {}).get(
               "bearer", {}).get("scheme") == "bearer", f"{code} {body}")
-    check("card 不冒充未实现的 JSON-RPC 任务入口",
+    check("card 声明已实现的 JSON-RPC 任务入口且不冒充流式/push",
           isinstance(body, dict)
           and body.get("capabilities") == {}
-          and body.get("supportedInterfaces") == [],
+          and body.get("supportedInterfaces") == [{
+              "url": gw_url + "/v1/a2a",
+              "protocolBinding": "JSONRPC",
+              "protocolVersion": CARD.A2A_PROTOCOL_VERSION}],
           str({k: body.get(k) for k in
                ("capabilities", "supportedInterfaces", "url")}))
     check("card 含 v1.0.1 必填发现字段并保留旧 url/security",
@@ -353,6 +358,60 @@ def run_a2a_checks(gw_url: str, remote_url: str, token: str) -> None:
           f"{code5} {body5}")
     rows = PUSH.read_push_events(limit=10)
     check("push 账本只留一行", len(rows) == 1, str(len(rows)))
+
+
+def run_a2a_server_checks(gw_url: str, token: str) -> None:
+    print("[7] A2A server JSON-RPC 任务入口")
+    saved = {k: os.environ.get(k) for k in (
+        "AGENT_STACK_CARD_DESCRIPTION", "AGENT_STACK_CARD_URL",
+        "AGENT_STACK_CARD_A2A_URL")}
+    os.environ["AGENT_STACK_CARD_DESCRIPTION"] = "integration-harness A2A server"
+    os.environ["AGENT_STACK_CARD_URL"] = gw_url
+    os.environ.pop("AGENT_STACK_CARD_A2A_URL", None)
+    try:
+        card = A2A.fetch_card(gw_url, token_env="HARNESS_GW_TOKEN")
+        check("card 声明 /v1/a2a JSONRPC 接口",
+              card.supported_interfaces == [{
+                  "url": gw_url + "/v1/a2a",
+                  "protocolBinding": "JSONRPC",
+                  "protocolVersion": CARD.A2A_PROTOCOL_VERSION}],
+              str(card.supported_interfaces))
+        sent = A2A.send_task(card, "集成 harness A2A 服务端任务",
+                             token_env="HARNESS_GW_TOKEN")
+        check("client send_task 走服务端 v1 SendMessage",
+              bool(sent.task_id) and sent.state == "TASK_STATE_SUBMITTED",
+              str(sent))
+        got = A2A.get_task(card, sent.task_id, token_env="HARNESS_GW_TOKEN")
+        check("client get_task 轮询任务状态",
+              got.task_id == sent.task_id
+              and got.state == "TASK_STATE_SUBMITTED", str(got))
+        code, body, _ = _json_call(
+            gw_url + "/v1/a2a",
+            payload={"jsonrpc": "2.0", "id": 2, "method": "CancelTask",
+                     "params": {"id": sent.task_id}}, token=token)
+        state = ((body.get("result") or {}).get("status")
+                 or {}).get("state") if isinstance(body, dict) else ""
+        check("CancelTask 关闭任务返回 CANCELED",
+              state == "TASK_STATE_CANCELED", f"{code} {body}")
+        code, body, _ = _json_call(
+            gw_url + "/v1/a2a",
+            payload={"jsonrpc": "2.0", "id": 3, "method": "ListTasks",
+                     "params": {"pageSize": 10}}, token=token)
+        result = (body or {}).get("result") or {} \
+            if isinstance(body, dict) else {}
+        check("ListTasks 返回 tasks/nextPageToken/pageSize/totalSize",
+              code == 200
+              and isinstance(result.get("tasks"), list)
+              and result.get("nextPageToken") == ""
+              and result.get("pageSize") == 10
+              and isinstance(result.get("totalSize"), int),
+              f"{code} {str(body)[:200]}")
+    finally:
+        for key, value in saved.items():
+            if value is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = value
 
 
 def _outbox_backoff_and_dead_checks() -> None:
@@ -542,6 +601,7 @@ def main() -> int:
     try:
         run_gateway_checks(gw_url, token)
         run_a2a_checks(gw_url, remote_url, token)
+        run_a2a_server_checks(gw_url, token)
         run_outbox_checks()
         run_protocol_compat_checks()
     finally:

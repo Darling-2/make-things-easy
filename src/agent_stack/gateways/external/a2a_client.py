@@ -113,6 +113,14 @@ _V1_RPC_METHODS = {
 A2A_PROTOCOL_ENV = "AGENT_STACK_A2A_PROTOCOL"
 
 
+def canonical_state(state: str) -> str:
+    """A2A 状态归一：v1 ``TASK_STATE_*`` 与 v0.2 小写映射到同一词表。"""
+    text = str(state or "").strip().lower()
+    if text.startswith("task_state_"):
+        text = text[len("task_state_"):].replace("_", "-")
+    return {"cancelled": "canceled"}.get(text, text)
+
+
 @dataclass
 class RemoteCard:
     """校验过的远端 Agent Card（只留 client 要用的面）。"""
@@ -174,7 +182,7 @@ class A2AResult:
 
     @property
     def completed(self) -> bool:
-        return self.state == "completed"
+        return canonical_state(self.state) == "completed"
 
 
 @dataclass
@@ -811,9 +819,23 @@ def _parts_text(parts) -> list[str]:
     return out
 
 
+def _unwrap_result(result: dict) -> dict:
+    """v1 SendMessageResponse：``{"task": ...}`` / ``{"message": ...}``
+    包装解到内层对象；旧版直接 Task/Message 形状原样返回。"""
+    task = result.get("task")
+    if isinstance(task, dict):
+        return task
+    message = result.get("message")
+    if isinstance(message, dict) and "status" not in result \
+            and "parts" not in result:
+        return message
+    return result
+
+
 def _normalize_result(card: RemoteCard, result: dict, *,
                       skill_id: str = "", message_id: str = "") -> A2AResult:
     """Task 或 Message 形状 → A2AResult。认不出形状当场报错。"""
+    result = _unwrap_result(result)
     kind = _text(result.get("kind"))
     if kind == "message" or ("parts" in result and "status" not in result):
         return A2AResult(
@@ -864,15 +886,20 @@ def _message_params(card: RemoteCard, text: str,
             f"card {card.name!r} 未声明 skill {skill_id!r}"
             f"（声明了：{card.skill_ids() or '无'}），联网前拒绝")
     message_id = uuid.uuid4().hex
-    params: dict = {"message": {
-        "role": "user", "messageId": message_id,
-        "parts": [{"kind": "text", "text": text}],
-    }}
+    if _protocol_dialect(card) == "v1":
+        # v1.0 文本 part 用 text 内容字段、role 用枚举名 ROLE_USER；
+        # 不塞 kind/type 这类 v0.2 扩展字段（严格 ProtoJSON 会拒收）。
+        params: dict = {"message": {
+            "role": "ROLE_USER", "messageId": message_id,
+            "parts": [{"text": text}],
+        }}
+    else:
+        params = {"message": {
+            "role": "user", "messageId": message_id,
+            "parts": [{"kind": "text", "text": text}],
+        }}
     if skill_id:
         params["metadata"] = {"skillId": skill_id}
-    if _protocol_dialect(card) == "v1":
-        # v1.0 文本 part 用 type；保留 kind 仅为旧服务端兼容。
-        params["message"]["parts"][0]["type"] = "text"
     return params, message_id
 
 
@@ -1055,8 +1082,20 @@ def send_task(card: RemoteCard, text: str, *, skill_id: str = "",
     return normalized
 
 
+def _unwrap_stream_result(result: dict) -> dict:
+    """v1 StreamResponse（task/statusUpdate/artifactUpdate/message）→
+    旧 kind 形状；无法识别的形状原样返回交给后续严格校验。"""
+    for key, kind in (("task", ""), ("statusUpdate", "status-update"),
+                      ("artifactUpdate", "artifact-update")):
+        inner = result.get(key)
+        if isinstance(inner, dict):
+            return {**inner, "kind": kind} if kind else inner
+    return result
+
+
 def _stream_event(card: RemoteCard, result: dict) -> A2AStreamEvent:
     """一条 SSE result → A2AStreamEvent。认不出形状当场报错。"""
+    result = _unwrap_stream_result(result)
     kind = _text(result.get("kind"))
     if kind == "artifact-update":
         artifact = result.get("artifact")
@@ -1083,7 +1122,7 @@ def _stream_event(card: RemoteCard, result: dict) -> A2AStreamEvent:
             text="\n".join(_parts_text(msg.get("parts")))
             if isinstance(msg, dict) else "",
             final=result.get("final") is True
-            or state in _TERMINAL_STATES, raw=result)
+            or canonical_state(state) in _TERMINAL_STATES, raw=result)
     if kind == "message" or ("parts" in result and "status" not in result):
         return A2AStreamEvent(
             kind="message", task_id=_text(result.get("taskId")),
@@ -1095,7 +1134,8 @@ def _stream_event(card: RemoteCard, result: dict) -> A2AStreamEvent:
         return A2AStreamEvent(
             kind="task", task_id=snap.task_id,
             context_id=snap.context_id, state=snap.state, text=snap.text,
-            final=snap.state in _TERMINAL_STATES, raw=result)
+            final=canonical_state(snap.state) in _TERMINAL_STATES,
+            raw=result)
     raise A2AClientError(
         "bad_shape",
         f"{card.name} SSE 事件 kind={kind or '(缺失)'} 不认识，拒绝猜形状")
@@ -1483,9 +1523,9 @@ def dispatch_result(result: A2AResult, *, goal: str = "",
 
 
 __all__ = ["A2AClientError", "RemoteCard", "A2AResult", "A2AStreamEvent",
-           "fetch_card", "validate_card", "send_task", "send_task_stream",
-           "get_task", "result_to_intake", "dispatch_result",
-           "clear_oauth_token_cache", "A2A_PROTOCOL_ENV",
+           "canonical_state", "fetch_card", "validate_card", "send_task",
+           "send_task_stream", "get_task", "result_to_intake",
+           "dispatch_result", "clear_oauth_token_cache", "A2A_PROTOCOL_ENV",
            "PUSH_PRIVATE_URL_ENV", "A2A_PROTOCOL_VERSION",
            "_push_config", "_validate_push_url", "_protocol_dialect",
            "_rpc_method", "_rpc_headers",

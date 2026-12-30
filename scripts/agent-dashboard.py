@@ -495,33 +495,79 @@ def _take_rate_limit(hits: dict, ip: str, limit: int) -> bool:
 
 
 def _cockpit_action(payload: dict) -> dict:
-    """驾驶舱动作白名单：pause/resume/accept/nh_do/nh_recover。
+    """驾驶舱动作白名单：submit/pause/resume/steer/accept/reject/
+    nh_do/nh_recover。
 
-    全部走既有受控机制（quad_intervention / human_actions /
-    acceptance），页面不发明第二条控制路径；未知动作明确拒绝。
+    全部走既有受控机制（intake / quad_intervention / intervention /
+    human_actions / acceptance），页面不发明第二条控制路径；未知
+    动作明确拒绝。who 固定服务端 "web"，不信请求体自报身份
+    （审计身份不可冒充，与 console 动作同纪律）。
     """
     try:
         from agent_stack.store.topic import TopicStore
         act = str(payload.get("action") or "")
         task = str(payload.get("task") or "")
         store = TopicStore()
+        if act == "submit":
+            # 与 console _action_submit 同源：同一 intake、origin
+            # 固定 human，channel 标明来自驾驶舱。
+            from agent_stack.flow import intake
+            goal = str(payload.get("goal") or "").strip()
+            if not goal:
+                return {"ok": False, "why": "目标为空：先写一句要系统"
+                                           "做什么"}
+            r = intake.submit(goal, origin="human",
+                              submitted_by="web",
+                              channel="cockpit", store=store)
+            return {"ok": True, "topic": r.topic.name,
+                    "phase": r.topic.phase,
+                    "priority": r.priority, "preempted": r.preempted}
         if act == "pause":
             from agent_stack.apps import cockpit as CK
-            return CK.pause_task(store, task, who="web")
+            return CK.pause_task(
+                store, task, who="web",
+                instruction=str(payload.get("instruction") or ""))
         if act == "resume":
             from agent_stack.apps import cockpit as CK
             return CK.resume_task(store, task, who="web")
+        if act == "steer":
+            from agent_stack.apps import cockpit as CK
+            return CK.steer_task(
+                store, task, str(payload.get("message") or ""),
+                who="web")
         if act == "accept":
             from agent_stack.apps import acceptance as AC
-            return AC.accept(store, task, who="web")
+            return AC.accept(store, task, who="web",
+                             note=str(payload.get("note") or ""))
+        if act == "reject":
+            from agent_stack.apps import acceptance as AC
+            return AC.reject(store, task, who="web",
+                             reason=str(payload.get("reason") or ""))
         if act == "nh_do":
+            from agent_stack.apps import cockpit as CK
             from agent_stack.flow import human_actions as HA
             op = str(payload.get("op") or "")
             iid = str(payload.get("id") or "")
+            note = str(payload.get("note") or "")
             if op == "resolve":
-                return HA.resolve(iid, who="web")
+                # choice=结构化业务选项 id，落 resolved.choice
+                # 供消费端读（如个人提案 approve→立项）。
+                return HA.resolve(
+                    iid, note=note, who="web",
+                    choice=str(payload.get("choice") or ""))
+            if op in ("allow", "deny"):
+                # gate 镜像行真裁决：option 直达 decision_gate，
+                # 只打收据不放行是此前 Web 面死路。
+                return HA.resolve(iid, note=note, option=op, who="web")
+            if op == "gate_option":
+                # gate 自定义裁决选项（provided 等）：option id
+                # 由 human_actions 校验（pending gate + 选项集），
+                # 非法明确拒绝，不打假收据。
+                return HA.resolve(
+                    iid, note=note, who="web",
+                    option=str(payload.get("option") or ""))
             if op == "snooze":
-                return HA.snooze(iid, "168h", who="web")
+                return HA.snooze(iid, CK.SNOOZE_DURATION, who="web")
             if op == "retry":
                 return HA.retry(iid, who="web")
             return {"ok": False, "why": f"未知待人工动作：{op!r}"}
@@ -1042,8 +1088,13 @@ class Handler(BaseHTTPRequestHandler):
     def _route_cockpit(self, page: str, _query) -> None:
         # 任务驾驶舱：与 CLI `flow.py cockpit` 同一份人读投影
         # （apps/cockpit TaskCockpit v1），前端只渲染不算状态。
+        # recent_done 分区是验收入口：closed 任务不在 tasks 主列表，
+        # 不带它驾驶舱的 accept/reject 永远等不到数据（死链）。
         from agent_stack.apps import cockpit as _CK
-        self._send_json(page, lambda: _CK.snapshot())
+        self._send_json(
+            page,
+            lambda: _CK.snapshot(
+                recent_done_limit=_CK.RECENT_DONE_LIMIT))
 
     def _route_tasks_topology(self, page: str, _query) -> None:
         # 每个 任务（epic/topic）一张拓扑：立项→分解→工作流全长在同一张图里，

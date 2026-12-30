@@ -921,11 +921,14 @@ def _personal_due() -> bool:
 
 
 def _consume_personal_proposals(store: TopicStore, *, log=None) -> int:
-    """已批准的个人提案 → 立项（主人点「已处理」+note）。
+    """已批准的个人提案 → 立项（主人点选项或「已处理」+note）。
 
-    note 含「推进/批准/同意」→ 按行内 `goal` 全文自主立项（origin=
-    autonomous，跳复杂度闸——提案已过检查者评审）；note 含「不/拒绝/否」
-    → 只归档。行打 consumed 标记，幂等不重复处理。
+    判定优先读结构化 ``resolved.choice``（approve→立项、
+    reject→归档，驾驶舱点选项即落账）；无 choice 的旧行才走
+    note 关键词兜底（含「推进/批准/同意」→立项，含「不/拒绝/否」
+    →归档）。立项按行内 `goal` 全文（origin=autonomous，跳
+    复杂度闸——提案已过检查者评审）。行打 consumed 标记，
+    幂等不重复处理；choice 存在但未知时不消费、不猜。
     """
     from agent_stack.ports import state as PSTATE
     from agent_stack.flow import intake
@@ -951,11 +954,16 @@ def _consume_personal_proposals(store: TopicStore, *, log=None) -> int:
             note = str(res.get("note") or "")
             if not (res.get("at") or res.get("by")):
                 continue
-            if any(w in note for w in ("不做", "拒绝", "否", "取消", "算了")):
+            choice = str(res.get("choice") or "").strip()
+            if choice and choice not in ("approve", "reject"):
+                continue  # 未知 choice 不猜，留待人复核
+            if choice == "reject" or (not choice and any(
+                    w in note for w in ("不做", "拒绝", "否", "取消", "算了"))):
                 r["consumed"] = {"at": now(), "decision": "rejected"}
                 done += 1
                 log("  · 主人婉拒个人提案，已归档")
-            elif any(w in note for w in ("推进", "批准", "同意", "做", "ok", "OK")):
+            elif choice == "approve" or (not choice and any(
+                    w in note for w in ("推进", "批准", "同意", "做", "ok", "OK"))):
                 goal = str(r.get("goal") or "").strip()
                 if goal:
                     ir = intake.submit(goal, origin=Origin.AUTONOMOUS.value,

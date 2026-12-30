@@ -364,6 +364,19 @@ def _loop(st) -> int:
 
 
 # ── 子命令 ──────────────────────────────────────────────────
+def _lease_refusal(args) -> int:
+    """租约被常驻推进器占着时的拒绝：给真实下一步，不裸抛 why。"""
+    from agent_stack.apps.user_error import UserError
+    return _fail(UserError(
+        code="invalid_state",
+        what="已有推进器在开车，单次推进不启动（不会双跑）",
+        why="已有推进器在开车：跨引擎租约被常驻推进器持有，它会自动接手推进",
+        next_cmd="python3 scripts/flow.py cockpit（看它推进到哪）；"
+                 "确要手动推先停常驻："
+                 "systemctl --user stop agent-flow"), args,
+        extra={"topic": getattr(args, "topic", "")})
+
+
 def cmd_run(args) -> int:
     from agent_stack.flow import runner as R
     from agent_stack.ops import loopd as LOOPD
@@ -377,11 +390,13 @@ def cmd_run(args) -> int:
     # 常驻循环在跑时把活让给它——两个进程同时推同一批 topic 会各起一条
     # 会话、互相覆盖相位；急停旗在时谁都不接活（halt 对 CLI 同样成立）。
     if LOOPD.halted():
-        print(json.dumps(
-            {"ok": False,
-             "why": "急停旗在（life/HALTED）：flow run 不接活；先解除急停"},
-            ensure_ascii=False))
-        return 1
+        from agent_stack.apps.user_error import UserError
+        return _fail(UserError(
+            code="invalid_state",
+            what="系统处于急停状态，run 不接活",
+            why="急停旗在（life/HALTED）",
+            next_cmd="agent-stack resume（解除急停并恢复推进器）"
+                     "后重跑本命令"), args)
 
     # 后端缺失时明确报错，不进推进器制造 phase=running 假象（会话必死、
     # 只会烧 infra 连败计数）。顺序在急停/legacy/租约之后：那些显式
@@ -391,14 +406,22 @@ def cmd_run(args) -> int:
         backend = SHELL.backend_status()
         if backend["ok"]:
             return False
-        print(json.dumps(
-            {"ok": False, "topic": args.topic, "backend": backend,
-             "why": f"agent 后端不可用，拒绝推进：{backend['why']}",
-             "hint": backend["hint"]},
-            ensure_ascii=False))
+        from agent_stack.apps.user_error import UserError
+        _fail(UserError(
+            code="backend_unavailable",
+            what="agent 后端不可用，拒绝推进（不制造假 running）",
+            why=str(backend["why"]),
+            next_cmd=str(backend["hint"])
+                     or "python3 scripts/flow.py setup --init"), args,
+            extra={"topic": args.topic, "backend": backend,
+                   "hint": backend["hint"]})
         return True
 
     if args.topic:
+        if not st.exists(args.topic):
+            # 不存在 ≠ legacy：store.load 对不存在返回 phase=legacy
+            # 占位，先查 exists 才不会把拼错名字误报成引擎退役。
+            return _topic_not_found(args.topic, args)
         topic = st.load(args.topic)
         from agent_stack.flow import engine_router as ENGINE
         engine = ENGINE.engine_of(topic)
@@ -406,20 +429,18 @@ def cmd_run(args) -> int:
             # 经典相位机已整体拆除（见 CHANGELOG）：旧 topic 只剩账本，
             # 没有推进器。旧代码在这里调已删除的 R.run_topic 会炸
             # AttributeError——显式说清，不给假入口。
-            print(json.dumps(
-                {"ok": False, "topic": args.topic,
-                 "why": "legacy 引擎已退役删除（Quad 为唯一引擎）："
-                        "该 topic 只保留账本，不再有推进器"},
-                ensure_ascii=False))
-            return 1
+            from agent_stack.apps.user_error import UserError
+            return _fail(UserError(
+                code="invalid_state",
+                what=f"任务 {args.topic} 是 legacy 任务，没有推进器",
+                why="legacy 引擎已退役删除（Quad 为唯一引擎），"
+                    "该 topic 只保留账本",
+                next_cmd='python3 scripts/flow.py submit "<原目标>"'
+                         "（以 Quad 重新提交）"), args,
+                extra={"topic": args.topic})
         lease = LOOPD.acquire("flow-cli", log=_log)
         if lease is None:
-            print(json.dumps(
-                {"ok": False, "topic": args.topic,
-                 "why": "已有推进器在开车（租约被占）：单次推进不启动；"
-                        "要手动推先停 agent-flow 服务"},
-                ensure_ascii=False))
-            return 1
+            return _lease_refusal(args)
         try:
             if _backend_refusal():
                 return 1
@@ -435,12 +456,7 @@ def cmd_run(args) -> int:
 
     lease = LOOPD.acquire("flow-cli", log=_log)
     if lease is None:
-        print(json.dumps(
-            {"ok": False,
-             "why": "已有推进器在开车（租约被占）：单次推进不启动；"
-                    "要手动推先停 agent-flow 服务"},
-            ensure_ascii=False))
-        return 1
+        return _lease_refusal(args)
     try:
         if _backend_refusal():
             return 1
@@ -463,6 +479,33 @@ def _is_interactive_cli(args) -> bool:
         return bool(sys.stdout.isatty()) and not getattr(args, "json", False)
     except Exception:  # noqa: BLE001  # noqa: swallow（判不了 tty 就按机器输出，脚本解析不受影响）
         return False
+
+
+def _fail(err, args=None, extra: dict | None = None) -> int:
+    """用户可见错误的统一出口（老命令与人话动词同契约）。
+
+    人读模式（tty 且未 --json）打三段人话到 stderr；机器模式打
+    结构化 JSON（含 error.code/what/why/next），并保留旧顶层
+    ``why``/``next`` 字段兼容既有脚本解析。返回契约退出码。
+    """
+    payload = err.to_dict()
+    payload["why"] = err.why or err.what
+    payload["next"] = err.next_cmd
+    if extra:
+        payload.update(extra)
+    if _is_interactive_cli(args):
+        print(err.render(), file=sys.stderr)
+    else:
+        print(json.dumps(payload, ensure_ascii=False))
+    return err.exit_code
+
+
+def _topic_not_found(name: str, args=None) -> int:
+    from agent_stack.apps.user_error import not_found
+    return _fail(not_found(
+        "任务", name,
+        list_cmd="python3 scripts/flow.py cockpit"
+                 "（先看任务列表，确认名字）"), args)
 
 
 def _submit_advance(topic_name: str) -> dict:
@@ -527,8 +570,10 @@ def cmd_submit(args) -> int:
     from agent_stack.contracts import Origin
     origin = args.origin
     if origin not in {x.value for x in Origin}:
-        print(f"未知来源：{origin}", file=sys.stderr)
-        return 2
+        from agent_stack.apps.user_error import invalid_choice
+        return _fail(invalid_choice(
+            "来源 --origin ", origin,
+            sorted(x.value for x in Origin)), args)
     store = _store()
     r = intake.submit(args.goal, origin=origin, skip_complexity_gate=args.force,
                       submitted_by=args.by or os.environ.get("USER", "cli"),
@@ -558,9 +603,7 @@ def cmd_brief(args) -> int:
     store = _store()
     name = args.name
     if not store.exists(name):
-        print(json.dumps({"ok": False, "why": f"topic 不存在：{name}"},
-                         ensure_ascii=False))
-        return 1
+        return _topic_not_found(name, args)
     brief = TB.load_brief(store, name) or TB.ensure_brief(store, name)
     if args.json:
         print(json.dumps({"ok": True, "topic": name, "brief": brief,
@@ -578,9 +621,7 @@ def cmd_result(args) -> int:
     store = _store()
     name = args.name
     if not store.exists(name):
-        print(json.dumps({"ok": False, "why": f"topic 不存在：{name}"},
-                         ensure_ascii=False))
-        return 1
+        return _topic_not_found(name, args)
     card = DS.result_card(store, name)
     if args.json:
         print(json.dumps(card, ensure_ascii=False, indent=1))
@@ -591,6 +632,8 @@ def cmd_result(args) -> int:
 
 def cmd_retry(args) -> int:
     """把人处理过的判死 topic 放回流程。规则都在 `intake.retry` 里。"""
+    if not _store().exists(args.name):
+        return _topic_not_found(args.name, args)
     from agent_stack.flow import intake
     ok, why = intake.retry(_store(), args.name, phase=args.phase or "",
                            by=args.by or os.environ.get("USER", "cli"),
@@ -604,11 +647,17 @@ def cmd_retry(args) -> int:
 def cmd_reorder(args) -> int:
     """同优先级队列内调序：--off 恢复 FIFO，默认提前到同档最前。"""
     store = _store()
+    if not store.exists(args.name):
+        return _topic_not_found(args.name, args)
     t = store.load(args.name)
     if t.phase in ("closed", "failed", "legacy"):
-        print(json.dumps({"ok": False, "why": f"{t.phase} 不在队列里"},
-                         ensure_ascii=False))
-        return 1
+        from agent_stack.apps.user_error import UserError
+        return _fail(UserError(
+            code="invalid_state",
+            what=f"任务 {args.name} 不在队列里，无法调序",
+            why=f"当前 phase={t.phase}（只有排队/在飞任务可调序）",
+            next_cmd="python3 scripts/flow.py cockpit（看任务状态）"),
+            args)
     store.boost(args.name, on=not args.off)
     store.append_event(args.name, {"event": "queue.boosted" if not args.off
                                    else "queue.restored", "who": "cli"})
@@ -623,6 +672,8 @@ def cmd_reorder(args) -> int:
 
 def cmd_intervene(args) -> int:
     """人给一个 topic 补一句话。规则在 `flow.intervention.submit`。"""
+    if not _store().exists(args.topic):
+        return _topic_not_found(args.topic, args)
     from agent_stack.flow import intervention as IV
     iv = IV.submit(_store(), args.topic, scope=args.scope,
                    prompt=args.prompt, target=args.target or "",
@@ -698,6 +749,8 @@ def cmd_quad_escalation_resolve(args) -> int:
 
 
 def cmd_interventions(args) -> int:
+    if not _store().exists(args.topic):
+        return _topic_not_found(args.topic, args)
     from agent_stack.flow import intervention as IV
     print(json.dumps(IV.summary(_store(), args.topic), ensure_ascii=False))
     return 0
@@ -716,6 +769,8 @@ def cmd_topics(args) -> int:
 
 
 def cmd_workstreams(args) -> int:
+    if not _store().exists(args.name):
+        return _topic_not_found(args.name, args)
     from agent_stack.gateways import external as EXT
     r = EXT.workstreams(args.name, store=_store())
     print(EXT.as_json(r))
@@ -739,22 +794,31 @@ def cmd_delivery(args) -> int:
         return 0
     name = str(args.name or "").strip()
     if not name:
-        print("用法：flow delivery <topic> | --all [--force]", file=sys.stderr)
-        return 2
+        from agent_stack.apps.user_error import UserError
+        return _fail(UserError(
+            code="usage", what="delivery 缺少任务名",
+            why="单项目收集要给 topic 名，或 --all 回填全部",
+            next_cmd="python3 scripts/flow.py delivery <topic>"
+                     "（或 delivery --all）"), args)
     if not store.exists(name):
-        print(json.dumps({"ok": False, "why": f"topic 不存在：{name}"},
-                         ensure_ascii=False))
-        return 1
+        return _topic_not_found(name, args)
     if store.load(name).phase != "closed" and not args.force:
-        print(json.dumps({"ok": False,
-                          "why": f"{name} 还没交付（phase={store.load(name).phase}）；"
-                                 "要收集当前快照加 --force"}, ensure_ascii=False))
-        return 1
+        from agent_stack.apps.user_error import UserError
+        return _fail(UserError(
+            code="invalid_state",
+            what=f"任务 {name} 还没交付，不能收集交付物",
+            why=f"当前 phase={store.load(name).phase}（未 closed）",
+            next_cmd=f"python3 scripts/flow.py cockpit {name}"
+                     "（看进度）；要收集当前快照加 --force"), args)
     m = DLV.collect(store, name, log=_log)
     if m is None:
-        print(json.dumps({"ok": False, "why": "没有 workspace，无法收集"},
-                         ensure_ascii=False))
-        return 1
+        from agent_stack.apps.user_error import UserError
+        return _fail(UserError(
+            code="invalid_state",
+            what=f"任务 {name} 没有 workspace，无法收集交付物",
+            why="工作区目录不存在（可能已被清理）",
+            next_cmd=f"python3 scripts/flow.py result {name}"
+                     "（看结果卡与已有产物）"), args)
     print(json.dumps({"ok": True, "topic": name,
                       "dir": str(DLV.delivery_dir(name)),
                       "files": len(m.get("files") or []),
@@ -916,6 +980,50 @@ def cmd_cockpit(args) -> int:
         return _human_error(exc, args)
 
 
+#: 推进器心跳新鲜阈值：Beat 每 30s 写一次，3 个周期没心跳按
+#: 「没人开车」提示（只提示不判死，supervisor 的停滞判定另算）。
+DRIVER_HEARTBEAT_FRESH_S = 90.0
+
+
+def _driver_warning(topic: str, view: dict, *, now: float | None = None,
+                    heartbeat: Path | None = None) -> str:
+    """watch 首帧的推进器显形：没人开车时明说，不无限静默等。
+
+    判定只用真信号：急停旗（loopd.halted）与推进器心跳文件
+    （loopd.heartbeat_path，Beat 每 30s 写 ts）。心跳新鲜 → 有人
+    开车，返回空串；急停/心跳缺失/心跳太旧 → 警告行带真实下一步。
+    任务已终态/待人决定时不警告（watch 马上退出）。判定失败按
+    「没看到心跳」如实说，不伪造有人开车。
+    """
+    import time as _time
+    state = str((view.get("state") or {}).get("code") or "")
+    if state not in ("queued", "running", "blocked"):
+        return ""
+    try:
+        from agent_stack.ops import loopd as LOOPD
+        if LOOPD.halted():
+            return ("⚠ 系统处于急停状态（life/HALTED）：任务不会推进。"
+                    "恢复：agent-stack resume")
+        path = heartbeat or LOOPD.heartbeat_path()
+        body = json.loads(path.read_text(encoding="utf-8"))
+        age = (now if now is not None else _time.time()) - float(body["ts"])
+    except Exception:  # noqa: swallow（心跳读不到=没看到推进器，如实提示）
+        age = None
+    if age is not None and age <= DRIVER_HEARTBEAT_FRESH_S:
+        return ""
+    seen = ("没看到推进器心跳" if age is None
+            else f"推进器心跳已 {int(age)} 秒没更新")
+    warn = (f"⚠ {seen}：任务不会自己动，watch 只会一直等。"
+            f"手动推进一轮：python3 scripts/flow.py run --topic {topic}；"
+            "或常驻推进：python3 scripts/flow.py run --loop"
+            "（systemd：systemctl --user start agent-flow）")
+    fresh = view.get("freshness") or {}
+    if fresh.get("stale"):
+        warn += (f"；且任务已长时间无更新"
+                 f"（上次 {fresh.get('updated_at') or '未知'}）")
+    return warn
+
+
 def cmd_watch(args) -> int:
     """盯着一个任务推进：状态变化才打印新一行；终态/需人决定时退出。
 
@@ -926,11 +1034,19 @@ def cmd_watch(args) -> int:
     store = _store()
     last = ""
     polls = 0
+    warned = False
     while True:
         try:
             view = CK.task_snapshot(store, args.topic)
         except Exception as exc:  # noqa: BLE001  # 用户面边界
             return _human_error(exc, args)
+        if not warned:
+            warned = True
+            warning = _driver_warning(args.topic, view)
+            if warning:
+                # stderr：不污染 --json 的 stdout 机器通道；
+                # 退出码契约（0/1/3/4）不变。
+                print(warning, file=sys.stderr, flush=True)
         line = view["headline"]
         if line != last:
             print(CK.render_task(view) if not args.json else
@@ -1335,7 +1451,21 @@ def main(argv: list[str] | None = None) -> int:
             _OTEL.register_export_hook()
         except Exception as exc:  # noqa: BLE001（观测接线失败不挡主流程）
             print(f"! OTel 导出 hook 注册失败：{exc}", file=sys.stderr)
-    return args.fn(args)
+    try:
+        return args.fn(args)
+    except BrokenPipeError:
+        return 1
+    except Exception as exc:  # noqa: BLE001  # 顶层用户面边界
+        # 未预期异常不裸抛 traceback：收敛成 UserError 三段
+        # （发生了什么/原因/下一步）；完整堆栈只在调试开关下打印。
+        if os.environ.get("AGENT_STACK_DEBUG", "").strip() in ("1", "true"):
+            traceback.print_exc()
+        from agent_stack.apps.user_error import from_exception
+        return _fail(from_exception(
+            exc, what="操作没完成（未预期错误）",
+            next_cmd="python3 scripts/flow.py cockpit"
+                     "（先看任务状态）；复现时加 AGENT_STACK_DEBUG=1"
+                     " 看完整堆栈"), args)
 
 
 def cmd_tree(args, store=None) -> int:

@@ -389,6 +389,46 @@ class BinAndDocscheckParityTests(unittest.TestCase):
             self.assertTrue(any("缺 frontmatter" in m["title"] for m in bad))
 
 
+    def test_docscheck_bare_and_flow_commands_negative(self):
+        # 批4：裸 agent-stack / flow.py 子命令 / 根 README 纳入
+        # 扫描；写错必红，写对（含版本散文）不误报。
+        with tempfile.TemporaryDirectory(prefix="docscheck-") as td:
+            stack = Path(td)
+            (stack / "bin").mkdir()
+            (stack / "bin" / "agent-stack").write_text(
+                "case \"$1\" in\n  setup) ;;\n  doctor) ;;\nesac\n",
+                encoding="utf-8")
+            (stack / "scripts").mkdir()
+            (stack / "scripts" / "flow.py").write_text(
+                'sub.add_parser("cockpit")\n', encoding="utf-8")
+            (stack / "docs").mkdir()
+            (stack / "docs" / "A.md").write_text(
+                "跑 agent-stack setup 与 flow.py cockpit；"
+                "基线 agent-stack v6.85。\n", encoding="utf-8")
+            (stack / "README.md").write_text(
+                "agent-stack nosuchcmd\nflow.py nosuchverb\n",
+                encoding="utf-8")
+            found = DC.docs_mismatches(20, stack)
+            titles = " | ".join(m["title"] for m in found)
+            self.assertIn("nosuchcmd", titles)
+            self.assertIn("nosuchverb", titles)
+            self.assertNotIn("v6", titles)
+            # 修好后 0 不一致
+            (stack / "README.md").write_text(
+                "agent-stack setup\n", encoding="utf-8")
+            self.assertEqual(DC.docs_mismatches(20, stack), [])
+            # help 反向：核心命令不在 --help 必红
+            (stack / "bin" / "agent-stack").write_text(
+                "#!/bin/sh\necho 'setup doctor'\n", encoding="utf-8")
+            (stack / "bin" / "agent-stack").chmod(0o755)
+            (stack / "scripts" / "flow.py").write_text(
+                "print('cockpit watch')\n", encoding="utf-8")
+            help_found = DC.help_mismatches(stack)
+            help_titles = " | ".join(m["title"] for m in help_found)
+            self.assertIn("submit", help_titles)
+            self.assertIn("steer", help_titles)
+
+
 class ShellCliPortabilityTests(unittest.TestCase):
     """macOS/跨平台 CLI 冒烟：不依赖 Linux 的 hostname -I，且无失效脚本引用。"""
 

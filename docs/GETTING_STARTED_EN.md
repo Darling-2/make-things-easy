@@ -7,7 +7,7 @@
 
 - Python ≥ 3.10, standard library only at runtime.
 - Optional: `pyyaml` for installer checks (`python3 -m pip install pyyaml`).
-- Linux gives the full bwrap sandbox; macOS/Windows run the control plane, Quad orchestration, external drivers and the full offline test suite, with OS isolation explicitly disabled (`sandbox: auto`). Use trusted tasks on non-Linux.
+- Linux uses the bwrap sandbox; macOS uses Seatbelt and Windows uses AppContainer plus a Job Object. `sandbox: auto` fails closed when the native backend or required platform capability is unavailable. See [STATUS_ZH.md](STATUS_ZH.md) and `AGENTS.md` for the current verification boundary.
 
 ## 1. 30 seconds: see the control plane run (no keys)
 

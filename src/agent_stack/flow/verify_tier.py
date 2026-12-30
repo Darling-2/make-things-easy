@@ -27,6 +27,8 @@
 """
 from __future__ import annotations
 
+from agent_stack.contracts.values import as_float as _num
+
 TIERS = ("low", "standard", "high")
 
 # 明示风险词：只匹配 spec 文本里写出来的，不做语义推断。
@@ -62,12 +64,6 @@ def _paths(value) -> list[str]:
 def _covers(write: str, hub: str) -> bool:
     return write == hub or write.startswith(hub + "/") \
         or hub.startswith(write + "/")
-
-
-def _num(value) -> float | None:
-    if isinstance(value, bool) or not isinstance(value, (int, float)):
-        return None
-    return float(value)
 
 
 def assess(spec: dict | None, write_set=None, hub_paths=None) -> dict:

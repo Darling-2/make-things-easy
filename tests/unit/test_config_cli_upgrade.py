@@ -16,6 +16,9 @@ ROOT = Path(__file__).resolve().parent.parent.parent
 sys.path.insert(0, str(ROOT / "src"))
 
 from agent_stack.apps import config_cli as CC
+from agent_stack.contracts.values import (
+    as_float, config_entry, goal_sha256,
+    parse_naive_second_datetime, parse_second_timestamp)
 
 
 class ConfigExplainProfileTests(unittest.TestCase):
@@ -108,6 +111,138 @@ class ConfigExplainProfileTests(unittest.TestCase):
         self.assertNotIn("json_output", joined)
         self.assertIn("typo_field", joined)
         self.assertEqual(len(warns), 1, joined)
+
+
+class ConfigCoverageTests(unittest.TestCase):
+    def test_all_shipped_json_and_examples_validate(self):
+        problems = CC.validate(ROOT)
+        self.assertEqual(problems, [], "\n".join(problems))
+        cfg = ROOT / "config"
+        names = {p.name for p in cfg.glob("*.json")}
+        for expected in (
+                "hermes-profiles.example.json",
+                "model-provenance.json",
+                "model-rank.json",
+                "model-rank-kind.json",
+                "god-file-exemptions.json",
+                "agents.example.json",
+                "life.example.json",
+                "triggers.example.json",
+                "tool-approval.example.json",
+                "a2a-delegates.example.json"):
+            self.assertIn(expected, names)
+        self.assertGreaterEqual(len(names), 21)
+
+    def test_large_table_summary_error_is_capped(self):
+        with tempfile.TemporaryDirectory() as td:
+            cfg = Path(td) / "config"
+            cfg.mkdir()
+            (cfg / "model-rank.json").write_text(json.dumps({
+                "entries": [{"model": ""} for _ in range(12)]}),
+                encoding="utf-8")
+            problems = CC.validate(Path(td))
+        joined = "\n".join(problems)
+        self.assertIn("entries[0]", joined)
+        self.assertIn("另有 4 项未展开", joined)
+
+    def test_provenance_drift_and_bad_manifest_fail(self):
+        with tempfile.TemporaryDirectory() as td:
+            cfg = Path(td) / "config"
+            cfg.mkdir()
+            rank = cfg / "model-rank.json"
+            rank.write_text(json.dumps({"entries": []}), encoding="utf-8")
+            manifest = cfg / "model-provenance.json"
+
+            manifest.write_text(json.dumps({
+                "schema": "model_provenance_v1",
+                "files": {
+                    "model-rank.json": {
+                        "sha256": "0" * 64,
+                        "bytes": rank.stat().st_size,
+                    }
+                }
+            }), encoding="utf-8")
+            problems = CC.validate(Path(td))
+            self.assertTrue(any("哈希漂移" in p for p in problems),
+                            problems)
+
+            manifest.write_text("{bad", encoding="utf-8")
+            problems = CC.validate(Path(td))
+            self.assertTrue(any("model-provenance.json" in p
+                                and "不可解析" in p for p in problems),
+                            problems)
+
+    def test_env_reference_in_auth_header_is_not_plain_secret(self):
+        with tempfile.TemporaryDirectory() as td:
+            cfg = Path(td) / "config"
+            cfg.mkdir()
+            (cfg / "agents.json").write_text(json.dumps({
+                "default": "api-model",
+                "drivers": {
+                    "api-model": {
+                        "type": "api",
+                        "endpoint": "http://127.0.0.1:3001/v1",
+                        "model": "m",
+                        "api_key_env": "AGENT_API_KEY",
+                        "headers": {"Authorization": "Bearer ${AGENT_API_KEY}"},
+                    }
+                }
+            }), encoding="utf-8")
+            self.assertEqual(CC.validate(Path(td)), [])
+
+    def test_mixed_literal_and_env_reference_is_still_flagged(self):
+        problem = CC._secret_literal_problem(
+            "config/agents.json", "authorization",
+            "Bearer sk-" + "a" * 16 + " ${AGENT_API_KEY}")
+        self.assertIn("明文密钥", problem)
+        self.assertEqual("", CC._secret_literal_problem(
+            "config/agents.json", "authorization",
+            "Bearer ${AGENT_API_KEY}"))
+
+    def test_warnings_cli_dispatches(self):
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            rc = CC.main(["warnings"])
+        self.assertEqual(rc, 0)
+
+    def test_example_agent_warnings_cover_shape_not_placeholder_guidance(self):
+        with tempfile.TemporaryDirectory() as td:
+            cfg = Path(td) / "config"
+            cfg.mkdir()
+            (cfg / "agents.example.json").write_text(json.dumps({
+                "schema_version": 1,
+                "drivers": {"demo": {"type": "not-a-driver", "model": ""}},
+            }), encoding="utf-8")
+            warns = CC.warnings(Path(td))
+        joined = "\n".join(warns)
+        self.assertIn("agents.example.json", joined)
+        self.assertIn("未知", joined)
+        self.assertNotIn("model 为空", joined)
+
+    def test_generated_table_without_manifest_fails(self):
+        with tempfile.TemporaryDirectory() as td:
+            cfg = Path(td) / "config"
+            cfg.mkdir()
+            (cfg / "model-limits.json").write_text(
+                json.dumps({"models": {}}), encoding="utf-8")
+            problems = CC.validate(Path(td))
+        self.assertTrue(any("model-provenance.json" in p and "缺失" in p
+                            for p in problems), problems)
+
+    def test_shared_value_helpers_preserve_legacy_semantics(self):
+        self.assertIsNone(as_float(True))
+        self.assertEqual(as_float(3), 3.0)
+        self.assertEqual(config_entry("cli"), {"type": "cli"})
+        self.assertEqual(config_entry({"a": 1}), {"a": 1})
+        self.assertEqual(config_entry(None), {})
+        self.assertEqual(
+            parse_naive_second_datetime("2026-12-30 10:00:00.999").second,
+            0)
+        self.assertEqual(
+            parse_second_timestamp("2026-12-30T10:00:00.999Z"),
+            parse_second_timestamp("2026-12-30T10:00:00Z"))
+        self.assertEqual(
+            goal_sha256("  goal  "), goal_sha256("goal"))
 
 
 if __name__ == "__main__":

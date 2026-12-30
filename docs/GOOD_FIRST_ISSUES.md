@@ -2,6 +2,8 @@
 
 > Updated 2026-12-28 from `scripts/hygiene.py --json` and `docs/HEALTH_AUDIT_2026-12-28.md`.
 > These are **real, measurable backlog items**, not invented beginner tasks. Claim one by opening an issue referencing its ID before starting.
+>
+> 2026-12-30 triage note: this is a time-bound backlog snapshot, not an automatically current issue tracker. The config-coverage, small-duplicate helper, and English beginner-guide work in `feat/config-hygiene` addressed selected hygiene items; remaining duplicate/stale-doc findings are recorded in `docs/STATUS_ZH.md` §7. Do not close unrelated GF items solely because this snapshot is old.
 
 ## Before you start
 

@@ -96,3 +96,9 @@ def hermes_dir() -> Path:
 def topics_dir() -> Path:
     """topics 根 <home>/topics（同上，调用时求值）。"""
     return home() / "topics"
+
+
+def life_json_state(life: Path | str | None = None):
+    """Construct the file-backed life state for an explicit or default dir."""
+    from agent_stack.ports.state import JsonState
+    return JsonState(Path(life) if life else life_dir())

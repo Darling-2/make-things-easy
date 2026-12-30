@@ -7,9 +7,9 @@ from __future__ import annotations
 
 import json
 import os
-from datetime import datetime
 from pathlib import Path
 
+from agent_stack.contracts.values import parse_naive_second_datetime as _parse_ts  # noqa: F401
 from agent_stack.store.topic import TopicStore
 from agent_stack.apps.swarm.doctor_shared import _TRUTHY
 from agent_stack.apps.swarm.guardrail_ledger import (
@@ -17,10 +17,3 @@ from agent_stack.apps.swarm.guardrail_ledger import (
 
 ORCA_QUERY_ENV = "AGENT_STACK_ORCA_CONSOLE_QUERY"
 # _TRUTHY 单一事实源在 doctor_shared（同包共享常量），此处 re-export。
-
-
-def _parse_ts(text: str) -> datetime | None:
-    try:
-        return datetime.strptime(str(text)[:19], "%Y-%m-%d %H:%M:%S")
-    except (ValueError, TypeError):  # noqa: swallow（坏时间戳=算不出等待，写 null 不猜）
-        return None

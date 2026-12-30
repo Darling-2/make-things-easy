@@ -32,6 +32,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 
 from agent_stack.agents import drivers as DRIVERS
+from agent_stack.contracts.values import config_entry as _opts
 
 _CLI_NAMES = {"cli", "hermes", "command"}
 
@@ -77,12 +78,6 @@ class ShellDecision:
     @property
     def external(self) -> bool:
         return self.kind == "driver" and self.driver is not None
-
-
-def _opts(raw) -> dict:
-    if isinstance(raw, str):
-        return {"type": raw}
-    return dict(raw) if isinstance(raw, dict) else {}
 
 
 def _ref(ref, drivers_cfg: dict, shell: str) -> tuple[str, dict]:

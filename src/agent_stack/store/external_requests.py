@@ -21,6 +21,7 @@ from contextlib import contextmanager
 from pathlib import Path
 
 from agent_stack.contracts import serde as SERDE
+from agent_stack.contracts.values import goal_sha256
 from agent_stack.ports import filelock as FILELOCK
 from agent_stack.store.jsonio import atomic_json
 
@@ -59,7 +60,7 @@ SERDE.register_record(INDEX_RECORD, _validate_index)
 
 
 def goal_digest(goal: str) -> str:
-    return hashlib.sha256(str(goal or "").strip().encode("utf-8")).hexdigest()
+    return goal_sha256(goal)
 
 
 def _path(store) -> Path:

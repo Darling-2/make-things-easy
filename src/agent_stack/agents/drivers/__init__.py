@@ -33,6 +33,7 @@ import json
 from pathlib import Path
 
 from agent_stack.agents.drivers.base import Driver, RunRequest, RunResult
+from agent_stack.contracts.values import config_entry as _entry
 
 CLI_TYPES = {"cli", "hermes", "command"}
 _CACHE: dict | None = None
@@ -71,12 +72,6 @@ def config(*, reload: bool = False) -> dict:
         cfg["drivers"] = {}
     _CACHE = cfg
     return cfg
-
-
-def _entry(raw) -> dict:
-    if isinstance(raw, str):
-        return {"type": raw}
-    return dict(raw) if isinstance(raw, dict) else {}
 
 
 def select(role: str) -> tuple[str, dict]:

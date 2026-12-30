@@ -67,6 +67,17 @@ _POLL_BACKOFF_CAP_S = 30.0
 _POLLABLE = {"submitted", "working", ""}
 
 
+def _state(result) -> str:
+    """远端 state 归一（v1 TASK_STATE_* 与 v0.2 小写同一词表）。
+
+    此前直接拿 result.state 与小写词表精确比较：v1 远端回
+    TASK_STATE_WORKING 不进轮询、TASK_STATE_COMPLETED 被判
+    未知失败——对声明 1.0.1 的 gateway 委派必挂。分类一律
+    走归一值，outcome.state 保留远端原样留痕。
+    """
+    return A2A.canonical_state(getattr(result, "state", ""))
+
+
 class A2ADelegateConfigError(ValueError):
     """委派配置形状非法。启用状态下配置坏 = 明确失败，不静默降级。"""
 
@@ -314,7 +325,7 @@ def _outcome_from(cfg: DelegateConfig, result: A2A.A2AResult,
                 skill=cfg.skill, task_id=result.task_id,
                 context_id=result.context_id, state=result.state,
                 polls=polls, **(stream or {}))
-    if result.state != _TERMINAL_OK:
+    if _state(result) != _TERMINAL_OK:
         return DelegationOutcome(
             ok=False, error_kind="remote_state",
             why=(f"远端任务 {result.task_id or '(无 id)'} 终态 "
@@ -340,7 +351,7 @@ def _recoverable_outcome(cfg, unit, result, *, polls, stream,
     gate_id, gate_note = "", ""
     try:
         from agent_stack.flow import decision_gate as DG
-        kind = ("permission" if result.state == "auth-required"
+        kind = ("permission" if _state(result) == "auth-required"
                 else "question")
         out = DG.create_gate(
             f"A2A 远端 {cfg.name} 任务 {result.task_id or '(无 id)'} "
@@ -375,7 +386,7 @@ def _recoverable_outcome(cfg, unit, result, *, polls, stream,
         skill=cfg.skill, task_id=result.task_id,
         context_id=result.context_id, state=result.state,
         text=text, truncated=len(str(result.text or "")) > MAX_RESULT_CHARS,
-        error_kind=result.state.replace("-", "_"), polls=polls,
+        error_kind=_state(result).replace("-", "_"), polls=polls,
         recoverable=True, gate_id=gate_id, **stream,
         why=(f"远端任务 {result.task_id or '(无 id)'} {result.state}："
              "可恢复中断，已转 needs-human"
@@ -425,7 +436,7 @@ def _poll_until_terminal(card, result, cfg: DelegateConfig,
                          remaining, call_timeout, sleep) -> tuple:
     """有界轮询直到终态/无 task_id/次数耗尽/总 deadline 到；返回 (result, polls)。"""
     polls = 0
-    while result.state in _POLLABLE and result.task_id \
+    while _state(result) in _POLLABLE and result.task_id \
             and polls < cfg.poll_attempts:
         if remaining() <= 0:
             break
@@ -447,7 +458,7 @@ def _poll_until_terminal(card, result, cfg: DelegateConfig,
 def _terminal_outcome(cfg: DelegateConfig, card, unit, result, *, polls: int,
                       stream: dict, life) -> DelegationOutcome:
     """按终态分类生成归一化结果：轮询耗尽/可恢复/确定终态/未知状态。"""
-    if result.state in _POLLABLE:
+    if _state(result) in _POLLABLE:
         return DelegationOutcome(
             ok=False, delegate=cfg.name, card_name=card.name,
             skill=cfg.skill, task_id=result.task_id,
@@ -456,10 +467,10 @@ def _terminal_outcome(cfg: DelegateConfig, card, unit, result, *, polls: int,
             why=(f"远端任务 {result.task_id or '(无 id)'} 轮询 "
                  f"{polls} 次仍 {result.state or '(未知)'}，"
                  "有界放弃（远端可能仍在跑，凭 task_id 人工查）"))
-    if result.state in _RECOVERABLE:
+    if _state(result) in _RECOVERABLE:
         return _recoverable_outcome(
             cfg, unit, result, polls=polls, stream=stream, life=life)
-    if result.state in _TERMINAL_BAD or result.state == _TERMINAL_OK:
+    if _state(result) in _TERMINAL_BAD or _state(result) == _TERMINAL_OK:
         return _outcome_from(cfg, result, polls=polls, stream=stream)
     return DelegationOutcome(
         ok=False, delegate=cfg.name, card_name=card.name,

@@ -1,0 +1,59 @@
+# webhook 公网入站反代样例（Caddy）——真实证明线批次3-C
+#
+# 形态与 nginx 样例（webhook-proxy.nginx.example.conf）完全一致：
+# 平台回调打公网 HTTPS 端点，反代只转发 POST /v1/triggers/<name>
+# 到回环 agent-gateway（127.0.0.1:9300），改写 Host=localhost 并
+# 注入 operate token；平台签名头与原始 body 原样透传，HMAC 验签
+# 仍在 gateway 内从严执行，反代不验签、不改 body。
+#
+# secret 纪律：{$...} 是 Caddy 原生环境变量占位符，运行时从进程
+# 环境读，配置文件里绝不写 token 真值。启动前注入：
+#   AGENT_STACK_GATEWAY_TOKEN_OPERATE=... caddy run --config Caddyfile
+# gateway 侧用同一个值启动（分级令牌，勿用旧单 token=approve）：
+#   AGENT_STACK_GATEWAY_TOKEN_OPERATE=... \
+#     python3 scripts/agent-gateway.py --host 127.0.0.1 --port 9300
+#
+# 前提（缺一不可，见 docs/WEBHOOK_REVERSE_PROXY_ZH.md 威胁模型）：
+#   · 对外暴露的每个触发源都必须配 secret_env + signature_scheme
+#     ——反代注入 token 后 token 不再区分调用方，平台 HMAC 签名
+#     是唯一的调用方鉴权；未配 secret 的触发源经反代等于任何人
+#     可触发。
+#   · 只转发 /v1/triggers/ 一条路径；operate token 能提交任务，
+#     绝不能把 /v1/tasks 等其余路由一并暴露。
+#   · gateway 继续只绑 127.0.0.1，不要改绑公网网卡。
+# Caddy 对公网域名自动签发/续期 TLS 证书，无需手工配证书路径。
+
+hooks.example.invalid {  # 换成你的公网域名
+	# 与 gateway 的 MAX_BODY（1 MiB）同口径，超限在反代先拒。
+	request_body {
+		max_size 1MB
+	}
+
+	@trigger {
+		method POST
+		path /v1/triggers/*
+	}
+	handle @trigger {
+		reverse_proxy 127.0.0.1:9300 {
+			# 改写 1：Host → localhost，过 gateway 的 Host 守卫。
+			header_up Host localhost
+			# 改写 2：注入 operate token（环境变量占位符）。
+			# 平台自带的 Authorization（若有）被覆盖，不透传。
+			header_up Authorization "Bearer {$AGENT_STACK_GATEWAY_TOKEN_OPERATE}"
+			# 剥掉会触发 gateway 守卫或混淆来源判定的头（理由同
+			# nginx 样例）：Origin/Sec-Fetch-Site 与改写后 Host
+			# 不同源会被守卫拒；X-Forwarded-For/X-Real-IP 可伪造，
+			# 本形态不靠它们做任何判定。Caddy 默认会加
+			# X-Forwarded-For，必须显式删掉。
+			header_up -Origin
+			header_up -Sec-Fetch-Site
+			header_up -X-Forwarded-For
+			header_up -X-Real-IP
+		}
+	}
+
+	# 其余路径一律不暴露（operate token 的其余权限不出公网）。
+	handle {
+		respond "not found" 404
+	}
+}

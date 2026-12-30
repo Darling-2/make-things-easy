@@ -6,7 +6,10 @@
   [B] prefer_external：探活通过才用外部；失败回内置并写明 fallback 原因；
   [C] external_only：探活失败 → unavailable，不偷偷用内置；
   [D] 不可信任务除非显式允许，否则拒绝外部；
-  [E] CLI 探活看真实版本与 pin 状态（drift 是警告，不拦）。
+  [E] CLI 探活看真实版本与 pin 状态（drift 是警告，不拦）；
+  [F] HTTP 探活鉴权：绑定 key_env 已配置时带 Bearer（env 与
+      secrets.env 两条既有密钥面）、无密钥不带头、带密钥不跟随
+      重定向、密钥不进结果/缓存键、配上密钥能翻出 401 冷却。
 
 全程离线：HTTP 探活只连本机临时端口；CLI 用当前 Python 解释器。
 """
@@ -41,11 +44,24 @@ def check(name, cond, detail=""):  # noqa: dup（能力宿主测试自包含断�
 
 
 class _Handler(http.server.BaseHTTPRequestHandler):
-    state = {"code": 200, "hits": 0}
+    # require_auth: 期望的完整 Authorization 头；非空且不匹配 → 401
+    # （模拟开鉴权的 magpie）。redirect_to: 非空 → 302 到该地址。
+    state = {"code": 200, "hits": 0, "auths": [],
+             "require_auth": "", "redirect_to": ""}
 
     def do_GET(self):  # noqa: N802
-        type(self).state["hits"] += 1
-        code = int(type(self).state["code"])
+        st = type(self).state
+        st["hits"] += 1
+        st["auths"].append(self.headers.get("Authorization") or "")
+        if st["redirect_to"]:
+            self.send_response(302)
+            self.send_header("Location", st["redirect_to"])
+            self.end_headers()
+            return
+        if st["require_auth"] and st["auths"][-1] != st["require_auth"]:
+            code = 401
+        else:
+            code = int(st["code"])
         self.send_response(code)
         self.send_header("Content-Type", "application/json")
         self.end_headers()
@@ -221,6 +237,137 @@ try:
           and "command_not_found" in r["reason"], r)
     check("probe 标 unavailable",
           (r.get("probe") or {}).get("state") == "unavailable", r.get("probe"))
+
+    print("\n[F] HTTP 探活鉴权（magpie 开鉴权不恒 401）")
+    # 假密钥动态拼装，不写字面密钥形状。
+    probe_key = "probe-" + "key-" + "0123456789abcdef"
+    key_env_name = "TEST_CAPABILITY_PROBE_KEY"
+    saved_env = {k: os.environ.get(k) for k in
+                 (key_env_name, "MAGPIE_KEY", "AGENT_STACK_PRIVATE_DIR")}
+
+    def _restore_env():
+        for k, v in saved_env.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+
+    try:
+        # [F1] key_env 已配置（进程环境）→ 探活带 Bearer，开鉴权网关放行
+        os.environ[key_env_name] = probe_key
+        _Handler.state.update(code=200, hits=0, auths=[],
+                              require_auth=f"Bearer {probe_key}",
+                              redirect_to="")
+        bf = {"model.supply": http_binding(
+            "prefer_external", key_env=key_env_name)}
+        CH.clear_cache()
+        r = CH.resolve("model.supply", bindings=bf)
+        check("带 key 探活通过 → external（不再恒 401 fallback）",
+              r["kind"] == "external" and not r["fallback"], r)
+        check("探活请求带 Authorization: Bearer",
+              _Handler.state["auths"] == [f"Bearer {probe_key}"],
+              _Handler.state["auths"])
+        check("密钥不进 resolve 结果/provenance",
+              probe_key not in json.dumps(r, ensure_ascii=False)
+              and probe_key not in json.dumps(CH.provenance(r)))
+
+        # [F2] 无密钥配置 → 不带鉴权头（行为不变）；网关要鉴权则 401 降级
+        os.environ.pop(key_env_name, None)
+        os.environ["AGENT_STACK_PRIVATE_DIR"] = tempfile.mkdtemp()
+        _Handler.state.update(hits=0, auths=[])
+        CH.clear_cache()
+        r = CH.resolve("model.supply", bindings=bf)
+        check("无密钥配置探活不带 Authorization 头",
+              _Handler.state["auths"] == [""], _Handler.state["auths"])
+        check("开鉴权网关 + 无密钥 → 401 如实 fallback",
+              r["kind"] == "builtin" and r["fallback"]
+              and (r.get("probe") or {}).get("status") == 401, r)
+
+        # [F3] 配上密钥后不被 401 缓存/冷却继续误杀（不 clear_cache）
+        os.environ[key_env_name] = probe_key
+        r = CH.resolve("model.supply", bindings=bf)
+        check("配上密钥后探活翻出 401 冷却 → external",
+              r["kind"] == "external", r)
+
+        # [F4] secrets.env 既有密钥面：env 无值、私有分区文件有值
+        os.environ.pop(key_env_name, None)
+        with tempfile.TemporaryDirectory() as td:
+            Path(td, "secrets.env").write_text(
+                f"{key_env_name}={probe_key}\n", encoding="utf-8")
+            os.environ["AGENT_STACK_PRIVATE_DIR"] = td
+            _Handler.state.update(hits=0, auths=[])
+            CH.clear_cache()
+            r = CH.resolve("model.supply", bindings=bf)
+            check("secrets.env 里的密钥同样带上探活",
+                  r["kind"] == "external"
+                  and _Handler.state["auths"] == [f"Bearer {probe_key}"],
+                  f"{r} / {_Handler.state['auths']}")
+        os.environ.pop("AGENT_STACK_PRIVATE_DIR", None)
+
+        # [F5] external=magpie 未声明 key_env → 默认 MAGPIE_KEY
+        # （与 magpie.credentials() 同口径）
+        os.environ["MAGPIE_KEY"] = probe_key
+        _Handler.state.update(hits=0, auths=[])
+        CH.clear_cache()
+        r = CH.resolve("model.supply",
+                       bindings={"model.supply": http_binding(
+                           "prefer_external")})
+        check("magpie 未声明 key_env 时默认读 MAGPIE_KEY 探活",
+              r["kind"] == "external"
+              and _Handler.state["auths"] == [f"Bearer {probe_key}"],
+              f"{r} / {_Handler.state['auths']}")
+        os.environ.pop("MAGPIE_KEY", None)
+
+        # [F6] 带密钥不跟随重定向：302 判失败，异 origin 零命中
+        class _Sink(http.server.BaseHTTPRequestHandler):
+            hits = []
+
+            def do_GET(self):  # noqa: N802
+                type(self).hits.append(
+                    self.headers.get("Authorization") or "")
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(b"{}")
+
+            def log_message(self, *a):
+                return
+
+        sink = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _Sink)
+        threading.Thread(target=sink.serve_forever, daemon=True).start()
+        try:
+            os.environ[key_env_name] = probe_key
+            _Handler.state.update(
+                hits=0, auths=[], require_auth="",
+                redirect_to=f"http://127.0.0.1:{sink.server_address[1]}/x")
+            CH.clear_cache()
+            r = CH.resolve("model.supply", bindings=bf)
+            check("带密钥探活遇 302 不跟随、判 http_error 降级",
+                  r["kind"] == "builtin" and r["fallback"]
+                  and (r.get("probe") or {}).get("status") == 302, r)
+            check("重定向目标零命中（密钥未被转发）",
+                  _Sink.hits == [], _Sink.hits)
+        finally:
+            sink.shutdown()
+            sink.server_close()
+            _Handler.state["redirect_to"] = ""
+
+        # [F7] key_env 误填密钥值本身（非法变量名）→ 不读不发不泄
+        literal = "literal-" + "secret-value"
+        _Handler.state.update(code=503, hits=0, auths=[], require_auth="")
+        CH.clear_cache()
+        r = CH.resolve("model.supply", bindings={"model.supply": http_binding(
+            "prefer_external", key_env=literal)})
+        check("key_env 误填字面值时不带鉴权头",
+              _Handler.state["auths"] == [""], _Handler.state["auths"])
+        check("字面值不进结果/冷却快照（缓存键）",
+              literal not in json.dumps(r, ensure_ascii=False)
+              and literal not in json.dumps(CH.health_state(),
+                                            ensure_ascii=False),
+              CH.health_state())
+        _Handler.state["code"] = 200
+    finally:
+        _restore_env()
+        CH.clear_cache()
 
 finally:
     srv.shutdown()

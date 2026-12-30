@@ -43,7 +43,7 @@
    主指标改为隐藏验收 `passed` 的题级配对差 + bootstrap CI +
    置换 p，escaped 降为过程次指标。`quad_bench` 同步预算硬
    执法、用量未知标注、per-family 配对差与 capability_claim
-   门槛（真实模式/用量全已知/模型一致/≥10 题）。
+   门槛（真实模式/用量全已知/模型-供给一致/≥10 题）。
 7. **真任务集**：`eval/equal-budget-pilot.json` 20 题十 family
    各 2（并行广度/强耦合负对照/接口演化/故障注入/长上下文/
    重构/调试/长程/集成/性能），难度分层 easy6/medium9/hard5，
@@ -62,6 +62,12 @@ python3 scripts/eval_paper.py pilot --executor live --yes-live
 #    缺省 = eval/equal-budget-pilot.json（20 题难度分层帽）× Q1,S1 × k=3
 #    = 120 格，token 帽总上限 38.4M（实际消耗通常远低于帽；帽是止损不是目标）
 #    产物：~/life/eval/pilot.jsonl（账本）+ pilot.report.md/.json（判读）
+#    预算三元组：逐题 budget_tokens（难度分层）+ 任务集顶层
+#    budget{wall_s:1800, tool_calls:200} 作逐题缺省；--budget-wall-s /
+#    --budget-tool-calls 可统一覆盖（两臂同帽）；--budget-tokens 只作
+#    逐题缺帽时的兜底。live 每臂先过 preflight（后端/供给探活/三元组/
+#    隐藏验收），供给快照 sha 与 plan/review 模型跑前预注册进报告，
+#    账本行带 supply_snapshot 供审计对账。
 
 # 管道自检（fake，capability_claim=false，不代表能力）
 python3 scripts/eval_paper.py pilot --executor fake --k 1 --out /tmp/smoke.jsonl
@@ -98,6 +104,11 @@ python3 scripts/eval_paper.py collect --runs ~/life/eval/pilot.jsonl \
 ## 未证明 / 已知限制
 
 - 真实 pilot 未跑（本环境无真实模型供给）；fake 结果不代表能力。
+  live 一键路径的接线阻塞已修（双臂矩阵 preflight、顶层 budget
+  保留、wall/tool 贯通、verdict 与 equal_budget_audit 取严合一、
+  供给快照一致性替代单模型字符串闸）；无密钥环境实测
+  pilot-preflight/pilot live 均 fail-closed 拒绝且不写账本。
+  修通接线 ≠ 已证明：优于单 agent 仍未证明，等真实供给跑完判读。
 - S1 会话用量累计/delta 语义按保守口径取增量，未知用量行
   `capability_claim=false`；CLI agent 无用量回报时成本不可比。
 - 接地耦合只覆盖 Python 导入图；其他语言回落自报信号。

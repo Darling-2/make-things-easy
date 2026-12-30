@@ -5,7 +5,14 @@ card 的 securitySchemes 声明 oauth2 + clientCredentials flow 时
 缓存到过期前刷新，401 时失效缓存刷新一次重试（重试在
 a2a_client 传输层）。声明了却取不到 token/凭据缺失一律明确
 报错，绝不降级匿名或静态 token 裸发；tokenUrl 同 origin 纪律
-在 a2a_guard._require_token_origin。a2a_client 原样再导出。
+在 a2a_guard._require_token_origin。
+
+客户端认证方式支持 RFC 6749 的 ``client_secret_basic`` 与
+``client_secret_post``：RFC 8414 Authorization Server Metadata
+可声明 token 端点支持的方法；元数据缺失/404 时保持默认 basic，
+显式环境变量可强制指定。元数据畸形、issuer/token_endpoint 矛盾、
+显式方法未被元数据支持时 fail-closed，不静默换方法。
+a2a_client 原样再导出。
 """
 from __future__ import annotations
 
@@ -23,6 +30,7 @@ from agent_stack.gateways.external.a2a_guard import (
     MAX_RESPONSE_BYTES,
     A2AClientError,
     _check_enabled,
+    _origin,
     _require_credential_transport,
     _require_token_origin,
     _urlopen,
@@ -32,21 +40,37 @@ from agent_stack.gateways.external.a2a_guard import (
 #: OAuth client 凭据缺省环境变量名（调用方可点名覆盖）。
 OAUTH_CLIENT_ID_ENV = "AGENT_STACK_A2A_OAUTH_CLIENT_ID"
 OAUTH_CLIENT_SECRET_ENV = "AGENT_STACK_A2A_OAUTH_CLIENT_SECRET"
+#: 显式强制 token 端点客户端认证方式：basic/post。
+OAUTH_TOKEN_AUTH_METHOD_ENV = "AGENT_STACK_A2A_OAUTH_TOKEN_AUTH_METHOD"
+#: RFC 6749 §2.3.1 / RFC 8414 §2 的两种 client_secret 认证方式。
+OAUTH_AUTH_METHOD_BASIC = "client_secret_basic"
+OAUTH_AUTH_METHOD_POST = "client_secret_post"
 #: token 响应没给 expires_in 时的保守缓存秒数（不猜长命）。
 _OAUTH_DEFAULT_TTL = 60.0
+
+#: RFC 8414 metadata 路径插入时，从常见 token URL 反推 issuer path 的
+#: 已知后缀；只用于在 token origin 内尝试标准 metadata 位置。
+_OAUTH_ISSUER_PATH_SUFFIXES = (
+    "/protocol/openid-connect/token",
+    "/oauth/token",
+    "/token",
+)
 
 
 # --- OAuth2 client-credentials（第二十一批） -------------------------
 # 缓存键 (token_url, client_id, scope)：secret 不进键、不进日志；
 # 值 (token, valid_until_monotonic)。进程内缓存，重启即失效重取。
 _OAUTH_CACHE: dict[tuple, tuple[str, float]] = {}
-_OAUTH_LOCK = threading.Lock()
+#: token URL → RFC 8414 metadata（不含 client secret）。
+_OAUTH_METADATA_CACHE: dict[str, dict] = {}
+_OAUTH_LOCK = threading.RLock()
 
 
 def clear_oauth_token_cache() -> None:
-    """清掉进程内 OAuth token 缓存（凭据轮换/测试隔离用）。"""
+    """清掉进程内 OAuth token/metadata 缓存（凭据轮换/测试隔离用）。"""
     with _OAUTH_LOCK:
         _OAUTH_CACHE.clear()
+        _OAUTH_METADATA_CACHE.clear()
 
 
 def _oauth_requirement(card: "RemoteCard") -> dict | None:
@@ -89,14 +113,213 @@ def _oauth_requirement(card: "RemoteCard") -> dict | None:
             "clientCredentials flow（tokenUrl），本 client 只支持 "
             "client-credentials，拒绝降级匿名发送")
     token_url = _validate_url(flow["tokenUrl"], "oauth tokenUrl")
+    source_url = card.source_url or card.url
     # client_secret 只发给与 card 来源同 origin 的 token 端点，
     # 或用户显式 allowlist 列名的 https IdP origin；无来源时至少
     # 与 card.url 同 origin（两者都是远端自报时，https 硬线在
     # 发送前再挡明文外发）。
     _require_token_origin(
-        token_url, card.source_url or card.url, "oauth tokenUrl")
+        token_url, source_url, "oauth tokenUrl")
     _require_credential_transport(token_url, "oauth tokenUrl")
-    return {"scheme": chosen, "token_url": token_url, "scopes": scopes}
+    return {"scheme": chosen, "token_url": token_url, "scopes": scopes,
+            "source_url": source_url}
+
+
+def _token_auth_method_from_env(env: dict | None = None) -> str:
+    """读取显式认证方式；空值表示按 metadata/默认规则选择。"""
+    values = os.environ if env is None else env
+    raw = str(values.get(OAUTH_TOKEN_AUTH_METHOD_ENV, "") or "").strip().lower()
+    if not raw:
+        return ""
+    if raw == "basic":
+        return OAUTH_AUTH_METHOD_BASIC
+    if raw == "post":
+        return OAUTH_AUTH_METHOD_POST
+    raise A2AClientError(
+        "oauth",
+        f"{OAUTH_TOKEN_AUTH_METHOD_ENV} 只接受 basic 或 post；"
+        f"收到 {raw!r}，拒绝猜认证方式")
+
+
+def _oauth_metadata_candidates(token_url: str) -> list[tuple[str, str]]:
+    """按 RFC 8414 生成 root/path-inserted metadata URL 与期望 issuer。
+
+    我们只有 card 声明的 token endpoint，没有显式 issuer；先试 origin
+    根的标准位置，再用常见 token URL 后缀反推 issuer path（例如 Keycloak
+    ``/realms/{realm}/protocol/openid-connect/token`` → ``/realms/{realm}``）。
+    所有候选都仍受 token origin allowlist 与传输硬线约束。
+    """
+    scheme, host, port = _origin(token_url)
+    origin = f"{scheme}://{host}"
+    if port not in (80, 443):
+        origin += f":{port}"
+    path = urllib.parse.urlsplit(token_url).path.rstrip("/") or "/"
+    issuer_path = path
+    for suffix in _OAUTH_ISSUER_PATH_SUFFIXES:
+        if path.endswith(suffix):
+            issuer_path = path[:-len(suffix)]
+            break
+    if issuer_path in ("", "/"):
+        issuer_path = ""
+    candidates = [(
+        origin + "/.well-known/oauth-authorization-server", origin)]
+    if issuer_path:
+        candidates.append((
+            origin + "/.well-known/oauth-authorization-server" + issuer_path,
+            origin + issuer_path))
+    return candidates
+
+
+def _validate_oauth_metadata(metadata: dict, *, expected_issuer: str,
+                             token_url: str, source_url: str) -> dict:
+    """校验 RFC 8414 metadata 的 issuer/token endpoint/认证方法字段。
+
+    不接受“看起来可用”但 issuer 矛盾、token endpoint 被远端改到别处、
+    或方法列表形状非法的文档；调用方据此 fail-closed。
+    """
+    issuer = metadata.get("issuer")
+    if not isinstance(issuer, str) or not issuer:
+        raise A2AClientError(
+            "oauth", "OAuth authorization-server metadata 缺合法 issuer")
+    issuer = _validate_url(issuer, "oauth metadata issuer")
+    _require_token_origin(issuer, source_url, "oauth metadata issuer")
+    _require_credential_transport(issuer, "oauth metadata issuer")
+    if issuer != expected_issuer:
+        raise A2AClientError(
+            "oauth",
+            "OAuth authorization-server metadata issuer 与发现 URL 推导的 "
+            "issuer 不一致，拒绝使用该 metadata")
+
+    methods = metadata.get("token_endpoint_auth_methods_supported")
+    if methods is not None:
+        if (not isinstance(methods, list)
+                or not all(isinstance(item, str) and item.strip()
+                           for item in methods)):
+            raise A2AClientError(
+                "oauth",
+                "OAuth metadata token_endpoint_auth_methods_supported "
+                "不是非空字符串数组，拒绝猜认证方式")
+
+    endpoint = metadata.get("token_endpoint")
+    if endpoint is not None:
+        if not isinstance(endpoint, str) or not endpoint.strip():
+            raise A2AClientError(
+                "oauth", "OAuth metadata token_endpoint 不是合法 URL")
+        endpoint = _validate_url(endpoint, "oauth metadata token_endpoint")
+        _require_token_origin(
+            endpoint, source_url, "oauth metadata token_endpoint")
+        _require_credential_transport(
+            endpoint, "oauth metadata token_endpoint")
+        # metadata 是远端自报输入；即使同 origin，也不静默把凭据请求换到
+        # 另一条 token 路径。需要换端点时由调用方显式更新 card。
+        if endpoint != token_url:
+            raise A2AClientError(
+                "oauth",
+                "OAuth metadata token_endpoint 与 card 声明的 tokenUrl "
+                "不一致，拒绝自动切换凭据端点；请对齐 card 或显式配置")
+    return {"issuer": issuer, "token_endpoint": endpoint or token_url,
+            "methods": methods}
+
+
+def _fetch_oauth_metadata(token_url: str, *, source_url: str,
+                          timeout: float) -> dict | None:
+    """发现并校验 RFC 8414 metadata；全部候选 404 时返回 None。
+
+    其他 HTTP 状态、超时、网络错误、超大响应、坏 JSON 均明确 oauth 失败；
+    metadata 请求不带 client_secret/Authorization，也不跟随重定向。
+    """
+    with _OAUTH_LOCK:
+        cached = _OAUTH_METADATA_CACHE.get(token_url)
+    if cached is not None:
+        return cached
+
+    for metadata_url, expected_issuer in _oauth_metadata_candidates(
+            token_url):
+        _validate_url(metadata_url, "oauth authorization-server metadata")
+        _require_token_origin(
+            metadata_url, source_url,
+            "oauth authorization-server metadata")
+        _require_credential_transport(
+            metadata_url, "oauth authorization-server metadata")
+        req = urllib.request.Request(
+            metadata_url, method="GET",
+            headers={"Accept": "application/json"})
+        try:
+            with _urlopen(req, timeout=timeout) as resp:
+                body = resp.read(MAX_RESPONSE_BYTES + 1)
+        except urllib.error.HTTPError as exc:
+            if exc.code == 404:
+                continue
+            raise A2AClientError(
+                "oauth",
+                f"OAuth authorization-server metadata {metadata_url} → "
+                f"HTTP {exc.code}，拒绝猜认证方式",
+                status=exc.code) from exc
+        except TimeoutError as exc:
+            raise A2AClientError(
+                "oauth",
+                f"OAuth authorization-server metadata {metadata_url} 超时"
+                f"（{timeout}s），拒绝猜认证方式") from exc
+        except urllib.error.URLError as exc:
+            raise A2AClientError(
+                "oauth",
+                f"OAuth authorization-server metadata {metadata_url} "
+                f"网络失败：{exc.reason}，拒绝猜认证方式") from exc
+        if len(body) > MAX_RESPONSE_BYTES:
+            raise A2AClientError(
+                "oauth", "OAuth authorization-server metadata 响应超过"
+                "大小上限，拒绝解析")
+        try:
+            parsed = json.loads(body.decode("utf-8"))
+        except (UnicodeDecodeError, ValueError) as exc:
+            raise A2AClientError(
+                "oauth", "OAuth authorization-server metadata 不是合法 JSON"
+            ) from exc
+        if not isinstance(parsed, dict):
+            raise A2AClientError(
+                "oauth", "OAuth authorization-server metadata 不是 JSON 对象")
+        normalized = _validate_oauth_metadata(
+            parsed, expected_issuer=expected_issuer,
+            token_url=token_url, source_url=source_url)
+        with _OAUTH_LOCK:
+            _OAUTH_METADATA_CACHE[token_url] = normalized
+        return normalized
+    return None
+
+
+def _select_token_auth_method(*, metadata: dict | None,
+                             explicit: str) -> str:
+    """选择 basic/post。
+
+    显式 env 优先，但 metadata 给出方法数组且不支持显式方法时 fail-closed；
+    metadata 缺失或未声明方法时按 RFC 8414 默认 basic。metadata 只声明
+    post 时选 post；basic 与 post 同时声明时保持既有 basic 默认，避免
+    无配置时静默改变真实 IdP 的认证行为。
+    """
+    if explicit:
+        methods = metadata.get("methods") if metadata else None
+        if methods is not None and explicit not in methods:
+            raise A2AClientError(
+                "oauth",
+                f"显式指定的 OAuth token 认证方式 {explicit} 未被 IdP "
+                "metadata 声明支持，拒绝静默更换")
+        return explicit
+    if metadata is None:
+        return OAUTH_AUTH_METHOD_BASIC
+    methods = metadata.get("methods")
+    if methods is None:
+        return OAUTH_AUTH_METHOD_BASIC
+    if (OAUTH_AUTH_METHOD_POST in methods
+            and OAUTH_AUTH_METHOD_BASIC not in methods):
+        return OAUTH_AUTH_METHOD_POST
+    if OAUTH_AUTH_METHOD_BASIC in methods:
+        return OAUTH_AUTH_METHOD_BASIC
+    if OAUTH_AUTH_METHOD_POST in methods:
+        return OAUTH_AUTH_METHOD_POST
+    raise A2AClientError(
+        "oauth",
+        "IdP metadata 未声明 client_secret_basic 或 client_secret_post，"
+        "本 client 无法完成 client 认证；不静默改用其他认证方式")
 
 
 class _OAuthTokenProvider:
@@ -109,12 +332,15 @@ class _OAuthTokenProvider:
     """
 
     def __init__(self, requirement: dict, *, client_id: str,
-                 client_secret: str, timeout: float):
+                 client_secret: str, timeout: float,
+                 auth_method_override: str = ""):
         self._token_url = requirement["token_url"]
         self._scope = " ".join(requirement["scopes"])
+        self._source_url = requirement.get("source_url", "")
         self._client_id = client_id
         self._client_secret = client_secret
         self._timeout = timeout
+        self._auth_method_override = auth_method_override
         self._key = (self._token_url, client_id, self._scope)
 
     def get(self, *, force_refresh: bool = False) -> str:
@@ -135,21 +361,33 @@ class _OAuthTokenProvider:
 
     def _fetch(self) -> tuple[str, float]:
         _check_enabled()
+        metadata = _fetch_oauth_metadata(
+            self._token_url, source_url=self._source_url,
+            timeout=self._timeout)
+        auth_method = _select_token_auth_method(
+            metadata=metadata, explicit=self._auth_method_override)
         form = {"grant_type": "client_credentials"}
         if self._scope:
             form["scope"] = self._scope
-        # RFC 6749 §2.3.1：client_id/secret 先 form-urlencode 再
-        # 用冒号拼进 HTTP Basic。secret 只进这个头，不进 body/日志。
-        basic = base64.b64encode(
-            f"{urllib.parse.quote_plus(self._client_id)}:"
-            f"{urllib.parse.quote_plus(self._client_secret)}"
-            .encode("utf-8")).decode("ascii")
+        headers = {"Accept": "application/json",
+                   "Content-Type": "application/x-www-form-urlencoded"}
+        if auth_method == OAUTH_AUTH_METHOD_POST:
+            # RFC 6749 §2.3.1：post 方式把 client_id/secret 放入 form body，
+            # 不发送 Authorization 头；secret 不进日志/错误消息/缓存键。
+            form["client_id"] = self._client_id
+            form["client_secret"] = self._client_secret
+        else:
+            # RFC 6749 §2.3.1：basic 方式先 form-urlencode 再用冒号拼进
+            # HTTP Basic。secret 只进这个头，不进 body/日志。
+            basic = base64.b64encode(
+                f"{urllib.parse.quote_plus(self._client_id)}:"
+                f"{urllib.parse.quote_plus(self._client_secret)}"
+                .encode("utf-8")).decode("ascii")
+            headers["Authorization"] = f"Basic {basic}"
         req = urllib.request.Request(
             self._token_url, method="POST",
             data=urllib.parse.urlencode(form).encode("utf-8"),
-            headers={"Accept": "application/json",
-                     "Content-Type": "application/x-www-form-urlencoded",
-                     "Authorization": f"Basic {basic}"})
+            headers=headers)
         try:
             _require_credential_transport(self._token_url,
                                           "oauth tokenUrl")
@@ -228,6 +466,7 @@ def _resolve_oauth(card: "RemoteCard", *, token_env: str,
     if oauth_scope:
         requirement = {**requirement,
                        "scopes": oauth_scope.split()}
+    auth_method_override = _token_auth_method_from_env()
     id_env = oauth_client_id_env or OAUTH_CLIENT_ID_ENV
     secret_env = oauth_client_secret_env or OAUTH_CLIENT_SECRET_ENV
     client_id = os.environ.get(id_env, "")
@@ -242,6 +481,7 @@ def _resolve_oauth(card: "RemoteCard", *, token_env: str,
             f"{'、'.join(missing)} 未设置，联网前拒绝（不降级匿名）")
     return _OAuthTokenProvider(
         requirement, client_id=client_id,
-        client_secret=client_secret, timeout=timeout)
+        client_secret=client_secret, timeout=timeout,
+        auth_method_override=auth_method_override)
 
 

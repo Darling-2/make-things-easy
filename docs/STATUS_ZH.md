@@ -12,7 +12,7 @@
 **已落地（以代码与闸门为准）**：
 - **引擎**：递归 Quad Unit 树，Unit 九态状态机、C1/C2/E1/C3/C4/F1 独立闸门、自适应委派与探索后重规划、typed spec/handoff/port、子树预算信封与硬预算闸、合并前验绿与失败局部化。
 - **legacy 收口**：legacy unit 引擎与经典 pipeline 的退役模块已物理删除（清单 `scripts/arch-map.py::RETIRED_LEGACY_MODULES` 共 10 项：`unit_runner` / `decompose` / `microfix` / `turnaround` / `budget` / `assembly` / `delivery_gate` / `escalation` / `slots` / `workstream`，其中 v6.86 删除 6 个共 2461 行），arch-map 退役闸防复活；`flow/runner.py` 是推进器入口、`flow/final_review.py` 是现役 F1 终审实现，均非 legacy 模块；legacy Topic 由 intake 显式拒绝，`scripts/legacy-drain.py` 只读观测遗留记录。
-- **安全与外部接入**：三平台原生默认拒绝最小可见沙箱（Linux bwrap / macOS Seatbelt / Windows AppContainer + Job Object；verify 默认无网络；`sandbox: auto` 缺后端即 fail-closed）、冻结区 fail-closed、工具执行审批、决策闸门、护栏裁决、账本轮转、A2A 客户端/服务端与 Agent Card、多触发源（GitHub/Slack/Linear）、MCP client 与工具面审计、OTel traces/metrics/logs 导出。
+- **安全与外部接入**：三平台原生默认拒绝最小可见沙箱（Linux bwrap / macOS Seatbelt / Windows AppContainer + Job Object；verify 默认无网络；`sandbox: auto` 缺后端即 fail-closed）、冻结区 fail-closed、工具执行审批、决策闸门、护栏裁决、账本轮转、A2A 客户端/服务端与 Agent Card、A2A OAuth2 `client_secret_basic`/`client_secret_post` 与 RFC 8414 metadata 发现、多触发源（GitHub/Slack/Linear）、MCP client 与工具面审计、OTel traces/metrics/logs 导出。
 - **信任边界批（2026-12-30）**：脱敏单源、非沙箱会话 env 白名单、MCP 分级只升不降、permission gate 禁超时自动批准、坏 limits restrictive、decision gate 默认开、webhook 无签名拒绝、verify 硬黑名单+env 白名单、交付包密钥闸、push 专用凭据+A2A 归属主体化、SSRF 编码拒绝、出站禁重定向、账本 0600（`test_trust_boundary.py` 127 checks）。未证明：通信矩阵/工具审批默认关、sender 凭证化、Windows ACL/.bat。
 - **交互协议（6.87.0）**：QUESTION 提问建 decision gate 且推进默认咨询、裁决答案回注 prompt；route_to 先遣侦察真消费；返工指纹内容键跨轮收敛、objective 反馈合并、checker 跨轮缺陷记忆与 convergence 指标、申辩内容键摘除；子 Unit 层级状态不下沉、动态委派契约 finalize 合并、READY 载荷注入；compact_context 字段级装配；CI 五平台为绿证据。
 - **三平台原生能力（2026-12-30）**：macOS Seatbelt 沙箱、Windows AppContainer + Job Object 沙箱与每会话 overlay 副本、`ops/services.py` 统一用户服务（systemd / launchd / Task Scheduler）、Windows `LockFileEx` 文件锁 / 原生判活与进程树终止 / 真实资源读数、Windows 原生入口 `bin/agent-stack.{py,cmd,ps1}`；`run-local` 不再按平台整文件跳过（仅剩仓库外 Hermes 外部依赖跳过），CI 三平台矩阵 + cross-platform-smoke 实跑；诚实边界见 AGENTS §9。
@@ -331,7 +331,10 @@ driver/extras，缺失明确失败不伪造、不静默回退）。逐项：
   随方言）、push notification 接收面（回调同鉴权、重放幂等；
   服务端不发送 push，带 pushNotificationConfig 显式拒绝）、
   OAuth2 client-credentials（凭据只读环境变量、
-  401 刷新一次、不降级匿名）；远端委派编排结果过既有 C2/E1
+  401 刷新一次、不降级匿名；支持 `client_secret_basic`/
+  `client_secret_post`，可按 RFC 8414 metadata 或
+  `AGENT_STACK_A2A_OAUTH_TOKEN_AUTH_METHOD` 选择，metadata 缺失/404
+  保持 basic，畸形/矛盾/不支持方法 fail-closed）；远端委派编排结果过既有 C2/E1
   checker 不直信，`AGENT_STACK_A2A_DELEGATE` 默认关。
 - **多触发源 intake**（`gateways/external/triggers.py`）：webhook/
   定时/issue/文件投递四类归一化、HMAC fail-closed、五字段 cron；
@@ -568,6 +571,15 @@ driver/extras，缺失明确失败不伪造、不静默回退）。逐项：
 - 新闸门带负向测试：沙箱最小可见、checker 独立降级、硬预算并行拒绝、
   校准门槛/封顶/回滚、提议无来源拒绝、人工动作 fail-closed、
   config validate 负向、docscheck 计数闸、retired 防复活等均有专门用例。
+- 2026-12-30 A2A OAuth `client_secret_post` + RFC 8414 metadata 发现：
+  conda Python 3.12.16 下 `test_swarm_a2a_oauth.py` **57 通过 / 0 失败**
+  （原 41 项，未新增测试文件），并复跑 `test_live_proof_a2a_v1.py`
+  15/0、`test_swarm_a2a_push_views.py` 21/0、`test_swarm_doctor.py` 34/0、
+  `test_swarm_doctor_deps.py` 16/0、`test_config_cli_upgrade.py` 17/0；
+  `lint` 525 文件、`docscheck`、`arch-map --check`、`entrypoint-check`、
+  `test-architecture` 64/0、`test-layering` 15/0、`privacy-scan`
+  1156 跟踪文件 0 命中、`hygiene --summary` 全绿。仅 loopback 假 IdP
+  验证，真实 OAuth IdP/Keycloak 未联调；未跑全量 `run-local.py`。
 - 更早的逐日复验记录（2026-12-25 至 2026-12-29 各批次）已归档到
   [docs/archive/STATUS_BATCH_LOG_ZH.md](archive/STATUS_BATCH_LOG_ZH.md)。
 
@@ -691,13 +703,17 @@ driver/extras，缺失明确失败不伪造、不静默回退）。逐项：
    到 TASK_STATE_COMPLETED，opt-in `test_a2a_official_real.py`；
    v1 三处断裂——delegate 状态归一、流式方法/版本头、端点
    选择——已修复并由 `test_live_proof_a2a_v1.py` 真 HTTP
-   loopback + 双 gateway 钉住）、真 OAuth IdP（仅
-   client_secret_basic，client_secret_post 未做；tokenUrl 默认
-   必须与 card 同 origin，异域名 IdP 须用户把 IdP origin 显式
-   列入 `AGENT_STACK_A2A_OAUTH_TOKEN_ORIGIN_ALLOWLIST`（https
-   精确 origin、无通配符，http 非回环列名也拒）才放行——双
-   loopback origin 假 IdP 全链已由 `test_swarm_a2a_oauth.py`
-   钉住；本机无 docker，Keycloak 等真 IdP 仍未真连）、
+   loopback + 双 gateway 钉住）、真 OAuth IdP（本地 loopback 假 IdP
+   已验证 `client_secret_basic`/`client_secret_post`、RFC 8414
+   metadata 发现、显式方法选择、metadata 404 回落 basic、畸形/
+   issuer 矛盾/token_endpoint 不一致/不支持方法 fail-closed；
+   tokenUrl/metadata 默认必须与 card 同 origin，异域名 IdP 须用户
+   把 IdP origin 显式列入
+   `AGENT_STACK_A2A_OAUTH_TOKEN_ORIGIN_ALLOWLIST`（https 精确
+   origin、无通配符，http 非回环列名也拒）才放行——双 loopback
+   origin 假 IdP 全链已由 `test_swarm_a2a_oauth.py` 钉住；这不是真
+   IdP 联调，本机无 docker，Keycloak 等真 IdP 仍未真连，真实
+   metadata 形态与 post 兼容性仍待验证）、
    真 GitHub/Slack/Linear webhook 公网回调（入站
    路由在 gateway 鉴权后且 Host 守卫只认 localhost/IP，公网
    回调必须反代改写 Host+注入 operate token；此形态已提供：

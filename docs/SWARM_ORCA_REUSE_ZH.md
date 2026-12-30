@@ -799,9 +799,12 @@ doctor snapshot 与控制台 overview 均带顶层 `schema_version=1`
 ### 仍开放项（对照表未销账）
 
 - MCP 协议跟进、模型供应聚合：其他线在做，本线不重复。
-- A2A OAuth client 侧已实现（第二十一批），只支持
-  client_secret_basic；要求 client_secret_post 的 IdP 会明确失败，
-  未做双路回退。card 发现面若被 OAuth 保护仍靠静态 token 拉卡。
+- A2A OAuth client 侧已实现（第二十一批），现支持
+  client_secret_basic/client_secret_post，并按 RFC 8414 metadata 或
+  `AGENT_STACK_A2A_OAUTH_TOKEN_AUTH_METHOD` 选择；metadata 缺失/404
+  保持 basic，畸形、矛盾或显式方法不被支持时 fail-closed。仅本地
+  loopback 假 IdP 验证，真实 IdP 未联调。card 发现面若被 OAuth
+  保护仍靠静态 token 拉卡。
   push 回调只落账，消费面只有控制台投影与 supervisor 互斥提示，
   不自动驱动推进（刻意）。
 - Hermes/CLI 运行时内部原生工具无逐调用审批拦截点（见功能面表
@@ -829,9 +832,9 @@ doctor snapshot 与控制台 overview 均带顶层 `schema_version=1`
 
 - 真 Orca 桌面端（含只读查询面 `--json` 嵌套形状）、真 Agents SDK
   （handoff/guardrail/session 参数名与 tripwire 异常类名按公开 API
-  形状假模块钉住）、真远端 A2A
-  agent（含 stream/push 回调）、真 OAuth IdP（client_secret_basic
-  形状假服务器钉住）、真 GitHub/Slack/Linear webhook（签名头形状、
+  形状假模块钉住）、真 OTel SDK+collector、真远端 A2A
+  agent（含 stream/push 回调）、真 OAuth IdP（basic/post 与 RFC8414
+  metadata 形状由本地假服务器钉住）、真 GitHub/Slack/Linear webhook（签名头形状、
   时间窗、payload 形状按公开文档假 payload 钉住；Linear 重投
   webhookTimestamp 是否刷新未实测，60 秒窗可能拒重投）均未联调
   （本环境无）。OTel traces/metrics/logs 已在本机用 otelcol-contrib

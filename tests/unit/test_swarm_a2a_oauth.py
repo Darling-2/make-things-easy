@@ -58,6 +58,24 @@ def _raises(fn):
     return None
 
 
+def _exception_text(exc) -> str:
+    parts = []
+    current = exc
+    while current is not None:
+        parts.append(str(current))
+        current = current.__cause__ or current.__context__
+    return "\n".join(parts)
+
+
+def _oauth_metadata(issuer: str, methods=None, token_endpoint=None):
+    metadata = {"issuer": issuer}
+    if methods is not None:
+        metadata["token_endpoint_auth_methods_supported"] = methods
+    if token_endpoint is not None:
+        metadata["token_endpoint"] = token_endpoint
+    return metadata
+
+
 os.environ.pop("AGENT_STACK_A2A_CLIENT", None)
 
 # 假凭据动态拼装：字面量不构成密钥形状。
@@ -73,11 +91,17 @@ def reset(**over):
     STATE.clear()
     STATE.update({
         "token_hits": 0, "resource_hits": 0, "stream_hits": 0,
-        "token_forms": [], "token_auth": [], "resource_auth": [],
+        "token_forms": [], "token_auth": [], "token_auth_present": [],
+        "resource_auth": [], "metadata_paths": [],
         "expires_in": 3600, "token_status": 200, "token_body": None,
         "reject_first_resource": False, "always_401": False,
         "card_mode": "oauth",     # oauth / plain / authcode
         "token_url": "",          # 非空 → card 的 tokenUrl 改指异 origin
+        "metadata": None,         # None + 404 = 未发布 RFC8414 metadata
+        "metadata_raw": None,
+        "metadata_status": 404,
+        "metadata_path": "/.well-known/oauth-authorization-server",
+        "token_require_method": "",
     })
     STATE.update(over)
     A2A.clear_oauth_token_cache()
@@ -126,6 +150,19 @@ class Handler(BaseHTTPRequestHandler):
         return card
 
     def do_GET(self):
+        if self.path.startswith("/.well-known/oauth-authorization-server"):
+            STATE["metadata_paths"].append(self.path)
+            status = int(STATE.get("metadata_status", 404))
+            if status != 200:
+                return self._send(status, b"{}")
+            if STATE.get("metadata_raw") is not None:
+                return self._send(200, STATE["metadata_raw"])
+            if self.path != STATE.get("metadata_path"):
+                return self._send(404, b"{}")
+            metadata = STATE.get("metadata")
+            if metadata is None:
+                return self._send(404, b"{}")
+            return self._send(200, json.dumps(metadata).encode())
         if self.path == "/.well-known/agent-card.json":
             return self._send(200, json.dumps(self._card()).encode())
         return self._send(404, b"{}")
@@ -145,12 +182,21 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         length = int(self.headers.get("Content-Length") or 0)
         raw = self.rfile.read(length)
-        if self.path == "/oauth/token":
+        if self.path == "/oauth/token" or self.path.endswith("/token"):
+            form = dict(urllib.parse.parse_qsl(raw.decode()))
+            auth_header = self.headers.get("Authorization")
             STATE["token_hits"] += 1
-            STATE["token_forms"].append(
-                dict(urllib.parse.parse_qsl(raw.decode())))
-            STATE["token_auth"].append(
-                self.headers.get("Authorization") or "")
+            STATE["token_forms"].append(form)
+            STATE["token_auth"].append(auth_header or "")
+            STATE["token_auth_present"].append(auth_header is not None)
+            required = STATE.get("token_require_method")
+            if required == "basic" and (
+                    not auth_header or not auth_header.startswith("Basic ")
+                    or "client_secret" in form):
+                return self._send(401, b'{"error":"invalid_client"}')
+            if required == "post" and (
+                    auth_header or form.get("client_secret") != CLIENT_SECRET):
+                return self._send(401, b'{"error":"invalid_client"}')
             if STATE["token_status"] != 200:
                 return self._send(STATE["token_status"],
                                   b'{"error":"invalid_client"}')
@@ -376,6 +422,193 @@ check("token_type 非 Bearer → oauth 报错",
       isinstance(exc, A2A.A2AClientError) and exc.kind == "oauth"
       and STATE["resource_hits"] == 0, repr(exc))
 
+# --- RFC 8414 metadata 发现 + client_secret_post/basic 选择 ---
+AUTH_METHOD_ENV = A2A.OAUTH_TOKEN_AUTH_METHOD_ENV
+_saved_auth_method = os.environ.get(AUTH_METHOD_ENV)
+try:
+    # metadata 只声明 post：自动选 post，body 带凭据且无 Authorization。
+    reset(metadata=_oauth_metadata(
+        BASE, ["client_secret_post"]), metadata_status=200,
+        token_require_method="post")
+    set_creds()
+    result = A2A.send_task(oauth_card(), "post 模式", **KW)
+    form = STATE["token_forms"][0]
+    check("metadata post-only 驱动 client_secret_post",
+          result.completed and STATE["token_hits"] == 1
+          and form.get("client_id") == CLIENT_ID
+          and form.get("client_secret") == CLIENT_SECRET
+          and STATE["token_auth_present"] == [False]
+          and STATE["token_auth"] == [""],
+          f"form={form!r} auth={STATE['token_auth']!r}")
+    check("post metadata 从 token origin 根路径发现",
+          STATE["metadata_paths"] == [
+              "/.well-known/oauth-authorization-server"],
+          str(STATE["metadata_paths"]))
+
+    # basic/post 同时声明时保持既有 basic 默认，不静默换方法。
+    reset(metadata=_oauth_metadata(
+        BASE, ["client_secret_basic", "client_secret_post"]),
+        metadata_status=200, token_require_method="basic")
+    set_creds()
+    A2A.send_task(oauth_card(), "双方法默认 basic", **KW)
+    expected_basic = "Basic " + base64.b64encode(
+        f"{CLIENT_ID}:{CLIENT_SECRET}".encode()).decode()
+    check("metadata 同时声明 basic/post 时默认 basic",
+          STATE["token_auth"] == [expected_basic]
+          and "client_secret" not in STATE["token_forms"][0]
+          and STATE["token_auth_present"] == [True],
+          str(STATE["token_auth"]))
+
+    # 显式 post 可在 metadata 404 时使用；不发送 Basic 头。
+    reset(token_require_method="post")
+    set_creds()
+    os.environ[AUTH_METHOD_ENV] = "post"
+    A2A.send_task(oauth_card(), "显式 post", **KW)
+    form = STATE["token_forms"][0]
+    check("env=post 在 metadata 缺失时仍发 form 凭据",
+          STATE["metadata_paths"] == [
+              "/.well-known/oauth-authorization-server"]
+          and STATE["token_auth_present"] == [False]
+          and form.get("client_id") == CLIENT_ID
+          and form.get("client_secret") == CLIENT_SECRET,
+          f"paths={STATE['metadata_paths']} form={form!r}")
+
+    # 显式 basic 与 metadata post-only 矛盾：fail-closed，不降级。
+    reset(metadata=_oauth_metadata(
+        BASE, ["client_secret_post"]), metadata_status=200)
+    set_creds()
+    os.environ[AUTH_METHOD_ENV] = "basic"
+    exc = _raises(lambda: A2A.send_task(oauth_card(), "矛盾方法", **KW))
+    check("显式 basic 不被 post-only metadata 支持时 oauth 失败",
+          isinstance(exc, A2A.A2AClientError) and exc.kind == "oauth"
+          and STATE["token_hits"] == 0 and STATE["resource_hits"] == 0
+          and CLIENT_SECRET not in _exception_text(exc),
+          _exception_text(exc))
+
+    # 非法 env：联网前明确失败。
+    reset()
+    set_creds()
+    os.environ[AUTH_METHOD_ENV] = "jwt"
+    exc = _raises(lambda: A2A.send_task(oauth_card(), "非法方法", **KW))
+    check("非法 AUTH_METHOD env 拒绝",
+          isinstance(exc, A2A.A2AClientError) and exc.kind == "oauth"
+          and STATE["token_hits"] == 0 and STATE["metadata_paths"] == [],
+          repr(exc))
+
+    # metadata 畸形：方法数组形状错误、issuer 矛盾、坏 JSON、5xx。
+    for bad_name, kwargs in (
+            ("methods 非数组", {
+                "metadata": _oauth_metadata(
+                    BASE, "client_secret_post"),
+                "metadata_status": 200}),
+            ("issuer 不一致", {
+                "metadata": _oauth_metadata(
+                    BASE + "/other-issuer", ["client_secret_basic"]),
+                "metadata_status": 200}),
+            ("metadata 坏 JSON", {
+                "metadata_raw": b"{not-json", "metadata_status": 200}),
+            ("metadata 500", {
+                "metadata": None, "metadata_status": 500})):
+        reset(**kwargs)
+        set_creds()
+        os.environ.pop(AUTH_METHOD_ENV, None)
+        exc = _raises(lambda: A2A.send_task(oauth_card(), bad_name, **KW))
+        check(f"metadata {bad_name} fail-closed",
+              isinstance(exc, A2A.A2AClientError)
+              and exc.kind == "oauth"
+              and STATE["token_hits"] == 0
+              and STATE["resource_hits"] == 0
+              and CLIENT_SECRET not in _exception_text(exc),
+              _exception_text(exc))
+
+    # metadata 只声明不支持的认证方式：不静默换方法。
+    reset(metadata=_oauth_metadata(
+        BASE, ["client_secret_jwt"]), metadata_status=200)
+    set_creds()
+    exc = _raises(lambda: A2A.send_task(oauth_card(), "无可用方法", **KW))
+    check("metadata 无 basic/post 时 oauth fail-closed",
+          isinstance(exc, A2A.A2AClientError) and exc.kind == "oauth"
+          and STATE["token_hits"] == 0, repr(exc))
+
+    # metadata token_endpoint 与 card 不一致：不擅自换端点。
+    reset(metadata=_oauth_metadata(
+        BASE, ["client_secret_basic"],
+        token_endpoint=BASE + "/different-token"),
+        metadata_status=200)
+    set_creds()
+    exc = _raises(lambda: A2A.send_task(oauth_card(), "端点不一致", **KW))
+    check("metadata token_endpoint 不同路径拒绝自动切换",
+          isinstance(exc, A2A.A2AClientError) and exc.kind == "oauth"
+          and STATE["token_hits"] == 0
+          and CLIENT_SECRET not in _exception_text(exc),
+          _exception_text(exc))
+
+    # metadata 给出跨 origin token_endpoint：沿用 token origin 硬线。
+    reset(metadata=_oauth_metadata(
+        BASE, ["client_secret_basic"],
+        token_endpoint="https://idp.example.invalid/oauth/token"),
+        metadata_status=200)
+    set_creds()
+    exc = _raises(lambda: A2A.send_task(oauth_card(), "跨 origin 端点", **KW))
+    check("metadata token_endpoint 跨 origin 拒绝且不发 secret",
+          isinstance(exc, A2A.A2AClientError) and exc.kind == "bad_url"
+          and STATE["token_hits"] == 0
+          and CLIENT_SECRET not in _exception_text(exc),
+          _exception_text(exc))
+
+    # metadata 404/缺失：保持当前 basic 行为。
+    reset(token_require_method="basic")
+    set_creds()
+    os.environ.pop(AUTH_METHOD_ENV, None)
+    A2A.send_task(oauth_card(), "无 metadata 回落 basic", **KW)
+    check("metadata 404 回落 client_secret_basic",
+          STATE["metadata_paths"] == [
+              "/.well-known/oauth-authorization-server"]
+          and STATE["token_auth_present"] == [True]
+          and STATE["token_auth"] == [expected_basic]
+          and "client_secret" not in STATE["token_forms"][0],
+          str(STATE))
+
+    # RFC 8414 path insertion：token 路径反推 issuer，metadata 放在
+    # host 根的 /.well-known/oauth-authorization-server/<issuer path>。
+    realm_token = BASE + "/realms/discovery/protocol/openid-connect/token"
+    realm_issuer = BASE + "/realms/discovery"
+    reset(token_url=realm_token,
+          metadata_path="/.well-known/oauth-authorization-server/realms/discovery",
+          metadata=_oauth_metadata(
+              realm_issuer, ["client_secret_post"],
+              token_endpoint=realm_token),
+          metadata_status=200, token_require_method="post")
+    set_creds()
+    result = A2A.send_task(oauth_card(), "path insertion", **KW)
+    check("RFC8414 path-inserted metadata 发现并 post 取 token",
+          result.completed and STATE["token_hits"] == 1
+          and STATE["metadata_paths"] == [
+              "/.well-known/oauth-authorization-server",
+              "/.well-known/oauth-authorization-server/realms/discovery"]
+          and STATE["token_auth_present"] == [False]
+          and STATE["token_forms"][0].get("client_secret") == CLIENT_SECRET,
+          f"paths={STATE['metadata_paths']} result={result!r}")
+
+    # post 模式 401：失效缓存并以同样 post 方式刷新一次。
+    reset(reject_first_resource=True,
+          metadata=_oauth_metadata(
+              BASE, ["client_secret_post"]), metadata_status=200,
+          token_require_method="post")
+    set_creds()
+    result = A2A.send_task(oauth_card(), "post 401 刷新", **KW)
+    check("post 模式 401 后刷新重试且不发 Basic 头",
+          result.completed and STATE["token_hits"] == 2
+          and STATE["token_auth_present"] == [False, False]
+          and all(form.get("client_secret") == CLIENT_SECRET
+                  for form in STATE["token_forms"]),
+          f"hits={STATE['token_hits']} auth={STATE['token_auth']}")
+finally:
+    if _saved_auth_method is None:
+        os.environ.pop(AUTH_METHOD_ENV, None)
+    else:
+        os.environ[AUTH_METHOD_ENV] = _saved_auth_method
+
 # --- 未声明 oauth2：不走 OAuth；显式传 oauth 参数明确报错 ---
 reset(card_mode="plain")
 set_creds()
@@ -453,10 +686,27 @@ ALLOW_ENV = A2A.OAUTH_TOKEN_ORIGIN_ALLOWLIST_ENV
 class IdPHandler(BaseHTTPRequestHandler):
     """假 IdP：独立 loopback origin（与 A2A 服务不同端口）。"""
 
-    state = {"hits": 0, "auth": [], "forms": []}
+    state = {"hits": 0, "auth": [], "forms": [], "metadata": None,
+             "metadata_paths": []}
 
     def log_message(self, *args):
         pass
+
+    def _send(self, code: int, body: bytes):
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_GET(self):  # noqa: N802
+        st = type(self).state
+        if self.path.startswith("/.well-known/oauth-authorization-server"):
+            st["metadata_paths"].append(self.path)
+            if st.get("metadata") is None:
+                return self._send(404, b"{}")
+            return self._send(200, json.dumps(st["metadata"]).encode())
+        return self._send(404, b"{}")
 
     def do_POST(self):  # noqa: N802
         length = int(self.headers.get("Content-Length") or 0)

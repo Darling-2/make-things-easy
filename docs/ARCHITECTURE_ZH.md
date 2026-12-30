@@ -683,7 +683,7 @@ preload 窄 IPC 代理调用同一组 `/api/console/*` 只读数据层与既有�
 | `test_swarm_doctor.py` | swarm 面自检开关/配置/依赖 |
 | `test_swarm_a2a_push_views.py` | push 回调投影/轮询互斥提示 |
 | `test_swarm_doctor_cli.py` | swarm-doctor 薄入口 |
-| `test_swarm_a2a_oauth.py` | A2A OAuth2 client-credentials |
+| `test_swarm_a2a_oauth.py` | A2A OAuth2 client-credentials：basic/post、RFC 8414 metadata 发现、显式方法、同源/allowlist 与 fail-closed |
 | `test_swarm_agent_card_security.py` | card securitySchemes 声明一致性 |
 | `test_swarm_doctor_a2a.py` | doctor A2A/OAuth 面 |
 | `test_swarm_agents_sdk2.py` | Agents SDK handoff/guardrail/session/base_url 适配 |

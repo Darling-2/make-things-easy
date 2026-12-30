@@ -56,7 +56,8 @@ LAYER_RANK = {
 }
 #: 顶层单文件模块（src/agent_stack/*.py）的层归属：config/limits/dep_parser
 #: 是基础配置面（0），wiring 是组装根（7，只许被入口引用）。
-TOP_MODULE_RANK = {"config": 0, "limits": 0, "dep_parser": 0, "wiring": 7}
+TOP_MODULE_RANK = {"config": 0, "limits": 0, "limits_schema": 0,
+                   "dep_parser": 0, "wiring": 7}
 #: 具名分层例外（文件, 目标层）→ 理由：只许叶子工具级依赖，新增必须写理由。
 LAYER_EXCEPTIONS = {
     ("limits.py", "store"): "limits 落盘只用 store.jsonio.atomic_json 叶子工具；"
@@ -84,7 +85,13 @@ def _imports(path: Path) -> set[str]:
         if isinstance(n, ast.ImportFrom):
             if n.level:
                 base = pkg[:len(pkg) - (n.level - 1)]
-                mods = [".".join(base + (n.module.split(".") if n.module else []))]
+                if n.module:
+                    mods = [".".join(base + n.module.split("."))]
+                else:
+                    # `from .. import flow`：层名在 names 里，必须展开，
+                    # 否则解析成裸 agent_stack 被跳过（分层闸盲区）。
+                    mods = [".".join(base + [a.name]) for a in n.names
+                            if a.name != "*"]
             elif n.module:
                 mods = [n.module]
                 if n.module == "agent_stack":
@@ -127,9 +134,24 @@ def _imports_full(path: Path) -> set[str]:
     except (OSError, SyntaxError):
         return set()
     out: set[str] = set()
+    pkg = ["agent_stack", *path.relative_to(_src()).parts[:-1]] \
+        if _src() in path.parents else ["agent_stack"]
     for n in ast.walk(tree):
-        if isinstance(n, ast.ImportFrom) and n.module:
-            base = n.module
+        if isinstance(n, ast.ImportFrom) and (n.module or n.level):
+            if n.level:
+                base_parts = pkg[:len(pkg) - (n.level - 1)]
+                if n.module:
+                    base_parts = base_parts + n.module.split(".")
+                base = ".".join(base_parts)
+                if not n.module:
+                    # `from ..apps import swarm` / `from .. import apps`：
+                    # names 本身是子模块，逐个登记全名。
+                    for a in n.names:
+                        if a.name and a.name != "*":
+                            out.add(f"{base}.{a.name}")
+                    continue
+            else:
+                base = n.module or ""
             if base.startswith("agent_stack"):
                 out.add(base)
                 for a in n.names:
@@ -190,19 +212,32 @@ def scan() -> dict:
         rel = p.relative_to(_src())
         if len(rel.parts) == 1:  # 顶层单文件模块
             me = rel.stem
+            if me == "__init__":
+                continue
             my_rank = TOP_MODULE_RANK.get(me)
             if my_rank is None:
+                bad.append({"file": rel.as_posix(), "from": me, "to": "?",
+                            "why": f"顶层模块 {me} 未登记 TOP_MODULE_RANK"
+                                   "（fail-closed：先登记层归属再入仓）"})
                 continue
         else:
             me = rel.parts[0]
             my_rank = RANK.get(me)
             if my_rank is None:
+                bad.append({"file": rel.as_posix(), "from": me, "to": "?",
+                            "why": f"未知层 {me} 未登记 LAYER_RANK"
+                                   "（fail-closed：新层先登记秩再入仓）"})
                 continue
         for other in _imports(p):
             if other == me:
                 continue
+            if other.startswith("__"):
+                continue  # from agent_stack import __version__ 等包属性
             other_rank = RANK.get(other, TOP_MODULE_RANK.get(other))
             if other_rank is None:
+                bad.append({"file": rel.as_posix(), "from": me, "to": other,
+                            "why": f"import 未登记层/顶层模块 {other}"
+                                   "（fail-closed）"})
                 continue
             if (rel.as_posix(), other) in LAYER_EXCEPTIONS:
                 continue
@@ -212,7 +247,115 @@ def scan() -> dict:
                             "why": f"{me}({my_rank}) → {other}({other_rank}) 向上"})
     data["violations"] = bad
     data["isolation"] = scan_isolation()
+    data["cycles"] = scan_cycles()
     return data
+
+
+#: 顶层 import 循环白名单（精确集合，2026-12-30 结构收敛登记）：
+#: 两个薄门面包——__init__ 只 re-export、子模块回引父包取同级原语，
+#: 无部分初始化耦合。gateways/model 的真循环已拆 service 消掉；
+#: 新 SCC 一律红，扩白名单必须写理由。函数内延迟 import 不计
+#: （既定模式：monkeypatch 可见性/可选依赖，运行时才解析）。
+CYCLE_ALLOW = {
+    frozenset({"agent_stack.ports", "agent_stack.ports.gitcmd",
+               "agent_stack.ports.state"}):
+        "ports 门面 re-export + 子模块回引父包",
+    frozenset({"agent_stack.gateways.message",
+               "agent_stack.gateways.message.queue"}):
+        "message 门面 re-export + queue 回引父包",
+}
+
+
+def scan_cycles() -> list[dict]:
+    """顶层 import 图的强连通分量（SCC>1）：真循环依赖闸。"""
+    import ast
+    mods: dict[str, Path] = {}
+    for p in _src().rglob("*.py"):
+        if "__pycache__" in p.parts:
+            continue
+        parts = list(p.relative_to(_src()).parts)
+        parts[-1] = parts[-1][:-3]
+        if parts[-1] == "__init__":
+            parts = parts[:-1]
+        mods["agent_stack" + ("." + ".".join(parts) if parts else "")] = p
+    graph: dict[str, set[str]] = {m: set() for m in mods}
+    for mod, p in mods.items():
+        try:
+            tree = ast.parse(p.read_text(encoding="utf-8",
+                                         errors="replace"))
+        except (OSError, SyntaxError):  # noqa: swallow（读不了/语法错的文件无 AST，lint 独立报）
+            continue
+        pkg = mod.split(".") if p.name == "__init__.py" \
+            else mod.split(".")[:-1]
+        for n in tree.body:  # 只看顶层：延迟 import 是既定模式
+            names: list[str] = []
+            if isinstance(n, ast.Import):
+                names = [a.name for a in n.names]
+            elif isinstance(n, ast.ImportFrom):
+                if n.level:
+                    base = pkg[:len(pkg) - (n.level - 1)]
+                    if n.module:
+                        names = [".".join(base + n.module.split("."))]
+                    else:
+                        names = [".".join(base + [a.name])
+                                 for a in n.names]
+                elif n.module:
+                    names = [n.module] + [f"{n.module}.{a.name}"
+                                          for a in n.names]
+            for imp in names:
+                cand = imp
+                while cand and cand not in mods:
+                    cand = cand.rpartition(".")[0]
+                if cand and cand != mod:
+                    graph[mod].add(cand)
+    # Tarjan（迭代版，避免深链撞递归上限）
+    index: dict[str, int] = {}
+    low: dict[str, int] = {}
+    on_stack: set[str] = set()
+    stack: list[str] = []
+    sccs: list[list[str]] = []
+    counter = 0
+    for root in graph:
+        if root in index:
+            continue
+        work = [(root, iter(sorted(graph[root])))]
+        index[root] = low[root] = counter
+        counter += 1
+        stack.append(root)
+        on_stack.add(root)
+        while work:
+            v, it = work[-1]
+            advanced = False
+            for w in it:
+                if w not in index:
+                    index[w] = low[w] = counter
+                    counter += 1
+                    stack.append(w)
+                    on_stack.add(w)
+                    work.append((w, iter(sorted(graph[w]))))
+                    advanced = True
+                    break
+                if w in on_stack:
+                    low[v] = min(low[v], index[w])
+            if advanced:
+                continue
+            work.pop()
+            if work:
+                parent = work[-1][0]
+                low[parent] = min(low[parent], low[v])
+            if low[v] == index[v]:
+                comp = []
+                while True:
+                    w = stack.pop()
+                    on_stack.discard(w)
+                    comp.append(w)
+                    if w == v:
+                        break
+                if len(comp) > 1:
+                    sccs.append(sorted(comp))
+    return [{"modules": comp,
+             "why": "顶层 import 循环（新 SCC 未登记 CYCLE_ALLOW）"}
+            for comp in sccs if frozenset(comp) not in CYCLE_ALLOW]
 
 
 def check(data: dict) -> list[str]:
@@ -224,6 +367,8 @@ def check(data: dict) -> list[str]:
     for v in data.get("isolation") or []:
         fails.append(f"隔离面（{v['rule']}）：{v['file']} import {v['import']}"
                      f" —— {v['why']}")
+    for v in data.get("cycles") or []:
+        fails.append(f"循环依赖：{' ↔ '.join(v['modules'])} —— {v['why']}")
     for r in AgentRole:
         name = r.value
         # scribe 的历史职责已并入 assembler（flow/roles.py 的可派表里没有它）：

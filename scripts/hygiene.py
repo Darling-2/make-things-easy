@@ -22,7 +22,7 @@
    "调整一处要改五处"的候选名单，集中放在一起才看得出来。
 4. 前端样式重合：dashboard/*.html 各自定义的 CSS 变量有多少互相重复
    （重合度涨 = 新页面又在抄一套配色，该抽公共样式了）。
-5. 复杂度热点：圈复杂度 ≥40 或 ≥250 行的函数，以及 ≥3000 行的模块
+5. 复杂度热点：圈复杂度 ≥40 或 ≥250 行的函数，以及 ≥1500 行的模块
    （上帝函数/上帝模块的存量清单，给重构排优先级）。
 
 用法
@@ -234,14 +234,18 @@ def css_overlap(stack: Path) -> list[dict]:
 #: 复杂度热点阈值：圈复杂度 ≥40 或函数体 ≥250 行（Top 10 提名，只侦察不拦门）。
 COMPLEXITY_THRESHOLD = 40
 LONG_FUNCTION_LINES = 250
-GOD_FILE_LINES = 3000
+#: 文件规模硬闸阈值（2026-12-30 结构收敛：此前 3000 行闸在巨石拆完后
+#: 已无牙——14 个文件贴在外部 Archify 1500 阈值内侧、autonomy 涨到
+#: 1583 无人拦。阈值与 Archify 口径统一为 1500 并入仓为 CI 闸；
+#: 豁免只登记 ≥1500 的存量文件，上限=登记时实际行数，只许降。）
+GOD_FILE_LINES = 1500
 
 
 def complexity_hotspots(stack: Path) -> list[dict]:
     """上帝函数 / 上帝模块候选：圈复杂度与函数长度双视角。
 
     与 lint 的 dup-logic 一样只管增长、不替存量判死刑：这里把最值得
-    拆分的 10 个函数与 >3000 行的文件列出来，供每周卫生复核与重构排序，
+    拆分的 10 个函数与 ≥1500 行的文件列出来，供每周卫生复核与重构排序，
     不设硬门禁（存量 224 个 >30 复杂度的函数不可能一天清零）。
     """
     rows: list[dict] = []
@@ -358,16 +362,27 @@ def god_file_violations(stack: Path) -> list[dict]:
                                         errors="replace").splitlines())
             except OSError:  # noqa: swallow（读不了的文件 lint 独立报）
                 continue
-            if lines < GOD_FILE_LINES:
-                continue
             rel = p.relative_to(stack).as_posix()
             ex = exemptions.get(rel)
             cap = ex.get("max_lines") if isinstance(ex, dict) else None
+            if lines < GOD_FILE_LINES and cap is None:
+                continue
             if not isinstance(cap, int) or lines > cap:
                 bad.append({"file": rel, "lines": lines,
                             "exempt_cap": cap,
                             "why": "新上帝文件无豁免" if cap is None
                             else f"存量上帝文件增长超豁免上限 {cap}"})
+            elif cap > lines + 30:
+                # 棘轮只许降：文件已拆小而上限还停在旧高位 = 豁免失效
+                # （此前 doctor 上限 7265/实际 1074 这类脱节无人报）。
+                bad.append({"file": rel, "lines": lines,
+                            "exempt_cap": cap,
+                            "why": f"豁免上限 {cap} 高出实际 {lines} 超 30 行，"
+                                   "请收紧或删除该豁免条目"})
+    for rel in exemptions:
+        if not (stack / rel).exists():
+            bad.append({"file": rel, "lines": 0, "exempt_cap": None,
+                        "why": "豁免条目指向不存在的文件，请删除"})
     return bad
 
 
@@ -387,7 +402,7 @@ def main() -> int:
     if args.workspace:
         sec = OH.workspace_section(Path(args.workspace))
         print(sec or f"✓ 工作区干净（无重复/零引用/文档失效发现）")
-        return 0
+        return 1 if god_bad else 0
 
     rep = collect()
     if args.json:

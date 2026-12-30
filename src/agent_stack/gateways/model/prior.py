@@ -79,7 +79,7 @@ def _rateplan_path() -> Path:
     if env:
         return Path(env).expanduser()
     try:
-        from . import rateplan as _RP
+        import agent_stack.gateways.model.rateplan as _RP
         return Path(_RP._plan_path())
     except Exception:  # noqa: BLE001  # noqa: swallow（读不到计划=无参考）
         return Path("config/rateplan.json")
@@ -90,7 +90,7 @@ def _limits_path() -> Path:
     if env:
         return Path(env).expanduser()
     try:
-        from . import rateplan as _RP
+        import agent_stack.gateways.model.rateplan as _RP
         return Path(_RP._config_path("MODEL_LIMITS_FILE", "model-limits.json"))
     except Exception:  # noqa: BLE001  # noqa: swallow（读不到逐模型表=无参考）
         return Path("config/model-limits.json")
@@ -101,7 +101,7 @@ def _supply_path() -> Path:
     if env:
         return Path(env).expanduser()
     try:
-        from . import supply as _S
+        import agent_stack.gateways.model.supply as _S
         return Path(_S._supply_file())
     except Exception:  # noqa: BLE001  # noqa: swallow（读不到学习结果=无事实）
         return Path("config/model-supply.json")

@@ -36,7 +36,7 @@
 | `attempt_ledger.py` / `attempt_strategy.py` | attempt 校准账本与策略阶梯（同指纹不重复同路） |
 | `plan_check.py` / `plan_scoring.py` | 确定性计划闸与评分 |
 | `decision_gate.py` | 决策闸（无主 gate 拒绝、hold 不放行、安全点挡派发） |
-| `review_loop.py` / `merged_verify.py` / `final_review.py` / `final_verify.py` | 生产⇄检查⇄返工环、合并复验、终审、最终验收 |
+| `review_loop.py` / `final_review.py` / `final_verify.py` | 生产⇄检查⇄返工环、终审、最终验收 |
 | `checker_panel.py` / `checker_panel_wiring.py` / `holdout_quality.py` | 检查者面板（opt-in）与留出验收质量 |
 | `calibration.py` / `capability_report.py` / `quad_bench.py` | 校准、能力报告、同预算基准 |
 | `features.py` / `lessons.py` / `proposal_lineage.py` / `evidence_ledger.py` | 汇总、功能账本、经验、提案血统、证据账 |

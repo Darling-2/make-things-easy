@@ -76,7 +76,10 @@ def warn(code: str, level: str = "error") -> dict:
             "message": "m", "remedy": "r"}
 
 
-views_text = VIEWS.read_text(encoding="utf-8")
+# 实现已拆至 views_doctor/views_overview/views_contract，接线锚点读四文件拼接
+views_text = "".join((VIEWS.parent / _n).read_text(encoding="utf-8")
+                 for _n in ("views.py", "views_doctor.py",
+                            "views_overview.py", "views_contract.py"))
 print("[A] 接线：env 名/解析入口/overview 同包透传")
 check("env 常量名钉住",
       SV.ALERT_WORSENED_ENV == W_ENV

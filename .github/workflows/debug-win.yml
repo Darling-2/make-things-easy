@@ -17,20 +17,23 @@ jobs:
           import os, sys, time, subprocess, tempfile
           sys.path.insert(0, "src")
           from agent_stack.runtime import sandbox_windows as SW, sandbox_windows_launch as L
-          print("sys.prefix", sys.prefix)
-          print("TEMP", tempfile.gettempdir())
-          print("env SystemRoot", os.environ.get("SystemRoot"), "ProgramFiles", os.environ.get("ProgramFiles"))
-          print("grant before", L._dacl_grants_appcontainer_read(sys.prefix))
-          for i in range(4):
-              with tempfile.TemporaryDirectory(prefix="dbg-sbx-") as td:
-                  argv, note = SW.wrap_argv([sys.executable, "-c", "print('OK')"], td, writable_wd=True)
-                  t = time.perf_counter()
-                  p = subprocess.run(argv, capture_output=True, text=True, timeout=120, cwd=td)
-                  print("run", i, round(time.perf_counter()-t, 2), p.returncode, repr(p.stdout), repr(p.stderr[-300:]))
-          print("grant after", L._dacl_grants_appcontainer_read(sys.prefix))
-          with tempfile.TemporaryDirectory(prefix="dbg-sh-") as td:
-              argv, note = SW.wrap_shell('"'+sys.executable+'" -c "assert True"', td, writable_wd=True)
-              t = time.perf_counter()
-              p = subprocess.run(argv, capture_output=True, text=True, timeout=120, cwd=td)
-              print("shell", round(time.perf_counter()-t,2), p.returncode, repr(p.stdout), repr(p.stderr[-400:]))
+          print("sys.prefix", sys.prefix, flush=True)
+          print("TEMP", tempfile.gettempdir(), flush=True)
+          for p in SW.default_system_read_paths():
+              t=time.perf_counter()
+              try: g=L._dacl_grants_appcontainer_read(p)
+              except Exception as e: g=f"ERR {e}"
+              print("check", p, g, round(time.perf_counter()-t,2), flush=True)
+          with tempfile.TemporaryDirectory(prefix="dbg-sbx-") as td:
+              argv, note = SW.wrap_argv([sys.executable, "-c", "print('OK')"], td, writable_wd=True)
+              env=dict(os.environ, AGENT_STACK_LAUNCH_DEBUG="1")
+              t=time.perf_counter()
+              p=subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, cwd=td, env=env)
+              try:
+                  out,err=p.communicate(timeout=45)
+                  print("run OK", round(time.perf_counter()-t,2), p.returncode, repr(out), flush=True)
+              except subprocess.TimeoutExpired:
+                  p.kill(); out,err=p.communicate()
+                  print("run TIMEOUT", round(time.perf_counter()-t,2), flush=True)
+              print("stderr tail:\n"+"\n".join((err or "").splitlines()[-40:]), flush=True)
           PY

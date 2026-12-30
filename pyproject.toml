@@ -94,6 +94,7 @@ agent_stack = ["README.md"]
   "config/tool-approval.example.json", "config/triggers.example.json",
   "config/webhook-proxy.nginx.example.conf",
   "config/webhook-proxy.caddy.example",
+  "config/webhooks.json", "config/webhooks.example.json",
 ]
 "share/agent-stack/config/schemas" = ["config/schemas/runtime.schema.json"]
 "share/agent-stack/roles" = ["roles/*.md"]

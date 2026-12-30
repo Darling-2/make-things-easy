@@ -99,16 +99,18 @@ def _url_problem(value) -> str:
 
 
 def _is_reference(value: str) -> bool:
-    """密钥引用形状（${VAR} / $VAR / env:VAR / 空）不是明文。"""
+    """密钥引用形状（${VAR} / $VAR / env:VAR / secret:VAR / 空）不是明文。"""
     v = value.strip()
     return (not v or v.startswith("${") and v.endswith("}")
             or v.startswith("env:")
+            or v.startswith("secret:")
             or bool(re.fullmatch(r"\$[A-Z_][A-Z0-9_]*", v)))
 
 
 _ENV_REF_RE = re.compile(
     r"\$(?:\{[A-Z_][A-Z0-9_]*\}|[A-Z_][A-Z0-9_]*)"
-    r"|env:[A-Z_][A-Z0-9_]*")
+    r"|env:[A-Z_][A-Z0-9_]*"
+    r"|secret:[A-Z_][A-Z0-9_]*")
 
 
 def _has_env_reference(value: str) -> bool:
@@ -123,6 +125,8 @@ def _secret_literal_problem(where: str, key: str, value) -> str:
     masked = _ENV_REF_RE.sub("", value)
     if _SECRET_LITERAL.search(masked):
         return f"{where}: {key} 含明文密钥形状（改走 secrets.env / *_env 引用）"
+    if key.endswith("_ref") and re.fullmatch(r"[A-Z_][A-Z0-9_]*", value.strip()):
+        return ""  # 裸环境变量名引用（outbound_webhook 等通道的显式引用形态）
     if _SENSITIVE_NAME.search(key) and not (
             _is_reference(value) or _has_env_reference(value)):
         return f"{where}: {key} 是明文密钥（改走 secrets.env / *_env 引用）"

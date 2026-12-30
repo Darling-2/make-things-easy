@@ -132,9 +132,14 @@ class DiscoveryWiringTests(unittest.TestCase):
         self.assertIn("未响应", discovery.render(rep))
 
     def test_agents_command_wired_in_bin(self):
+        # Python CLI 收敛第一批后，`agents` 在 stack_cli 内调用 discovery，
+        # bin/agent-stack 仅保留 `-m agent_stack.apps.stack_cli agents` 薄壳。
         root = Path(__file__).resolve().parents[2]
-        text = (root / "bin" / "agent-stack").read_text(encoding="utf-8")
-        self.assertIn("agent_stack.apps.discovery", text)
+        bin_text = (root / "bin" / "agent-stack").read_text(encoding="utf-8")
+        cli_text = (root / "src" / "agent_stack" / "apps" / "stack_cli.py").read_text(
+            encoding="utf-8")
+        self.assertIn("agent_stack.apps.stack_cli agents", bin_text)
+        self.assertIn("agent_stack.apps.discovery", cli_text)
 
 
 if __name__ == "__main__":

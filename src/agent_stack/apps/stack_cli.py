@@ -134,6 +134,79 @@ def version(_args: list[str] | None = None) -> int:
     return 0
 
 
+def _read_json_dict(path: Path) -> dict:
+    """读取 JSON 对象；缺失/坏文件按空对象（保留原 bash 容错）。"""
+    try:
+        data = json.loads(path.read_text(encoding="utf-8")) or {}
+    except (OSError, ValueError):  # noqa: swallow（坏 meta/unit/ledger 跳过）
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def _quad_units(topic_dir: Path) -> list[dict]:
+    out: list[dict] = []
+    for p in sorted((topic_dir / "nodes").glob("*/unit.json")):
+        unit = _read_json_dict(p)
+        if unit:
+            out.append(unit)
+    return out
+
+
+def _quad_row(topic_dir: Path, meta: dict, meta_path: Path) -> str:
+    units = _quad_units(topic_dir)
+    active = [u for u in units
+              if str(u.get("control_state") or "") != "retired"
+              and not str(u.get("superseded_by") or "")]
+    done = sum(1 for u in active if str(u.get("phase") or "") == "COMPLETED")
+    fail = sum(1 for u in active if str(u.get("phase") or "") == "FAILED")
+    pend = max(0, len(active) - done - fail)
+    root_id = str(meta.get("unit_id") or meta.get("root_topic_id") or "")
+    root_unit = next((u for u in units
+                      if str(u.get("unit_id") or "") == root_id), {})
+    phase = str(meta.get("phase") or "?")
+    outcome = str(meta.get("terminal_outcome") or "")
+    root_phase = str(root_unit.get("phase") or "")
+    paused = (bool(meta.get("paused")) or phase in ("paused", "pausing")
+              or bool(meta.get("paused_by")))
+    if paused:
+        state = "paused"
+    elif phase in ("closed", "failed"):
+        state = f"{phase}/{outcome or root_phase or '?'}"
+    else:
+        state = f"{phase}/{root_phase or '?'}"
+    files = [meta_path,
+             *((topic_dir / "nodes").glob("*/unit.json")),
+             *((topic_dir / "nodes").glob("*/events.jsonl"))]
+    mtimes = []
+    for p in files:
+        try:
+            mtimes.append(p.stat().st_mtime)
+        except OSError:  # noqa: swallow（竞态删除的文件不参与最近时间）
+            pass
+    last = (datetime.fromtimestamp(max(mtimes)).strftime("%Y-%m-%d %H:%M")
+            if mtimes else "—")
+    return (f"  {topic_dir.name:<22} Quad {state:<22} Unit 共 {len(active)}"
+            f" / 完成 {done} / 进行中 {pend} / 失败 {fail}   最近 {last}")
+
+
+def _legacy_row(topic_dir: Path, ledger_path: Path) -> str | None:
+    if not ledger_path.is_file():
+        return None
+    tasks_data = _read_json_dict(ledger_path).get("tasks") or {}
+    if not isinstance(tasks_data, dict):
+        return None
+    states = [str(v.get("state") or "") for v in tasks_data.values()
+              if isinstance(v, dict)]
+    pend = sum(1 for s in states if s == "pending")
+    run = sum(1 for s in states if s == "running")
+    done = sum(1 for s in states if s == "succeeded")
+    fail = sum(1 for s in states if s.startswith("failed"))
+    last = max([str(v.get("updated_at") or "")
+                for v in tasks_data.values() if isinstance(v, dict)] or [""])
+    return (f"  {topic_dir.name:<22} 待办 {pend} / 进行中 {run} / 已完成 {done}"
+            f" / 失败 {fail}   最近 {last[:16] or '—'}")
+
+
 def tasks(_args: list[str] | None = None) -> int:
     """只读汇总 legacy ledger 与 Quad topic；输出格式对齐原 bash heredoc。"""
     root = topics_dir()
@@ -146,75 +219,13 @@ def tasks(_args: list[str] | None = None) -> int:
         if not d.is_dir():
             continue
         meta_path = d / "meta.json"
-        meta: dict = {}
-        if meta_path.is_file():
-            try:
-                meta = json.loads(meta_path.read_text(encoding="utf-8")) or {}
-            except (OSError, ValueError):  # noqa: swallow（坏 meta 按空对象，保留原 bash 容错）
-                meta = {}
+        meta = _read_json_dict(meta_path) if meta_path.is_file() else {}
         if str(meta.get("engine_version") or "") == "quad_step_v1":
-            units = []
-            for p in sorted((d / "nodes").glob("*/unit.json")):
-                try:
-                    u = json.loads(p.read_text(encoding="utf-8"))
-                except (OSError, ValueError):  # noqa: swallow（单个坏 unit 不影响其他单元）
-                    continue
-                if isinstance(u, dict):
-                    units.append(u)
-            active = [u for u in units
-                      if str(u.get("control_state") or "") != "retired"
-                      and not str(u.get("superseded_by") or "")]
-            done = sum(1 for u in active
-                       if str(u.get("phase") or "") == "COMPLETED")
-            fail = sum(1 for u in active if str(u.get("phase") or "") == "FAILED")
-            pend = max(0, len(active) - done - fail)
-            root_id = str(meta.get("unit_id") or meta.get("root_topic_id") or "")
-            root_unit = next((u for u in units
-                              if str(u.get("unit_id") or "") == root_id), None)
-            phase = str(meta.get("phase") or "?")
-            outcome = str(meta.get("terminal_outcome") or "")
-            root_phase = str((root_unit or {}).get("phase") or "")
-            paused = (bool(meta.get("paused")) or phase in ("paused", "pausing")
-                      or bool(meta.get("paused_by")))
-            if paused:
-                state = "paused"
-            elif phase in ("closed", "failed"):
-                state = f"{phase}/{outcome or root_phase or '?'}"
-            else:
-                state = f"{phase}/{root_phase or '?'}"
-            mtimes = []
-            for p in [meta_path,
-                      *((d / "nodes").glob("*/unit.json")),
-                      *((d / "nodes").glob("*/events.jsonl"))]:
-                try:
-                    mtimes.append(p.stat().st_mtime)
-                except OSError:  # noqa: swallow（竞态删除的文件不参与最近时间）
-                    pass
-            last = (datetime.fromtimestamp(max(mtimes)).strftime("%Y-%m-%d %H:%M")
-                    if mtimes else "—")
-            rows.append(
-                f"  {d.name:<22} Quad {state:<22} Unit 共 {len(active)}"
-                f" / 完成 {done} / 进行中 {pend} / 失败 {fail}   最近 {last}")
+            rows.append(_quad_row(d, meta, meta_path))
             continue
-
-        led = d / "ledger.json"
-        if not led.is_file():
-            continue
-        try:
-            tasks_data = (
-                json.loads(led.read_text(encoding="utf-8")) or {}).get("tasks") or {}
-        except (OSError, ValueError):  # noqa: swallow（坏 ledger 跳过，保留原 bash 行为）
-            continue
-        states = [str(v.get("state") or "") for v in tasks_data.values()]
-        pend = sum(1 for s in states if s == "pending")
-        run = sum(1 for s in states if s == "running")
-        done = sum(1 for s in states if s == "succeeded")
-        fail = sum(1 for s in states if s.startswith("failed"))
-        last = max([str(v.get("updated_at") or "")
-                    for v in tasks_data.values()] or [""])
-        rows.append(
-            f"  {d.name:<22} 待办 {pend} / 进行中 {run} / 已完成 {done}"
-            f" / 失败 {fail}   最近 {last[:16] or '—'}")
+        row = _legacy_row(d, d / "ledger.json")
+        if row:
+            rows.append(row)
 
     if not rows:
         print("  （还没有任何 topic 账本）")

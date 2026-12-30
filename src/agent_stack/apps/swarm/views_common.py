@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import json
 import os
+from datetime import datetime  # noqa: F401  (re-export for views_activity)
 from pathlib import Path
 
 from agent_stack.contracts.values import parse_naive_second_datetime as _parse_ts  # noqa: F401

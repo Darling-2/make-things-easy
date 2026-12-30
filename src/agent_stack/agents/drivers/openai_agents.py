@@ -46,6 +46,9 @@ handoff 在这里被关进一轮 driver 调用内部——转移只影响"这一
 配置（config/agents.json 的驱动条目，注册见 drivers/__init__.py）::
 
     {"type": "openai_agents", "model": "gpt-...",
+     "base_url": "http://127.0.0.1:8317/v1",  # 可选，OpenAI 兼容端点
+                                          # （magpie/本地）；别名 endpoint
+     "api_style": "chat_completions",     # 可选，chat_completions|responses
      "agent_name": "executor",            # 可选，默认用角色名
      "instructions": "……",                # 可选，追加到角色说明后
      "handoffs": [{"name": "reviewer",    # 可选，driver 内转移目标
@@ -63,10 +66,20 @@ handoff 在这里被关进一轮 driver 调用内部——转移只影响"这一
      "max_turns": 10,                     # 可选，SDK 轮次上限
      "api_key_env": "OPENAI_API_KEY"}     # 可选，只查存在性不读值进日志
 
-密钥口径：SDK 自己读环境变量，本模块不持有、不记录密钥值；
-`api_key_env` 只做存在性预检，让"没配密钥"在发请求前就明确失败，
-而不是等 SDK 抛一串堆栈。模型端点不内置：用 SDK 默认或其环境
-变量配置（与 http driver"不替调用方猜供应商"同一口径）。
+密钥口径：密钥只从环境读（`api_key_env` 指定变量名，缺省
+OPENAI_API_KEY），不进配置、不落日志/meta；无 base_url 时 SDK
+自己读环境，本模块只做存在性预检。base_url 面（真实证明线
+批次3，2026-12-30）：opts ``base_url``（别名 ``endpoint``，与
+api driver 同名）> 环境变量 OPENAI_BASE_URL；经 SDK
+``OpenAIProvider(base_url=, api_key=<环境值直传>, use_responses=)``
++ ``RunConfig(tracing_disabled=True)`` 接入——兼容端点默认走
+Chat Completions（``api_style: responses`` 才用 Responses API），
+且关 SDK 云端 tracing（本地/magpie 端点的提示词不外发 OpenAI
+tracing）。base_url 模式下 model 必填（SDK 默认模型名发到兼容
+端点只会错）、密钥环境变量必填（本地端点放占位值即可），缺失
+明确失败；base_url 带内嵌凭据（userinfo）/query 一律拒绝，
+密钥不许藏进 URL。子 agent（handoff/tools）未写 model 时回落
+主模型，不让 SDK 默认模型名漏到兼容端点（真包实测）。
 
 第四十七批版本探测与形状兼容矩阵：import 后先核五面
 （core=Agent+Runner.run_sync 必备；handoff/as_tool/guardrails/
@@ -77,27 +90,34 @@ core 缺面 run 前明确失败；可选面缺失的既有明确失败带版本�
 能一眼看出跑的是哪版、缺哪面。doctor 面只读发行元数据报版本，
 不 import SDK 探形状（探活无副作用纪律），形状以 run 时为准。
 
-已知限制（未联调项，见交付报告）：真 SDK 未在本仓环境实跑，
-形状按 SDK 公开 API 用假模块钉住；`RunRequest.timeout` 无法
-强制中断同步的 `Runner.run_sync`，超时只能靠 SDK 自身与调用方
-预算闸，meta 里如实标注。
+已知限制：真包 openai-agents 0.30.0 已实测（2026-12-30，
+五面矩阵全 true，本地 OpenAI 兼容假上游真 HTTP 跑通
+core/guardrails/handoff/as_tool/session，opt-in
+``tests/unit/test_agents_sdk_real.py``；假上游只证明 SDK 形状
+与本驱动接线，不证明真模型质量）；真 OpenAI 云端仍未联调
+（无 key）。`RunRequest.timeout` 无法强制中断同步的
+`Runner.run_sync`，超时只能靠 SDK 自身与调用方预算闸，meta
+里如实标注。
 """
 from __future__ import annotations
 
+import asyncio
 import inspect
 import json
 import os
 import time
 from pathlib import Path
+from urllib.parse import urlparse
 
 from agent_stack.agents import guardrails as GR
 from agent_stack.agents.drivers.base import (
     SESSION_HISTORY_MARKER, RunRequest, RunResult)
 from agent_stack.store.session_items import SessionIntegrityError, SessionItems
 
-INSTALL_HINT = "pip install openai-agents"
+INSTALL_HINT = "pip install 'agent-stack[agents]'（或 pip install openai-agents）"
 
 _GUARDRAIL_MODES = ("off", "input", "output", "both")
+_API_STYLES = ("chat_completions", "responses")
 _TOOL_ITEM_MARKERS = ("function_call", "tool_call", "tool_result",
                       "function_call_output")
 
@@ -287,6 +307,9 @@ class OpenAIAgentsDriver:
         except (TypeError, ValueError):  # noqa: swallow（坏配置回落默认轮次，不砸会话）
             self.max_turns = 10
         self.api_key_env = str(opts.get("api_key_env") or "").strip()
+        self.base_url = str(opts.get("base_url") or "").strip()
+        self.endpoint = str(opts.get("endpoint") or "").strip()
+        self.api_style = str(opts.get("api_style") or "").strip().lower()
         self.guardrails_explicit = "guardrails" in opts
         mode = str(opts.get("guardrails") or "both").strip().lower()
         self.guardrails_mode = mode if mode in _GUARDRAIL_MODES else ""
@@ -381,16 +404,20 @@ class OpenAIAgentsDriver:
         return inputs, outputs, self.guardrails_mode
 
     # ── handoff / tools 工具面 ────────────────────────────────
-    def _sub_agent(self, sdk, entry: dict):
+    def _sub_agent(self, sdk, entry: dict, fallback_model: str = ""):
+        # 子 agent 未写 model 回落主模型：真 SDK 对 model=None 发
+        # 自家默认模型名（0.30 实测 gpt-5.6-luna），漏到 magpie/
+        # 本地兼容端点只会错；条目显式 model 仍优先。
         return sdk.Agent(
             name=str(entry["name"]).strip(),
             instructions=str(entry.get("instructions") or ""),
-            model=str(entry.get("model") or "").strip() or None)
+            model=str(entry.get("model") or "").strip()
+            or fallback_model or None)
 
-    def _sdk_handoffs(self, sdk) -> list:
+    def _sdk_handoffs(self, sdk, fallback_model: str = "") -> list:
         out = []
         for h in self.handoffs:
-            agent = self._sub_agent(sdk, h)
+            agent = self._sub_agent(sdk, h, fallback_model)
             tool_name = str(h.get("tool_name") or "").strip()
             tool_desc = str(h.get("tool_description") or "").strip()
             filt = h.get("input_filter")
@@ -410,18 +437,24 @@ class OpenAIAgentsDriver:
             if filt:
                 kwargs["input_filter"] = make_input_filter(str(filt))
 
-            def _on_handoff(ctx, _name=agent.name, _tool=tool_name):
-                self._handoff_events.append(
-                    {"to": _name, "tool": _tool or ""})
-
-            kwargs["on_handoff"] = _on_handoff
+            # on_handoff 必须恰一参（真 SDK 0.30 签名检查，带默认
+            # 参数也算多参当场 UserError——2026-12-30 真包实测）；
+            # 名字/工具名用闭包工厂捕获，不用默认参数。
+            kwargs["on_handoff"] = self._make_on_handoff(
+                agent.name, tool_name)
             out.append(sdk.handoff(agent, **kwargs))
         return out
 
-    def _sdk_tools(self, sdk) -> list:
+    def _make_on_handoff(self, name: str, tool_name: str):
+        def _on_handoff(ctx):
+            self._handoff_events.append(
+                {"to": name, "tool": tool_name or ""})
+        return _on_handoff
+
+    def _sdk_tools(self, sdk, fallback_model: str = "") -> list:
         out = []
         for t in self.tools:
-            agent = self._sub_agent(sdk, t)
+            agent = self._sub_agent(sdk, t, fallback_model)
             as_tool = getattr(agent, "as_tool", None)
             if not callable(as_tool):
                 raise _ConfigError(
@@ -494,13 +527,14 @@ class OpenAIAgentsDriver:
             instructions += "\n" + self.instructions
         inputs, outputs, state = self._sdk_guardrails(sdk)
         guardrail_state.append(state)
+        effective_model = (req.model or self.model) or ""
         kwargs: dict = {
             "name": self.agent_name or req.role or "agent",
             "instructions": instructions,
-            "model": (req.model or self.model) or None,
-            "handoffs": self._sdk_handoffs(sdk),
+            "model": effective_model or None,
+            "handoffs": self._sdk_handoffs(sdk, effective_model),
         }
-        tools = self._sdk_tools(sdk)
+        tools = self._sdk_tools(sdk, effective_model)
         if tools:
             kwargs["tools"] = tools
         if inputs:
@@ -508,6 +542,115 @@ class OpenAIAgentsDriver:
         if outputs:
             kwargs["output_guardrails"] = outputs
         return sdk.Agent(**kwargs)
+
+    # ── base_url / endpoint 配置面（批次3）────────────────────
+    def _resolve_base_url(self) -> tuple[str, str]:
+        """解析兼容端点：opts base_url/endpoint > OPENAI_BASE_URL。
+
+        返回 (url, 来源)；未配置返回 ("", "")。两名同写且不一致
+        明确失败不猜；URL 形状非法/带内嵌凭据/query 明确失败
+        （密钥不许藏进 URL，meta 也只记脱敏后的 scheme/host/path）。
+        """
+        if self.base_url and self.endpoint \
+                and self.base_url.rstrip("/") != self.endpoint.rstrip("/"):
+            raise _ConfigError(
+                "base_url 与 endpoint（别名）不一致："
+                f"{self.base_url!r} vs {self.endpoint!r}，只写一个")
+        url, source = "", ""
+        if self.base_url:
+            url, source = self.base_url, "opts.base_url"
+        elif self.endpoint:
+            url, source = self.endpoint, "opts.endpoint"
+        elif os.environ.get("OPENAI_BASE_URL", "").strip():
+            url = os.environ["OPENAI_BASE_URL"].strip()
+            source = "env:OPENAI_BASE_URL"
+        if not url:
+            return "", ""
+        parsed = urlparse(url)
+        if parsed.scheme not in ("http", "https") or not parsed.hostname:
+            raise _ConfigError(
+                f"base_url 非法（须 http/https 且带 host）: {url!r}")
+        if parsed.username or parsed.password:
+            raise _ConfigError(
+                "base_url 带内嵌凭据（userinfo）：密钥只从环境读"
+                "（api_key_env），不许写进 URL")
+        if parsed.query or parsed.fragment:
+            raise _ConfigError(
+                f"base_url 不接受 query/fragment: {url!r}")
+        return url.rstrip("/"), source
+
+    def _run_config(self, sdk, req: RunRequest):
+        """按 base_url/api_style 建 SDK RunConfig。
+
+        返回 (run_config, meta, provider)；未配置返回 (None, {}, None)。
+        provider 由调用方在 run 后 aclose（真 SDK client 不关会
+        ResourceWarning 且连接池悬挂）。
+
+        兼容端点默认 Chat Completions + 关云端 tracing；api_style
+        单独配置（无 base_url）只切换官方端点 API 形状，tracing
+        保持 SDK 默认。SDK 缺 OpenAIProvider/RunConfig 面、base_url
+        模式缺 model/密钥环境变量，一律明确失败不静默降级。
+        """
+        base_url, source = self._resolve_base_url()
+        if self.api_style and self.api_style not in _API_STYLES:
+            raise _ConfigError(
+                f"api_style 非法: {self.api_style!r}"
+                "（可选 chat_completions / responses）")
+        if not base_url and not self.api_style:
+            return None, {}, None
+        if not (callable(getattr(sdk, "OpenAIProvider", None))
+                and callable(getattr(sdk, "RunConfig", None))):
+            raise _ConfigError(
+                "配置了 base_url/api_style 但 SDK 无 OpenAIProvider/"
+                "RunConfig 面，拒绝静默忽略端点配置"
+                f"（SDK 版本 {_version_label(self._compat)}）")
+        key_env = self.api_key_env or "OPENAI_API_KEY"
+        api_key = os.environ.get(key_env, "")
+        if base_url and not api_key:
+            raise _ConfigError(
+                f"配置了 base_url（{source}）但环境变量 {key_env} "
+                "未设置：密钥只从环境读，本地端点也请在该变量放"
+                "占位值，不接受配置里写密钥")
+        if base_url and not (req.model or self.model):
+            raise _ConfigError(
+                "配置了 base_url 但未配置 model：兼容端点认不出 "
+                "SDK 默认模型名，请在驱动条目写 model")
+        style = self.api_style or "chat_completions"
+        provider = sdk.OpenAIProvider(
+            base_url=base_url or None,
+            api_key=api_key or None,
+            use_responses=(style == "responses"))
+        run_config = sdk.RunConfig(
+            model_provider=provider,
+            tracing_disabled=bool(base_url))
+        meta = {"api_style": style,
+                "tracing_disabled": bool(base_url)}
+        if base_url:
+            meta["base_url"] = base_url
+            meta["base_url_source"] = source
+        return run_config, meta, provider
+
+    @staticmethod
+    def _close_provider(provider) -> None:
+        """run 后关 provider 的 HTTP client（有 aclose 才关）。
+
+        同步 driver 里用 asyncio.run 收尾；已有运行中事件循环
+        （run_sync 本身在那种环境也跑不了）或关闭失败都不改变
+        本轮结果，只是不再悬挂连接。
+        """
+        aclose = getattr(provider, "aclose", None)
+        if not callable(aclose):
+            return
+        try:
+            asyncio.get_running_loop()
+        except RuntimeError:  # noqa: swallow（无运行中循环才 asyncio.run 收尾）
+            pass
+        else:
+            return
+        try:
+            asyncio.run(aclose())
+        except Exception:  # noqa: swallow（关闭失败不改变本轮结果）
+            pass
 
     def _preflight(self, t0: float):
         """双开/密钥/SDK 安装与形状预检。
@@ -583,8 +726,10 @@ class OpenAIAgentsDriver:
 
     def _generic_error_result(self, exc: Exception, t0: float,
                               compat_meta: dict,
-                              guardrail_state: list) -> RunResult:
+                              guardrail_state: list,
+                              endpoint_meta: dict | None = None) -> RunResult:
         meta = {"driver": "openai_agents", **compat_meta,
+                **(endpoint_meta or {}),
                 "guardrails": guardrail_state[0]
                 if guardrail_state else "",
                 "handoff_events": list(self._handoff_events)}
@@ -603,13 +748,19 @@ class OpenAIAgentsDriver:
                       compat_meta: dict, guardrail_state: list) -> RunResult:
         session_adapter = None
         session_items = None
+        endpoint_meta: dict = {}
+        provider = None
         try:
             self._validate_entries()
+            run_config, endpoint_meta, provider = \
+                self._run_config(sdk, req)
             agent = self._agent(sdk, req, guardrail_state)
             session_adapter, session_items = self._sdk_session(sdk, req)
             run_kwargs: dict = {"max_turns": self.max_turns}
             if session_adapter is not None:
                 run_kwargs["session"] = session_adapter
+            if run_config is not None:
+                run_kwargs["run_config"] = run_config
             result = sdk.Runner.run_sync(agent, req.prompt, **run_kwargs)
         except _ConfigError as exc:
             return self._config_error_result(exc, t0, compat_meta)
@@ -617,12 +768,15 @@ class OpenAIAgentsDriver:
             return self._integrity_error_result(exc, t0, compat_meta)
         except Exception as exc:  # noqa: BLE001  # SDK 异常映射为明确失败，不冒泡砸流程
             return self._generic_error_result(
-                exc, t0, compat_meta, guardrail_state)
+                exc, t0, compat_meta, guardrail_state, endpoint_meta)
         finally:
             if session_items is not None:
                 session_items.close()
+            if provider is not None:
+                self._close_provider(provider)
         return self._success_result(
-            result, req, t0, compat_meta, guardrail_state, session_adapter)
+            result, req, t0, compat_meta, guardrail_state, session_adapter,
+            endpoint_meta)
 
     @staticmethod
     def _coerce_final_output(result) -> str:
@@ -636,11 +790,13 @@ class OpenAIAgentsDriver:
 
     def _success_result(self, result, req: RunRequest, t0: float,
                         compat_meta: dict, guardrail_state: list,
-                        session_adapter) -> RunResult:
+                        session_adapter,
+                        endpoint_meta: dict | None = None) -> RunResult:
         out = self._coerce_final_output(result)
         tin, tout, usage_known = self._usage(result)
         last = getattr(result, "last_agent", None)
         meta = {"driver": "openai_agents", **compat_meta,
+                **(endpoint_meta or {}),
                 "usage_known": usage_known,
                 "timeout_enforced": False,
                 "final_agent": str(getattr(last, "name", "") or ""),

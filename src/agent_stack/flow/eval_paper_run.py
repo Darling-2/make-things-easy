@@ -532,7 +532,7 @@ def _single_row(task_id: str, k: int, executor: str, sha: str,
                 budget_tokens, hidden, passed: bool, turns: int,
                 in_tok: int, out_tok: int, t0: float, censored: bool,
                 why: str, model: str, usage_unknown: bool,
-                feedback: str) -> dict:
+                feedback: str, preflight: dict | None = None) -> dict:
     return {
         "run_id": f"{task_id}-S1-{k:02d}-{datetime.now().strftime('%Y%m%dT%H%M%S')}",
         "task": task_id, "arm": "S1", "k": int(k),
@@ -540,6 +540,7 @@ def _single_row(task_id: str, k: int, executor: str, sha: str,
         "config_sha": sha, "config_sha_post": sha_post,
         "executor": executor, "mode": executor, "fake": executor == "fake",
         "capability_claim": False,  # 单行不自称：报告层 audit 单一判定
+        "preflight": _q1_preflight_evidence(preflight),
         "topic": f"paper-{task_id}-s1-k{k}",
         "phase": "closed" if passed else "failed",
         "outcome": "completed" if passed else "failed",
@@ -615,9 +616,16 @@ def _run_one_single(spec: dict, task: dict, *, executor: str,
     超帽 censored 且按失败计。fake 只验 harness，capability_claim=false。
     """
     tmp = Path(tempfile.mkdtemp(prefix=f"paper-eval-{task_id}-S1-k{k}-"))
-    budget_wall = spec.get("budget_wall_s", task.get("budget_wall_s"))
-    budget_tools = spec.get("budget_tool_calls",
-                            task.get("budget_tool_calls"))
+    # 与 Q1 同一预算解析（逐题优先、CLI 兜底）：此前 spec 里恒有
+    # budget_wall_s=None 键，dict.get 缺省永远取不到 task 自带值，
+    # S1 的 wall/tool 帽被静默丢弃——两臂执法不对称。
+    resolved = resolve_task_budgets(
+        task, budget_tokens=budget_tokens,
+        budget_wall_s=spec.get("budget_wall_s"),
+        budget_tool_calls=spec.get("budget_tool_calls"))
+    budget_tokens = resolved["tokens"] or budget_tokens
+    budget_wall = resolved["wall_s"]
+    budget_tools = resolved["tool_calls"]
     with run_env(tmp, executor=executor, repo_root=repo_root) as home:
         cfg_dir = home / "config"
         sha, _ = stage_config(repo_root, cfg_dir, "S1", budget_tokens,
@@ -672,9 +680,11 @@ def _run_one_single(spec: dict, task: dict, *, executor: str,
             passed = False
         sha_post = _sha256_file(cfg_dir / RANK_FILE)
         row = _single_row(task_id, k, executor, sha, sha_post, cap,
-                          budget_wall, budget_tools, budget_tokens, hidden,
-                          passed, turns, in_tok, out_tok, t0, censored,
-                          why, model, usage_unknown, feedback)
+                          budget_wall, budget_tools,
+                          cap if cap is not None else budget_tokens,
+                          hidden, passed, turns, in_tok, out_tok, t0,
+                          censored, why, model, usage_unknown, feedback,
+                          preflight=preflight)
     if executor == "fake":
         shutil.rmtree(tmp, ignore_errors=True)
     else:
@@ -876,20 +886,31 @@ def run_matrix(tasks: list[dict], arms: list[str], k: int, *,
     · 失败隔离：每格独立执行（缺省子进程；one_fn 可注入供测试/进程内
       直跑），一格崩不炸矩阵，崩格记缺（R6：失败不重跑）。
     · 进度逐格到 stderr，结束打汇总（返回 dict 供 CLI 打印与测试断言）。
-    · executor=live 时先整矩阵 preflight（不过一格不跑），结果嵌进
-      每格 spec 供子进程校验，不逐格重复探活。
+    · executor=live 时先整矩阵 preflight（不过一格不跑；Q1/S1
+      单臂或双臂，每臂一份），结果嵌进对应臂每格 spec 供子进程
+      校验，不逐格重复探活；供给快照/模型证据进 summary 预注册。
     """
     for arm in arms:
         arm_intake_cutover(arm)
-    preflight = None
+    preflights: dict[str, dict] = {}
     if executor == "live":
-        if list(arms) != ["Q1"]:
+        # live 只跑现役两臂 Q1/S1（单臂或双臂）：此前硬性要求恰好
+        # ["Q1"]，与 pilot 恰好 Q1,S1 的要求互斥，一键 live pilot
+        # 永远在第一格前被自己拒绝。S1 live 单格实现与单臂 live
+        # 路径（run --arm S1）本就存在且同过 preflight 闸；usage
+        # 未知由行标注 + 报告审计 withheld，不靠禁跑 S1 掩盖。
+        if not arms or len(set(arms)) != len(arms) or \
+                not set(arms) <= {"Q1", "S1"}:
             raise LivePreflightError(
-                f"live pilot 只跑现役 Quad 臂 Q1，arms={arms} 拒绝启动")
-        preflight = require_live_preflight(
-            tasks, arm="Q1", executor="live", budget_tokens=budget_tokens,
-            budget_wall_s=budget_wall_s,
-            budget_tool_calls=budget_tool_calls, probes=preflight_probes)
+                f"live pilot 只跑现役臂 Q1/S1（单臂或双臂），"
+                f"arms={arms} 拒绝启动")
+        for arm in arms:
+            preflights[arm] = require_live_preflight(
+                tasks, arm=arm, executor="live",
+                budget_tokens=budget_tokens,
+                budget_wall_s=budget_wall_s,
+                budget_tool_calls=budget_tool_calls,
+                probes=preflight_probes)
     if one_fn is None:
         one_fn = _run_one_subprocess
     if log is None:
@@ -916,8 +937,8 @@ def run_matrix(tasks: list[dict], arms: list[str], k: int, *,
                 "budget_tool_calls": budget_tool_calls,
                 "executor": executor, "repo_root": str(REPO),
                 "max_steps": max_steps}
-        if preflight is not None:
-            spec["preflight"] = preflight
+        if arm in preflights:
+            spec["preflight"] = preflights[arm]
         ok, row = _execute_matrix_cell(spec, one_fn, log, task_id, arm, i)
         if not ok:
             n_fail += 1
@@ -931,6 +952,12 @@ def run_matrix(tasks: list[dict], arms: list[str], k: int, *,
             f"tok={row.get('in_tok')}+{row.get('out_tok')}")
     summary = {"total": total, "ran": n_ran, "skipped": n_skip,
                "failed": n_fail, "out": str(Path(out).expanduser())}
+    if preflights:
+        # 跑前预注册证据进汇总（判读报告 json 随带）：供给快照与
+        # plan/review 模型在烧额度前钉死，跑后审计对账行内快照。
+        summary["preflight"] = {
+            arm: _q1_preflight_evidence(pf)
+            for arm, pf in sorted(preflights.items())}
     log(f"paper-eval run-matrix 汇总：{total} 格 = 新跑 {n_ran}"
         f"（失败记缺 {n_fail}）+ 断点续跑跳过 {n_skip} → {summary['out']}")
     return summary
@@ -938,16 +965,35 @@ def run_matrix(tasks: list[dict], arms: list[str], k: int, *,
 
 # ── CLI ───────────────────────────────────────────────────────
 
+#: 任务集顶层 budget{} → 逐题字段的映射（逐题自带优先，顶层作缺省）。
+_TOP_BUDGET_KEYS = (("tokens", "budget_tokens"),
+                    ("wall_s", "budget_wall_s"),
+                    ("tool_calls", "budget_tool_calls"))
+
+
 def load_tasks(path: str) -> list[dict]:
+    """读任务集；顶层 budget{tokens,wall_s,tool_calls} 作逐题缺省保留。
+
+    此前顶层 budget 被丢弃：任务集只写逐题 budget_tokens、wall/tool
+    写在顶层时，live preflight 预算三元组检查必然逐题点名缺失而
+    拒绝——一键 live pilot 在代码层走不通。逐题字段优先于顶层。
+    """
     doc = json.loads(Path(path).read_text(encoding="utf-8"))
     tasks = doc.get("tasks") if isinstance(doc, dict) else doc
     if not isinstance(tasks, list) or not tasks:
         raise ValueError(f"{path} 里没有 tasks[]")
+    top_budget = doc.get("budget") if isinstance(doc, dict) else None
+    if top_budget is not None and not isinstance(top_budget, dict):
+        raise ValueError(f"{path} 顶层 budget 不是 object")
     for t in tasks:
         if not str(t.get("id") or ""):
             raise ValueError("task 缺 id")
         if not str(t.get("goal") or "").strip():
             raise ValueError(f"task {t['id']} 缺 goal")
+        for top_key, task_key in _TOP_BUDGET_KEYS:
+            if t.get(task_key) is None and (top_budget or {}).get(
+                    top_key) is not None:
+                t[task_key] = top_budget[top_key]
     return tasks
 
 

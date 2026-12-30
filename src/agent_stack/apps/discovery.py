@@ -62,6 +62,8 @@ REQUIRED_RESOURCES = (
     "config/a2a-delegates.example.json",
     "config/hermes-profiles.example.json",
     "config/tool-approval.example.json", "config/triggers.example.json",
+    "config/webhook-proxy.nginx.example.conf",
+    "config/webhook-proxy.caddy.example",
     "config/schemas/runtime.schema.json",
     "roles/assembler.md", "roles/checker.md", "roles/executor.md",
     "roles/explorer.md", "roles/handoff.md", "roles/manager.md",

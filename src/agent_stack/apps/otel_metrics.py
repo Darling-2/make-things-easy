@@ -39,6 +39,7 @@ from dataclasses import dataclass, field
 from agent_stack.ports import obslog
 
 ENV_METRICS_ENDPOINT = "AGENT_STACK_OTEL_METRICS_ENDPOINT"
+ENV_METRICS_HEADERS = "AGENT_STACK_OTEL_METRICS_HEADERS"
 ENV_SERVICE = "AGENT_STACK_OTEL_SERVICE"
 
 METRIC_UNIT_COMPLETED = "agent_stack.unit.completed"
@@ -62,6 +63,65 @@ INSTRUMENTS = (
 
 _OUTCOMES = {"completed", "failed", "cancelled", "quarantined",
              "partial", "unknown"}
+
+
+def parse_otlp_headers(raw) -> dict:
+    """OTLP headers 配置 → dict。认 dict 或 ``k=v,k2=v2`` 字符串
+    （OTel 标准 OTEL_EXPORTER_OTLP_HEADERS 形状）。坏条目丢弃
+    不猜；值可含 ``=``（如 Bearer token 的 padding）。"""
+    if isinstance(raw, dict):
+        return {str(k).strip(): str(v) for k, v in raw.items()
+                if str(k).strip()}
+    out: dict = {}
+    for part in str(raw or "").split(","):
+        key, sep, value = part.partition("=")
+        if sep and key.strip():
+            out[key.strip()] = value.strip()
+    return out
+
+
+def export_failed(result) -> bool:
+    """exporter 返回值是否明确失败（Span/MetricExportResult.FAILURE）。
+
+    BatchSpanProcessor/PeriodicExportingMetricReader 内部吞掉
+    exporter 失败只打日志，force_flush 照样返回 True——不查
+    exporter 自己的结果就会假报 sent 并写 marker 永不重发。
+    """
+    name = str(getattr(result, "name", "") or "").upper()
+    if name:
+        return name == "FAILURE"
+    return result == 1 and not isinstance(result, bool)
+
+
+class ConfirmingExporter:
+    """包住真 exporter 记录每次 export 结果，供 flush 确认送达。"""
+
+    def __init__(self, inner):
+        self.inner = inner
+        self.results: list = []
+
+    def __getattr__(self, name):
+        # PeriodicExportingMetricReader 读 exporter 的
+        # _preferred_temporality/_preferred_aggregation 等内部
+        # 属性；透传给真 exporter，wrapper 只拦截 export 结果。
+        return getattr(self.__dict__["inner"], name)
+
+    def export(self, *args, **kwargs):
+        result = self.inner.export(*args, **kwargs)
+        self.results.append(result)
+        return result
+
+    def shutdown(self, *args, **kwargs):
+        shutdown = getattr(self.inner, "shutdown", None)
+        if shutdown is not None:
+            return shutdown(*args, **kwargs)
+        return None
+
+    def force_flush(self, *args, **kwargs):
+        flush = getattr(self.inner, "force_flush", None)
+        if flush is not None:
+            return flush(*args, **kwargs)
+        return True
 
 
 def _clean_label(value, *, limit: int = 64) -> str:
@@ -113,6 +173,7 @@ class OtelMetrics:
 
     endpoint: str = ""
     service: str = ""
+    headers: object = None
     batch_size: int = 256
     max_retries: int = 2
     timeout_s: float = 10.0
@@ -122,6 +183,7 @@ class OtelMetrics:
     sleep: object = field(default=time.sleep, repr=False)
     _queue: list = field(default_factory=list, repr=False)
     _provider: object = field(default=None, repr=False)
+    _exporter: object = field(default=None, repr=False)
     _instruments: dict = field(default_factory=dict, repr=False)
     _sdk_resolved: bool = field(default=False, repr=False)
     dropped: int = field(default=0, repr=False)
@@ -133,6 +195,13 @@ class OtelMetrics:
         if not self.service:
             self.service = os.environ.get(
                 ENV_SERVICE, "agent-stack").strip() or "agent-stack"
+        if self.headers is None:
+            self.headers = (os.environ.get(ENV_METRICS_HEADERS, "")
+                            or os.environ.get(
+                                "OTEL_EXPORTER_OTLP_METRICS_HEADERS", "")
+                            or os.environ.get(
+                                "OTEL_EXPORTER_OTLP_HEADERS", ""))
+        self.headers = parse_otlp_headers(self.headers)
         self.batch_size = max(1, int(self.batch_size))
         self.max_retries = max(0, int(self.max_retries))
 
@@ -278,7 +347,12 @@ class OtelMetrics:
             return None
         sdk = self.sdk
         resource = sdk["Resource"].create({"service.name": self.service})
-        exporter = sdk["OTLPMetricExporter"](endpoint=self.endpoint)
+        exporter_kw = {"endpoint": self.endpoint}
+        if self.headers:
+            exporter_kw["headers"] = self.headers
+        self._exporter = ConfirmingExporter(
+            sdk["OTLPMetricExporter"](**exporter_kw))
+        exporter = self._exporter
         reader = sdk["PeriodicExportingMetricReader"](
             exporter,
             export_interval_millis=int(self.export_interval_ms),
@@ -318,6 +392,8 @@ class OtelMetrics:
                 error="opentelemetry SDK 未安装；metrics 未发送"
                       "（pip install 'agent-stack[otel]'）")
         kinds = {name: kind for name, kind, _u, _d in INSTRUMENTS}
+        if self._exporter is not None:
+            self._exporter.results = []
         attempts = 0
         last_error = ""
         while attempts <= self.max_retries:
@@ -334,6 +410,12 @@ class OtelMetrics:
                     timeout_millis=int(self.timeout_s * 1000))
                 if flushed is False:
                     raise RuntimeError("force_flush 超时未确认送达")
+                if self._exporter is not None and any(
+                        export_failed(r)
+                        for r in self._exporter.results):
+                    raise RuntimeError(
+                        "OTLP metric exporter 返回 FAILURE"
+                        "（collector 不可达/拒绝），不假报 sent")
                 obslog.counter("otel_metrics_sent")
                 return MetricsResult("sent", points=len(rows),
                                      attempts=attempts)
@@ -367,7 +449,9 @@ class OtelMetrics:
 
 
 __all__ = [
-    "ENV_METRICS_ENDPOINT", "ENV_SERVICE", "INSTRUMENTS",
+    "ENV_METRICS_ENDPOINT", "ENV_METRICS_HEADERS", "ENV_SERVICE",
+    "INSTRUMENTS", "ConfirmingExporter", "export_failed",
+    "parse_otlp_headers",
     "METRIC_CHECKER_DISAGREEMENT_RATE", "METRIC_CHECKER_DISAGREEMENTS",
     "METRIC_CHECKER_PANELS", "METRIC_GUARDRAIL_HITS",
     "METRIC_UNIT_COMPLETED", "METRIC_UNIT_DURATION",

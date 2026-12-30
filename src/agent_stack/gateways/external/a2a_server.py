@@ -242,6 +242,16 @@ def _require_view(load_task, task_id: str) -> dict:
 
 
 def _handle_send(params: dict, *, submit, load_task, v1: bool) -> dict:
+    # push 回调本服务从不发送、card 也不声明 pushNotifications：
+    # 调用方带 pushNotificationConfig 时显式拒绝，不静默忽略
+    # 让对方以为会收到回调（假装支持比不支持更糟）。
+    configuration = params.get("configuration")
+    if isinstance(configuration, dict) and \
+            configuration.get("pushNotificationConfig") is not None:
+        raise RPCError(
+            ERR_UNSUPPORTED_OPERATION,
+            "pushNotificationConfig 不支持：本服务不发送 push 回调，"
+            "请用 GetTask 轮询")
     text, message_id, context_id = parse_message(params)
     if len(text) < MIN_GOAL:
         raise RPCError(

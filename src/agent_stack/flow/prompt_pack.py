@@ -43,8 +43,14 @@ _CONTEXT_PRIORITY = (
     "last_delegation",
     "lca_contracts",
     "human_directives",
+    "decision_answers",
     "governance_directives",
     "sibling_contracts",
+    "ready_exports",
+    "export_deps",
+    "export_promises",
+    "contracts_ref",
+    "contract_version",
     "parent_report",
     "_unit_spec",
 )
@@ -204,28 +210,108 @@ def _clean_unit_spec(u, goal: str):
     return clean if clean else None
 
 
+#: 结构字段子键优先级：决策/风险/未决/假设/证据不可先丢，
+#: summary/files 等大块后装。parent_brief/handoff/child_deliverables
+#: 的保真靠这个顺序，而不是整包 JSON 截断成半截字符串。
+_SUBFIELD_PRIORITY = (
+    "decisions", "risks", "open_questions", "assumptions",
+    "evidence", "evidence_refs", "goal", "parent_goal", "root_goal",
+    "acceptance", "interface", "deliverable", "constraints",
+    "child_contract", "spec", "handoff", "verification",
+    "summary", "report", "files", "manifest", "payload",
+)
+
+
+def _encoded_len(value) -> int:
+    return len(json.dumps(value, ensure_ascii=False, default=str))
+
+
+def _shrink_value(value, limit: int):
+    """结构化收缩到 limit 内：永不输出截断 JSON 字符串。
+
+    dict 按子键优先级贪心装入（每个子值递归收缩），list 逐项装入，
+    str 用 cap_text 留截断标记。装不下的子键显式记 _omitted_keys。
+    """
+    if limit <= 0 or _encoded_len(value) <= limit:
+        return value
+    if isinstance(value, str):
+        return cap_text(value, limit)
+    if isinstance(value, dict):
+        keys = [k for k in _SUBFIELD_PRIORITY if k in value]
+        keys += sorted(k for k in value if k not in keys)
+        out: dict[str, object] = {}
+        omitted: list[str] = []
+        budget = limit - 40
+        for key in keys:
+            sub = value[key]
+            cost = _encoded_len(sub) + len(str(key)) + 8
+            if cost <= budget:
+                out[key] = sub
+                budget -= cost
+                continue
+            if budget > 200:
+                shrunk = _shrink_value(sub, budget - len(str(key)) - 8)
+                if _encoded_len(shrunk) + len(str(key)) + 8 <= budget:
+                    out[key] = shrunk
+                    budget -= _encoded_len(shrunk) + len(str(key)) + 8
+                    continue
+            omitted.append(str(key))
+        if omitted:
+            out["_omitted_keys"] = omitted
+        return out
+    if isinstance(value, list):
+        # 公平份额：每项先按剩余预算/剩余项数收缩，首项不能吃光
+        # 预算把后续子 Unit 整个挤掉（child_deliverables 第二个
+        # 子级在 Windows 长路径下被整项省略的根因）。
+        out_list: list = []
+        budget = limit - 40
+        omitted_count = 0
+        for idx, item in enumerate(value):
+            remaining_items = len(value) - idx
+            share = max(120, budget // max(1, remaining_items))
+            shrunk = _shrink_value(item, share)
+            cost = _encoded_len(shrunk) + 4
+            if cost <= budget:
+                out_list.append(shrunk)
+                budget -= cost
+            else:
+                omitted_count += 1
+        if omitted_count:
+            out_list.append({"_omitted_items": omitted_count})
+        return out_list
+    return cap_text(str(value), limit)
+
+
 def _apply_context_limits(out: dict, field_limit: int,
                           total_limit: int) -> dict:
-    """按字段/总预算截断；超预算的键位置记进 _truncated_keys。"""
+    """按字段/总预算装配；超预算键跳过继续装小键，记 _truncated_keys。
+
+    此前整包 JSON 截断成半截字符串（parent_brief 的 risks/
+    open_questions 在尾部被切），且第一个超预算键后全部整批丢弃。
+    现在结构字段子字段级收缩、永不输出非法 JSON，低优先大键装不下
+    时跳过保留后续小而关键的键。
+    """
     bounded: dict[str, object] = {}
     budget = int(total_limit) if total_limit > 0 else 10 ** 9
-    keys = list(out)
-    for idx, key in enumerate(keys):
-        value = out[key]
+    truncated: list[str] = []
+    for key, value in out.items():
         if field_limit > 0:
-            if isinstance(value, str):
-                value = cap_text(value, field_limit)
-            else:
-                encoded = json.dumps(value, ensure_ascii=False, sort_keys=True, default=str)
-                if len(encoded) > field_limit:
-                    value = cap_text(encoded, field_limit)
-        encoded = json.dumps(value, ensure_ascii=False, sort_keys=True, default=str)
-        cost = len(encoded) + len(key) + 8
+            value = _shrink_value(value, field_limit)
+        cost = _encoded_len(value) + len(key) + 8
         if cost > budget:
-            bounded["_truncated_keys"] = keys[idx:]
-            break
+            if budget > 300:
+                shrunk = _shrink_value(value, budget - len(key) - 8)
+                cost = _encoded_len(shrunk) + len(key) + 8
+                if cost <= budget:
+                    bounded[key] = shrunk
+                    budget -= cost
+                    continue
+            truncated.append(key)
+            continue
         bounded[key] = value
         budget -= cost
+    if truncated:
+        bounded["_truncated_keys"] = truncated
     return bounded
 
 
@@ -257,7 +343,9 @@ def compact_context(u, *, field_limit: int = 0, total_limit: int = 0,
     out = {k: out[k] for k in _ordered_keys(list(out))}
     if field_limit > 0 or total_limit > 0:
         out = _apply_context_limits(out, field_limit, total_limit)
-    return json.dumps(out, ensure_ascii=False, sort_keys=True, default=str)
+    # 保持优先级顺序输出（不 sort_keys）：优先级要转化为注意力位置，
+    # 不是只决定丢弃顺序。
+    return json.dumps(out, ensure_ascii=False, default=str)
 
 
 # ------------------------------------------------------------ 证据紧凑视图

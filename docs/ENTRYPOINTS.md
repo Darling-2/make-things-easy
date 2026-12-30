@@ -94,4 +94,5 @@ is_file、`bin/agent-stack` 与 `launchd/` plist、`systemd/` 单元的反向引
 | `scripts/model-provenance.py` | 模型生成数据 provenance |
 | `scripts/entrypoint-check.py` | 本清单校验 |
 | `scripts/self_evolve.py` | 沙盒自进化（默认 prepare-only，不接调度自动落地） |
+| `scripts/live-proof.py` | 真实证明一键入口（手动入口：pilot/orca/magpie/overlay 四件，判读见 docs/LIVE_PROOF_RUNBOOK_ZH.md） |
 | `scripts/model-rateplan.py` | 限速计划查看/检查（薄壳转发 gateways.model.rateplan.main，bin 无对应命令） |

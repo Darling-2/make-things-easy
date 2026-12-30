@@ -680,6 +680,43 @@ def _session_outcome(result) -> tuple[int, str]:
 
 
 
+def _record_agent_questions(ctx: QuadContext, u: QuadUnit, role: str,
+                            task: dict | None, out: str) -> None:
+    """agent 输出 QUESTION: → decision gate（提问协议主路径）。
+
+    此前提示词教写 QUESTION:、agents.base 解析进 questions、然后
+    全仓无人消费，提问被静默吞掉。现在每条问题建 question gate
+    （镜像 needs-human、dedupe 防重复），unit 在推进安全点停等
+    裁决，裁决答案经 decision_answers 回注下一拍 prompt。
+    建 gate 失败只留痕不阻断会话结果（产物判定仍走既有闸门）。
+    """
+    try:
+        from agent_stack.agents.base import parse_output
+        _done, blocked, _reason, questions = parse_output(out or "")
+    except Exception:  # noqa: swallow（解析失败不阻断会话收尾）
+        return
+    if blocked or not questions:
+        return
+    from agent_stack.flow import decision_gate as DG
+    for question in questions[:2]:
+        try:
+            created = DG.gate_from_question(
+                question, topic=ctx.topic, unit_id=u.unit_id,
+                task_id=str((task or {}).get("id") or ""),
+                asked_by=role)
+            gate = created.get("gate") or {}
+            ctx.store.append_event(u.unit_id, {
+                "event": "unit.question.gate_created",
+                "gate_id": gate.get("gate_id", ""),
+                "question": question[:300], "asked_by": role,
+                "result": created.get("result", "")})
+        except Exception as exc:  # noqa: BLE001  # noqa: swallow（建 gate 失败留痕，不吞产物）
+            ctx.store.append_event(u.unit_id, {
+                "event": "unit.question.gate_failed",
+                "question": question[:300],
+                "why": f"{type(exc).__name__}: {exc}"[:240]})
+
+
 def _run_session(ctx: QuadContext, u: QuadUnit, role: str, prompt: str, cwd: Path,
                  model: str = "", *, fresh: bool = False,
                  toolsets: str | None = None,
@@ -731,6 +768,7 @@ def _run_session(ctx: QuadContext, u: QuadUnit, role: str, prompt: str, cwd: Pat
     rc, out = _QR._session_outcome(result)
     if rc != 0:
         raise QuadInfra(f"{role} 会话 rc={rc}：{out[:200]}")
+    _record_agent_questions(ctx, u, role, task, out)
     return out, str(getattr(result, "model", "") or "")
 
 

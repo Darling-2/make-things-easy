@@ -286,11 +286,33 @@ def _phase_no_tasks(ctx: QuadContext, u: QuadUnit, label: str):
 
 def _write_verification_feedback(node: Path, role: str, stage_rows: list,
                                  runs: dict) -> None:
+    """objective verify 证据**合并**进已有 task_feedback，绝不覆盖。
+
+    此前这里整文件覆盖 _schedule_task_rework 刚写好的反馈：策略阶梯
+    guidance、attempt_level、fresh_session、defect_ids 全部丢失，
+    executor 只拿到一段 verify 字符串，阶梯与新会话永不触发。
+    现在保留既有字段，verify 证据追加进 feedback 文本并单列
+    verification 字段；无既有文件时才新建 verification_failure。
+    """
     for task_id in [r["task_id"] for r in stage_rows
                     if r.get("status") == "needs_review"]:
-        _write_json(node / "task_feedback" / f"{role}-{task_id}.json", {
-            "kind": "verification_failure", "task_id": task_id,
-            "result": runs[task_id].get("verify", "")})
+        path = node / "task_feedback" / f"{role}-{task_id}.json"
+        existing = _read_json(path, {})
+        verify_text = str((runs.get(task_id) or {}).get("verify", ""))
+        if isinstance(existing, dict) and existing:
+            merged = dict(existing)
+            merged["verification"] = {
+                "kind": "verification_failure", "result": verify_text}
+            base = str(merged.get("feedback") or "").rstrip()
+            merged["feedback"] = (
+                base + "\n\n【客观验收失败证据】\n" + verify_text
+                + "\n先让验收命令真实通过，再处理上面的缺陷。\n")
+            _write_json(path, merged)
+        else:
+            _write_json(path, {
+                "kind": "verification_failure", "task_id": task_id,
+                "result": verify_text,
+                "feedback": "【客观验收失败证据】\n" + verify_text + "\n"})
 
 
 
@@ -304,11 +326,7 @@ def _finish_direct_phase(ctx: QuadContext, u: QuadUnit, node: Path,
               for r in stage_rows if r.get("status") == "needs_review")]}
         _QR._record_forced_reject(ctx, u, "E1", verdict)
         _QR._schedule_task_rework(ctx, u, verdict, tasks, kind=role, label="E1")
-        for task_id in [r["task_id"] for r in stage_rows
-                        if r.get("status") == "needs_review"]:
-            _write_json(node / "task_feedback" / f"{role}-{task_id}.json", {
-                "kind": "verification_failure", "task_id": task_id,
-                "result": runs[task_id].get("verify", "")})
+        _QR._write_verification_feedback(node, role, stage_rows, runs)
         return _QR._reject(ctx, ctx.store.load(u.unit_id), "E1", u.phase, verdict)
     _ensure_running(ctx, u)
     u = ctx.store.transition(u.unit_id, QuadPhase.AGGREGATING.value)

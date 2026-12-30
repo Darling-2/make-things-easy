@@ -3,9 +3,11 @@
 > 状态（2026-12-30，真实证明线批次3-C）：反代配置样例与本地真 HTTP
 > 模拟验证已落地；**真 GitHub/Slack/Linear 公网回调仍未联调**——需要
 > 用户的公网域名/反代主机与平台侧配置，本机证据只证明「反代改写后
-> 的请求形态」被 gateway 从严受理/拒绝。出站 webhook **未实现**
-> （系统不主动向外发 webhook；Slack `response_url` 不回发、交付走
-> 控制台/outbox，口径见 [STATUS_ZH.md](STATUS_ZH.md) §8.8）。
+> 的请求形态」被 gateway 从严受理/拒绝。出站 webhook 通道已于同日
+> 落地（默认关闭、HMAC 签名+幂等+重试+SSRF 防护，接入交付 outbox
+> 终态事件，见 [OUTBOUND_WEBHOOK_ZH.md](OUTBOUND_WEBHOOK_ZH.md)）；
+> Slack `response_url` 仍不回发，控制台/outbox 为默认交付口径，
+> 见 [STATUS_ZH.md](STATUS_ZH.md) §8。
 
 ## 1. 为什么必须反代
 

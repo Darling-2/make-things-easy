@@ -27,7 +27,7 @@
 
 **未做项（摘要，详见 §8 / §9）**：
 - 真实 equal-budget 单 agent 对照 pilot 尚未运行（Quad 优于单 agent **未证明**；目前只有 fake executor harness 证据）。live 一键路径接线阻塞已修（见 §8.1），但真实 pilot 仍未跑。
-- 真网关 HTTP（真账号供给）/ 真 Orca 桌面端 / 公网真远端 A2A / 真 OAuth IdP / 真 GitHub/Slack/Linear webhook 公网联调未完成（反代形态样例+威胁模型+本地真 HTTP 模拟已落地，见 [WEBHOOK_REVERSE_PROXY_ZH.md](WEBHOOK_REVERSE_PROXY_ZH.md)；出站 webhook 未实现）；需用户设备/密钥的四件（pilot k=1 smoke/Orca 真派/magpie 429 消化/overlay bwrap≥0.10）一键脚本 `scripts/live-proof.py` 与判读标准 [LIVE_PROOF_RUNBOOK_ZH.md](LIVE_PROOF_RUNBOOK_ZH.md) 已落地，四件本身待真机真账号跑；MCP 真包、官方 A2A SDK 本地服务、真 OTel collector 已联调（§8.2/§8.8）。
+- 真网关 HTTP（真账号供给）/ 真 Orca 桌面端 / 公网真远端 A2A / 真 OAuth IdP / 真 GitHub/Slack/Linear webhook 公网联调未完成（反代形态样例+威胁模型+本地真 HTTP 模拟已落地，见 [WEBHOOK_REVERSE_PROXY_ZH.md](WEBHOOK_REVERSE_PROXY_ZH.md)；出站 webhook 通道已落地但默认关闭、仅 loopback 验证、真实公网端点未联调，见 [OUTBOUND_WEBHOOK_ZH.md](OUTBOUND_WEBHOOK_ZH.md)）；需用户设备/密钥的四件（pilot k=1 smoke/Orca 真派/magpie 429 消化/overlay bwrap≥0.10）一键脚本 `scripts/live-proof.py` 与判读标准 [LIVE_PROOF_RUNBOOK_ZH.md](LIVE_PROOF_RUNBOOK_ZH.md) 已落地，四件本身待真机真账号跑；MCP 真包、官方 A2A SDK 本地服务、真 OTel collector 已联调（§8.2/§8.8）。
 - Linux / Pi 真机全量验收本轮不做；三平台 CI 绿证据以 Actions 为准。
 - **覆盖率棘轮已落地（2026-12-30）**：`scripts/coverage-gate.py`（核心 `src/agent_stack/apps/coverage_gate.py`，纯 stdlib、执行走 ExecPort）为 `tests/run-local.py` 子进程链采集 `src/agent_stack` 行覆盖（`coverage` 仅 CI 测试工具，运行期零依赖不变），CI 单条 ubuntu `coverage-ratchet` job 报告+拦截；基线 `tests/coverage-baseline.json`（本机 macOS Python 3.12 实测 80.42% → 保守基线 80.0%），低于基线退出 1、`--update-baseline` 显式更新且默认拒绝下调。产品面收敛（Python CLI 替代 bash、dashboard 体量、配置合并、生成模型数据出 git）未完成。
 - 真实运行数据积累前，委派/调度/校准阈值未经实证校准；探索者/管理者提议质量未实证。
@@ -609,7 +609,14 @@ driver/extras，缺失明确失败不伪造、不静默回退）。逐项：
    模型 [WEBHOOK_REVERSE_PROXY_ZH.md](WEBHOOK_REVERSE_PROXY_ZH.md)
    + 本地真 HTTP 模拟四签名变体从严/直连仍拒
    `test_live_proof_webhook_proxy.py`，但真平台公网回调未
-   联调；出站 webhook 未实现）均未联调；真 OTel SDK+collector 已联调
+   联调。出站 webhook 通道本身已落地：默认关闭、纯 stdlib、
+   HMAC-SHA256 时间戳签名+幂等键+有限退避重试+禁重定向+SSRF
+   默认拒绝+密钥仅 env/secret 引用，挂在交付 outbox 终态出口，
+   失败按分类重试/死信且不假报 sent，loopback 14 组断言见
+   `tests/unit/test_outbound_webhook.py` 与
+   [OUTBOUND_WEBHOOK_ZH.md](OUTBOUND_WEBHOOK_ZH.md)；真实公网
+   端点联调与连接层 IP 钉扎（DNS rebinding TOCTOU）仍未做）；
+   真 OTel SDK+collector 已联调
    （2026-12-30 otelcol-contrib 0.142.0：traces/metrics
    真到达、账本 trace/span/parent id 与 start/end 保真、
    collector 宕机判 failed 不假报 sent 且不写 marker、恢复

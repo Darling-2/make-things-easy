@@ -1,0 +1,17 @@
+{
+  "schema_version": 1,
+  "enabled": false,
+  "timeout_s": 5.0,
+  "retry": {
+    "max_attempts": 3,
+    "base_delay_s": 0.2,
+    "max_delay_s": 2.0
+  },
+  "ssrf": {
+    "deny_private": true,
+    "allow_loopback": false,
+    "allowed_hosts": [],
+    "allowed_cidrs": []
+  },
+  "endpoints": []
+}

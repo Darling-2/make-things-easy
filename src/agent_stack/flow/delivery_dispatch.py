@@ -250,7 +250,26 @@ def default_sink(row: dict) -> dict:
             raise RuntimeError(
                 f"delivery hook rc={result.returncode}: "
                 f"{(result.stderr or result.stdout or '').strip()[:300]}")
-    return {"path": str(path), "hook": bool(hook)}
+    # 出站 webhook（默认关闭）：失败抛带分类的异常，由 outbox 重试/死信，
+    # 不把"本地 sent 副本已写"当成外部投递成功。
+    webhook_evidence = _dispatch_webhooks(row)
+    return {"path": str(path), "hook": bool(hook),
+            "webhooks": webhook_evidence}
+
+
+def _dispatch_webhooks(row: dict) -> dict:
+    """把交付行投递给已启用的出站 webhook 端点。
+
+    通道模块在 gateways 层（flow 允许向下依赖）；导入失败属于部署缺陷，
+    按不可重试错误抛出而不是静默跳过——否则启用配置后会"假成功"。
+    未启用/无端点时返回 enabled=False，不产生网络请求。
+    """
+    try:
+        from agent_stack.gateways.external import outbound_webhook as WH
+    except Exception as exc:  # noqa: BLE001  # noqa: swallow（导入失败转成投递异常，由 outbox 如实记账）
+        raise RuntimeError(
+            f"出站 webhook 通道不可用：{type(exc).__name__}: {exc}") from exc
+    return WH.dispatch_for_row(row)
 
 
 _FINALIZE_LOCKS: dict[str, threading.RLock] = {}
@@ -287,6 +306,28 @@ def _record_recovered_claim(store, row: dict, prev_recovered: int) -> None:
         "why": "上一次发送租约过期未落账（可能已发出）；本次投递标记为可能重复"})
 
 
+def _webhook_audit_summary(evidence) -> list[dict]:
+    """从 sink 证据里摘出可进 Topic 事件的脱敏 webhook 摘要（无密钥/签名）。"""
+    if not isinstance(evidence, dict):
+        return []
+    wh = evidence.get("webhooks")
+    if not isinstance(wh, dict) or not wh.get("enabled"):
+        return []
+    summary = []
+    for ep in wh.get("endpoints") or []:
+        if not isinstance(ep, dict):
+            continue
+        summary.append({
+            "name": str(ep.get("name") or "")[:80],
+            "event": str(ep.get("event") or "")[:80],
+            "status": ep.get("status"),
+            "attempts": ep.get("attempts"),
+            "skipped": str(ep.get("skipped") or "")[:80],
+            "error_category": str(ep.get("error_category") or "")[:40],
+        })
+    return summary[:16]
+
+
 def _dispatch_with_lease(store, item: str, row: dict, token: str,
                          sink) -> dict:
     evidence = (sink or default_sink)(row)
@@ -297,10 +338,14 @@ def _dispatch_with_lease(store, item: str, row: dict, token: str,
         # 租约已过期并被其他 worker 接管；只有本人完成 delivered
         # 迁移才能记 sent，不能把接管者的状态当成自己的结果。
         return row
-    store.append_event(str(row.get("topic") or ""), {
+    event = {
         "event": "delivery.sent", "id": row["id"],
         "state": row["state"], "attempts": row["attempts"],
-        "duplicate_risk": bool(row.get("duplicate_risk"))})
+        "duplicate_risk": bool(row.get("duplicate_risk"))}
+    wh_summary = _webhook_audit_summary(evidence)
+    if wh_summary:
+        event["webhooks"] = wh_summary
+    store.append_event(str(row.get("topic") or ""), event)
     return row
 
 
@@ -310,11 +355,14 @@ def _record_dispatch_failure(store, item: str, token: str, exc) -> dict:
     headers = getattr(exc, "headers", None)
     retry_after = getattr(exc, "retry_after", None) or getattr(
         exc, "retry_after_s", None)
+    # 通道异常自带的显式分类（如 3xx 不跟随、SSRF 拒绝、配置/密钥错误）
+    # 优先于按状态码/文案的启发式分类；缺省仍由 outbox 自行判定。
+    error_category = getattr(exc, "error_category", None)
     try:
         row, applied = OUTBOX.try_mark_attempt(
             item, f"{type(exc).__name__}: {exc}", lease_token=token,
             error_obj=exc, status_code=status_code, headers=headers,
-            retry_after_s=retry_after)
+            retry_after_s=retry_after, error_category=error_category)
     except Exception:  # noqa: BLE001（记账失败也要释放自己的租约）
         OUTBOX.release_claim(item, token)
         raise

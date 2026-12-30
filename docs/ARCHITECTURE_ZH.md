@@ -517,6 +517,7 @@ preload 窄 IPC 代理调用同一组 `/api/console/*` 只读数据层与既有�
 | `test_diagnostics.py` | 体检四态/证据/remedy、坏账本与依赖环、交付哈希、追踪合并、只读 |
 | `test_daily_digest.py` | 每日摘要 dead-man switch |
 | `test_delivery_dispatch.py` | 回执收口/投递/退避/重投 |
+| `test_outbound_webhook.py` | 出站 webhook：loopback 真投递与 HMAC 验签/防重放、稳定幂等键、指数退避与 429 Retry-After、超时、禁重定向、SSRF 默认拒绝与 allowlist/别名例外、默认关与紧急开关、配置 fail-closed、日志脱敏、outbox 成功/可重试/死信端到端 |
 | `test_delivery_outbox.py` | 回执箱幂等/租约更新/退避/确认/清理 |
 | `test_demo.py` | 零密钥 demo：真控制面 closed/COMPLETED、真跑 unittest verify、scorecard 100、两次运行确定、mode=fake 诚实标注 |
 | `test_depgraph.py` | 依赖图三种形状 |

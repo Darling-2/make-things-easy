@@ -20,6 +20,7 @@
 - [CLI 引擎适配：runtime.json](RUNTIME-ADAPTER.md)
 - [外部 Hermes 接入指南](EXTERNAL-HERMES-GUIDE.md)
 - [Webhook 公网入站反代形态：nginx/Caddy 样例、威胁模型与本地证据](WEBHOOK_REVERSE_PROXY_ZH.md)
+- [出站 Webhook 通道：终态交付事件的 HMAC 签名投递（默认关闭、可审计）](OUTBOUND_WEBHOOK_ZH.md)
 - [真实证明判读标准：pilot/Orca/magpie/overlay 一键脚本 runbook](LIVE_PROOF_RUNBOOK_ZH.md)
 - [便携插件架构：任意设备、任意 agent、任意 API](PORTABLE_PLUGIN_ZH.md)
 

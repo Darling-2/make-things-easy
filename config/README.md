@@ -25,6 +25,7 @@
 | `agents.example.json` | 需复制为本机 `agents.json`（已忽略） | 执行壳/驱动声明（`schema_version` 高于当前会 fail-closed） |
 | `life.example.json`、`hermes-profiles.example.json` | 需复制为本机文件（已忽略） | 自主运行范围示例；Hermes profile 映射 |
 | `tool-approval.example.json`、`triggers.example.json`、`a2a-delegates.example.json` | 可选集成（默认关） | 工具审批策略、多触发源 intake、A2A 委派 |
+| `webhooks.json`、`webhooks.example.json` | 可选集成（出厂 `enabled=false` 且随库入库） | 出站交付 webhook 通道：HMAC 签名/时间戳防重放、稳定幂等键、有限退避重试、禁重定向、SSRF 防护；密钥仅 `env:`/`secret:` 引用，见 [../docs/OUTBOUND_WEBHOOK_ZH.md](../docs/OUTBOUND_WEBHOOK_ZH.md) |
 | `stack.env.example` | 密钥占位模板（只列键名） | 复制到 `config/private/secrets.env`（0700/0600，已忽略） |
 
 `providers.json` 的 `free_default: false` 表示该供应商未明确标记为免费的模型都按收费处理；旧 `model-rank*.json` 快照中的 `free: true` 不能覆盖它。只有逐模型显式 `free: true` 才能作为免费证据。LLM7 当前注册为需 `LLM7_TOKEN` 的直连供应商；2026-12-27 实时目录没有免费档，所列模型均有正单价。目录和价格可能变化，运行前应重新核实供应商实时目录，不能把静态 rank 快照当成计费凭据。

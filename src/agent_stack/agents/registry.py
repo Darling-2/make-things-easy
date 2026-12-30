@@ -19,8 +19,10 @@ Unit 选人，``apps/discovery`` 经 :func:`build_registry` 出能力
 """
 from __future__ import annotations
 
+import os
 import shutil
 import subprocess
+import sys
 
 from agent_stack.agents import manifests as MANIFESTS
 
@@ -71,13 +73,48 @@ def probe_cli(command: str, *, version_cmd=None, timeout: float = 2.0,
                 "proves": "binary+version only"}
 
 
-def discover(which=shutil.which, *, probe: bool = False,
+# Alma 式发现：GUI/服务进程的 PATH 常缺用户 shell 的安装目录
+# （nvm/asdf/mise/volta/homebrew/npm-global），只查进程 PATH 会把
+# 已装 agent 误判未装。补查常见安装目录；不跑 login shell
+# （执行 rc 文件的副作用与秘密面不值得），找不到仍如实 not_installed。
+_AUGMENT_DIRS = (
+    "~/.local/bin", "~/.npm-global/bin", "~/.volta/bin",
+    "~/.local/share/mise/shims", "~/.asdf/shims",
+    "/opt/homebrew/bin", "/usr/local/bin",
+)
+
+
+def augmented_which(cmd: str, *, home: str | None = None,
+                    environ: dict | None = None) -> str | None:
+    """PATH 优先，其次常见 agent 安装目录（含 Windows PATHEXT）。"""
+    found = shutil.which(cmd)
+    if found:
+        return found
+    if "/" in cmd or "\\" in cmd:
+        return cmd if os.access(cmd, os.X_OK) else None
+    env = os.environ if environ is None else environ
+    exts = [""]
+    if sys.platform == "win32":
+        exts += [e for e in env.get("PATHEXT", ".EXE;.CMD;.BAT")
+                 .split(";") if e]
+    for raw in _AUGMENT_DIRS:
+        base = raw.replace("~", home, 1) if home and raw.startswith("~") \
+            else os.path.expanduser(raw)
+        for ext in exts:
+            cand = os.path.join(base, cmd + ext)
+            if os.path.isfile(cand) and os.access(cand, os.X_OK):
+                return cand
+    return None
+
+
+def discover(which=None, *, probe: bool = False,
              root=None) -> list[dict]:
     """发现本机已安装的 CLI agent。which 可注入以便测试。
 
     ``probe=True`` 时逐个跑 ``--version``（有界 2s），结果进描述符
     ``probe`` 字段；默认不探（发现是热路径，不起子进程）。
     """
+    which = which or augmented_which
     found = []
     for name in MANIFESTS.known_names(root):
         m = MANIFESTS.manifest_for(name, root=root) or {}
@@ -194,12 +231,13 @@ def _configured_available(kind: str, opts: dict, which,
 
 
 def merge_configured(discovered: list[dict], drivers_cfg: dict,
-                     *, which=shutil.which) -> list[dict]:
+                     *, which=None) -> list[dict]:
     """把 config/agents.json 声明的驱动并入注册表（配置优先于发现）。
 
     配置驱动不再无条件 ``available=True``：endpoint 没配、二进制
     不在 PATH 的条目如实标不可用并给原因，路由据此走 fallback。
     """
+    which = which or augmented_which
     by_name = {d["name"]: d for d in discovered}
     for name, raw in (drivers_cfg or {}).items():
         opts = raw if isinstance(raw, dict) else {"type": raw}
@@ -234,9 +272,10 @@ def merge_configured(discovered: list[dict], drivers_cfg: dict,
 
 
 def build_registry(drivers_cfg: dict | None = None, *,
-                   which=shutil.which, probe: bool = False,
+                   which=None, probe: bool = False,
                    root=None) -> list[dict]:
     """发现 + 配置合并的完整注册表（控制面与报告共用一份）。"""
+    which = which or augmented_which
     return merge_configured(
         discover(which=which, probe=probe, root=root),
         drivers_cfg or {}, which=which)

@@ -69,6 +69,30 @@
       "type": "shell",
       "api": "api-model"
     },
+    "claude-acp": {
+      "type": "acp",
+      "command": "acp-extension-claude",
+      "permission_mode": "ask",
+      "timeout_s": 900,
+      "capabilities": ["code", "write", "search", "tools"],
+      "family": "claude"
+    },
+    "codex-acp": {
+      "type": "acp",
+      "command": "codex-acp",
+      "permission_mode": "ask",
+      "timeout_s": 900,
+      "capabilities": ["code", "write", "search", "tools"],
+      "family": "gpt"
+    },
+    "opencode-acp": {
+      "type": "acp",
+      "command": "opencode",
+      "args": ["acp"],
+      "permission_mode": "ask",
+      "timeout_s": 900,
+      "capabilities": ["code", "write", "tools"]
+    },
     "claude": {
       "type": "cli",
       "capabilities": [

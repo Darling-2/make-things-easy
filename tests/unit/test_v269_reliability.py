@@ -354,6 +354,72 @@ class DrainAndManifestTests(unittest.TestCase):
                  "a.timer": "[Timer]\nOnCalendar=daily\n"})
             self.assertEqual(check.check(root), [])
 
+    def test_entrypoint_reverse_bin_unregistered_and_missing(self):
+        # 负向（2026-12-30 结构收敛）：bin 分发引用未登记/不存在脚本必须红。
+        check = load_script("entrypoint_check", "scripts/entrypoint-check.py")
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            self._entrypoint_fixture(root, ["scripts/ok.py"], {})
+            (root / "bin").mkdir()
+            (root / "scripts" / "extra.py").write_text("", encoding="utf-8")
+            (root / "bin" / "agent-stack").write_text(
+                'python3 "$STACK/scripts/extra.py"\n'
+                'python3 "$STACK/scripts/ghost.py"\n', encoding="utf-8")
+            problems = check.check(root)
+            self.assertTrue(any("extra.py" in p and "未登记" in p
+                                for p in problems), problems)
+            self.assertTrue(any("ghost.py" in p and "不存在" in p
+                                for p in problems), problems)
+
+    def test_entrypoint_reverse_launchd_and_manifest_dir(self):
+        check = load_script("entrypoint_check", "scripts/entrypoint-check.py")
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            self._entrypoint_fixture(
+                root, ["scripts/ok.py", "scripts/subdir"], {})
+            (root / "scripts" / "subdir").mkdir()
+            (root / "launchd").mkdir()
+            (root / "launchd" / "com.x.plist.template").write_text(
+                "<string>/opt/agent-stack/scripts/ok.py</string>\n"
+                "<string>/opt/agent-stack/scripts/unreg.py</string>\n",
+                encoding="utf-8")
+            (root / "scripts" / "unreg.py").write_text("", encoding="utf-8")
+            problems = check.check(root)
+            self.assertTrue(any("unreg.py" in p and "未登记" in p
+                                for p in problems), problems)
+            self.assertTrue(any("subdir" in p and "不是文件" in p
+                                for p in problems), problems)
+
+    def test_entrypoint_pyproject_scripts(self):
+        check = load_script("entrypoint_check", "scripts/entrypoint-check.py")
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            self._entrypoint_fixture(root, ["scripts/ok.py"], {})
+            (root / "src" / "agent_stack" / "apps").mkdir(parents=True)
+            (root / "src" / "agent_stack" / "apps" / "bootstrap.py").write_text(
+                "def main():\n    return 0\n", encoding="utf-8")
+            (root / "pyproject.toml").write_text(
+                '[project.scripts]\n'
+                'agent-stack-bootstrap = "agent_stack.apps.bootstrap:main"\n'
+                'bad-entry = "agent_stack.apps.bootstrap:nope"\n'
+                'gone-entry = "agent_stack.apps.ghost:main"\n',
+                encoding="utf-8")
+            problems = check.check(root)
+            self.assertTrue(any("agent-stack-bootstrap" in p
+                                and "未登记" in p for p in problems), problems)
+            self.assertTrue(any("bad-entry" in p and "函数不存在" in p
+                                for p in problems), problems)
+            self.assertTrue(any("gone-entry" in p and "模块不存在" in p
+                                for p in problems), problems)
+            # 登记后三项中只剩真坏的两项
+            manifest = root / "docs" / "ENTRYPOINTS.md"
+            manifest.write_text(
+                manifest.read_text(encoding="utf-8")
+                + "\n`agent-stack-bootstrap` `bad-entry` `gone-entry`\n",
+                encoding="utf-8")
+            problems = check.check(root)
+            self.assertFalse(any("未登记" in p for p in problems), problems)
+
     def test_model_provenance_check(self):
         prov = load_script("model_provenance", "scripts/model-provenance.py")
         self.assertEqual(prov.main(["--check"]), 0)

@@ -18,7 +18,7 @@
 **验证口径**：
 - 测试清单：`tests/unit/` **282** 个 `test_*.py` + `tests/` **75** 个顶层 `test*.py`（2026-12-30 实测，与 [TESTING-INVENTORY.md](TESTING-INVENTORY.md) 及 docscheck 计数闸一致）。
 - 最新已提交基线（2026-12-30 质量优化批）本地 macOS 全量回归：**329 通过 / 0 失败 / 30 跳过**；PR/CI 以 GitHub Actions 实际结果为准。
-- 本轮（2026-12-30）复跑静态闸：`lint` 488 文件、`docscheck`、`privacy-scan` 1049 文件 0 命中、`arch-map.py --check` 0 失败、`entrypoint-check`、`test-architecture` 50/0 全绿（证据见 §7）。
+- 本轮（2026-12-30）复跑静态闸：`lint` 489 文件、`docscheck`、`privacy-scan` 1052 文件 0 命中、`arch-map.py --check` 0 失败、`entrypoint-check`、`test-architecture` 50/0 全绿（证据见 §7）。
 
 **未做项（摘要，详见 §8 / §9）**：
 - 真实 equal-budget 单 agent 对照 pilot 尚未运行（Quad 优于单 agent **未证明**；目前只有 fake executor harness 证据）。

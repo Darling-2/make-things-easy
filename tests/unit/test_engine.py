@@ -739,7 +739,8 @@ _mtime(p_top, 5)                      # 只有顶层包壳刚刚被改
 r = EN.running_stale(WD, run=fake_show(6969, f"/usr/bin/python3 -u {p_entry}"),
                      proc=proc, now=NOW, root=pre_repo)
 check("只改包壳的那次部署也会被判陈旧（而不是'入口没动 → current'）",
-      r["state"] == "stale" and r["changed"].endswith("pkg_a/__init__.py"),
+      r["state"] == "stale"
+      and Path(r["changed"]).as_posix().endswith("pkg_a/__init__.py"),
       json.dumps(r, ensure_ascii=False))
 
 # 真仓库的三条不变量：收窄**确实发生**、bridge 那种独立脚本**确实不在**、

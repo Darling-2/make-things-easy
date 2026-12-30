@@ -100,7 +100,9 @@ class FileLockCrossProcessTests(unittest.TestCase):
 
     def test_exclusive_mutually_exclusive(self):
         """两个独占锁互斥；持有者退出/释放后第二个能拿到。"""
-        holder = _spawn_holder(self.path, exclusive=True, hold=0.8)
+        # hold 留足余量：Windows 4 路并行 CI 下父进程被调度延迟 >0.8s
+        # 时子进程可能已自然释放，互斥断言就会假红（非锁语义问题）。
+        holder = _spawn_holder(self.path, exclusive=True, hold=2.0)
         try:
             ok, exc = self._try(exclusive=True, blocking=False)
             self.assertFalse(ok, "独占锁之间应互斥")

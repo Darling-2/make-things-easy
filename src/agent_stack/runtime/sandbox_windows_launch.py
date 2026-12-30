@@ -723,7 +723,8 @@ def apply_acl(
         readonly_grant = (
             (mask & (GENERIC_WRITE | GENERIC_ALL | WRITE_DENY_MASK)) == 0
         )
-        if readonly_grant and _dacl_grants_appcontainer_read(path):
+        if (readonly_grant and not entry.get("explicit_read")
+                and _dacl_grants_appcontainer_read(path)):
             _debug(f"acl skip existing appcontainer read {path}")
             continue
         if (readonly_grant and not entry.get("required")
@@ -1440,7 +1441,8 @@ def run(spec: dict[str, Any], inner: list[str]) -> int:
             restored_paths = set()
             for path, raw, was_protected in protected_restores:
                 try:
-                    _restore_dacl(path, raw, was_protected)
+                    with _acl_path_lock():
+                        _restore_dacl(path, raw, was_protected)
                     restored_paths.add(path)
                 except Exception as exc:  # noqa: BLE001（清理失败只告警）
                     print(

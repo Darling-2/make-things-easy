@@ -219,6 +219,12 @@ class SpecPureTests(unittest.TestCase):
         self.assertTrue(wd["inherit"])
         self.assertGreaterEqual(wd["mask"], SW.GENERIC_READ | SW.GENERIC_WRITE)
 
+        # 显式 read_only_paths 必须带 explicit_read，防止启动器用祖先目录
+        # 已有 ALL APPLICATION PACKAGES ACE 跳过本目录（MCP 临时脚本目录
+        # 会因此 Errno 13）；系统根/工具链不设该标记，避免整树传播卡死。
+        self.assertTrue(by_path[r"c:\readonly"]["explicit_read"])
+        self.assertFalse(by_path[r"c:\tools\bin"].get("explicit_read", False))
+
         out_file = by_path[r"c:\workspace\sub\out.txt"]
         self.assertFalse(out_file["inherit"])
         self.assertGreaterEqual(

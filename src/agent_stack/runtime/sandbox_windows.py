@@ -310,7 +310,8 @@ def default_system_read_paths() -> list[str]:
 
 def _add_grant(grants: dict[str, dict[str, Any]], path: str, mask: int,
                *, inherit: bool, expected_kind: str = "auto",
-               required: bool = False, no_propagate: bool = False) -> None:
+               required: bool = False, no_propagate: bool = False,
+               explicit_read: bool = False) -> None:
     key = path_key(path)
     entry = grants.get(key)
     if entry is None:
@@ -326,6 +327,8 @@ def _add_grant(grants: dict[str, dict[str, Any]], path: str, mask: int,
     entry["required"] = entry.get("required", False) or required
     if no_propagate:
         entry["no_propagate"] = True
+    if explicit_read:
+        entry["explicit_read"] = True
     # 目录继承标记一旦需要就不能被文件条目覆盖成 False。
     entry["inherit"] = entry["inherit"] or inherit
     if expected_kind == "dir" or entry.get("expected_kind") == "dir":
@@ -415,7 +418,7 @@ def build_path_plan(
     protected_roots = _protected_system_roots()
 
     def add_read(raw: str, what: str, *, is_file: bool = False,
-                 required: bool = False) -> None:
+                 required: bool = False, explicit_read: bool = False) -> None:
         path = validate_named_path(raw, wd, what)
         if any(is_within_path(path, root) for root in protected_roots):
             return
@@ -425,14 +428,14 @@ def build_path_plan(
                 grants, path,
                 READ_GRANT_MASK,
                 inherit=False, expected_kind="file",
-                required=required,
+                required=required, explicit_read=explicit_read,
             )
         else:
             _add_grant(
                 grants, path,
                 READ_GRANT_MASK,
                 inherit=True, expected_kind="dir",
-                required=required,
+                required=required, explicit_read=explicit_read,
             )
 
     def add_write(raw: str, what: str, *, is_file: bool = False) -> None:
@@ -467,7 +470,11 @@ def build_path_plan(
     for raw in toolchain_paths:
         add_read(raw, "toolchain_paths", required=True)
     for raw in read_only_paths:
-        add_read(raw, "read_only_paths", required=True)
+        # 显式 read_only_paths 必须落 ACE：即使祖先目录已有
+        # ALL APPLICATION PACKAGES 读 ACE，子文件也可能未继承到（例如
+        # tempfile 目录被 MCP 脚本放进去）。系统根/工具链目录不设
+        # explicit_read，继续复用已有 ACE，避免 NTFS 整树继承传播卡死。
+        add_read(raw, "read_only_paths", required=True, explicit_read=True)
 
     # wd：写或只读。.git 由 S1 上层决定是否放进 read_only_paths；这里不
     # 自行猜仓库内部敏感目录。

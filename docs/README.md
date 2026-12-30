@@ -55,3 +55,20 @@
 - [仓库地图：哪份是源码，哪份是历史](PROJECT-MAP.md)
 - [安全配置与公开发布](SECURITY_AND_GITHUB_ZH.md)
 - [本发布包清单](PUBLICATION_MANIFEST.md)
+
+## 5. 四个「体检」的分工
+
+`bin/agent-stack --help` 指向本节。四个入口查的东西不同，别混用：
+
+| 入口 | 查什么 | 什么时候敲 |
+|---|---|---|
+| `agent-stack setup`（`flow.py setup` / `doctor --quick`） | 阻塞项快速体检：Python 版本、agent 后端可用性、数据目录可写；结论先行、只给一条下一步，只读不写配置 | 第一次上手、或「能不能开始」不确定时 |
+| `flow.py setup --init` / `scripts/bootstrap.py` | 发现与生成：探测 PATH 上 agent CLI 与活网关（magpie/LiteLLM/Ollama），生成 default 指向可用后端的 `config/agents.json`（绝不覆盖已有配置、不碰密钥）；探测不到如实报阻塞 | setup 报后端缺失时；bootstrap 另有 `--check` 只读预演与能力矩阵 |
+| `agent-stack doctor` | 深度部署体检（bash 清单）：Hermes 配置段、profile 同步、systemd 单元、模型链、权限、running_stale | 改了配置/部署后；有红项先跑这个。注意 `--full` 开关不存在（参数会被忽略），quick 即 setup |
+| diagnostics（控制台诊断页 `/api/console/diagnostics`） | 结构化八组体检（engine/services/store/dag/transcripts/delivery/capacity/config），level/evidence/remedy 机器可读 | 在控制台里看系统健康与深度追踪时；CLI 入口未做 |
+
+另：`agent-stack health` 只采样资源（内存/温度/负载）不做判断，
+与上面四个都不同。setup 与 doctor 后端判定走不同路径
+（setup 查实际可执行后端，doctor 查 Hermes 部署配置），
+结论不一致时以 setup 的「能不能派活」为准、doctor 的
+「部署对不对」为辅。

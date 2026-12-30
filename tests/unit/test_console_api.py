@@ -95,8 +95,14 @@ try:
                                    for x in (ov.get("inflight") or [])),
           str(ov.get("inflight")))
     pulse = C.pulse()
-    check("轻量心跳只含引擎与服务", set(pulse) == {"engine", "services"}
+    check("轻量心跳只含引擎与服务（+标签表）",
+          set(pulse) == {"engine", "services", "labels"}
           and "tokens" not in pulse and "eval" not in pulse, str(pulse.keys()))
+    check("总览内嵌驾驶舱摘要与标签（同源）",
+          isinstance(ov.get("cockpit"), dict)
+          and bool(ov["cockpit"].get("verdict"))
+          and (ov.get("labels") or {}).get("phase", {}).get("tagged") == "已分级",
+          str(ov.get("cockpit_error")))
 
     # ── [B] 主题列表 ────────────────────────────────────────
     print("\n[B] 主题列表")
@@ -1049,10 +1055,16 @@ _js = (ROOT / "dashboard" / "console.js").read_text(encoding="utf-8")
 check("hero 接 services.available===false（servicesUnknown 传入）",
       "servicesUnknown: !!(o.services && o.services.available === false)" in _js)
 check("hero 对服务不可用/诊断拉取失败走 warn 未知分支而非默认绿色",
+      # 批4 同源收敛后：未知态进机器警示条（alerts），且
+      # alerts 非空时 tone 不许是 ok 绿色。
       "const dgUnknown = x.dg == null;" in _js
-      and "else if (svcUnknown)" in _js
-      and "else if (dgUnknown)" in _js
-      and _js.index("else if (svcUnknown)") < _js.index("const calls = x.tk.calls"))
+      and "if (svcUnknown) alerts.push" in _js
+      and "if (dgUnknown) alerts.push" in _js
+      and "alerts.length" in _js
+      and _js.index("if (svcUnknown) alerts.push") < _js.index("const calls = x.tk.calls"))
+check("hero 主结论渲染驾驶舱 verdict（同源）",
+      "ck.verdict" in _js and "hero-machine" in _js
+      and "cockpit: o.cockpit" in _js)
 
 print("\n" + "=" * 60)
 print(f"通过 {_ok} / 失败 {len(_bad)}")

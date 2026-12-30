@@ -3,19 +3,28 @@
 人只记八个动词：`setup / submit / cockpit / watch / pause /
 resume / steer / result`（加验收 `accept/reject`、修订 `amend`）。
 
+一条路走到底（demo 看它能跑 → 生成配置 → 体检确认 → 提交 →
+推进 → 驾驶舱 → 验收）：
+
 ```bash
 git clone https://github.com/Darling-2/make-things-easy.git
 cd make-things-easy
-python3 scripts/flow.py setup --init   # 最小配置向导（不覆盖、不碰密钥）
-python3 scripts/flow.py setup          # 体检：能不能开始、先敲哪一条
+python3 scripts/demo.py                # 30 秒零密钥演示：先看控制面真能跑
+python3 scripts/flow.py setup --init   # 按本机已装 agent 生成配置（不覆盖、不碰密钥；探测不到 agent 会明说装什么）
+# 等价的完整版：python3 scripts/bootstrap.py（另合并 secrets.env 模板键；--check 只读预演）
+python3 scripts/flow.py setup          # 体检确认：能不能开始、先敲哪一条
 python3 scripts/flow.py submit "在当前目录生成一份 README 草稿：说明这个项目做什么、怎么运行，写完后列出你实际验证过的命令" --name first-task
-python3 scripts/flow.py run --topic first-task   # 推进一轮（或 run --loop 常驻）
+python3 scripts/flow.py run --topic first-task   # 推进一轮（submit 只受理不推进；或 run --loop 常驻自动接手）
 python3 scripts/flow.py cockpit        # 在干什么/卡在哪/花多少/需要你什么
 python3 scripts/flow.py watch first-task
 python3 scripts/flow.py result first-task
 python3 scripts/flow.py accept first-task        # 满意就验收
 # 不满意：python3 scripts/flow.py reject first-task --reason "哪里不满意"
 ```
+
+> `install.sh` 不是新用户安装入口：它是把定制重新应用到**已有
+> Hermes 部署**的运维脚本（硬要求预装 Hermes + 网关密钥）。
+> 新用户走上面这条路，不要先跑它。
 
 中途想改主意：`pause first-task --instruction "新要求"` 后
 `resume first-task` 按新要求重规划；只补一句用

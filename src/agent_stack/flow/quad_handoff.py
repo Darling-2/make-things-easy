@@ -75,10 +75,6 @@ def _clean_items_traced(text: str, *, limit: int = 8,
     return items, trace
 
 
-def _clean_items(text: str, *, limit: int = 8, chars: int = 300) -> list[str]:
-    return _clean_items_traced(text, limit=limit, chars=chars)[0]
-
-
 def _sections(report: str) -> dict[str, str]:
     sections: dict[str, list[str]] = {}
     current = ""

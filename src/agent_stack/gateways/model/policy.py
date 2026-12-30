@@ -51,9 +51,9 @@ from agent_stack.ports.obslog import redact as _redact
 
 from ... import config
 from ...core import filecache
-from . import failure as _FAILURE
+import agent_stack.gateways.model.failure as _FAILURE
 from .rank_table import _norm_group, _rank_path, entries
-from . import usage
+import agent_stack.gateways.model.usage as usage
 
 from .policy_scoring.tuning import (
     HOLD_TTL,
@@ -90,7 +90,7 @@ from .policy_scoring import (
     _rank_keyed,
     _sustain_penalty,
 )
-from . import policy_scoring as _POLICY_SCORING
+import agent_stack.gateways.model.policy_scoring as _POLICY_SCORING
 
 _POLICY_SCORING._bind_policy_module(sys.modules[__name__])
 
@@ -314,7 +314,7 @@ def _paid(e: dict) -> bool:
     provider_name = str(e.get("provider") or "")
     model = str(e.get("model") or "")
     if provider_name:
-        from . import providers as _providers
+        import agent_stack.gateways.model.providers as _providers
         provider = _providers.all_providers().get(provider_name)
         if (provider is not None
                 and isinstance(provider.spec, dict)
@@ -346,7 +346,7 @@ def _supply_external() -> bool:
     只保留我方选模与预算。配置写坏/探活不过 → False（走本地保底）。
     """
     try:
-        from . import magpie as _MAGPIE
+        import agent_stack.gateways.model.magpie as _MAGPIE
         return bool(_MAGPIE.active())
     except Exception:  # noqa: BLE001  # noqa: swallow（能力配置读不到 = 本地保底）
         return False
@@ -419,13 +419,13 @@ def _dead(e: dict, *, external_supply: bool = False) -> bool:
         # 判的是 `endpoint` 而不是 provider 本身：2026-11-02 起注册表声明
         # `egress: gateway`，nvidia/nous/amd 的请求都改发本地网关，网关有
         # GATEWAY_KEY，这些模型仍然可用。只有**整条链路都没凭据**才算死。
-        from . import providers as _prov
+        import agent_stack.gateways.model.providers as _prov
         p = _prov.resolve(str(e.get("model") or ""),
                           str(e.get("provider") or ""))
         ep = p.endpoint
         if ep.needs_key and not ep.key:
             return True
-    from . import probe_state as probe
+    import agent_stack.gateways.model.probe_state as probe
     st = ("" if external_supply else
           probe.state_of(str(e.get("model") or ""),
                          str(e.get("provider") or "")))
@@ -472,7 +472,8 @@ def _dead_view():
     条目自身的 `alive/state` 来自排名表，已包含在签名里。
     """
     global _dead_memo, _dead_memo_sig
-    from . import probe_state as probe, providers
+    import agent_stack.gateways.model.probe_state as probe
+    import agent_stack.gateways.model.providers as providers
     # 探活结论有 TTL（`state_of` 过期后按"未知"处理，退回排名表），
     # 所以签名必须带时间桶：否则长跑进程会一直拿 30 分钟前的快照当"现在"。
     ttl = float(probe.DEFAULT_TTL or 0)
@@ -762,12 +763,12 @@ def _order(rows: list[dict], max_p95_ms: int = 0,
     # 只压位不剔除，放在最后：硬闸（冷却/过热/租约/配额）都已在前面生效。
     if rows:
         try:
-            from . import supply
+            import agent_stack.gateways.model.supply as supply
             rows = supply.order_penalty(rows, kind)
         except Exception:  # noqa: BLE001  # noqa: swallow（供给层任何意外都不许影响选型：少压一位，闸还在）
             pass
         try:
-            from . import rateplan
+            import agent_stack.gateways.model.rateplan as rateplan
             rows = rateplan.order_penalty(rows)
         except Exception:  # noqa: BLE001  # noqa: swallow（限速计划层同理：压位失败不拦路，出口硬闸还在）
             pass
@@ -848,7 +849,7 @@ def _provider_allows_paid(e: dict) -> bool:
     调用方短路），不进热路径。
     """
     try:
-        from . import providers as _prov
+        import agent_stack.gateways.model.providers as _prov
         return _prov.resolve(str(e.get("model") or ""),
                              str(e.get("provider") or "")).allow_paid
     except Exception:  # noqa: BLE001  # noqa: swallow（解析不出 = 没开洞，宁可拦错也不漏放）
@@ -868,7 +869,7 @@ def _hermes_eligible(e: dict) -> bool:
         return False
     # `hermes -m X` 只发给自己配置的 provider；统一 gateway 出口下必须按
     # endpoint 判断，不能按原 provider 声明误杀。
-    from . import providers as _prov
+    import agent_stack.gateways.model.providers as _prov
     if _prov.egress_name():
         _names = _egress_models()
         if _names is not None and str(e.get("model") or "") not in _names:
@@ -1204,7 +1205,7 @@ def _cooldown_keys(model: str, provider: str, reason: str) -> tuple[str, list[st
     # 立刻又撞。同平台的全部活模型一起进冷却（NIM/AMD 这类按模型独立
     # 计数的平台不受影响：换同平台模型就是新额度，轮转照常）。
     try:
-        from . import rateplan as _RP
+        import agent_stack.gateways.model.rateplan as _RP
         if ("429" in str(reason or "")
                 and _RP.scope_of(provider or "gateway") == "shared"):
             _prov = str(provider or "gateway")
@@ -1248,7 +1249,7 @@ def _rate_limit_cooldown(rec: dict, model: str, cool: int, fast: bool) -> int:
     if fast:
         # 并发池：短暂 429 只软等 3~8s，连续撞墙才缓慢升级
         try:
-            from agent_stack.gateways.model import supply as _SUP
+            import agent_stack.gateways.model.supply as _SUP
             sp = float(_SUP.spacing_s(model) or 0)
         except Exception:  # noqa: swallow
             sp = 0.0
@@ -1258,7 +1259,7 @@ def _rate_limit_cooldown(rec: dict, model: str, cool: int, fast: bool) -> int:
             w = max(2, int(w * (0.8 + random.random() * 0.4)))
         return w
     try:
-        from agent_stack.gateways.model import supply as _SUP
+        import agent_stack.gateways.model.supply as _SUP
         sp = float(_SUP.spacing_s(model) or 0)
     except Exception:  # noqa: swallow（供给层读不到退回出厂 45s：冷却照设，只是少了自适应）
         sp = 0.0
@@ -1280,7 +1281,7 @@ def _rpd_rate_cooldown(model: str, provider: str, rn: int, fast: bool,
     才是额度见底的证据。
     """
     try:
-        from . import rateplan as _RP
+        import agent_stack.gateways.model.rateplan as _RP
         _rc = _RP.rpd_cooldown_seconds(model, provider or "gateway")
         if _rc and rn >= (6 if fast else 3):
             w = max(w, min(_rc, 86400))

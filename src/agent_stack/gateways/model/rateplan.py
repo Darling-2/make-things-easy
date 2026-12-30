@@ -67,7 +67,7 @@ import traceback
 
 from ... import config, limits
 from ...core import filecache
-from . import usage
+import agent_stack.gateways.model.usage as usage
 
 __all__ = ["load", "plan_for", "check", "blocked", "gate", "release",
            "windows", "headroom", "order_penalty", "provider_strain",
@@ -332,7 +332,7 @@ def resolve_key(model: str, provider_label: str) -> str:
     if label and label in _providers():
         return label
     try:
-        from . import providers as _prov
+        import agent_stack.gateways.model.providers as _prov
         return _prov.resolve(str(model or ""), label).name
     except Exception:  # noqa: BLE001  # noqa: swallow（解析不出就按出口兜底键记账）
         return "gateway"
@@ -850,7 +850,7 @@ def _spacing_wait(model: str, mw: float) -> None:
     if mw <= 0:
         return
     try:
-        from . import supply
+        import agent_stack.gateways.model.supply as supply
         sp = supply.spacing_s(model)
         if sp <= 0:
             return
@@ -1075,7 +1075,7 @@ def _model_plan_keys() -> dict[str, str]:
     """
     rev: dict[str, str] = {}
     try:
-        from . import providers as _prov
+        import agent_stack.gateways.model.providers as _prov
         for name in _providers():
             p = _prov.get(name)
             if p is None or p.router:

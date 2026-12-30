@@ -36,7 +36,7 @@ import os
 import time
 from pathlib import Path
 
-from agent_stack.gateways.model import usage
+import agent_stack.gateways.model.usage as usage
 
 __all__ = ["learn", "status", "problems", "spacing_s", "last_use_s",
            "provider_burst", "kind_quality", "SUPPLY_FILE"]

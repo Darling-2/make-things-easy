@@ -974,3 +974,240 @@ doctor snapshot 与控制台 overview 均带顶层 `schema_version=1`
   抬 snapshot level（阈值未标定，env 可调，level 当
   健康闸的部署须知会）；裁决批量已裁决默认跳过、
   改判须显式 include_adjudicated，超 limit 整批拒绝。
+
+## 附录：控制台 swarm 面投影契约与逐批扩面史（原 `apps/swarm/views.py` 模块头，结构收敛迁出）
+
+> 迁出说明：以下为原 views.py 模块 docstring 全文逐字保留，记录十五面来源口径与逐批扩面史；代码侧文件头只留契约摘要，行为口径以代码与测试为准，本文为追溯材料。
+
+三十四/四十一/四十三/四十六/四十八/五十一/五十七批扩面，
+第五十二批 overview 逐面耗时/错误隔离，第五十三批 overview
+并行投影，第五十四批 overview JSON 契约版本化，第五十六批
+overview diff，第五十八批 doctor 历史面收敛单一事实源，
+第五十九批 doctor 历史面带趋势告警摘要，
+第六十六批 checker 面板结果账本投影，
+第六十七批 handoff/通信账本汇总投影）。
+
+把 swarm 复用线落地的机制面（unit 树拓扑投影、decision gate、
+checker 面板分歧、触发源派发、tool-approval 待审批单列、A2A
+委派记录、A2A push 回调事件、guardrail 预筛命中、Orca task/
+worker 查询）投影成控制台可直接渲染的 dict。Orca 面是唯一会
+调外部 CLI 的面：显式开关（AGENT_STACK_ORCA_CONSOLE_QUERY）
+才调，默认关时连驱动都不构造、不联网不探活。
+与 `apps/console.py` 同纪律：
+
+1. **只读**：本模块不写任何状态、不建目录、不持锁。看一眼不能留下
+   副作用（decision gate 账本、trigger 状态都只读文件本身）。
+2. **读不到写 null，不写 0**：等待时长算不出（时间戳坏）写 None；
+   分歧率无样本写 None。0 只在真数过且为零时出现。
+3. **每个数字带来源**：拓扑来自 QuadStore 的 unit 记录、gate 来自
+   decision_gate 账本、面板分歧来自 topic 事件账本的 `panel` 字段、
+   触发源来自 config/triggers.json + 泵状态 + topic 来源标签，
+   触发受理计数来自受理账本 trigger-dispatch-events.jsonl
+   （第三十四批，受理/过滤/拒绝三态，关闭/读不出计数 null）；
+   decision 面带全状态计数与 expired 墓碑、账本轮转段数
+   （第四十一批，计数只覆盖轮转保留段，读不出写 null）；
+   tool-approval 是 decision gate 账本里 external.source=
+   tool_approval 的子集单列；A2A 委派来自 topic 事件账本的
+   unit.a2a_delegate.* 事件；A2A push 来自回调账本
+   a2a-push-events.jsonl（gateways.external.a2a_push 落账）；
+   审计面来自 human-actions.jsonl 审计账本（第四十三批，
+   最近行白名单字段脱敏、action/result 分布尾部窗口真数；
+   第四十四批 who/target 分布同窗口、与 doctor 共用
+   audit_who_target_counts 口径）；session 面来自
+   session_items 库（第四十六批，复用 doctor session_states
+   只读三态口径：库大小/session 数/条数/累计淘汰裁剪计数，
+   读不到写 null、库不存在真零，不读 payload 不验 sha256）；
+   guardrail 命中来自转录 meta
+   （input_prescreen / guardrail_tripped / session_items_guardrail，
+   事件账本无 guardrail 事件，不编造第二来源；第六十七批同面
+   带 ledger 账本汇总——命中事件/条目分开数、tripwire 类别/
+   护栏/同条组合分布、回放 checked/clean/errors 与 markers
+   分布，input/output 检查分母未知写 None；误报只认显式
+   裁决标记，未标记不推断、无裁决样本误报率写 None）；Orca 面来自
+   agents.drivers.orca 只读查询（task-list + dispatch-show，
+   开关关/Orca 缺失时计数写 null 不写 0）；依赖/版本面来自
+   swarm_doctor dependency_states/switch_states（第四十八批，
+   Orca/Agents SDK/OTel/tokenizer 四项，版本只读发行元数据
+   不 import 包本体；Orca --version 只随控制台查询开关探测，
+   开关关时版本写未探测/未知，不为看一眼执行外部 CLI；
+   第五十一批扩 Hermes CLI 第五项，同探测纪律）；
+   gateway/magpie 面来自 swarm_doctor gateway_states
+   （第五十一批，只读配置互核不联网：endpoint 只报形状摘要、
+   密钥只报设置与否与来源，原文与值永不进投影）；
+   doctor 历史面来自 swarm_doctor history_trend
+   （第五十七批建面、第五十八批收敛单一事实源：最近 20 份
+   窗口与 doctor --trend 同一读法——current 严查契约、
+   legacy 尽力读、坏档逐份跳过同口径；不跑 doctor、不
+   存档、不建目录；未配置存档目录计数写 null 明说
+   opt-in，不冒充零份，目录路径不进投影；第五十九批
+   同面带趋势告警摘要，判定直接取 history_trend 的
+   alerts 与 doctor --trend 同账，阈值默认 doctor 口径
+   （连续 worsened ≥1 步、新 error code 持续 ≥3 份，
+   参数可调），控制台只报告不作 CLI 退出码闸；无可用
+   样本/最新坏档/阈值非法时告警写未知，不冒充未触发）。
+
+接线：`scripts/agent-dashboard.py` 的 `GET /api/console/swarm`
+（可选 `?name=<topic>` 带单 topic 拓扑）。dashboard HTML 第二十六批
+已渲染十五面（console.html #p-swarm，只读；null 写未知不写假 0）。
+
+overview 逐面隔离（第五十二批）：十三面逐个计时、逐个兜异常——
+单面投影抛错只降级该面（ok=False + 脱敏 error，计数缺席写未知
+不写假 0），其余面照常给数，整页不因一面坏账/坏配置全灭；
+每面耗时与成败进顶层 meta（faces/total_elapsed_ms/slowest_face/
+failed_faces），耗时是本机串行投影实测，不冒充端到端延迟。
+KeyboardInterrupt/SystemExit 不吞（进程级信号不是单面故障）。
+
+overview 并行投影（第五十三批）：开关 AGENT_STACK_CONSOLE_PARALLEL
+默认关，关时串行旧口径逐字不变；开时十三面进有界线程池
+（workers 默认 4、上限十三面数，env/参数可调），单面超
+timeout（默认 5000 ms）截断降级该面并明说（timed_out_faces），
+结果与 failed_faces 恒按面序组装、与完成序无关。线程不可强杀：
+超时面若已在跑会在后台跑完、结果丢弃（各面只读，无写副作用；
+store 面各用独立 TopicStore 实例避开 corrupt_topics 共享竞态），
+未启动的排队面取消。meta 带 mode/workers/timeout_ms/
+wall_elapsed_ms（整页墙钟）与 total_elapsed_ms（各面耗时和，
+并行时大于墙钟，两者分开报不混）。配置写错回默认并在
+meta.parallel_config_error 明说，不静默当没配。
+
+overview JSON 契约版本化（第五十四批，口径同 swarm_doctor
+snapshot 第五十三批）：顶层首键带整数 `schema_version`
+（当前 1）。向后兼容口径——同一版本内只做加法（新增面/键/
+枚举值），已有键不删、不改名、不改类型；消费方必须忽略
+不认识的键，读不到的数仍是 null 不冒充 0。删键/改名/改
+类型/改语义等破坏性变更必须升 schema_version。无
+schema_version 的旧 overview 是版本化之前的遗留形状
+（legacy_unversioned，可能缺新面与 meta），只能尽力读核心
+面、不能假装是当前契约；高于本模块支持版本的 overview
+明确报 newer 不硬读。`validate_overview` 是契约校验单一
+事实源（顶层十三面/meta 形状/JSON 可序列化），
+`overview_schema_compatibility` 给消费方判
+current/legacy/newer/invalid。dashboard 耗时卡带 schema
+口径（遗留/高于支持版本明说），不把旧形状静默当当前契约。
+
+overview diff（第五十六批，口径同 swarm_doctor snapshot diff
+第五十四批）：`diff_overviews` 对比两份已存 overview，十三面
++ meta 逐面深 diff（list 行按唯一 name 键匹配），失败面
+新增/消失/持续单列，verdict 判 worsened（新增失败面）/
+improved（失败面消失且无新增）/changed/unchanged/
+incomparable。耗时噪声不进 diff：meta 的 elapsed_ms/
+total_elapsed_ms/wall_elapsed_ms/slowest_face 与各面
+wait_seconds（墙钟派生、每秒自增）排除并明说，mode/
+workers/timeout/ok/skipped/timed_out/error 变化照报。
+脱敏与深 diff 复用 swarm_doctor diff 单一事实源（密钥打码、
+路径只留末段、敏感键整值脱敏、容器只报形状、条目封顶省略
+明说），不另写一份。legacy 尽力比核心面（meta 缺席时失败面
+未知、verdict 不靠失败面升降档），newer/invalid 不可比不硬比；
+未知新键/新面不比（同版本加法，消费方忽略）。
+
+doctor 历史面（第五十七批）是 schema v1 同版本加法新增的
+第十四面：新 overview 带 doctor_history 面与 meta.faces
+同名行，旧十三面 v1 overview 缺此面仍过 validate_overview
+（可选面口径），dashboard 对缺席面写未知不写假 0；diff
+对比新旧时该面按 added 报。趋势只看最近 20 份窗口内可读
+存档的 level 与警告数，最新一份坏档时趋势写 unknown
+不拿旧档冒充最新。第五十八批读法收敛：本面不再自读
+存档判坏档，窗口读法/坏档分类/level 计数/最新一步方向
+全部复用 swarm_doctor history_trend(limit=20)，与 doctor
+--trend 同账；轻量窗口与本面形状（recent 封顶、error
+词表、same→stable）保留，精确坏档分类另带 error_code。
+行为变化：契约不过的 current 存档此前本面只读顶层会
+当可读，现与 doctor 同口径判坏档跳过。
+
+趋势告警摘要（第五十九批）是 doctor_history 面内同版本
+加法新键 `alerts`：triggered/status/reasons 与两条规则
+进度（连续 worsened 步数、新 error code 持续份数）直接
+组装自 history_trend(limit=20) 的 alerts，不在本面重判；
+阈值默认取 doctor 常量（worsened ≥1 步、error 持续
+≥3 份），doctor_history_view 参数可调并明说来源。窗口
+仍是最近 20 份（doctor --trend 默认 100 份，同读法不同
+窗口，截断时新旧未知口径随 alerts 明说）。控制台只
+报告：告警触发不改变 overview 成败、更不是 CLI
+--trend-alert 退出码闸。未配置/目录读不出/无可用样本/
+最新一份坏档（告警只覆盖到上一份可读）/阈值非法时
+status=unknown、triggered=null，不冒充未触发；最新坏档
+时上一份可读的 reasons/进度保留并明说口径。
+
+告警阈值 env 透传（第六十一批）：overview 此前不透传
+阈值，部署方只能走 doctor CLI 调；现 doctor_history_view
+逐阈值按参数 > env > doctor 默认解析，env 名
+AGENT_STACK_CONSOLE_ALERT_WORSENED_STEPS /
+AGENT_STACK_CONSOLE_ALERT_ERROR_STREAK，与 dependencies_env
+同包读（overview 注入保 hermetic，未注入读 os.environ，
+dashboard 真部署设 env 即生效）。来源随摘要明说（纯
+参数/纯 env/纯默认/混合逐项标）；env 写错（非整数/<1）
+同参数非法口径：告警 status=unknown、triggered=null 带
+errors 明说 env 名与原值，其余面照常，不静默回默认
+冒充判定。参数给定时同名 env 不再咨询（写错也不毒化）。
+
+doctor 导出状态（第六十二批）是 doctor_history 面内同版本
+加法新键 `exports`：趋势导出（第五十九/六十一批）没有登记
+表、落点由调用方给路径，控制台无从知道全部导出——本面
+只扫一个约定目录一层（export_dir 参数 > env
+AGENT_STACK_DOCTOR_EXPORT_DIR > 存档目录同扫），逐个验
+.csv/.jsonl 文件头（CSV 表头列序 / JSONL 首行 summary 形状）
+认出真趋势导出，报份数/分格式计数/最近一份（文件名/格式/
+大小/修改时间/导出 schema 版本），目录路径不进投影。
+验不过的同后缀文件单列 unrecognized 不冒充导出，符号
+链接不跟随。未配置任何目录计数写 null 明说未知；目录
+不存在真零；读不出来计数 null + error。note 明说只扫
+该目录、导出到别处不可见，份数不是全部导出数。
+
+导出扫描有界化（第六十三批）：约定目录里同后缀文件极
+多时逐个验头会拖慢 overview，现验头只做最近优先的
+有界窗口——同后缀普通文件按 (修改时间, 文件名) 取最近
+EXPORT_SCAN_LIMIT（默认 100，doctor_history_view /
+swarm_overview 参数可调）个验头，候选只以有界堆保留
+不全量驻留；符号链接/目录等非普通文件不占验头名额、
+仍全量计 unrecognized。超限时 truncated=true 并明说
+candidate_count（同后缀普通文件总数）/scanned_count
+（实际验头数）/omitted_count（较旧未验头数）：份数/
+分格式/unrecognized 是窗口口径、真实值只会更多（下限），
+不冒充全量数。窗口内认出的最近一份仍是全目录最近
+认出的一份（未扫的都更旧）；窗口内零认出且 truncated
+时最近一份写未知（较旧未扫文件里可能有导出），不写
+真零。scan_limit 参数非法（非整数/<1）时导出计数写
+null + error 明说，不回默认冒充扫描过。
+
+扫描上限 env 透传（第六十四批）：上限此前只有参数可调，
+真部署 dashboard 进程改不了；现 export_scan_limit 参数
+默认 None=未给，逐级按参数 > env
+AGENT_STACK_CONSOLE_EXPORT_SCAN_LIMIT > 默认
+EXPORT_SCAN_LIMIT=100 解析，env 与 dependencies_env
+同包读（overview 注入保 hermetic，未注入读 os.environ，
+部署设 env 即生效）。来源随 exports.scan_limit_source
+明说（param/env/default）；env 写错（非整数/<1）同
+参数非法口径：导出计数 null + error 明说 env 名与原值，
+scan_limit 写 null，不静默回默认冒充扫描过。参数给定时
+env 不咨询（写错也不毒化）；env 空白视为未设。
+
+handoff/通信账本面（第六十七批）是 schema v1 同版本加法
+新增的第十五面：旧十四面 v1 overview 缺此面仍过
+validate_overview（可选面口径），dashboard 缺席写未知。
+两本账只读汇总——通信队列存量消息（方向分布按
+sender_kind→recipient_kind 与发送→收件对、类型/状态/已读、
+群发与完成类群发违规）与各 topic unit 的 handoff payload
+（outcome 分布、from→to 方向、校验错误分类、双 ID 完成
+信号与重复幂等键）。拒绝原因口径必须诚实（第六十八批真账本落地后两数并列）：
+comm.denial_ledger 是拒绝真账（queue.send 矩阵拒绝时落
+comm-denial-events.jsonl，与队列同根、轮转共用
+ledger_rotation、正文只存指纹，AGENT_STACK_COMM_DENIAL_LEDGER
+可关/改落点），count 是账上拒绝尝试数（落账失败的那次
+不在账上、关闭期间的拒绝也不在，计数是下限）；comm.denied
+仍是存量消息按当前矩阵（参数 policy 或 env
+AGENT_STACK_COMM_FLOWS 同包读）复核的「按当前声明会被
+拒」，与真账不是同一数、不相加不互相冒充；矩阵未启用
+denied 写 null 明说，真账照常给。账本不存在 count 写 0
+只表示账上没有（从未拒绝与账本从未启用读面分不开，
+note 明说）；关闭/无从定位/读不出来 count 写 null。
+denial_ledger.trend 是第六十九批趋势/激增判定（近 1 小时
+对前 6 小时基线均值逐分类，锚点为账上最新行时间；
+基线覆盖不全写 unknown 不冒充未激增，与 doctor 同账）。
+handoff 拒绝原因来自
+payload 现场校验（validate_payload 错误分类），同样是
+存量形状复核不是历史事件。消息正文与 handoff summary
+永不进投影（只给方向/类型/状态元数据）。扫描有界：
+队列文件与 unit 数各封顶 limit、超限 truncated 明说
+窗口口径；队列根不存在真零（从未用过），读不出来计数
+null + error。handoff_queue_root 参数注入队列根保
+hermetic，缺省 env AGENT_STACK_QUEUE 同包读、再缺省
+queue.queue_root() 口径。

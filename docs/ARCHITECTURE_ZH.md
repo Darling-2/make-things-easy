@@ -439,11 +439,12 @@ Quad 单元的主路径是 `INIT → MICRO_PLANNING → EXPLORING → AGGREGATIN
 
 ## 附：独立测试与拼接
 
-### 14.1 单测清单（288 个，[A14] 会核对这张表）
+### 14.1 单测清单（289 个，[A14] 会核对这张表）
 
 | 文件 | 钉住什么 |
 |---|---|
 | `test_acceptance_strength.py` | 验收强度分级：分类器四态 + 检查者材料弱验收提示 + manifest/README |
+| `test_acp_driver.py` | ACP 结构化会话契约：initialize/session/load/prompt 事件回收、permission 审批（默认 ask/硬黑名单/永不 allow_always）、fs 反向能力拒绝、续跑失败不静默新开、超时 cancel 收尸 |
 | `test_agent_drivers.py` | 驱动选择默认 cli、mailbox 派发/超时、http 两协议、可移植执行、沙箱策略、会话分发落转录 |
 | `test_session_continuity.py` | 无状态驱动化身句柄与跨轮上下文回放（不重复入账）、非 Hermes 压缩 2 次后真实 handoff 换人与按 session 隔离转录、CodeBuddy context-usage 遥测 |
 | `test_agent_gateway.py` | Agent HTTP 接口：鉴权、提交、拓扑、转录、未知路由 JSON |

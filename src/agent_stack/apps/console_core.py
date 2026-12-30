@@ -114,6 +114,19 @@ DRIVER_KINDS = [
      "desc_en": "OpenAI Agents SDK as an optional execution backend (lazy import, optional dependency): SDK handoffs only change who speaks within one turn, never mark a Unit done; results still pass verification and an independent checker.",
      "needs": "model（并已安装 openai-agents 可选依赖）",
      "needs_en": "model (and the optional openai-agents package installed)"},
+    {"kind": "acp", "aliases": [],
+     "label": "ACP 结构化 agent", "label_en": "ACP structured agent",
+     "desc": "Agent Client Protocol 会话：initialize/session/prompt 事件流、tool_call 与 permission 结构化回收，permission 进 mte 工具审批；拆分/预算/验证/交付权威仍在本系统。",
+     "desc_en": "Agent Client Protocol session: structured initialize/session/prompt events, tool calls and permission requests routed into mte tool approval; decomposition, budget, verification and delivery authority stay here.",
+     "needs": "已装 ACP adapter/agent（claude/codex/gemini/opencode/… 预设或 command/args 指定）",
+     "needs_en": "an installed ACP adapter/agent (claude/codex/gemini/opencode/… preset or command/args)"},
+    {"kind": "desktop", "aliases": ["gui", "computer_use"],
+     "probe_opts": {"app": "Probe"},
+     "label": "桌面 GUI agent", "label_en": "Desktop GUI agent",
+     "desc": "像人一样操作桌面 App 的壳（macOS AX/CGEvent）：打开 App、输入、读回复、文件改动快照；完成判定靠快照与验证，不靠 App 自报。",
+     "desc_en": "Desktop app shell driven like a human (macOS AX/CGEvent): open the app, type, read the reply, snapshot file changes; completion rests on snapshots and verification, not the app's own claim.",
+     "needs": "macOS + app 名（config/agents.json 的 desktop 条目）",
+     "needs_en": "macOS + app name (desktop entry in config/agents.json)"},
     {"kind": "shell", "aliases": [],
      "label": "壳（agent 或 API）", "label_en": "Shell (agent or API)",
      "desc": "壳条目：agent 指向某个驱动/CLI 时壳里换成它；只有 api 时用默认 agent 包住该 API；既无 agent 也无 api 拒起会话，禁止壳嵌套壳。",
@@ -121,7 +134,9 @@ DRIVER_KINDS = [
      "needs": "agent 或 api（二选一，禁止再指向 shell）",
      "needs_en": "agent or api (exactly one; may not point to another shell)"},
 ]
-KIND_ALIAS = {"hermes": "cli", "command": "cli", "agents_sdk": "openai_agents"}
+KIND_ALIAS = {"hermes": "cli", "command": "cli",
+              "agents_sdk": "openai_agents", "gui": "desktop",
+              "computer_use": "desktop"}
 
 ENTRYPOINTS = [
     ("scripts/flow.py", "Quad 引擎推进器 + 提交 / Brief / Result CLI"),

@@ -1,7 +1,7 @@
-import io, json, sys, unittest
+import io, json, os, sys, tempfile, unittest
 from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "src"))
-from agent_stack.agents.registry import discover, merge_configured, route
+from agent_stack.agents.registry import augmented_which, discover, merge_configured, route
 from agent_stack.gateways.model.external_gateway import probe, resolve
 from agent_stack.contracts.unit_spec import normalize_spec
 
@@ -15,6 +15,13 @@ class PortableTests(unittest.TestCase):
         self.assertEqual(r["agent"], "codex"); self.assertTrue(r["degraded"])
         r2 = route(unit_agent="codex", registry=reg)
         self.assertEqual((r2["agent"], r2["source"], r2["degraded"]), ("codex", "unit", False))
+    def test_augmented_which_finds_install_dirs(self):
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td) / ".local" / "bin"; d.mkdir(parents=True)
+            f = d / "fake-agent-x"; f.write_text("#!/bin/sh\n")
+            os.chmod(f, 0o755)
+            self.assertEqual(augmented_which("fake-agent-x", home=td), str(f))
+            self.assertIsNone(augmented_which("nope-agent-x", home=td))
     def test_spec_agent_field(self):
         self.assertEqual(normalize_spec({"agent": "claude"})["agent"], "claude")
     def test_gateway_presets_and_probe(self):

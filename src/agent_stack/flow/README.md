@@ -35,7 +35,7 @@
 | `budget_envelope.py` | 子树预算配额与软降级（子合计 ≤0.85） |
 | `attempt_ledger.py` / `attempt_strategy.py` | attempt 校准账本与策略阶梯（同指纹不重复同路） |
 | `plan_check.py` / `plan_scoring.py` | 确定性计划闸与评分 |
-| `decision_gate.py` | 决策闸（无主 gate 拒绝、hold 不放行、安全点挡派发） |
+| `decision_gate.py` / `decision_gate_store.py` / `decision_gate_orca.py` | 决策闸（无主 gate 拒绝、hold 不放行、安全点挡派发）；账本段 IO 与 Orca 接入/回推拆在 store/orca helper，主文件再导出保面 |
 | `review_loop.py` / `final_review.py` / `final_verify.py` | 生产⇄检查⇄返工环、终审、最终验收 |
 | `checker_panel.py` / `checker_panel_wiring.py` / `holdout_quality.py` | 检查者面板（opt-in）与留出验收质量 |
 | `calibration.py` / `capability_report.py` / `quad_bench.py` | 校准、能力报告、同预算基准 |
@@ -59,7 +59,7 @@
 | `engine_router.py` | 路由到 Quad；legacy topic 明确拒绝（已退役） |
 | `runner.py` | 推进器入口（恢复暂停、消费人工介入、按容量路由） |
 | `roles.py` | 可派角色注册表（`_RUNNABLE`） |
-| `autonomy.py` / `autonomy_roles.py` / `evolution.py` / `evolution_experiment.py` | 自主双角色（探索者向外 / 管理者向内）与自进化（实验契约/兑现验证） |
+| `autonomy.py` / `autonomy_roles.py` / `autonomy_knowledge.py` / `autonomy_seed.py` / `evolution.py` / `evolution_experiment.py` | 自主双角色（探索者向外 / 管理者向内）与自进化（实验契约/兑现验证） |
 | `blackboard.py` / `workspace.py` | 黑板/WAL、项目级工作区/写锁/提交/验绿合并/冻结区 |
 | `cancel_queue.py` | 取消子树持久队列 |
 | `discovery.py` | 资源/技能发现 |

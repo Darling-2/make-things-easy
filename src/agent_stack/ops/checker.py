@@ -154,7 +154,7 @@ def _rank_rows() -> list[dict]:
     """
     try:
         return list(_policy.entries())
-    except Exception:  # noqa: BLE001  # 读不到就当空，调用方会降级
+    except Exception:  # noqa: BLE001  # 读不到就当空，调用方会降级  # noqa: swallow（检查者条目读不到按空清单降级，调用方走无检查者分支）
         return []
 
 

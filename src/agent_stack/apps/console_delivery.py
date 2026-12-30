@@ -7,11 +7,7 @@ from __future__ import annotations
 
 import ast
 import json
-import os
-import re
-import threading
 import time
-from concurrent.futures import Future
 from datetime import datetime
 from pathlib import Path
 
@@ -25,13 +21,9 @@ from agent_stack.apps.console_core import (
     ROLE_FILE,
     SERVICE_FILE,
 )
-from agent_stack import __version__ as _VERSION
-from agent_stack.contracts import PausedBy, TopicPhase
-from agent_stack.runtime.paths import hermes_dir, home, life_dir, stack_root
+from agent_stack.runtime.paths import life_dir
 from agent_stack.store.jsonio import read_json
 from agent_stack.store.topic import TopicStore
-from agent_stack.apps.needs_human import needs_human as _needs_human
-from agent_stack.apps.console_blackboard import blackboard_state
 
 
 # ── topic ───────────────────────────────────────────────────

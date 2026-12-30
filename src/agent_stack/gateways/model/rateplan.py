@@ -590,7 +590,7 @@ def _enabled() -> bool:
 def _max_wait_s() -> float:
     try:
         v = float(limits.get("models.rateplan_max_wait_s") or 0)
-    except Exception:  # noqa: BLE001  # noqa: swallow（同上）
+    except Exception:  # noqa: BLE001  # noqa: swallow（rateplan最大等待面板读不到退回缺省秒数，限速计划仍可算）
         v = DEFAULT_MAX_WAIT_S
     return max(0.0, v)
 

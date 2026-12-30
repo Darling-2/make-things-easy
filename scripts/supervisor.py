@@ -387,7 +387,7 @@ def queue_health() -> dict:
                     # 变量名不能叫 t：上面 t 是 time.time()，这里覆盖掉会让
                     # 后面的 `t - st_mtime` 变成 str - float（实测 19:29 崩了一次）。
                     mtype = str(json.loads(f.read_text(encoding="utf-8")).get("type") or "")
-                except Exception:  # noqa: BLE001  # noqa: swallow（半截文件不计）
+                except Exception:  # noqa: BLE001  # noqa: swallow（半截消息文件解析不了记空类型不计触发数，监督巡检继续扫）
                     mtype = ""
                 if mtype in ("request", "task_assignment"):
                     triggering += 1

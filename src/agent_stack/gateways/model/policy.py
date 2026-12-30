@@ -1251,7 +1251,7 @@ def _rate_limit_cooldown(rec: dict, model: str, cool: int, fast: bool) -> int:
         try:
             import agent_stack.gateways.model.supply as _SUP
             sp = float(_SUP.spacing_s(model) or 0)
-        except Exception:  # noqa: swallow
+        except Exception:  # noqa: swallow（并发池间距读不到记0，429退避退回3到8秒的软等公式）
             sp = 0.0
         base = max(3.0, min(8.0, (sp or 4.0) * 0.6))
         w = int(min(45, base * (1.6 ** max(0, rn_now - 1))))

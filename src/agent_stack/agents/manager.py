@@ -261,7 +261,7 @@ def _audit_timeout() -> int:
         from agent_stack import limits as L
         v = int(L.get("timeout_budget.audit_s", 900) or 900)
         return max(120, min(7200, v))
-    except Exception:  # noqa: BLE001
+    except Exception:  # noqa: BLE001  # noqa: swallow（体检超时面板读不到时退回出厂900秒，不让巡检失去时间预算）
         return 900
 
 

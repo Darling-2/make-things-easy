@@ -129,7 +129,7 @@ def _free_known(model: str, p) -> bool:
     """
     try:
         meta = p.meta(model)
-    except Exception:  # noqa: BLE001  # noqa: swallow（同上，读取失败不能证明免费）
+    except Exception:  # noqa: BLE001  # noqa: swallow（provider元数据读失败按未知处理，付费判定fail-closed不误报免费）
         meta = {}
     spec = getattr(p, "spec", {})
     if isinstance(spec, dict) and spec.get("free_default") is False:
@@ -226,7 +226,7 @@ def _http_error_message(e, vi: int, variants: list[dict]) -> str | None:
     detail = ""
     try:
         detail = e.read().decode()[:300]
-    except Exception:  # noqa: BLE001  # noqa: swallow（读不出就只报码）
+    except Exception:  # noqa: BLE001  # noqa: swallow（HTTP错误体读不出只保留状态码，降级判定仍按码走）
         detail = ""
     low = detail.lower()
     if (e.code == 400 and vi < len(variants) - 1

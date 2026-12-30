@@ -190,7 +190,7 @@ class Beat:
                 "progress_at": self._progress_at}
         try:
             return PSTATE.JsonState(self.path.parent).write(self.path.name, body)
-        except Exception:  # noqa: BLE001（心跳写不下返回 False，由调用方处置）
+        except Exception:  # noqa: BLE001  # noqa: swallow（心跳写不下返回 False，由调用方处置）
             return False
 
     def start(self) -> "Beat":

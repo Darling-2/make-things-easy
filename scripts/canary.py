@@ -147,7 +147,7 @@ def check(rows: list[dict]) -> tuple[bool, str]:
         return True, "没有基线，跳过比对（先 canary.py baseline）"
     try:
         b = json.loads(BASE.read_text(encoding="utf-8"))
-    except Exception:  # noqa: BLE001
+    except Exception:  # noqa: BLE001  # noqa: swallow（canary基线读不出来跳过比对并明说，不把坏基线当退化）
         return True, "基线读不出来，跳过"
     old = b.get("rows") or {}
     regress = []

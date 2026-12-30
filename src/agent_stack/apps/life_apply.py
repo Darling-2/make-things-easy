@@ -337,5 +337,5 @@ def target_modified(rel: str) -> bool:
         r = _H()._gitrun(["diff", "HEAD", "--quiet", "--", rel],
                     cwd=_H().STACK, timeout=10)
         return r.returncode == 1      # 1 = 有差异；0 = 相同；其它 = 出错
-    except Exception:  # noqa: BLE001  # 判不了就不拦（回归门控仍在）
+    except Exception:  # noqa: BLE001  # 判不了就不拦（回归门控仍在）  # noqa: swallow（目标文件脏净判不了时不拦写入，回归门控仍兜底）
         return False

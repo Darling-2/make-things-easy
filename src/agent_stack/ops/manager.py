@@ -244,7 +244,7 @@ def parse_verdict(text: str) -> dict:
         got = extract_json(text or "")
         if isinstance(got, dict):
             obj = got
-    except Exception:  # noqa: BLE001
+    except Exception:  # noqa: BLE001  # noqa: swallow（巡检回复JSON提取失败先记空对象，随后还有花括号块兜底解析）
         obj = {}
     if not obj:
         # 模型常在 JSON 前后带说明；退一步找最后一个花括号块。
@@ -254,7 +254,7 @@ def parse_verdict(text: str) -> dict:
                 got = json.loads(m[-1])
                 if isinstance(got, dict):
                     obj = got
-            except Exception:  # noqa: BLE001
+            except Exception:  # noqa: BLE001  # noqa: swallow（花括号块也解析不了记空对象，最终判block并标parse_error）
                 obj = {}
     if not obj:
         return {"verdict": "block", "parse_error": True,

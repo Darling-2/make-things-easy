@@ -256,7 +256,7 @@ def _execute_test_cmd(cmd: str, timeout: int, t0: float
             rc, out, verdict = None, f"超时 {timeout}s 未结束", "timeout"
         else:
             verdict = "failed" if rc != 0 else "ran"
-    except Exception as exc:  # noqa: BLE001  # noqa: swallow（起不来也算失败）
+    except Exception as exc:  # noqa: BLE001  # noqa: swallow（假设验证进程起不来记failed并保留异常文本，结果不算通过）
         rc, out, verdict = None, f"{type(exc).__name__}: {exc}", "failed"
     secs = round(time.time() - t0, 1)
     return rc, out[-1200:], verdict, note, secs

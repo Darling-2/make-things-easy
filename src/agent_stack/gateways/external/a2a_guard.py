@@ -21,6 +21,10 @@ import os
 import urllib.parse
 import urllib.request
 
+#: 响应体上限：card/任务结果/token 响应都该是小 JSON，超了就是
+#: 对面不对劲。a2a_client/a2a_oauth 共用，定义在基础层防循环。
+MAX_RESPONSE_BYTES = 1_000_000
+
 #: 私网/回环 push URL 的测试/本机部署开关；默认拒绝 SSRF 面。
 PUSH_PRIVATE_URL_ENV = "AGENT_STACK_A2A_ALLOW_PRIVATE_PUSH_URLS"
 PUSH_PRIVATE_URL_ALIASES = (
@@ -125,14 +129,14 @@ def _loose_ipv4(host: str):
         return None
     try:
         return ipaddress.IPv4Address(socket.inet_aton(host))
-    except (OSError, ValueError):
+    except (OSError, ValueError):  # noqa: swallow（inet_aton 解析不了即非宽松形 IPv4，交后续主机名判定）
         return None
 
 
 def _canonical_ip(host: str):
     try:
         addr = ipaddress.ip_address(host)
-    except ValueError:
+    except ValueError:  # noqa: swallow（非 IP 字面量返回 None，交后续主机名/解析判定）
         return None
     mapped = getattr(addr, "ipv4_mapped", None)
     return mapped or addr
@@ -208,7 +212,7 @@ def _parse_origin_allowlist(raw: str) -> set[tuple[str, str, int]]:
         host = _host_of(parts)
         try:
             port = parts.port
-        except ValueError:
+        except ValueError:  # noqa: swallow（端口解析失败丢弃具体值，-1 哨兵使该 origin 条目被拒）
             port = -1
         bad = (
             parts.scheme not in ("http", "https") or not host

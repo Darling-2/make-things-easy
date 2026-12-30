@@ -204,7 +204,7 @@ def session_count() -> int:
         r = PEXEC.run(["ps", "-eo", "args="], timeout=5)
         return sum(1 for ln in str(getattr(r, "out", "") or "").splitlines()
                    if "hermes" in ln and " -z " in ln)
-    except Exception:  # noqa: BLE001  # noqa: swallow（数不出来就不拦）
+    except Exception:  # noqa: BLE001  # noqa: swallow（hermes进程数数不出来返回0，委派并发闸本轮不拦）
         return 0
 
 

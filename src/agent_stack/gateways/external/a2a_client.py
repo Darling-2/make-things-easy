@@ -49,12 +49,9 @@
 """
 from __future__ import annotations
 
-import base64
 import http.client
-import ipaddress
 import json
 import os
-import threading
 import time
 import urllib.error
 import urllib.parse
@@ -64,6 +61,7 @@ from dataclasses import dataclass, field
 
 from agent_stack.gateways.external.a2a_guard import (
     _KILL_SWITCH,
+    MAX_RESPONSE_BYTES,
     OAUTH_TOKEN_ORIGIN_ALLOWLIST_ENV,
     _auth_headers,
     _check_enabled,
@@ -83,6 +81,35 @@ from agent_stack.gateways.external.a2a_guard import (
     _validate_push_url,
     _validate_url,
 )
+from agent_stack.gateways.external import a2a_card as _a2a_card
+from agent_stack.gateways.external import a2a_oauth as _a2a_oauth
+from agent_stack.gateways.external.a2a_card import (  # noqa: F401
+    _BOOL_CAPABILITIES,
+    RemoteCard,
+    _str_list,
+    _text,
+    _validate_capabilities,
+    _validate_extensions,
+    _validate_oauth_flow,
+    _validate_oauth_scheme,
+    _validate_requirements,
+    _validate_security,
+    _validate_security_schemes,
+    _validate_skills,
+    _validate_supported_interfaces,
+    validate_card,
+)
+from agent_stack.gateways.external.a2a_oauth import (  # noqa: F401
+    OAUTH_CLIENT_ID_ENV,
+    OAUTH_CLIENT_SECRET_ENV,
+    _OAUTH_CACHE,
+    _OAUTH_DEFAULT_TTL,
+    _OAUTH_LOCK,
+    _OAuthTokenProvider,
+    _oauth_requirement,
+    _resolve_oauth,
+    clear_oauth_token_cache,
+)
 from agent_stack.gateways.external.agent_card import (
     A2A_PROTOCOL_VERSION, WELL_KNOWN_PATH)
 from agent_stack.gateways.external.a2a_wire import (
@@ -97,8 +124,6 @@ from agent_stack.gateways.external.a2a_wire import (
 from agent_stack.gateways.external.triggers import NormalizedRequest
 from agent_stack.gateways.message.flows import a2a_subject
 
-#: 响应体上限：card/任务结果都该是小 JSON，超了就是对面不对劲。
-MAX_RESPONSE_BYTES = 1_000_000
 #: SSE 流总字节/事件数上限：增量产出可以比同步响应大，但仍须有界，
 #: 无界流等于让远端决定本进程的内存与时长。
 MAX_STREAM_BYTES = 10_000_000
@@ -108,83 +133,6 @@ DEFAULT_TIMEOUT = 15.0
 _TERMINAL_STATES = frozenset({
     "completed", "failed", "canceled", "cancelled", "rejected",
     "input-required", "auth-required"})
-#: OAuth client 凭据缺省环境变量名（调用方可点名覆盖）。
-OAUTH_CLIENT_ID_ENV = "AGENT_STACK_A2A_OAUTH_CLIENT_ID"
-OAUTH_CLIENT_SECRET_ENV = "AGENT_STACK_A2A_OAUTH_CLIENT_SECRET"
-#: token 响应没给 expires_in 时的保守缓存秒数（不猜长命）。
-_OAUTH_DEFAULT_TTL = 60.0
-
-
-@dataclass
-class RemoteCard:
-    """校验过的远端 Agent Card（只留 client 要用的面）。"""
-
-    name: str
-    url: str = ""                       # 任务端点；缺失=只能发现不能发
-    description: str = ""
-    version: str = ""
-    skills: list[dict] = field(default_factory=list)   # [{id,name,tags}]
-    capabilities: dict = field(default_factory=dict)   # {streaming: bool...}
-    input_modes: list[str] = field(default_factory=list)
-    output_modes: list[str] = field(default_factory=list)
-    # securitySchemes 原样保留校验过的形状（name → scheme dict）；
-    # security 是要求列表 [{scheme_name: [scopes]}]。两者缺失=空，
-    # 不猜远端要什么鉴权。
-    security_schemes: dict = field(default_factory=dict)
-    security: list[dict] = field(default_factory=list)
-    # A2A v1.0.1 发现面；旧字段 url/security 继续保留。
-    protocol_version: str = ""
-    supported_interfaces: list[dict] = field(default_factory=list)
-    security_requirements: list[dict] = field(default_factory=list)
-    source_url: str = ""                # card 实际拉取地址（留痕用）
-
-    def skill_ids(self) -> list[str]:
-        return [s["id"] for s in self.skills if s.get("id")]
-
-    def has_skill(self, skill_id: str) -> bool:
-        return skill_id in self.skill_ids()
-
-    def task_endpoint(self) -> str:
-        """实际任务端点：优先 supportedInterfaces 的 JSON-RPC 接口。
-
-        纯 v1 card 可以没有旧 ``url`` 字段，端点只在
-        ``supportedInterfaces`` 里声明——此前 client 只 POST
-        ``card.url``，纯 v1 card 被误判为「只能发现不能发」。
-        选择口径：JSON-RPC binding 的接口里，方言 v1 时优先
-        protocolVersion 1.x；无匹配接口时回退旧 ``url``。
-        """
-        interfaces = [i for i in self.supported_interfaces
-                      if isinstance(i, dict)
-                      and str(i.get("url") or "").strip()
-                      and str(i.get("protocolBinding") or "")
-                      .replace("-", "").replace("_", "")
-                      .replace(" ", "").lower() == "jsonrpc"]
-        if interfaces:
-            if _protocol_dialect(self) == "v1":
-                for item in interfaces:
-                    if str(item.get("protocolVersion") or "") \
-                            .startswith("1."):
-                        return str(item["url"]).strip()
-            if not self.url:
-                return str(interfaces[0]["url"]).strip()
-        return self.url
-
-    @property
-    def supports_streaming(self) -> bool:
-        # 只认显式 true：缺失/False 都不许猜它支持流式。
-        return self.capabilities.get("streaming") is True
-
-    @property
-    def declares_oauth(self) -> bool:
-        """card 是否声明了 oauth2 scheme（不论 flow 是否支持）。"""
-        return any(isinstance(v, dict)
-                   and _text(v.get("type")).lower() == "oauth2"
-                   for v in self.security_schemes.values())
-
-    @property
-    def supports_push(self) -> bool:
-        # 同口径：只认显式 true，缺失不猜它会回调。
-        return self.capabilities.get("pushNotifications") is True
 
 
 @dataclass
@@ -224,215 +172,6 @@ class A2AStreamEvent:
     append: bool = False     # artifact-update：True=拼到同 id 已有内容
     final: bool = False      # 服务端声明的流终点（或终态 state 推得）
     raw: dict = field(default_factory=dict, repr=False)
-
-
-# --- OAuth2 client-credentials（第二十一批） -------------------------
-# 缓存键 (token_url, client_id, scope)：secret 不进键、不进日志；
-# 值 (token, valid_until_monotonic)。进程内缓存，重启即失效重取。
-_OAUTH_CACHE: dict[tuple, tuple[str, float]] = {}
-_OAUTH_LOCK = threading.Lock()
-
-
-def clear_oauth_token_cache() -> None:
-    """清掉进程内 OAuth token 缓存（凭据轮换/测试隔离用）。"""
-    with _OAUTH_LOCK:
-        _OAUTH_CACHE.clear()
-
-
-def _oauth_requirement(card: "RemoteCard") -> dict | None:
-    """card → clientCredentials 要求 {scheme, token_url, scopes}。
-
-    未声明 oauth2 → None（不走 OAuth）。声明了但没有
-    clientCredentials flow / 多个 oauth2 scheme 且 security
-    没点名选哪个 → unsupported 明确报错，绝不降级匿名。
-    scopes 取 security 要求里点名的；没点名则空（服务端默认），
-    不擅自把 flow 声明的全部 scope 都要来。
-    """
-    oauth = {name: scheme for name, scheme
-             in card.security_schemes.items()
-             if isinstance(scheme, dict)
-             and _text(scheme.get("type")).lower() == "oauth2"}
-    if not oauth:
-        return None
-    chosen = ""
-    scopes: list[str] = []
-    for req in card.security:
-        for name, req_scopes in req.items():
-            if name in oauth:
-                chosen, scopes = name, list(req_scopes)
-                break
-        if chosen:
-            break
-    if not chosen:
-        if len(oauth) > 1:
-            raise A2AClientError(
-                "unsupported",
-                f"card {card.name!r} 声明了多个 oauth2 scheme "
-                f"{sorted(oauth)} 且 security 未点名，拒绝猜用哪个")
-        chosen = next(iter(oauth))
-    flows = oauth[chosen].get("flows")
-    flow = flows.get("clientCredentials") if isinstance(flows, dict) else None
-    if not isinstance(flow, dict) or not _text(flow.get("tokenUrl")):
-        raise A2AClientError(
-            "unsupported",
-            f"card {card.name!r} 的 oauth2 scheme {chosen!r} 未声明 "
-            "clientCredentials flow（tokenUrl），本 client 只支持 "
-            "client-credentials，拒绝降级匿名发送")
-    token_url = _validate_url(flow["tokenUrl"], "oauth tokenUrl")
-    # client_secret 只发给与 card 来源同 origin 的 token 端点，
-    # 或用户显式 allowlist 列名的 https IdP origin；无来源时至少
-    # 与 card.url 同 origin（两者都是远端自报时，https 硬线在
-    # 发送前再挡明文外发）。
-    _require_token_origin(
-        token_url, card.source_url or card.url, "oauth tokenUrl")
-    _require_credential_transport(token_url, "oauth tokenUrl")
-    return {"scheme": chosen, "token_url": token_url, "scopes": scopes}
-
-
-class _OAuthTokenProvider:
-    """一个 (token_url, client, scope) 的 token 供给：缓存+刷新。
-
-    get() 命中未过期缓存直接给；过期前（提前量 = min(30s,
-    TTL 的 10%)）主动刷新，不等资源端 401。invalidate() 后
-    下一次 get 强制重取（401 刷新路径）。取 token 失败抛
-    kind=oauth，消息不含 secret/token。
-    """
-
-    def __init__(self, requirement: dict, *, client_id: str,
-                 client_secret: str, timeout: float):
-        self._token_url = requirement["token_url"]
-        self._scope = " ".join(requirement["scopes"])
-        self._client_id = client_id
-        self._client_secret = client_secret
-        self._timeout = timeout
-        self._key = (self._token_url, client_id, self._scope)
-
-    def get(self, *, force_refresh: bool = False) -> str:
-        with _OAUTH_LOCK:
-            cached = _OAUTH_CACHE.get(self._key)
-            if (cached and not force_refresh
-                    and time.monotonic() < cached[1]):
-                return cached[0]
-            token, ttl = self._fetch()
-            margin = min(30.0, ttl * 0.1)
-            _OAUTH_CACHE[self._key] = (
-                token, time.monotonic() + max(ttl - margin, 0.0))
-            return token
-
-    def invalidate(self) -> None:
-        with _OAUTH_LOCK:
-            _OAUTH_CACHE.pop(self._key, None)
-
-    def _fetch(self) -> tuple[str, float]:
-        _check_enabled()
-        form = {"grant_type": "client_credentials"}
-        if self._scope:
-            form["scope"] = self._scope
-        # RFC 6749 §2.3.1：client_id/secret 先 form-urlencode 再
-        # 用冒号拼进 HTTP Basic。secret 只进这个头，不进 body/日志。
-        basic = base64.b64encode(
-            f"{urllib.parse.quote_plus(self._client_id)}:"
-            f"{urllib.parse.quote_plus(self._client_secret)}"
-            .encode("utf-8")).decode("ascii")
-        req = urllib.request.Request(
-            self._token_url, method="POST",
-            data=urllib.parse.urlencode(form).encode("utf-8"),
-            headers={"Accept": "application/json",
-                     "Content-Type": "application/x-www-form-urlencoded",
-                     "Authorization": f"Basic {basic}"})
-        try:
-            _require_credential_transport(self._token_url,
-                                          "oauth tokenUrl")
-            with _urlopen(req, timeout=self._timeout) as resp:
-                body = resp.read(MAX_RESPONSE_BYTES + 1)
-        except urllib.error.HTTPError as exc:
-            raise A2AClientError(
-                "oauth",
-                f"OAuth token 端点 {self._token_url} → HTTP {exc.code}"
-                "（凭据/scope 不对或端点拒绝），拒绝降级匿名",
-                status=exc.code) from exc
-        except TimeoutError as exc:
-            raise A2AClientError(
-                "oauth",
-                f"OAuth token 端点 {self._token_url} 超时"
-                f"（{self._timeout}s），拒绝降级匿名") from exc
-        except urllib.error.URLError as exc:
-            raise A2AClientError(
-                "oauth",
-                f"OAuth token 端点 {self._token_url} 网络失败："
-                f"{exc.reason}，拒绝降级匿名") from exc
-        if len(body) > MAX_RESPONSE_BYTES:
-            raise A2AClientError(
-                "oauth", "OAuth token 响应超过大小上限，拒绝解析")
-        try:
-            parsed = json.loads(body.decode("utf-8"))
-        except (UnicodeDecodeError, ValueError) as exc:
-            raise A2AClientError(
-                "oauth", "OAuth token 响应不是合法 JSON") from exc
-        if not isinstance(parsed, dict):
-            raise A2AClientError("oauth", "OAuth token 响应不是 JSON 对象")
-        token = parsed.get("access_token")
-        if not isinstance(token, str) or not token.strip():
-            raise A2AClientError(
-                "oauth", "OAuth token 响应缺 access_token，拒绝匿名发送")
-        token_type = _text(parsed.get("token_type"))
-        if token_type and token_type.lower() != "bearer":
-            raise A2AClientError(
-                "oauth",
-                f"OAuth token_type={token_type!r} 不是 Bearer，不支持")
-        ttl = parsed.get("expires_in", _OAUTH_DEFAULT_TTL)
-        if isinstance(ttl, bool) or not isinstance(ttl, (int, float)) \
-                or ttl <= 0:
-            raise A2AClientError(
-                "oauth", f"OAuth expires_in 非法：{ttl!r}，拒绝猜有效期")
-        return token.strip(), float(ttl)
-
-
-def _resolve_oauth(card: "RemoteCard", *, token_env: str,
-                   oauth_client_id_env: str,
-                   oauth_client_secret_env: str,
-                   oauth_scope: str,
-                   timeout: float) -> _OAuthTokenProvider | None:
-    """决定这次请求走不走 OAuth。返回 provider 或 None（非 OAuth）。
-
-    card 声明 oauth2 → 必须走：凭据环境变量缺失联网前拒绝，
-    与静态 token_env 同时给 = 口径冲突明确报错。card 未声明
-    → 不走；调用方却显式传了 oauth 参数同样明确报错，不静默
-    忽略（配置写错了要当场知道）。
-    """
-    requirement = _oauth_requirement(card)
-    explicit = bool(oauth_client_id_env or oauth_client_secret_env
-                    or oauth_scope)
-    if requirement is None:
-        if explicit:
-            raise A2AClientError(
-                "unsupported",
-                f"card {card.name!r} 未声明 oauth2 scheme，"
-                "拒绝按 OAuth 参数发送（配置与 card 对不上）")
-        return None
-    if token_env:
-        raise A2AClientError(
-            "unsupported",
-            f"card {card.name!r} 声明了 oauth2 client-credentials，"
-            "与静态 token_env 同时给出是口径冲突，拒绝猜用哪个")
-    if oauth_scope:
-        requirement = {**requirement,
-                       "scopes": oauth_scope.split()}
-    id_env = oauth_client_id_env or OAUTH_CLIENT_ID_ENV
-    secret_env = oauth_client_secret_env or OAUTH_CLIENT_SECRET_ENV
-    client_id = os.environ.get(id_env, "")
-    client_secret = os.environ.get(secret_env, "")
-    missing = [name for name, value in
-               ((id_env, client_id), (secret_env, client_secret))
-               if not value]
-    if missing:
-        raise A2AClientError(
-            "missing_token",
-            f"card {card.name!r} 要求 OAuth2，但凭据环境变量 "
-            f"{'、'.join(missing)} 未设置，联网前拒绝（不降级匿名）")
-    return _OAuthTokenProvider(
-        requirement, client_id=client_id,
-        client_secret=client_secret, timeout=timeout)
 
 
 def _request_json(url: str, *, method: str = "GET", payload: dict | None = None,
@@ -519,279 +258,6 @@ def _request_json_once(url: str, *, method: str = "GET",
         raise A2AClientError(
             "bad_shape", f"{method} {url} 响应 JSON 不是对象")
     return parsed
-
-
-def _text(value) -> str:
-    return str(value or "").strip()
-
-
-def _str_list(value, field_name: str) -> list[str]:
-    if value is None:
-        return []
-    if not isinstance(value, list) or not all(
-            isinstance(v, str) for v in value):
-        raise A2AClientError(
-            "bad_shape", f"card.{field_name} 必须是字符串列表")
-    return [v.strip() for v in value if v.strip()]
-
-
-def _validate_skills(raw: dict) -> list[dict]:
-    skills_raw = raw.get("skills")
-    skills: list[dict] = []
-    if skills_raw is not None:
-        if not isinstance(skills_raw, list):
-            raise A2AClientError("bad_shape", "card.skills 必须是列表")
-        for i, s in enumerate(skills_raw):
-            if not isinstance(s, dict) or not _text(s.get("id")):
-                raise A2AClientError(
-                    "bad_shape", f"card.skills[{i}] 缺 id，拒绝采用")
-            skills.append({
-                "id": _text(s["id"]),
-                "name": _text(s.get("name")) or _text(s["id"]),
-                "tags": _str_list(s.get("tags"), f"skills[{i}].tags"),
-            })
-    return skills
-
-
-#: 能力开关字段：决定 client 是否敢用流式/push，必须是真布尔。
-_BOOL_CAPABILITIES = frozenset({"streaming", "pushNotifications"})
-
-
-def _validate_capabilities(raw: dict) -> dict:
-    """capabilities 校验：开关字段取严，未知字段容忍不采用。
-
-    真实 v1 card 的 capabilities 带 ``extensions`` 数组
-    （[{uri, description, required, params}]），此前「非布尔
-    整卡拒绝」会把合规 v1 card 拒之门外。口径：streaming /
-    pushNotifications 非布尔仍整卡拒绝（安全相关，不猜）；
-    extensions 校验形状后保留；其余未知字段容忍存在但不进
-    capabilities（不据此做任何能力判断）。
-    """
-    caps_raw = raw.get("capabilities")
-    capabilities: dict = {}
-    if caps_raw is not None:
-        if not isinstance(caps_raw, dict):
-            raise A2AClientError("bad_shape", "card.capabilities 必须是对象")
-        for k, v in caps_raw.items():
-            key = str(k)
-            if key in _BOOL_CAPABILITIES:
-                if not isinstance(v, bool):
-                    raise A2AClientError(
-                        "bad_shape",
-                        f"card.capabilities.{key} 必须是布尔值")
-                capabilities[key] = v
-            elif key == "extensions":
-                capabilities[key] = _validate_extensions(v)
-            elif isinstance(v, bool):
-                capabilities[key] = v
-            # 未知非布尔字段：容忍存在，不采用、不据此判能力。
-    return capabilities
-
-
-def _validate_extensions(raw) -> list[dict]:
-    if not isinstance(raw, list):
-        raise A2AClientError(
-            "bad_shape", "card.capabilities.extensions 必须是列表")
-    extensions: list[dict] = []
-    for i, item in enumerate(raw):
-        if not isinstance(item, dict):
-            raise A2AClientError(
-                "bad_shape", f"capabilities.extensions[{i}] 必须是对象")
-        uri = _text(item.get("uri"))
-        if not uri:
-            raise A2AClientError(
-                "bad_shape", f"capabilities.extensions[{i}] 缺 uri")
-        required = item.get("required", False)
-        if not isinstance(required, bool):
-            raise A2AClientError(
-                "bad_shape",
-                f"capabilities.extensions[{i}].required 必须是布尔值")
-        extensions.append({
-            "uri": uri,
-            "description": _text(item.get("description")),
-            "required": required,
-        })
-    return extensions
-
-
-def _validate_oauth_flow(scheme_name: str, flow_name: str, flow, *,
-                         reference_url: str = "") -> None:
-    if not isinstance(flow, dict):
-        raise A2AClientError(
-            "bad_shape",
-            f"card.securitySchemes.{scheme_name}.flows."
-            f"{flow_name} 必须是对象")
-    if flow_name == "clientCredentials":
-        token_url = _text(flow.get("tokenUrl"))
-        if not token_url:
-            raise A2AClientError(
-                "bad_shape",
-                f"card.securitySchemes.{scheme_name}.flows."
-                "clientCredentials 缺 tokenUrl，拒绝采用")
-        _validate_url(token_url, "oauth tokenUrl")
-        _require_token_origin(token_url, reference_url, "oauth tokenUrl")
-        scopes = flow.get("scopes")
-        if scopes is not None and (
-                not isinstance(scopes, dict) or not all(
-                    isinstance(k, str) and isinstance(v, str)
-                    for k, v in scopes.items())):
-            raise A2AClientError(
-                "bad_shape",
-                f"card.securitySchemes.{scheme_name}.flows."
-                "clientCredentials.scopes 必须是字符串映射")
-
-
-def _validate_oauth_scheme(scheme_name: str, scheme: dict, *,
-                           reference_url: str = "") -> None:
-    flows = scheme.get("flows")
-    if flows is not None and not isinstance(flows, dict):
-        raise A2AClientError(
-            "bad_shape",
-            f"card.securitySchemes.{scheme_name}.flows 必须是对象")
-    for flow_name, flow in (flows or {}).items():
-        _validate_oauth_flow(scheme_name, flow_name, flow,
-                             reference_url=reference_url)
-
-
-def _validate_security_schemes(raw: dict, *,
-                               reference_url: str = "") -> dict:
-    schemes_raw = raw.get("securitySchemes")
-    security_schemes: dict = {}
-    if schemes_raw is not None:
-        if not isinstance(schemes_raw, dict):
-            raise A2AClientError(
-                "bad_shape", "card.securitySchemes 必须是对象")
-        for scheme_name, scheme in schemes_raw.items():
-            if not isinstance(scheme, dict) or not _text(scheme.get("type")):
-                raise A2AClientError(
-                    "bad_shape",
-                    f"card.securitySchemes.{scheme_name} 缺 type，拒绝采用")
-            if _text(scheme["type"]).lower() == "oauth2":
-                _validate_oauth_scheme(scheme_name, scheme,
-                                       reference_url=reference_url)
-            security_schemes[str(scheme_name)] = scheme
-    return security_schemes
-
-
-def _validate_requirements(raw: dict, field: str,
-                          security_schemes: dict) -> list[dict]:
-    requirements_raw = raw.get(field)
-    requirements: list[dict] = []
-    if requirements_raw is None:
-        return requirements
-    if not isinstance(requirements_raw, list):
-        raise A2AClientError("bad_shape", f"card.{field} 必须是列表")
-    for i, req in enumerate(requirements_raw):
-        if not isinstance(req, dict):
-            raise A2AClientError(
-                "bad_shape", f"card.{field}[{i}] 必须是对象")
-        parsed_req: dict = {}
-        for scheme_name, req_scopes in req.items():
-            if str(scheme_name) not in security_schemes:
-                raise A2AClientError(
-                    "bad_shape",
-                    f"card.{field}[{i}] 引用未声明的 scheme "
-                    f"{scheme_name!r}，拒绝采用")
-            parsed_req[str(scheme_name)] = _str_list(
-                req_scopes, f"{field}[{i}].{scheme_name}")
-        requirements.append(parsed_req)
-    return requirements
-
-
-def _validate_security(raw: dict, security_schemes: dict) -> list[dict]:
-    security = _validate_requirements(raw, "security", security_schemes)
-    v1 = _validate_requirements(
-        raw, "securityRequirements", security_schemes)
-    # 两版字段同时存在时必须表达同一组要求；否则拒绝采用，避免客户端
-    # 按旧字段选了与服务端 v1 声明不一致的鉴权方式。
-    if raw.get("securityRequirements") is not None \
-            and raw.get("security") is not None and security != v1:
-        raise A2AClientError(
-            "bad_shape",
-            "card.securityRequirements 与旧 security 字段不一致")
-    return security
-
-
-def _validate_supported_interfaces(raw: dict, *,
-                                   reference_url: str = "") -> list[dict]:
-    raw_interfaces = raw.get("supportedInterfaces")
-    if raw_interfaces is None:
-        return []
-    if not isinstance(raw_interfaces, list):
-        raise A2AClientError(
-            "bad_shape", "card.supportedInterfaces 必须是列表")
-    interfaces: list[dict] = []
-    for i, item in enumerate(raw_interfaces):
-        if not isinstance(item, dict):
-            raise A2AClientError(
-                "bad_shape", f"supportedInterfaces[{i}] 必须是对象")
-        url = _text(item.get("url"))
-        if not url:
-            raise A2AClientError(
-                "bad_shape", f"supportedInterfaces[{i}] 缺 url")
-        _validate_url(url, f"supportedInterfaces[{i}].url")
-        if reference_url:
-            _require_same_origin(
-                url, reference_url,
-                f"supportedInterfaces[{i}].url")
-        binding = _text(item.get("protocolBinding"))
-        if not binding:
-            raise A2AClientError(
-                "bad_shape",
-                f"supportedInterfaces[{i}] 缺 protocolBinding")
-        version = _text(item.get("protocolVersion"))
-        if not version:
-            raise A2AClientError(
-                "bad_shape",
-                f"supportedInterfaces[{i}] 缺 protocolVersion")
-        interfaces.append({
-            "url": url,
-            "protocolBinding": binding,
-            "protocolVersion": version,
-        })
-    return interfaces
-
-
-def validate_card(raw: dict, *, source_url: str = "") -> RemoteCard:
-    """远端 card dict → RemoteCard。形状从严：宁可拒，不猜。"""
-    if not isinstance(raw, dict):
-        raise A2AClientError("bad_shape", "agent card 不是 JSON 对象")
-    name = _text(raw.get("name"))
-    if not name:
-        raise A2AClientError("bad_shape", "agent card 缺 name，拒绝采用")
-    url = _text(raw.get("url"))
-    if url:
-        _validate_url(url, "card.url")
-        _require_same_origin(url, source_url, "card.url")
-    skills = _validate_skills(raw)
-    capabilities = _validate_capabilities(raw)
-    security_schemes = _validate_security_schemes(
-        raw, reference_url=source_url or url)
-    security = _validate_security(raw, security_schemes)
-    security_requirements = _validate_requirements(
-        raw, "securityRequirements", security_schemes)
-    if not security_requirements:
-        security_requirements = security
-    supported_interfaces = _validate_supported_interfaces(
-        raw, reference_url=source_url or url)
-    protocol_version = _text(raw.get("protocolVersion"))
-    if not protocol_version and supported_interfaces:
-        protocol_version = str(supported_interfaces[0].get(
-            "protocolVersion") or "")
-    return RemoteCard(
-        name=name, url=url,
-        description=_text(raw.get("description")),
-        version=_text(raw.get("version")),
-        skills=skills, capabilities=capabilities,
-        input_modes=_str_list(raw.get("defaultInputModes"),
-                              "defaultInputModes"),
-        output_modes=_str_list(raw.get("defaultOutputModes"),
-                               "defaultOutputModes"),
-        security_schemes=security_schemes, security=security,
-        protocol_version=protocol_version,
-        supported_interfaces=supported_interfaces,
-        security_requirements=security_requirements,
-        source_url=source_url)
 
 
 def fetch_card(base_url: str, *, timeout: float = DEFAULT_TIMEOUT,
@@ -1548,3 +1014,32 @@ __all__ = ["A2AClientError", "RemoteCard", "A2AResult", "A2AStreamEvent",
            "OAUTH_CLIENT_ID_ENV", "OAUTH_CLIENT_SECRET_ENV",
            "MAX_RESPONSE_BYTES", "MAX_STREAM_BYTES", "MAX_STREAM_EVENTS",
            "DEFAULT_TIMEOUT"]
+
+
+# --- patch 面同步 ---------------------------------------------------
+# 卡校验/OAuth 拆到 a2a_card/a2a_oauth 后，测试与调用方仍按旧面
+# patch 本模块全局（如 A2A.time 换假时钟验 token 缓存过期）。
+# 对共享名字的写入同步进子模块，保证拆分不改变 patch 语义。
+import sys as _sys
+import types as _types
+
+_PATCH_SYNC: dict[str, tuple] = {
+    "time": (_a2a_oauth,),
+    "_urlopen": (_a2a_oauth,),
+    "_validate_url": (_a2a_card, _a2a_oauth),
+    "_require_same_origin": (_a2a_card,),
+    "_require_token_origin": (_a2a_card, _a2a_oauth),
+    "_require_credential_transport": (_a2a_oauth,),
+    "_check_enabled": (_a2a_oauth,),
+    "_text": (_a2a_oauth,),
+}
+
+
+class _FacadeModule(_types.ModuleType):
+    def __setattr__(self, name, value):
+        super().__setattr__(name, value)
+        for _mod in _PATCH_SYNC.get(name, ()):
+            setattr(_mod, name, value)
+
+
+_sys.modules[__name__].__class__ = _FacadeModule

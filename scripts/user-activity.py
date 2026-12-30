@@ -50,7 +50,7 @@ def clear(only: str = "") -> bool:
     if only:
         try:
             d = json.loads(MARKER.read_text(encoding="utf-8"))
-        except Exception:  # noqa: BLE001
+        except Exception:  # noqa: BLE001  # noqa: swallow（活跃标记读坏就不删返回False，只清自己写的那份）
             return False
         if str(d.get("source") or "") != only:
             return False
@@ -88,7 +88,7 @@ def mark(source: str = "cli", ttl: int = DEFAULT_TTL, force: bool = False) -> bo
 def marker_active(ttl: int = DEFAULT_TTL) -> tuple[bool, str]:
     try:
         d = json.loads(MARKER.read_text(encoding="utf-8"))
-    except Exception:  # noqa: BLE001
+    except Exception:  # noqa: BLE001  # noqa: swallow（活跃标记读坏按不活跃返回，调用方靠TTL逻辑兜底）
         return False, ""
     age = time.time() - float(d.get("ts", 0))
     if age > ttl:

@@ -487,7 +487,7 @@ def hot_cap() -> int:
     try:
         v = (config.models_cfg().get("usage") or {}).get("hot_calls")
         return int(v) if v is not None else DEFAULT_HOT_CALLS
-    except Exception:  # noqa: BLE001  # noqa: swallow（同上）
+    except Exception:  # noqa: BLE001  # noqa: swallow（hot_calls配置读不到退回缺省阈值，热点判定不失效）
         return DEFAULT_HOT_CALLS
 
 

@@ -135,7 +135,7 @@ def cfg() -> dict:
 def _load_state() -> dict:
     try:
         return json.loads(SCHED.read_text(encoding="utf-8"))
-    except Exception:  # noqa: BLE001
+    except Exception:  # noqa: BLE001  # noqa: swallow（调度状态读坏返回空instances与admitted，调度从零重建）
         return {"instances": {}, "admitted": {}, "last_p0_at": 0}
 
 

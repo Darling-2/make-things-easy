@@ -259,7 +259,7 @@ TOPICS = _topics_dir()
 STALE_PROCESSING_S = int(os.environ.get("BRIDGE_STALE_PROCESSING_S", "900"))
 try:
     import topic as TOPIC
-except Exception:  # noqa: BLE001
+except Exception:  # noqa: BLE001  # noqa: swallow（topic模块导入失败记None，桥的其余消息路径不依赖它）
     TOPIC = None
 
 
@@ -280,7 +280,7 @@ def _msg_file(agent: str, msg_id: str) -> Path | None:
 def _read_state(path: Path) -> dict:
     try:
         d = json.loads(path.read_text(encoding="utf-8"))
-    except Exception:  # noqa: BLE001
+    except Exception:  # noqa: BLE001  # noqa: swallow（桥状态文件读坏按空状态起步，已读标记靠兼容格式兜底）
         return {}
     # 兼容旧格式：早先只有 read 布尔值，没有 state。
     # 已读的老消息必须视为已完成，否则升级后会重跑历史任务。
@@ -406,7 +406,7 @@ def hops_of(msg: Message) -> int:
     if head.startswith("[[hops:"):
         try:
             return int(head[7 : head.index("]]")])
-        except Exception:  # noqa: BLE001
+        except Exception:  # noqa: BLE001  # noqa: swallow（hops前缀解析不了按0跳处理，深度闸门对该消息从零计数）
             return 0
     return 0
 
@@ -495,7 +495,7 @@ def _runs_budget_ok() -> tuple[bool, int]:
     now = time.time()
     try:
         d = json.loads(RUNS_COUNTER.read_text(encoding="utf-8"))
-    except Exception:  # noqa: BLE001
+    except Exception:  # noqa: BLE001  # noqa: swallow（运行计数文件读坏按空计数，窗口判定随即重置一小时窗）
         d = {}
     if now - float(d.get("window_start") or 0) > 3600:
         d = {"window_start": now, "n": 0}
@@ -513,7 +513,7 @@ def _bump_runs() -> None:
     now = time.time()
     try:
         d = json.loads(RUNS_COUNTER.read_text(encoding="utf-8"))
-    except Exception:  # noqa: BLE001
+    except Exception:  # noqa: BLE001  # noqa: swallow（运行计数递增前读坏按空计数，本次运行仍被记入新窗口）
         d = {}
     if now - float(d.get("window_start") or 0) > 3600:
         d = {"window_start": now, "n": 0}
@@ -589,7 +589,7 @@ def _hermes_env() -> dict:
     try:
         from agent_stack.llm import providers as _P
         return _P.hermes_env()
-    except Exception:  # noqa: BLE001  # noqa: swallow（拿不到就不注入）
+    except Exception:  # noqa: BLE001  # noqa: swallow（供应商密钥环境取不到返回空字典，hermes子进程少注入密钥）
         return {}
 
 
@@ -621,7 +621,7 @@ def _alloc_model(agent: str) -> str:
             return ""
         _HOLD_KEY = key
         return str(e.get("model") or "")
-    except Exception:  # noqa: BLE001
+    except Exception:  # noqa: BLE001  # noqa: swallow（模型占用获取失败返回空串，本条消息走默认模型）
         return ""
 
 
@@ -741,7 +741,7 @@ def _status_summary() -> dict:
                          **{k: number(gate.get(k)) for k in
                             ("per_day", "used_today", "left")}},
         }
-    except Exception:  # noqa: BLE001  # 状态不可得时不转发可能含凭据的异常文本
+    except Exception:  # noqa: BLE001  # 状态不可得时不转发可能含凭据的异常文本  # noqa: swallow（状态汇总失败只回报available为False，不转发可能含凭据的异常文本）
         return {"available": False}
 
 
@@ -795,7 +795,7 @@ def _total_budget_reason(msg: dict) -> str | None:
         return None
     try:
         _budget = _budget_seconds(_SCHED.task_budget()[0])
-    except Exception:  # noqa: BLE001
+    except Exception:  # noqa: BLE001  # noqa: swallow（任务预算读不到记None，耗尽提示不拦消息处理）
         _budget = None
     if _budget is not None:
         total_budget = _budget * 2
@@ -826,7 +826,7 @@ def _topic_ready(tdir: Path, msg: dict, ledger: dict) -> tuple[bool, str]:
     """
     try:
         meta = json.loads((tdir / "meta.json").read_text(encoding="utf-8"))
-    except Exception:  # noqa: BLE001
+    except Exception:  # noqa: BLE001  # noqa: swallow（topic meta读不出返回False并明说原因，该队列本轮不动）
         return False, "meta 读不出来"
     if meta.get("paused"):
         return False, "topic 已暂停"

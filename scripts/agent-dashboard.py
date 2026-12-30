@@ -153,6 +153,11 @@ from agent_stack.apps.dashboard_data import (  # noqa: E402
     _flow_edges,
     flow_snapshot,
     snapshot,
+    _ledger_counts,
+    _life_usage,
+    _hermes_turns,
+    _supervisor_delivery,
+    _limits_payload,
 )
 
 
@@ -257,172 +262,6 @@ HTML_CACHE = "private,no-cache"
 ASSET_CACHE = "private,max-age=0,must-revalidate"
 
 
-def _ledger_counts() -> dict:
-    """今天 / 最近一小时的模型调用数（读本地账本，不调上游）。"""
-    p = HOME / ".hermes" / "state" / "llm" / "calls.jsonl"
-    today = datetime.now().date()
-    now = time.time()
-    out = {"today": 0, "last_hour": 0, "by_model_today": [], "errors_today": 0,
-           "bad_rows": 0}
-    try:
-        rows = []
-        for line in p.read_text(errors="replace").splitlines():
-            try:
-                r = json.loads(line)
-            except Exception:  # noqa: BLE001  # noqa: swallow（日志正被写入时读到截断的半行，这条不计入当日 token；其余行照常统计）
-                continue
-            rows.append(r)
-        per = {}
-        for r in rows:
-            try:
-                ts = float(r.get("ts") or 0)
-            except (TypeError, ValueError):
-                # 这条记录读不懂 ≠ 这次调用没发生。原来这里直接 continue，
-                # 于是"今天调了几次"可以在账本格式变了之后安静偏小——
-                # 看板上少一个数没人会怀疑，偏偏它是判断额度用没用完的依据。
-                out["bad_rows"] += 1
-                continue
-            m = str(r.get("model") or "?")
-            if datetime.fromtimestamp(ts).date() == today:
-                out["today"] += 1
-                per[m] = per.get(m, 0) + 1
-                if r.get("ok") is False or r.get("error"):
-                    out["errors_today"] += 1
-            if ts >= now - 3600:
-                out["last_hour"] += 1
-        out["by_model_today"] = sorted(per.items(), key=lambda x: -x[1])[:10]
-    except FileNotFoundError:  # noqa: swallow（账本还没写过 = 今天确实一次没调，不是读失败）
-        pass
-    except Exception:  # noqa: BLE001  # noqa: swallow（账本坏了看板要照开）
-        out["error"] = "ledger unreadable"
-    return out
-
-
-def _life_usage() -> dict:
-    """今天用掉多少尝试/落地，以及推进器当前卡在哪个阶段。"""
-    out = {"attempts_today": 0, "integrations_today": 0, "cycles": 0,
-           "stage": "", "note": "", "halted": (HOME / "life" / "HALTED").exists()}
-    today = datetime.now().date().isoformat()
-    try:
-        st = read_json(HOME / "life" / "state.json")
-        out["cycles"] = int(st.get("cycles") or 0)
-        out["attempts_today"] = sum(1 for x in (st.get("attempts") or [])
-                                    if x.get("date") == today)
-        out["integrations_today"] = sum(1 for x in (st.get("integrated") or [])
-                                         if x.get("date") == today)
-    except Exception:  # noqa: BLE001  # noqa: swallow（状态没落盘就显示 0）
-        pass
-    # 推进器"现在在干什么"：状态文件按**当前引擎**取（v2 写 conductor.json、
-    # v3 写 flow.json，两份都读会拿上一任的 stage 冒充现任），心跳放最后覆盖。
-    for _p in (EN.state_file(), HOME / "life" / "heartbeat.json"):
-        try:
-            d = read_json(_p)
-            if "stage" in d:
-                out["stage"] = str(d.get("stage") or "")
-                out["note"] = str(d.get("note") or d.get("topic") or "")
-        except Exception:  # noqa: BLE001  # noqa: swallow（状态文件还没落盘/读不动：stage 留空，交给下一个候选文件覆盖）
-            pass
-    return out
-
-
-def _hermes_turns() -> dict:
-    """Hermes 自己配置里的深度值。网页用它显示"面板 ↔ Hermes 是否一致"。"""
-    out = {}
-    import re as _re
-    files = {
-        "main": HOME / ".hermes" / "config.yaml",
-        "life": HOME / ".hermes" / "profiles" / "life" / "config.yaml",
-        "worker": HOME / ".hermes" / "profiles" / "worker" / "config.yaml",
-        "manager": HOME / ".hermes" / "profiles" / "manager" / "config.yaml",
-    }
-    for name, p in files.items():
-        try:
-            section, vals = "", {}
-            for line in p.read_text(encoding="utf-8").splitlines():
-                m0 = _re.match(r"^([A-Za-z_]\w*):", line)
-                if m0:
-                    section = m0.group(1)
-                    continue
-                m = _re.match(r"^\s+(max_turns|max_tool_calls|max_iterations|"
-                              r"max_concurrent_children):\s*(\d+)", line)
-                if m:
-                    vals[f"{section}.{m.group(1)}"] = int(m.group(2))
-            out[name] = vals
-        except OSError:
-            out[name] = {}
-    return out
-
-
-def _supervisor_delivery() -> dict:
-    """投递链路的最近一次守门判定——**看板只转述，不另算一遍**。
-
-    判据（`.wake` 的 mtime 对比 agent-bridge.service 的启动时刻）只在
-    supervisor 里实现一份。两处实现迟早给出不一致的结论，那比没结论更糟。
-    `age_s` 用状态文件的 mtime：数字太小说明 supervisor 自己没在跑，
-    这时候"投递正常"这句话就不该被相信。
-    """
-    try:
-        f = HOME / "life" / "supervisor.json"
-        st = read_json(f)
-        d = st.get("delivery") or {}
-        age = int(time.time() - f.stat().st_mtime) if f.is_file() else None
-        return {"measured": bool(d), "age_s": age,
-                "broken": bool(d.get("broken")),
-                "never_invoked": bool(d.get("never_invoked")),
-                "wake_age_s": d.get("wake_age_s"),
-                "last_run_age_s": d.get("last_run_age_s")}
-    except Exception as exc:  # noqa: BLE001  # noqa: swallow（读不到就明说读不到）
-        return {"measured": False, "error": f"{type(exc).__name__}: {exc}"}
-
-
-def _limits_payload() -> dict:
-    """限额面板的数据：旋钮定义 + 当前值 + 真实用量 + 最近改动记录。"""
-    try:
-        from agent_stack import limits as L
-        audit_tail = []
-        audit_bad = 0
-        try:
-            lines = L.AUDIT_LOG.read_text(encoding="utf-8").splitlines()[-12:]
-            for ln in lines:
-                try:
-                    audit_tail.append(json.loads(ln))
-                except Exception:  # noqa: BLE001  # noqa: swallow（坏行计数，见 audit_bad_lines）
-                    audit_bad += 1
-                    continue
-        except FileNotFoundError:  # noqa: swallow（还没人改过限额 = 没有改动记录）
-            pass
-        return {
-            "ok": True,
-            "audit_bad_lines": audit_bad,
-            "mode": L.load().get("mode", "?"),
-            "saved_at": L.load().get("_saved_at", ""),
-            "schema": L.schema_for_ui(),
-            "presets": {k: v["desc"] for k, v in L.PRESETS.items()},
-            # 「一键不限量」到底动了多少行、故意不动哪几行：直接发给前端，
-            # 这样承诺是**数出来的**，不是靠一句文案让人信。
-            "preset_rows": len(set(L.RANGE) | set(L.LISTS) | set(L.BOOLS)),
-            "preset_coverage": {k: len(v["values"]) for k, v in L.PRESETS.items()},
-            "preset_exempt": [{"path": p,
-                               "label": (L.LABELS.get(p) or {}).get("label", p),
-                               "why": why}
-                              for p, why in sorted(L.PRESET_EXEMPT.items())],
-            "usage": _life_usage(),
-            "ledger": _ledger_counts(),
-            "audit": list(reversed(audit_tail)),
-            "hermes_turns": _hermes_turns(),
-            "delivery": _supervisor_delivery(),
-            "safety_untouched": [
-                "config/frozen.json（冻结区：审计标准、恢复路径、沙箱）",
-                "risk_policy + allowed_paths（落地范围与回滚强度）",
-                "跨家族双盲审计（proposer ≠ auditor）",
-                "bwrap 沙箱 + priv-exec 特权白名单",
-            ],
-        }
-    except Exception as exc:  # noqa: BLE001  # noqa: swallow（面板坏了要能看见为什么）
-        return {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
-
-
-
 # 动作限速窗口（每 IP 30 次/5 分钟；进程内存态，重启清零可接受）
 _ACTION_HITS: dict = {}
 
@@ -478,6 +317,8 @@ f.addEventListener("submit",function(e){e.preventDefault();
 
 # 登录尝试限速（每 IP 10 次/5 分钟；与动作限速同款滑窗，防口令爆破）
 _LOGIN_HITS: dict = {}
+
+
 
 
 def _take_rate_limit(hits: dict, ip: str, limit: int) -> bool:

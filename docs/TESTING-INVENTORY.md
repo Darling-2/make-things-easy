@@ -6,7 +6,7 @@
 
 - `tests/unit/`：**290 个** `test_*.py` 单元/集成脚本（含 1 个在无 Node.js 时明确跳过的前端 JS 行为测试；2026-12-30 新增 `test_console_outbox_view.py`、`test_packaging_smoke.py`、Alma 复用线 `test_acp_driver.py`、真实证明线 `test_live_proof_a2a_v1.py`/`test_live_proof_webhook_proxy.py`/`test_live_proof_script.py` 与 opt-in 真机 `test_mcp_real.py`/`test_otel_real.py`/`test_a2a_official_real.py`/`test_agents_sdk_real.py`（缺条件 skip 不假绿）；2026-12-29 新增 `test_prompt_eval.py`、`test_benchmark_contracts.py`、`test_trajectory_annotation.py`；2026-12-28/29 新增 `test_prompt_pack.py`、`test_proposal_fidelity.py`、`test_security_interaction_closure.py`，批F 删除 5 个纯 legacy 单测）
 - `tests/`：**75 个**顶层 `test*.py` 回归脚本
-- lint 覆盖：**492 个文件**（`scripts/lint.py` 默认路径实测口径；与跟踪文件数、unit 数一起由 `scripts/docscheck.py` 计数闸核对，漂移即红）
+- lint 覆盖：**501 个文件**（`scripts/lint.py` 默认路径实测口径；与跟踪文件数、unit 数一起由 `scripts/docscheck.py` 计数闸核对，漂移即红）
 - 离线跨组件联调 harness：`scripts/integration-harness.py`（标准库起临时 gateway + 假 A2A 对端，覆盖 Agent Card v1.0.1、Slack/GitHub 验签与重放、A2A 拉卡→send→get→push 与 v1 push 回调归属/SSRF、gateway A2A 服务端 JSON-RPC 入口（SendMessage/GetTask/CancelTask/ListTasks）自环、MCP 2026-07-28 stateless 协商、outbox 幂等/退避/死信/错误分类与时钟跳变，43 项断言；离线、无外网、不写仓库文件）
 - 另有 `tests/run-local.py` 汇总器、`tests/functest.sh`、`tests/_fixtures.py`
 - 单测文件名与磁盘的逐一对应由 `tests/test-architecture.py` A14 核对；
@@ -32,7 +32,7 @@
 | 交付与回执 | `test_delivery_outbox.py`、`test_delivery_dispatch.py`、`test_delivery_completeness.py`、`test_request_delivery_concurrency.py`、`test_task_brief_delivery.py` | 回执幂等/租约 fencing/退避/确认、请求身份与配额并发、交付完整性与链接安全、Quad 关单收口、Unit 聚合产物收集、叶树回收、任务书/确定性交付评分卡/F1 打回/结果卡与交付包 |
 | 上下文预算 | `test_child_context_budget.py`、`test_blackboard.py`、`test_quad_artifacts.py` | 2400 字符硬预算、黑板/工件引用、FTS 检索 |
 | 外部接入 | `test_external_intake.py`、`test_external_tools.py`、`test_external_projection.py`、`tests/test-contract.py`、`tests/test-contracts.py` | 打标签/抢占/幂等、9 个外部工具、Quad 树投影、契约兼容 |
-| Agent 后端与转录 | `test_acp_driver.py`、`test_agent_drivers.py`、`test_agent_gateway.py`、`test_agent_shell.py`、`test_config_cli_upgrade.py`、`test_transcripts.py` | 驱动选择、信箱/HTTP 契约、Agent 壳与默认 API agent、跨平台执行、沙箱策略、对话与产物留存、首次使用闭环（submit 推进路径 run/daemon、后端缺失明确报错不伪造 running）、壳 CLI 控制面 JSON 重问最多 3 次（第 3 次最短 JSON-only 纠偏） |
+| Agent 后端与转录 | `test_agent_drivers.py`、`test_agent_gateway.py`、`test_agent_shell.py`、`test_config_cli_upgrade.py`、`test_transcripts.py` | 驱动选择、信箱/HTTP 契约、Agent 壳与默认 API agent、跨平台执行、沙箱策略、对话与产物留存、首次使用闭环（submit 推进路径 run/daemon、后端缺失明确报错不伪造 running）、壳 CLI 控制面 JSON 重问最多 3 次（第 3 次最短 JSON-only 纠偏） |
 | 检查与质量 | `test_acceptance_strength.py`、`test_review_loop.py`、`test_review_effort.py` | 验收强度、内容真实性、复核/返工、申辩、复用优先 |
 | 模型供给 | `test_supply.py`、`tests/test-providers.py`、`tests/test-rateplan.py`、`test_session_failover.py`、`test_model_resilience.py`、`test_concurrent_supply.py`、`test_magpie_supply.py` | 选模、免费池、限速/额度、会话故障转移、动态稳定供应（单一失败→动作矩阵、三态熔断、候选池亲和非锁、能力探活冷却）、多路并发（事件级判活/ConcurrentPool/当轮改派/空闲早停）、Magpie 外部供给 |
 | 状态契约 | `test_quad_unit.py::StateMatrixTests`、`test_unit_state.py` | 三轴状态合法性矩阵全枚举（9×4×6=216 组合：`validate_state()` 与 `LEGAL_STATES` 正向/负向对照）、旧记录巡检只报告不改（`audit_unit_states`）、Topic/Workstream 状态转移 CAS |

@@ -57,7 +57,7 @@ def _mark_read(path: Path) -> bool:
     """把一条消息标成已读+已完成。原子写，失败返回 False。"""
     try:
         d = json.loads(path.read_text(encoding="utf-8"))
-    except Exception:  # noqa: BLE001
+    except Exception:  # noqa: BLE001  # noqa: swallow（消息文件读坏就不标已读返回False，坏消息留待人工看）
         return False
     if d.get("read") and d.get("state") == "succeeded":
         return False
@@ -68,7 +68,7 @@ def _mark_read(path: Path) -> bool:
         tmp.write_text(json.dumps(d, ensure_ascii=False, indent=2), encoding="utf-8")
         os.replace(tmp, path)
         return True
-    except Exception:  # noqa: BLE001
+    except Exception:  # noqa: BLE001  # noqa: swallow（已读标记原子写失败返回False，原消息文件保持未动）
         return False
 
 

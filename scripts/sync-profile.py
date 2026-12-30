@@ -165,7 +165,7 @@ def same_semantics(main_text: str, current: str, is_main: bool) -> bool:
         cur = yaml.safe_load(current) or {}
         want = yaml.safe_load(current) or {}
         main = yaml.safe_load(main_text) or {}
-    except Exception:  # noqa: BLE001
+    except Exception:  # noqa: BLE001  # noqa: swallow（profile YAML解析不了返回False，本轮同步放弃不写坏配置）
         return False
     if not is_main:
         for key in SYNC:

@@ -28,6 +28,9 @@
    · 已退役的 legacy 引擎模块（`flow/unit_runner.py`、`flow/decompose.py`、
      `flow/microfix.py`、`flow/turnaround.py`）不得再被任何 src/scripts
      文件 import（旧分支/旧文档复制回来即红）。
+5. **未用 import 棘轮**：顶层未用别名（noqa F401 再导出块除外）按
+   `UNUSED_IMPORT_BASELINE` 冻结存量只许降，复制文件头拆分不再
+   能让行数降了耦合没降。
 
 它不判断"设计好不好"——那需要人。它只回答"代码是不是还长成我们以为的样子"。
 """
@@ -201,6 +204,132 @@ def scan_isolation() -> list[dict]:
     return bad
 
 
+#: 未用 import 棘轮基线（2026-12-30 结构收敛登记，quad_runner 家族
+#: 剪头后实测）：文件 -> 顶层未用别名数（noqa: F401 再导出块与
+#: __all__ 登记不计）。复制文件头拆分（quad 家族 9 文件 Jaccard
+#: 0.95、doctor/views/console 同病）使行数降了耦合没降；本闸冻结
+#: 存量只许降：新文件出现未用、存量超基线、基线高于实际（已剪
+#: 未登记）一律红。剪掉后同步调低/删条目。
+UNUSED_IMPORT_BASELINE = {
+    "agents/drivers/desktop.py": 4,
+    "agents/gui_backend.py": 2,
+    "agents/session.py": 25,
+    "apps/amendment.py": 1,
+    "apps/console.py": 20,
+    "apps/console_core.py": 4,
+    "apps/diagnostics.py": 7,
+    "apps/diagnostics_checks.py": 9,
+    "apps/life_apply.py": 12,
+    "apps/life_archive.py": 6,
+    "apps/life_audit.py": 13,
+    "apps/life_cli.py": 13,
+    "apps/life_integrate.py": 14,
+    "apps/life_observe.py": 9,
+    "apps/life_propose.py": 11,
+    "apps/life_run.py": 12,
+    "apps/life_session.py": 10,
+    "apps/life_stages.py": 14,
+    "apps/life_verify.py": 9,
+    "apps/swarm/views.py": 3,
+    "apps/swarm/views_common.py": 8,
+    "flow/autonomy.py": 1,
+    "flow/autonomy_roles.py": 1,
+    "flow/decision_gate.py": 2,
+    "flow/deliverables.py": 2,
+    "flow/eval_annotation.py": 2,
+    "flow/eval_paper_metrics.py": 12,
+    "flow/eval_paper_pilot.py": 12,
+    "flow/eval_paper_preflight.py": 14,
+    "flow/eval_paper_report.py": 13,
+    "flow/eval_paper_run.py": 8,
+    "flow/eval_paper_runtime.py": 9,
+    "flow/final_verify.py": 2,
+    "flow/human_actions.py": 10,
+    "flow/plan_check.py": 19,
+    "flow/quad_aggregation_flow.py": 2,
+    "flow/quad_delegation_flow.py": 1,
+    "flow/quad_governance.py": 1,
+    "flow/quad_intervention.py": 6,
+    "flow/quad_step_flow.py": 1,
+    "flow/workspace.py": 5,
+    "gateways/external/a2a_client.py": 10,
+    "gateways/external/triggers.py": 1,
+    "gateways/model/policy.py": 13,
+    "gateways/model/probe.py": 4,
+    "runtime/ast_executor.py": 24,
+    "runtime/sandbox.py": 3,
+    "store/quad.py": 10,
+    "store/quad_escalation.py": 1,
+}
+
+
+def _unused_imports(path: Path) -> list[str]:
+    """顶层 import 别名中未被任何 Load 引用的（再导出面除外）。"""
+    import ast
+    src = path.read_text(encoding="utf-8", errors="replace")
+    lines = src.splitlines()
+    try:
+        tree = ast.parse(src)
+    except SyntaxError:  # noqa: swallow（语法坏文件丢弃未用判定，lint 编译闸另行报红）
+        return []
+    used = {n.id for n in ast.walk(tree)
+             if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Load)}
+    for node in tree.body:
+        if isinstance(node, ast.Assign) and any(
+                isinstance(t, ast.Name) and t.id == "__all__"
+                for t in node.targets):
+            used |= {e.value for e in ast.walk(node)
+                      if isinstance(e, ast.Constant)
+                      and isinstance(e.value, str)}
+    unused = []
+    for node in tree.body:
+        if not isinstance(node, (ast.Import, ast.ImportFrom)):
+            continue
+        if isinstance(node, ast.ImportFrom) and node.module == "__future__":
+            continue
+        if "noqa: F401" in lines[node.lineno - 1]:
+            continue  # 具名再导出面：引用面在模块外，剪它要先迁调用方
+        for a in node.names:
+            if a.name == "*":
+                continue
+            alias = a.asname or (a.name.split(".")[0]
+                                 if isinstance(node, ast.Import) else a.name)
+            if alias not in used:
+                unused.append(alias)
+    return unused
+
+
+def scan_unused_imports(src_root: Path | None = None) -> list[dict]:
+    root = Path(src_root) if src_root is not None else _src()
+    actual: dict[str, int] = {}
+    samples: dict[str, list[str]] = {}
+    for p in sorted(root.rglob("*.py")):
+        if "__pycache__" in p.parts:
+            continue
+        unused = _unused_imports(p)
+        if unused:
+            rel = p.relative_to(root).as_posix()
+            actual[rel] = len(unused)
+            samples[rel] = unused[:5]
+    out = []
+    for rel, count in sorted(actual.items()):
+        base = UNUSED_IMPORT_BASELINE.get(rel)
+        if base is None:
+            out.append({"file": rel, "why":
+                        f"未用 import {count} 处未登记基线"
+                        f"（{', '.join(samples[rel])}…）：剪掉或具名登记"})
+        elif count > base:
+            out.append({"file": rel, "why":
+                        f"未用 import {count} 处超棘轮基线 {base}"
+                        f"（{', '.join(samples[rel])}…）"})
+    for rel, base in sorted(UNUSED_IMPORT_BASELINE.items()):
+        if actual.get(rel, 0) < base:
+            out.append({"file": rel, "why":
+                        f"未用 import 基线 {base} 高于实际 "
+                        f"{actual.get(rel, 0)}：剪后同步调低/删条目（棘轮只许降）"})
+    return out
+
+
 def scan() -> dict:
     from agent_stack.apps import console as C
     data = C.architecture()
@@ -248,6 +377,7 @@ def scan() -> dict:
     data["violations"] = bad
     data["isolation"] = scan_isolation()
     data["cycles"] = scan_cycles()
+    data["unused_imports"] = scan_unused_imports()
     return data
 
 
@@ -369,6 +499,8 @@ def check(data: dict) -> list[str]:
                      f" —— {v['why']}")
     for v in data.get("cycles") or []:
         fails.append(f"循环依赖：{' ↔ '.join(v['modules'])} —— {v['why']}")
+    for v in data.get("unused_imports") or []:
+        fails.append(f"未用 import：{v['file']} —— {v['why']}")
     for r in AgentRole:
         name = r.value
         # scribe 的历史职责已并入 assembler（flow/roles.py 的可派表里没有它）：

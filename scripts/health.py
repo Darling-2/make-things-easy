@@ -89,7 +89,7 @@ def _sh(cmd: list[str], timeout: int = 10) -> str:
         r = PEXEC.run(cmd, capture_output=True, text=True, timeout=timeout,
                            env=_user_env())
         return (r.stdout or "").strip()
-    except Exception:  # noqa: BLE001
+    except Exception:  # noqa: BLE001  # noqa: swallow（健康探针命令跑不起来返回空串，对应指标按缺失显示）
         return ""
 
 
@@ -201,7 +201,7 @@ def _agent_procs() -> int | None:
         procs = PEXEC.run(["ps", "-eo", "args"], capture_output=True, text=True, timeout=10)
         return sum(1 for l in (procs.stdout or "").splitlines()
                    if "hermes" in l and " -z " in l)
-    except Exception:  # noqa: BLE001
+    except Exception:  # noqa: BLE001  # noqa: swallow（hermes进程数探不到返回None，健康报告不把未知写成0）
         return None
 
 
@@ -212,7 +212,7 @@ def _dashboard_ms() -> int | None:
         with urllib.request.urlopen("http://127.0.0.1:9200/api/state", timeout=5) as r:
             r.read(64)
         return int((time.time() - t0) * 1000)
-    except Exception:  # noqa: BLE001
+    except Exception:  # noqa: BLE001  # noqa: swallow（看板响应探不到返回None，健康报告把延迟记为未知）
         return None
 
 
@@ -227,11 +227,11 @@ def sample() -> dict:
     try:
         du = shutil.disk_usage("/")
         s["disk_used_pct"] = round(du.used / du.total * 100, 1)
-    except Exception:  # noqa: BLE001
+    except Exception:  # noqa: BLE001  # noqa: swallow（磁盘用量探不到记None，健康报告该项留空不编数）
         s["disk_used_pct"] = None
     try:
         s["temp_c"] = round(int(Path("/sys/class/thermal/thermal_zone0/temp").read_text()) / 1000, 1)
-    except Exception:  # noqa: BLE001
+    except Exception:  # noqa: BLE001  # noqa: swallow（热区温度探不到记None，健康报告温度项留空）
         s["temp_c"] = None
     la = PPROC.loadavg()
     s["load1"] = round(la[0], 2) if la else None

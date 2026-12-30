@@ -40,7 +40,7 @@ def _collect_subcommands(binf: Path):
     """从 bin/agent-stack 源码正则提取子命令集合；读失败或为空返回 None。"""
     try:
         src = binf.read_text(encoding="utf-8", errors="replace")
-    except Exception:  # noqa: BLE001
+    except Exception:  # noqa: BLE001  # noqa: swallow（bin子命令提取读失败返回None，文档校验跳过该交叉核对）
         return None
     subs: set[str] = set()
     for line in src.splitlines():

@@ -51,7 +51,7 @@ def keep_generations() -> int:
         return DEFAULT_KEEP
     try:
         return max(0, int(raw))
-    except ValueError:  # noqa: swallow（同上，坏值回退缺省）
+    except ValueError:  # noqa: swallow（保留代数环境变量是坏值时退回缺省代数，轮转照常执行）
         return DEFAULT_KEEP
 
 

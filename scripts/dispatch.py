@@ -184,7 +184,7 @@ def advise(topic: str, runnable: list[dict], cap: int, *,
                 kind="chat", model=model, max_tokens=_TB.ADVISOR_TOKENS,
                 timeout=int(timeout or ADVISOR_TIMEOUT_S),
                 agent=f"dispatch:{topic}")
-        except Exception as exc:  # noqa: BLE001  # noqa: swallow（换下一个候选）
+        except Exception as exc:  # noqa: BLE001  # noqa: swallow（顾问模型调用失败记下异常文本并换下一个候选模型重试）
             last = f"{type(exc).__name__}: {exc}"
             continue
 

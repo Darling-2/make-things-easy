@@ -90,7 +90,7 @@ def _running_children() -> int:
             if "hermes" in line and " -z " in line:
                 n += 1
         return n
-    except Exception:  # noqa: BLE001
+    except Exception:  # noqa: BLE001  # noqa: swallow（插件层hermes进程数数不出来返回0，并发计数本轮不拦）
         return 0
 
 

@@ -33,7 +33,7 @@ def ground_truth() -> str:
     def _read(rel: str, cap: int) -> str:
         try:
             return (_H().STACK / rel).read_text(encoding="utf-8")[:cap]
-        except Exception:  # noqa: BLE001
+        except Exception:  # noqa: BLE001  # noqa: swallow（审计材料文件读不到给空串，审计提示词少一份材料）
             return ""
 
     cfg_txt = _read("config/life.json", 900)

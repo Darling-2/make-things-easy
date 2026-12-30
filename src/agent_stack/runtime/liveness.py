@@ -645,7 +645,7 @@ def _open_profile_watcher(profile: str):
         if not ino.watch(pdir):
             ino.watch(_profiles())
         return ino
-    except Exception:  # noqa: BLE001
+    except Exception:  # noqa: BLE001  # noqa: swallow（inotify监听建不起来返回None，判活退回轮询路径）
         return None
 
 

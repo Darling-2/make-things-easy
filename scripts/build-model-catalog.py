@@ -494,7 +494,7 @@ def build() -> tuple[dict, dict]:
     # 3) AMD / Nous 来自 providers.json 的显式声明
     try:
         reg = json.loads((CONFIG / "providers.json").read_text(encoding="utf-8"))
-    except Exception:  # noqa: BLE001
+    except Exception:  # noqa: BLE001  # noqa: swallow（providers.json读坏按空注册表，目录只含网关与NIM来源）
         reg = {}
     catalog.extend(_provider_catalog(reg, seen))
 

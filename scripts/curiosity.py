@@ -150,7 +150,7 @@ def github_search(query: str, n: int = 3, timeout: int = 25) -> list[dict]:
 def _load_state() -> dict:
     try:
         return json.loads(STATE.read_text(encoding="utf-8"))
-    except Exception:  # noqa: BLE001  # noqa: swallow（首次运行没有）
+    except Exception:  # noqa: BLE001  # noqa: swallow（好奇种子状态首次运行不存在或读坏都按空状态起步）
         return {}
 
 
@@ -212,7 +212,7 @@ def _head_of(path: Path, n: int = 1200) -> str:
     """取文件开头。种子必须带真实内容，否则模型只能从名字猜。"""
     try:
         return path.read_text(encoding="utf-8", errors="replace")[:n]
-    except Exception:  # noqa: BLE001  # noqa: swallow（读不出就少给点）
+    except Exception:  # noqa: BLE001  # noqa: swallow（种子文件开头读不出给占位文本，模型知道材料缺失而非被喂空）
         return "（读不出来）"
 
 

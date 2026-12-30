@@ -726,6 +726,38 @@ check("负向：新顶层 import 循环必须红（SCC 闸）",
 check("循环闸正向：当前仓库无未登记 SCC",
       not (_data.get("cycles") or []), str(_data.get("cycles")))
 
+# 未用 import 棘轮负向（2026-12-30 quad_runner 家族剪头配套）：
+# 新文件未用、存量超基线、基线高于实际三向都必须红；再导出块不计。
+_neg6 = Path(_tempfile.mkdtemp(prefix="archmap-unused-"))
+try:
+    (_neg6 / "flow").mkdir(parents=True)
+    (_neg6 / "flow" / "fresh.py").write_text(
+        "import os\nimport json\nprint(json)\n", encoding="utf-8")
+    (_neg6 / "flow" / "reexport.py").write_text(
+        "from agent_stack.flow import quad_context  # noqa: F401  再导出\n",
+        encoding="utf-8")
+    _old_base = _am.UNUSED_IMPORT_BASELINE
+    _am.UNUSED_IMPORT_BASELINE = {"flow/fresh.py": 0,
+                                  "flow/gone.py": 3}
+    try:
+        _unused_neg = _am.scan_unused_imports(_neg6)
+    finally:
+        _am.UNUSED_IMPORT_BASELINE = _old_base
+finally:
+    _shutil.rmtree(_neg6, ignore_errors=True)
+check("负向：存量未用 import 超棘轮基线必须红",
+      any(v["file"] == "flow/fresh.py" and "超棘轮基线" in v["why"]
+          for v in _unused_neg), str(_unused_neg))
+check("负向：基线高于实际（剪后未调低）必须红",
+      any(v["file"] == "flow/gone.py" and "高于实际" in v["why"]
+          for v in _unused_neg), str(_unused_neg))
+check("正向：noqa F401 再导出块不计未用",
+      not any(v["file"] == "flow/reexport.py" for v in _unused_neg),
+      str(_unused_neg))
+check("未用 import 闸正向：当前仓库在棘轮基线内",
+      not _am.scan_unused_imports(),
+      str(_am.scan_unused_imports()[:4]))
+
 print("\n" + "=" * 50)
 print(f"通过 {P} / 失败 {F}")
 if F:

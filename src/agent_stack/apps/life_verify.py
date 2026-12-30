@@ -46,7 +46,7 @@ def frozen_hit(targets: list[dict]) -> list[str]:
     try:
         d = json.loads(_H().FROZEN.read_text(encoding="utf-8"))
         pats = [str(x) for x in (d.get("frozen") or [])]
-    except Exception:  # noqa: BLE001
+    except Exception:  # noqa: BLE001  # noqa: swallow（冻结清单读不到返回空清单不拦改动，回归门控仍在）
         return []          # 没有清单就不拦（宁可放行也不误伤，回归门控仍在）
     if not pats:
         return []
@@ -264,7 +264,7 @@ def _recall_procedural(problem: str, k: int = 3) -> str:
             overlap = len(want & have)
             if overlap >= 2:
                 scored.append((overlap, r))
-    except Exception:  # noqa: BLE001
+    except Exception:  # noqa: BLE001  # noqa: swallow（经验库整体读坏返回空串，本轮不注入历史经验）
         return ""
     if not scored:
         return ""

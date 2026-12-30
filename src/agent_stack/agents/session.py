@@ -592,7 +592,7 @@ def _hermes_provider_hp(model: str, provs) -> str:
         return ""
     try:
         return provs.hermes_provider_of(model)
-    except Exception:  # noqa: BLE001
+    except Exception:  # noqa: BLE001  # noqa: swallow（provider映射查不到按未知处理，调用方走默认路由）
         return ""
 
 
@@ -946,7 +946,7 @@ class _AttemptLoop:
         try:
             _, provs2 = _get_llm()
             fam = provs2.family(self.model) if provs2 else ""
-        except Exception:  # noqa: BLE001
+        except Exception:  # noqa: BLE001  # noqa: swallow（当前模型家族判不出记空串，跨家族判定按未知降级）
             fam = ""
         return fam
 
@@ -979,7 +979,7 @@ class _AttemptLoop:
         try:
             _, provs2 = _get_llm()
             hp2 = provs2.hermes_provider_of(alt) if provs2 else ""
-        except Exception:  # noqa: BLE001
+        except Exception:  # noqa: BLE001  # noqa: swallow（备选模型provider查不到记空串，故障转移仍按原模型重试）
             hp2 = ""
         reason = "模型输出不可用" if self.garbage else "上游不可用"
         kind_s = self._FAIL.classify(self.out, garbage=self.garbage).kind

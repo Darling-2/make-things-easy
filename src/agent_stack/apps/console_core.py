@@ -20,19 +20,16 @@
 
 from __future__ import annotations
 
-import ast
 import json
 import os
-import re
 import threading
 import time
 from concurrent.futures import Future
-from datetime import datetime
 from pathlib import Path
 
 from agent_stack import __version__ as _VERSION
 from agent_stack.contracts import PausedBy, TopicPhase
-from agent_stack.runtime.paths import hermes_dir, home, life_dir, stack_root
+from agent_stack.runtime.paths import hermes_dir, life_dir, stack_root
 from agent_stack.store.jsonio import read_json
 from agent_stack.store.topic import TopicStore
 from agent_stack.apps.needs_human import needs_human as _needs_human
@@ -200,7 +197,7 @@ def _sh(argv: list[str], timeout: float = 6.0) -> tuple[int, str]:
         from agent_stack.ports import exec as PEXEC
         r = PEXEC.run(argv, timeout=timeout)
         return int(r.rc), str(r.out or "")
-    except Exception:  # noqa: BLE001
+    except Exception:  # noqa: BLE001  # noqa: swallow（控制台探活命令跑不起来记rc=-1，页面按不可用显示）
         return -1, ""
 
 
@@ -238,7 +235,7 @@ def units(*, refresh: bool = False) -> list[dict]:
             from agent_stack.ops import engine as EN
             flow_u = EN.ENGINE_UNITS["flow"].removesuffix(".service")
             legacy_u = EN.ENGINE_UNITS["legacy"].removesuffix(".service")
-        except Exception:  # noqa: BLE001
+        except Exception:  # noqa: BLE001  # noqa: swallow（引擎单元名读不到时排序键留空，控制台列表仍可打开）
             flow_u = legacy_u = ""
         order = {flow_u: 0, legacy_u: 1, "agent-autonomy": 2,
                  "agent-supervisor": 3, "agent-dashboard": 4,

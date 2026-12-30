@@ -670,7 +670,7 @@ def review_task(topic: str, task: dict, changed: list[str], *,
     if producer_model:
         try:
             _fam = LLM.family(producer_model)
-        except Exception:  # noqa: BLE001  # noqa: swallow（判不出就不排除）
+        except Exception:  # noqa: BLE001  # noqa: swallow（生产者家族判不出记空串不排除候选，记录里cross_family为None）
             _fam = ""
     payload = {
         "id": task.get("id"), "role": task.get("role"),

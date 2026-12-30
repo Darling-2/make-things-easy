@@ -46,7 +46,7 @@ def _platform() -> str:
     env = HERMES_HOME / ".env"
     try:
         body = env.read_text(encoding="utf-8", errors="replace")
-    except OSError:  # noqa: swallow（没配平台）
+    except OSError:  # noqa: swallow（hermes的.env读不到按未配平台返回空串，通知不猜渠道）
         return ""
     if "TELEGRAM_BOT_TOKEN=" in body:
         return "telegram"
@@ -86,7 +86,7 @@ def send(text: str, event: str = "", dedupe_h: float = 0) -> bool:
         r = PEXEC.run([str(HERMES_BIN), "send", "-t", plat, body[:MAX_LEN]],
                       timeout=30)
         return r.rc == 0
-    except Exception:  # noqa: BLE001  # noqa: swallow（推送失败不影响主流程）
+    except Exception:  # noqa: BLE001  # noqa: swallow（推送命令跑不起来返回False，调用方知道这条通知没送达）
         return False
 
 

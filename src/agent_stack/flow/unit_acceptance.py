@@ -208,8 +208,8 @@ def record(ctx, gate: str, passed: bool, *, before: dict | None = None,
     if path.exists():
         try:
             loaded = json.loads(path.read_text(encoding="utf-8"))
-        except (json.JSONDecodeError, OSError):
-            loaded = None  # noqa: swallow（损坏账本读不出=无有效已过闸证据；fail-closed 重记，崩拍比丢证据更危险）
+        except (json.JSONDecodeError, OSError):  # noqa: swallow（损坏账本读不出=无有效已过闸证据；fail-closed 重记，崩拍比丢证据更危险）
+            loaded = None
         if isinstance(loaded, dict):
             records = loaded
     rec = {"pin": current["pin"], "passed": bool(passed), "failures": problems}

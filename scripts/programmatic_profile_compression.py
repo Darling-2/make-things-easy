@@ -69,7 +69,7 @@ def concrete_fallbacks() -> list[str]:
         chain = ((c.get("task_types") or {}).get("code") or {}).get("chain") or []
         out = [m for m in chain if m and not str(m).startswith("auto:")]
         return out
-    except Exception:
+    except Exception:  # noqa: swallow（code链配置读不到返回空链，画像压缩不选模型硬跑）
         return []
 
 

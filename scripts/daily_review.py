@@ -116,7 +116,7 @@ def frozen_patterns() -> list[str]:
     try:
         return [str(x) for x in
                 (json.loads(FROZEN.read_text(encoding="utf-8")) or {}).get("frozen") or []]
-    except Exception:  # noqa: BLE001
+    except Exception:  # noqa: BLE001  # noqa: swallow（冻结模式清单读不到返回空清单，日报不误报冻结命中）
         return []
 
 
@@ -135,7 +135,7 @@ def life_activity(since_ts: float) -> dict:
     """自主线窗口内的落地与尝试。"""
     try:
         st = json.loads((LIFE / "state.json").read_text(encoding="utf-8"))
-    except Exception:  # noqa: BLE001
+    except Exception:  # noqa: BLE001  # noqa: swallow（life state读不到返回空活动，日报自主线区块留空）
         return {"integrated": [], "attempts": []}
     integ, att = [], []
     for x in st.get("integrated") or []:
@@ -299,7 +299,7 @@ def health() -> dict:
     try:
         tz = next(Path("/sys/class/thermal").glob("thermal_zone*/temp"))
         h["temp_c"] = round(int(tz.read_text().strip()) / 1000, 1)
-    except Exception:  # noqa: BLE001
+    except Exception:  # noqa: BLE001  # noqa: swallow（热区温度读不到记-1，日报健康区块显形为未知）
         h["temp_c"] = -1
     du = sh("df", "-h", "/")
     m = re.search(r"(\d+)%", du.splitlines()[-1]) if du else None
@@ -334,7 +334,7 @@ def collect(hours: int) -> dict:
     if STATE.is_file():
         try:
             prev = json.loads(STATE.read_text(encoding="utf-8"))
-        except Exception:  # noqa: BLE001
+        except Exception:  # noqa: BLE001  # noqa: swallow（日报上次状态读坏按无上次处理，本次全量重新汇总）
             prev = {}
     return {"window_hours": hours, "since": since, "at": now.strftime("%Y-%m-%d %H:%M:%S"),
             "commits": cs, "life": life_activity(since_ts),

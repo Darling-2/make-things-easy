@@ -41,6 +41,11 @@
     报错）；声明了却取不到 token/凭据缺失一律明确报错，
     **绝不降级匿名或静态 token 裸发**。authorizationCode 等
     其它 flow 不支持，声明了就明确报 unsupported，不假装。
+    tokenUrl 默认必须与 card 同 origin；真实 IdP 独立域名须由
+    用户把 IdP origin 显式列入环境变量
+    AGENT_STACK_A2A_OAUTH_TOKEN_ORIGIN_ALLOWLIST（https 精确
+    origin，无通配符；回环 http 供本机联调），未列名异 origin
+    永远收不到 client_secret，http 非回环列名也拒绝。
 """
 from __future__ import annotations
 
@@ -59,6 +64,7 @@ from dataclasses import dataclass, field
 
 from agent_stack.gateways.external.a2a_guard import (
     _KILL_SWITCH,
+    OAUTH_TOKEN_ORIGIN_ALLOWLIST_ENV,
     _auth_headers,
     _check_enabled,
     PUSH_PRIVATE_URL_ALIASES,
@@ -72,6 +78,7 @@ from agent_stack.gateways.external.a2a_guard import (
     _push_private_allowed,
     _require_credential_transport,
     _require_same_origin,
+    _require_token_origin,
     _urlopen,
     _validate_push_url,
     _validate_url,
@@ -136,6 +143,31 @@ class RemoteCard:
 
     def has_skill(self, skill_id: str) -> bool:
         return skill_id in self.skill_ids()
+
+    def task_endpoint(self) -> str:
+        """实际任务端点：优先 supportedInterfaces 的 JSON-RPC 接口。
+
+        纯 v1 card 可以没有旧 ``url`` 字段，端点只在
+        ``supportedInterfaces`` 里声明——此前 client 只 POST
+        ``card.url``，纯 v1 card 被误判为「只能发现不能发」。
+        选择口径：JSON-RPC binding 的接口里，方言 v1 时优先
+        protocolVersion 1.x；无匹配接口时回退旧 ``url``。
+        """
+        interfaces = [i for i in self.supported_interfaces
+                      if isinstance(i, dict)
+                      and str(i.get("url") or "").strip()
+                      and str(i.get("protocolBinding") or "")
+                      .replace("-", "").replace("_", "")
+                      .replace(" ", "").lower() == "jsonrpc"]
+        if interfaces:
+            if _protocol_dialect(self) == "v1":
+                for item in interfaces:
+                    if str(item.get("protocolVersion") or "") \
+                            .startswith("1."):
+                        return str(item["url"]).strip()
+            if not self.url:
+                return str(interfaces[0]["url"]).strip()
+        return self.url
 
     @property
     def supports_streaming(self) -> bool:
@@ -247,10 +279,11 @@ def _oauth_requirement(card: "RemoteCard") -> dict | None:
             "clientCredentials flow（tokenUrl），本 client 只支持 "
             "client-credentials，拒绝降级匿名发送")
     token_url = _validate_url(flow["tokenUrl"], "oauth tokenUrl")
-    # client_secret 只发给与 card 来源同 origin 的 token 端点；
-    # 无来源时至少与 card.url 同 origin（两者都是远端自报时，
-    # https 硬线在发送前再挡明文外发）。
-    _require_same_origin(
+    # client_secret 只发给与 card 来源同 origin 的 token 端点，
+    # 或用户显式 allowlist 列名的 https IdP origin；无来源时至少
+    # 与 card.url 同 origin（两者都是远端自报时，https 硬线在
+    # 发送前再挡明文外发）。
+    _require_token_origin(
         token_url, card.source_url or card.url, "oauth tokenUrl")
     _require_credential_transport(token_url, "oauth tokenUrl")
     return {"scheme": chosen, "token_url": token_url, "scopes": scopes}
@@ -520,18 +553,65 @@ def _validate_skills(raw: dict) -> list[dict]:
     return skills
 
 
+#: 能力开关字段：决定 client 是否敢用流式/push，必须是真布尔。
+_BOOL_CAPABILITIES = frozenset({"streaming", "pushNotifications"})
+
+
 def _validate_capabilities(raw: dict) -> dict:
+    """capabilities 校验：开关字段取严，未知字段容忍不采用。
+
+    真实 v1 card 的 capabilities 带 ``extensions`` 数组
+    （[{uri, description, required, params}]），此前「非布尔
+    整卡拒绝」会把合规 v1 card 拒之门外。口径：streaming /
+    pushNotifications 非布尔仍整卡拒绝（安全相关，不猜）；
+    extensions 校验形状后保留；其余未知字段容忍存在但不进
+    capabilities（不据此做任何能力判断）。
+    """
     caps_raw = raw.get("capabilities")
     capabilities: dict = {}
     if caps_raw is not None:
         if not isinstance(caps_raw, dict):
             raise A2AClientError("bad_shape", "card.capabilities 必须是对象")
         for k, v in caps_raw.items():
-            if not isinstance(v, bool):
-                raise A2AClientError(
-                    "bad_shape", f"card.capabilities.{k} 必须是布尔值")
-            capabilities[str(k)] = v
+            key = str(k)
+            if key in _BOOL_CAPABILITIES:
+                if not isinstance(v, bool):
+                    raise A2AClientError(
+                        "bad_shape",
+                        f"card.capabilities.{key} 必须是布尔值")
+                capabilities[key] = v
+            elif key == "extensions":
+                capabilities[key] = _validate_extensions(v)
+            elif isinstance(v, bool):
+                capabilities[key] = v
+            # 未知非布尔字段：容忍存在，不采用、不据此判能力。
     return capabilities
+
+
+def _validate_extensions(raw) -> list[dict]:
+    if not isinstance(raw, list):
+        raise A2AClientError(
+            "bad_shape", "card.capabilities.extensions 必须是列表")
+    extensions: list[dict] = []
+    for i, item in enumerate(raw):
+        if not isinstance(item, dict):
+            raise A2AClientError(
+                "bad_shape", f"capabilities.extensions[{i}] 必须是对象")
+        uri = _text(item.get("uri"))
+        if not uri:
+            raise A2AClientError(
+                "bad_shape", f"capabilities.extensions[{i}] 缺 uri")
+        required = item.get("required", False)
+        if not isinstance(required, bool):
+            raise A2AClientError(
+                "bad_shape",
+                f"capabilities.extensions[{i}].required 必须是布尔值")
+        extensions.append({
+            "uri": uri,
+            "description": _text(item.get("description")),
+            "required": required,
+        })
+    return extensions
 
 
 def _validate_oauth_flow(scheme_name: str, flow_name: str, flow, *,
@@ -549,7 +629,7 @@ def _validate_oauth_flow(scheme_name: str, flow_name: str, flow, *,
                 f"card.securitySchemes.{scheme_name}.flows."
                 "clientCredentials 缺 tokenUrl，拒绝采用")
         _validate_url(token_url, "oauth tokenUrl")
-        _require_same_origin(token_url, reference_url, "oauth tokenUrl")
+        _require_token_origin(token_url, reference_url, "oauth tokenUrl")
         scopes = flow.get("scopes")
         if scopes is not None and (
                 not isinstance(scopes, dict) or not all(
@@ -731,14 +811,16 @@ def _rpc(card: RemoteCard, method: str, params: dict, *,
          oauth_client_id_env: str = "",
          oauth_client_secret_env: str = "",
          oauth_scope: str = "") -> dict:
-    if not card.url:
+    endpoint = card.task_endpoint()
+    if not endpoint:
         raise A2AClientError(
             "bad_shape",
-            f"card {card.name!r} 没声明 url 端点，只能发现不能发任务")
-    _validate_url(card.url, "card.url")
-    _require_same_origin(card.url, card.source_url, "card.url")
+            f"card {card.name!r} 没声明任务端点（url/supportedInterfaces "
+            "均无 JSON-RPC 接口），只能发现不能发任务")
+    _validate_url(endpoint, "card 任务端点")
+    _require_same_origin(endpoint, card.source_url, "card 任务端点")
     if token_env:
-        _require_credential_transport(card.url, "card.url")
+        _require_credential_transport(endpoint, "card 任务端点")
     provider = _resolve_oauth(
         card, token_env=token_env,
         oauth_client_id_env=oauth_client_id_env,
@@ -747,7 +829,7 @@ def _rpc(card: RemoteCard, method: str, params: dict, *,
     rpc_id = uuid.uuid4().hex
     wire_method = _rpc_method(card, method)
     resp = _request_json(
-        card.url, method="POST", timeout=timeout, token_env=token_env,
+        endpoint, method="POST", timeout=timeout, token_env=token_env,
         oauth_provider=provider, extra_headers=_rpc_headers(card),
         payload={"jsonrpc": "2.0", "id": rpc_id,
                  "method": wire_method, "params": params})
@@ -939,11 +1021,10 @@ def _push_config(card: RemoteCard, push_notification) -> dict:
     # 不能由构造 push_notification 的 dict 自行声明。
     url = _validate_push_url(_text(push_notification.get("url")))
     if credential:
-        # 单一解析器产出规范 config 后统一判定：全部凭据别名形状
-        # （顶层 token/credentials_env/tokenEnv/authentication.*）
-        # 都在此收口。凭据随请求发给远端、远端再回发回调，两段
-        # 都只走 https 或真回环，明文 http 公网回调可截获重放。
-        _require_credential_transport(card.url, "card.url（push 凭据）")
+        # 单一解析器统一判定：全部凭据别名形状都在此收口。凭据随
+        # 请求发给远端、远端再回发回调，两段都只走 https/真回环。
+        _require_credential_transport(card.task_endpoint(),
+                                      "card 任务端点（push 凭据）")
         _require_credential_transport(url, "push_notification.url")
     config: dict = {"url": url}
     config_id = _text(push_notification.get("id")
@@ -1081,9 +1162,10 @@ def _stream_connect(card: RemoteCard, provider, token_env: str,
     else:
         auth = _auth_headers(token_env)
     req = urllib.request.Request(
-        card.url, method="POST",
+        card.task_endpoint(), method="POST",
         headers={"Accept": "text/event-stream",
-                 "Content-Type": "application/json", **auth},
+                 "Content-Type": "application/json",
+                 **_rpc_headers(card), **auth},
         data=body_bytes)
     return _urlopen(req, timeout=timeout)
 
@@ -1105,21 +1187,21 @@ def _open_stream_response(card: RemoteCard, provider, token_env: str,
                                    timeout, force_refresh=True)
     except urllib.error.HTTPError as exc:
         raise A2AClientError(
-            "http", f"POST {card.url} → HTTP {exc.code}（已收 0 个事件）",
+            "http", f"POST {card.task_endpoint()} → HTTP {exc.code}（已收 0 个事件）",
             status=exc.code) from exc
     except TimeoutError as exc:
         raise A2AClientError(
             "timeout",
-            f"POST {card.url} 连接超时（{timeout}s，已收 0 个事件）") from exc
+            f"POST {card.task_endpoint()} 连接超时（{timeout}s，已收 0 个事件）") from exc
     except urllib.error.URLError as exc:
         if isinstance(exc.reason, TimeoutError):
             raise A2AClientError(
                 "timeout",
-                f"POST {card.url} 连接超时（{timeout}s，已收 0 个事件）"
+                f"POST {card.task_endpoint()} 连接超时（{timeout}s，已收 0 个事件）"
             ) from exc
         raise A2AClientError(
             "network",
-            f"POST {card.url} 网络失败：{exc.reason}（已收 0 个事件）"
+            f"POST {card.task_endpoint()} 网络失败：{exc.reason}（已收 0 个事件）"
         ) from exc
     return resp
 
@@ -1308,16 +1390,18 @@ def send_task_stream(card: RemoteCard, text: str, *, skill_id: str = "",
             "unsupported",
             f"card {card.name!r} 未声明 capabilities.streaming=true，"
             "拒绝流式发送（不降级同步冒充）")
-    if not card.url:
+    endpoint = card.task_endpoint()
+    if not endpoint:
         raise A2AClientError(
             "bad_shape",
-            f"card {card.name!r} 没声明 url 端点，只能发现不能发任务")
+            f"card {card.name!r} 没声明任务端点（url/supportedInterfaces "
+            "均无 JSON-RPC 接口），只能发现不能发任务")
     if timeout <= 0:
         raise A2AClientError("bad_url", f"timeout 必须为正数：{timeout}")
-    _validate_url(card.url, "card.url")
-    _require_same_origin(card.url, card.source_url, "card.url")
+    _validate_url(endpoint, "card 任务端点")
+    _require_same_origin(endpoint, card.source_url, "card 任务端点")
     if token_env:
-        _require_credential_transport(card.url, "card.url")
+        _require_credential_transport(endpoint, "card 任务端点")
     params, message_id = _message_params(card, text, skill_id)
     provider = _resolve_oauth(
         card, token_env=token_env,
@@ -1325,7 +1409,8 @@ def send_task_stream(card: RemoteCard, text: str, *, skill_id: str = "",
         oauth_client_secret_env=oauth_client_secret_env,
         oauth_scope=oauth_scope, timeout=timeout)
     payload = {"jsonrpc": "2.0", "id": uuid.uuid4().hex,
-               "method": "message/stream", "params": params}
+               "method": _rpc_method(card, "message/stream"),
+               "params": params}
     body_bytes = json.dumps(payload, ensure_ascii=False).encode("utf-8")
     resp = _open_stream_response(card, provider, token_env, body_bytes,
                                  timeout)

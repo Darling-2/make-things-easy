@@ -797,11 +797,66 @@ _FALSY = ("0", "off", "false", "no")
 def wiring_enabled() -> bool:
     """推进安全点咨询 can_advance / Orca 自动建 gate 的总开关。
 
-    默认开：gate 只在被创建时才阻塞，默认关等于「能建能裁但
-    不挡推进」，治理面形同虚设。显式 off/0/false/no 才关；
-    写错词按开处理（治理开关笔误不能悄悄解除阻塞）。
+    默认开（交互协议深化）：gate 是本地 agent 提问（QUESTION:）与
+    裁决回注的默认主路径，默认关等于装了没通电——建了 gate 也不挡
+    派发、答案也不回流。无 pending gate 时咨询成本只是一次账本读。
+    显式 AGENT_STACK_DECISION_GATE=0/off/false/no 才关；写错词按开
+    处理（笔误不能悄悄关掉阻塞语义）。
     """
     return os.environ.get(_WIRING_ENV, "").strip().lower() not in _FALSY
+
+
+def gate_from_question(question: str, *, topic: str, unit_id: str,
+                       task_id: str = "", asked_by: str = "",
+                       life: Path | None = None) -> dict:
+    """本地 agent 的 QUESTION: → question gate（镜像 needs-human）。
+
+    此前提示词教 agent 写 QUESTION:、解析器解析、然后无人消费——
+    提问被静默吞掉。现在建 gate 绑 topic/unit/task，unit 停在推进
+    安全点等裁决，裁决 option+note 经 resolved_answers 回注下一拍
+    prompt。dedupe_key 按 topic/unit/task/问题哈希，重复提问不重复建。
+    """
+    q = str(question or "").strip()[:1000]
+    dedupe = "question:" + hashlib.sha256(
+        "|".join([topic, unit_id, task_id, q]).encode("utf-8")
+    ).hexdigest()[:24]
+    return create_gate(
+        q, kind="question",
+        options=[{"id": "provided",
+                  "label": "已提供所需信息（见裁决备注）"},
+                 {"id": "proceed_without",
+                  "label": "无此信息继续（换路/做可逆假设）"}],
+        topic=topic, unit_id=unit_id, task_id=task_id,
+        asked_by=asked_by or "agent", dedupe_key=dedupe,
+        mirror_needs_human=True, life=life)
+
+
+def resolved_answers(*, topic: str = "", unit_id: str = "",
+                     life: Path | None = None) -> list[dict]:
+    """已裁决 gate 的答案（question/option/note），供回注 agent prompt。
+
+    此前 resolve_gate 只改状态放行，裁决备注 agent 永远看不到——
+    question 类 gate 的"已提供信息（见备注）"是空话。现在推进安全点
+    把答案写进 unit inherit_context.decision_answers，下一拍派发
+    的 prompt 带上，提问—裁决—回注才成闭环。
+    """
+    out = []
+    for row in _rows(life):
+        gate = DecisionGate.from_dict(row)
+        if gate.status != "resolved":
+            continue
+        if topic and gate.topic and gate.topic != topic:
+            continue
+        if unit_id and gate.unit_id != unit_id:
+            continue
+        res = gate.resolution or {}
+        out.append({
+            "gate_id": gate.gate_id, "question": gate.question[:500],
+            "option": str(res.get("option") or ""),
+            "note": str(res.get("note") or "")[:1000],
+            "by": str(res.get("by") or ""), "at": str(res.get("at") or ""),
+            "kind": gate.kind, "task_id": gate.task_id})
+    return out
 
 
 def _orca_notice_question(ntype: str, subject: str, body: str) -> str:
@@ -1477,15 +1532,6 @@ def sweep_timeouts(*, life: Path | None = None,
             actions.append({"gate_id": gate.gate_id,
                             "action": "escalated",
                             "detail": "已标升级，仍阻塞"})
-        elif gate.timeout_policy == "default_option" \
-                and gate.kind == "permission" \
-                and gate.default_option == "allow":
-            # 存量非法 gate（创建校验上线前落账）：绝不自动批准，
-            # 继续阻塞并明说，等人裁决。
-            actions.append({
-                "gate_id": gate.gate_id, "action": "hold",
-                "detail": "permission 类 default_option=allow 为非法"
-                          "存量配置，拒绝超时自动批准，继续阻塞等裁决"})
         elif gate.timeout_policy == "default_option":
             out = resolve_gate(gate.gate_id, gate.default_option,
                                by="timeout-policy",

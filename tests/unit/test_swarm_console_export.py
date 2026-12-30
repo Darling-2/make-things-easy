@@ -71,7 +71,10 @@ def make_export(hist: Path, name: str, fmt: str,
     return path
 
 
-views_text = VIEWS.read_text(encoding="utf-8")
+# 实现已拆至 views_doctor/views_overview/views_contract，接线锚点读四文件拼接
+views_text = "".join((VIEWS.parent / _n).read_text(encoding="utf-8")
+                 for _n in ("views.py", "views_doctor.py",
+                            "views_overview.py", "views_contract.py"))
 html_text = HTML.read_text(encoding="utf-8")
 print("[A] 接线：exports 扫描 + dashboard 导出卡")
 check("视图扫约定目录并验文件头",

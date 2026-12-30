@@ -60,7 +60,7 @@ def _binding() -> dict:
 def _provider_base_url() -> str:
     """providers.json 里 magpie 条目的 base_url（单一事实源，回退默认值）。"""
     try:
-        from . import providers as _providers
+        import agent_stack.gateways.model.providers as _providers
         p = _providers.get("magpie")
         if p is not None and p.base_url:
             return p.base_url.rstrip("/")
@@ -354,7 +354,7 @@ def failure_verdict(out: str, session: str = "",
     与失败文本分类。读不到 route 时退回文本分类（unknown）。
     返回 `{verdict: busy|gone|unknown, evidence: {...}}`。
     """
-    from . import failure as _failure
+    import agent_stack.gateways.model.failure as _failure
     ev = _failure.classify(out or "")
     evidence: dict = {"kind": ev.kind, "route": None}
     verdict = "unknown"

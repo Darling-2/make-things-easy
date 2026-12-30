@@ -64,7 +64,10 @@ store = TopicStore(Path(tmp) / "topics")
 qroot = Path(tmp) / "queue"
 
 print("[A] 接线锚点")
-views_src = VIEWS.read_text(encoding="utf-8")
+# 实现已拆至 views_doctor/views_overview/views_contract，接线锚点读四文件拼接
+views_src = "".join((VIEWS.parent / _n).read_text(encoding="utf-8")
+                 for _n in ("views.py", "views_doctor.py",
+                            "views_overview.py", "views_contract.py"))
 html = HTML.read_text(encoding="utf-8")
 check("overview 第十五面 handoff 可选面",
       '"handoff", "orca", "topology")' in views_src

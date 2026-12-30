@@ -355,6 +355,12 @@ def next_due(*, eligible=None) -> dict | None:
     best_over = -1.0
     scale = _scale()
     for name, spec in TASKS.items():
+        # 本机专属脚本（如 probe-all.py，发布副本刻意排除）在新克隆上
+        # 不存在：跳过派发而不是每周期必失败一次。
+        _script = (spec.get("cmd") or [None, None])[1]
+        if _script and str(_script).endswith(".py") \
+                and not Path(str(_script)).exists():
+            continue
         age = _age_h(name, st)
         need = float(spec["every_h"]) * scale
         if name not in forced and age < need:

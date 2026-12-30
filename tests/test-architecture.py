@@ -642,6 +642,90 @@ check("check() 把隔离违反转成失败项（非静默）",
       and any("隔离面（legacy_retired）" in f for f in _neg_fails),
       str(_neg_fails[:4]))
 
+# 结构收敛新闸负向（2026-12-30）：相对导入/未知层 fail-closed + 豁免棘轮
+print("\n[A16c] arch-map fail-closed 与 hygiene 棘轮负向")
+_neg3 = Path(_tempfile.mkdtemp(prefix="archmap-fc-"))
+try:
+    _r3 = _neg3 / "src" / "agent_stack"
+    (_r3 / "flow").mkdir(parents=True)
+    (_r3 / "store").mkdir(parents=True)
+    (_r3 / "newlayer").mkdir(parents=True)
+    (_neg3 / "scripts").mkdir()
+    (_r3 / "flow" / "bad_rel_swarm.py").write_text(
+        "from ..apps.swarm import views\n", encoding="utf-8")
+    (_r3 / "store" / "bad_rel_layer.py").write_text(
+        "from .. import agents\n", encoding="utf-8")
+    (_r3 / "newlayer" / "bad.py").write_text(
+        "from agent_stack.apps import console\n", encoding="utf-8")
+    (_r3 / "stray_top.py").write_text("x = 1\n", encoding="utf-8")
+    (_r3 / "flow" / "bad_target.py").write_text(
+        "from agent_stack import newlayer\n", encoding="utf-8")
+    _old3, _am._ROOT = _am._ROOT, _neg3
+    try:
+        _iso3 = _am.scan_isolation()
+        _vio3 = _am.scan().get("violations") or []
+    finally:
+        _am._ROOT = _old3
+finally:
+    _shutil.rmtree(_neg3, ignore_errors=True)
+check("负向：相对导入 swarm 隔离面必须红",
+      any(v["rule"] == "swarm_isolation"
+          and v["file"].endswith("bad_rel_swarm.py") for v in _iso3),
+      str(_iso3))
+check("负向：from .. import agents 相对名反向依赖必须红",
+      any(v["file"].endswith("bad_rel_layer.py") for v in _vio3), str(_vio3))
+check("负向：未知新层未登记秩必须红（fail-closed）",
+      any(v["file"].endswith("newlayer/bad.py") for v in _vio3), str(_vio3))
+check("负向：顶层模块未登记 TOP_MODULE_RANK 必须红",
+      any(v["file"].endswith("stray_top.py") for v in _vio3), str(_vio3))
+check("负向：import 未登记层必须红",
+      any(v["file"].endswith("bad_target.py") for v in _vio3), str(_vio3))
+_neg4 = Path(_tempfile.mkdtemp(prefix="hygiene-ratchet-"))
+try:
+    (_neg4 / "src" / "agent_stack").mkdir(parents=True)
+    (_neg4 / "config").mkdir()
+    (_neg4 / "src" / "agent_stack" / "big.py").write_text(
+        "x = 1\n" * 1600, encoding="utf-8")
+    (_neg4 / "config" / "god-file-exemptions.json").write_text(
+        '{"src/agent_stack/big.py": {"max_lines": 1500, "reason": "t"},'
+        ' "src/agent_stack/gone.py": {"max_lines": 2000, "reason": "t"}}',
+        encoding="utf-8")
+    _ratchet = _hy.god_file_violations(_neg4)
+    check("负向：豁免文件增长超上限必须红",
+          any(v["file"].endswith("big.py") for v in _ratchet), str(_ratchet))
+    check("负向：豁免条目指向不存在文件必须红",
+          any(v["file"].endswith("gone.py") for v in _ratchet), str(_ratchet))
+    (_neg4 / "config" / "god-file-exemptions.json").write_text(
+        '{"src/agent_stack/big.py": {"max_lines": 9000, "reason": "t"}}',
+        encoding="utf-8")
+    check("负向：豁免上限高出实际超 30 行必须红（棘轮只许降）",
+          any(v["file"].endswith("big.py")
+              for v in _hy.god_file_violations(_neg4)),
+          str(_hy.god_file_violations(_neg4)))
+finally:
+    _shutil.rmtree(_neg4, ignore_errors=True)
+
+_neg5 = Path(_tempfile.mkdtemp(prefix="archmap-cycle-"))
+try:
+    (_neg5 / "src" / "agent_stack" / "flow").mkdir(parents=True)
+    (_neg5 / "src" / "agent_stack" / "flow" / "cyc_a.py").write_text(
+        "from agent_stack.flow import cyc_b\n", encoding="utf-8")
+    (_neg5 / "src" / "agent_stack" / "flow" / "cyc_b.py").write_text(
+        "from agent_stack.flow import cyc_a\n", encoding="utf-8")
+    _old5, _am._ROOT = _am._ROOT, _neg5
+    try:
+        _cyc = _am.scan_cycles()
+    finally:
+        _am._ROOT = _old5
+finally:
+    _shutil.rmtree(_neg5, ignore_errors=True)
+check("负向：新顶层 import 循环必须红（SCC 闸）",
+      any(set(v["modules"]) == {"agent_stack.flow.cyc_a",
+                                "agent_stack.flow.cyc_b"}
+          for v in _cyc), str(_cyc))
+check("循环闸正向：当前仓库无未登记 SCC",
+      not (_data.get("cycles") or []), str(_data.get("cycles")))
+
 print("\n" + "=" * 50)
 print(f"通过 {P} / 失败 {F}")
 if F:

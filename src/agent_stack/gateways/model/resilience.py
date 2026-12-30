@@ -25,7 +25,7 @@ import threading
 import time
 from dataclasses import dataclass, field
 
-from . import failure as _F
+import agent_stack.gateways.model.failure as _F
 
 IGNORE = "ignore"
 WAIT_RETRY = "wait_retry"

@@ -43,8 +43,10 @@ from __future__ import annotations
 import time
 from pathlib import Path
 
-from . import policy, providers, usage
-from . import probe as probe_mod
+import agent_stack.gateways.model.policy as policy
+import agent_stack.gateways.model.providers as providers
+import agent_stack.gateways.model.usage as usage
+import agent_stack.gateways.model.probe as probe_mod
 
 TIERS = ("light", "normal", "heavy")
 

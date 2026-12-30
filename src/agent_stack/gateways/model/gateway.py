@@ -19,7 +19,8 @@ import urllib.request
 import uuid
 from email.utils import parsedate_to_datetime
 
-from . import providers, usage
+import agent_stack.gateways.model.providers as providers
+import agent_stack.gateways.model.usage as usage
 from ...core import token_budget as _TB
 
 # 错误用前缀标记而不是抛异常：调用方遍布 pipeline/life/curiosity，
@@ -135,7 +136,7 @@ def _free_known(model: str, p) -> bool:
         return meta.get("free") is True
     prov = str(getattr(p, "name", "") or "")
     try:
-        from . import policy as _policy
+        import agent_stack.gateways.model.policy as _policy
         if prov:
             for e in _policy.entries():
                 if (str(e.get("model") or "") == model
@@ -346,7 +347,7 @@ class _Client:
         except Exception:  # noqa: BLE001  # noqa: swallow（计量失败不拖垮模型调用，账本行仍在）
             pass
         try:
-            from . import rateplan
+            import agent_stack.gateways.model.rateplan as rateplan
             rateplan.release(attempt_id, in_tok=in_tok, out_tok=out_tok)
         except Exception as exc:
             print(f"model reservation release failed: {type(exc).__name__}", file=sys.stderr)
@@ -372,7 +373,7 @@ class _Client:
         attempt_id = uuid.uuid4().hex
         if not via_magpie:
             try:
-                from . import rateplan
+                import agent_stack.gateways.model.rateplan as rateplan
                 timeout = max(1, min(timeout, rateplan.MAX_REQUEST_TIMEOUT_S))
                 why = rateplan.gate(model, self.name, agent=agent, kind=kind,
                                     attempt_id=attempt_id, timeout=timeout, probe=probe)
@@ -576,7 +577,7 @@ class Gateway:
             # 于是候选链**立刻 break**、`policy.fail()` 一次都不写。
             # 收工是我们自己的事，不该把健康的模型打进冷却。
             return f"{STOPPED_MARK} 停止中：不发模型调用（{why}）"
-        from . import policy as _policy
+        import agent_stack.gateways.model.policy as _policy
         if _policy.is_role_routed(model):
             # 选模权在我方：Magpie 的跨模型路由伪模型（auto:executor 等）
             # 不许进入任何请求——传明确模型 id 才能保证盲审家族与预算可控。
@@ -603,7 +604,7 @@ class Gateway:
         sid = ""
         client = None
         try:
-            from . import magpie as _MAGPIE
+            import agent_stack.gateways.model.magpie as _MAGPIE
             supply = _MAGPIE.resolve()
         except Exception as exc:  # noqa: BLE001（能力配置写坏 = fail-closed，不猜）
             return f"{ERR} CAPABILITY_CONFIG: {type(exc).__name__}: {exc}"

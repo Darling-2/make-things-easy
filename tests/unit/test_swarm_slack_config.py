@@ -127,7 +127,7 @@ def unit_checks() -> None:
     check("受理事件无过滤原因",
           TR.filter_reason(cfg, _event()) == "")
     check("非 slack 源 filter_reason 空串走通用文案",
-          TR.filter_reason(TR.TriggerConfig(name="p", kind="webhook"),
+          TR.filter_reason(TR.TriggerConfig(name="p", kind="webhook", allow_unsigned=True),
                            _event("message")) == "")
 
     print("[C] 配置解析两种写法")
@@ -167,7 +167,7 @@ def unit_checks() -> None:
               name="plain", kind="webhook",
               slack_events=("message",))))
     check("非 slack 源不声明（默认值）不误伤",
-          TR.TriggerConfig(name="plain", kind="webhook")
+          TR.TriggerConfig(name="plain", kind="webhook", allow_unsigned=True)
           .slack_events == TR.SLACK_EVENT_TYPES)
     check("配置列表空集拒绝",
           _raises(lambda: _load([_slack_row(slack_events=[])])))

@@ -142,7 +142,7 @@ LEDGER.unlink()
 
 print("\n[B] dispatch_event 三态落账")
 store = mk_store("dispatch")
-wh = TR.TriggerConfig(name="ci", kind="webhook")
+wh = TR.TriggerConfig(name="ci", kind="webhook", allow_unsigned=True)
 req1, res1 = TR.dispatch_event(
     wh, {"id": "evt-1", "title": "CI 红了", "body": BODY_MARKER},
     store=store)
@@ -162,7 +162,7 @@ check("正文/标题不进账本文件",
       BODY_MARKER not in LEDGER.read_text(encoding="utf-8")
       and "CI 红了" not in LEDGER.read_text(encoding="utf-8"))
 
-gh = TR.TriggerConfig(name="repo-issues", kind="github_issue")
+gh = TR.TriggerConfig(name="repo-issues", kind="github_issue", allow_unsigned=True)
 issue = {"action": "closed", "delivery_id": "d-9",
          "issue": {"number": 7, "title": "导出按钮没反应",
                    "body": "点击后无响应，需要修复并补测试",

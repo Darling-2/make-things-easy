@@ -316,11 +316,13 @@ def _accept(ctx, stage: Path, commands: list[str], state: JsonState,
         start = time.monotonic()
         if enabled:
             result = EXEC.run(argv, cwd=str(stage), capture_output=True, text=True,
-                              timeout=WS.topic_verify_timeout(ctx.store, ctx.unit))
+                              timeout=WS.topic_verify_timeout(ctx.store, ctx.unit),
+                              env=SANDBOX.verify_env(), exact_env=True)
         else:
             result = EXEC.run(cmd, cwd=str(stage), capture_output=True, text=True,
                               timeout=WS.topic_verify_timeout(ctx.store, ctx.unit),
-                              shell=True)
+                              shell=True, env=SANDBOX.verify_env(),
+                              exact_env=True)
         duration = time.monotonic() - start
         output = result.stdout + result.stderr
         row = {"cmd": cmd, "rc": result.returncode, "duration_s": duration,

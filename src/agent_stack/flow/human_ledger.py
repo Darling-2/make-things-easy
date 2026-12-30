@@ -60,9 +60,12 @@ def append_audit_row(life: Path | None, row: dict) -> bool:
     据此把动作报失败（做了没留痕不算闭环），不抛。
     """
     try:
+        from agent_stack.ports.obslog import redact
+        clean = {k: (redact(v) if isinstance(v, str) else v)
+                 for k, v in row.items()}
         ROT.append_ledger_line(
             audit_path(life),
-            json.dumps(row, ensure_ascii=False), fsync=True)
+            json.dumps(clean, ensure_ascii=False), fsync=True)
     except OSError:  # noqa: swallow（审计写失败由调用方报动作失败）
         return False
     return True

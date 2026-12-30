@@ -313,11 +313,19 @@ FORBIDDEN = re.compile(
 
 
 def refuse_reason(cmd: str) -> str | None:
-    """返回拒绝理由；可以跑就返回 None。"""
+    """返回拒绝理由；可以跑就返回 None。
+
+    特权词表 + 硬黑名单同一道闸：旧版 verify 只查词表，
+    ``rm -rf /`` 这类极端破坏命令不在词表里、非 Linux 裸跑时
+    直接以控制面权限执行。
+    """
     m = FORBIDDEN.search(cmd or "")
     if m:
         return (f"验证命令里出现特权/越界动作 `{m.group(1)}`，"
                 f"控制面不执行它（验证只该检查产物，不该改系统）")
+    hard = hard_deny_reason("verify", {"command": cmd or ""})
+    if hard:
+        return f"验证命令命中硬黑名单（{hard}），控制面不执行它"
     return None
 
 
@@ -332,8 +340,11 @@ HARD_DENY_PATTERNS: tuple[tuple[re.Pattern, str], ...] = (
      "不可逆递归删除根（--no-preserve-root）"),
     (re.compile(
         r"(?i)\brm\s+(?:-[a-zA-Z]+\s+)*-[a-zA-Z]*[rR][a-zA-Z]*\s+"
-        r"(?:-[a-zA-Z]+\s+)*(?:/|/\*|~|\$HOME)(?:\s|$|[;&|])"),
+        r"(?:-[a-zA-Z]+\s+)*(?:/|/\*|~/?|\$\{?HOME\}?/?|"
+        r"/(?:home|Users)/[^/\s]+/?)(?:\s|$|[;&|])"),
      "递归删除根目录/家目录"),
+    (re.compile(r"(?i)\bfind\s+/(?:\s|$)[^\n;&|]*-delete\b"),
+     "find 根目录删除"),
     (re.compile(r"(?i)(?:^|[;&|]\s*)(?:sudo\s+)?mkfs(?:\.[a-z0-9]+)?\b"),
      "格式化文件系统（mkfs）"),
     (re.compile(
@@ -341,16 +352,21 @@ HARD_DENY_PATTERNS: tuple[tuple[re.Pattern, str], ...] = (
         r"\bof=/dev/(?:sd|hd|vd|nvme|mmcblk|disk|rdisk)"),
      "dd 写块设备"),
     (re.compile(
-        r"(?i)(?:^|[;&|]\s*)>\s*/dev/(?:sd|hd|vd|nvme|mmcblk|disk|rdisk)"),
+        r"(?i)>\s*/dev/(?:sd|hd|vd|nvme|mmcblk|disk|rdisk)"),
      "覆写块设备"),
     (re.compile(r"(?i)\b(?:wipefs|shred)\b[^\n;&|]*/dev/"),
      "擦除块设备"),
     (re.compile(r"(?i)\b(?:fdisk|sfdisk|parted)\b[^\n;&|]*/dev/"),
      "改分区表"),
     (re.compile(
-        r"(?i)(?:^|[;&|]\s*)(?:sudo\s+)?(?:shutdown|reboot|poweroff|halt)\b"
-        r"(?:\s|$)"),
+        r"(?i)(?:^|[;&|]\s*)(?:sudo\s+)?(?:/[\w./-]*/)?"
+        r"(?:shutdown|reboot|poweroff|halt)\b(?:\s|$)"),
      "系统关机/重启"),
+    (re.compile(r"(?i)(?:^|[;&|]\s*)(?:sudo\s+)?init\s+[06]\b"),
+     "系统关机/重启（init）"),
+    (re.compile(
+        r"(?i)\bsystemctl\s+(?:poweroff|reboot|halt|kexec)\b"),
+     "系统关机/重启（systemctl）"),
     (re.compile(
         r"(?i)\bchmod\s+(?:-[a-zA-Z]*R[a-zA-Z]*\s+)?0?777\s+/(?:\s|$|[;&|])"),
      "把根目录权限改成 777"),
@@ -363,13 +379,31 @@ def hard_deny_reason(tool: str, arguments=None) -> str:
 
     只看命令类参数（command/cmd/script/shell），**不依赖审批开关或策略
     配置**——`approval=off` / 配置 allow 规则时命中照样拒绝。
+    嵌套 dict 与数组形命令同样扫（MCP 工具常把命令藏在
+    ``{"args": {"command": …}}`` 或 ``{"command": ["rm", …]}``，
+    旧版只看顶层字符串等于没扫）。
     """
-    args = arguments if isinstance(arguments, dict) else {}
-    texts = []
-    for key in _HARD_DENY_ARG_KEYS:
-        val = args.get(key)
-        if isinstance(val, str) and val.strip():
-            texts.append(val)
+    texts: list[str] = []
+
+    def _collect(node, depth: int = 0) -> None:
+        if depth > 6:
+            return
+        if isinstance(node, dict):
+            for key, val in node.items():
+                if str(key).lower() in _HARD_DENY_ARG_KEYS:
+                    if isinstance(val, str) and val.strip():
+                        texts.append(val)
+                    elif isinstance(val, (list, tuple)):
+                        texts.append(" ".join(str(x) for x in val))
+                    else:
+                        _collect(val, depth + 1)
+                else:
+                    _collect(val, depth + 1)
+        elif isinstance(node, (list, tuple)):
+            for item in node:
+                _collect(item, depth + 1)
+
+    _collect(arguments if isinstance(arguments, dict) else {})
     for text in texts:
         for pat, why in HARD_DENY_PATTERNS:
             if pat.search(text):
@@ -646,6 +680,29 @@ def _overlay_ok() -> bool:
             except (OSError, subprocess.SubprocessError):
                 _OVERLAY_OK = False
     return _OVERLAY_OK
+
+
+#: verify/acceptance 子进程的 env 白名单（模型产出的命令不拿宿主密钥）。
+_VERIFY_ENV_KEYS = (
+    "PATH", "HOME", "SHELL", "LANG", "LC_ALL", "LC_CTYPE", "TZ", "TERM",
+    "USER", "LOGNAME", "TMPDIR", "TEMP", "TMP", "PYTHONPATH",
+    "VIRTUAL_ENV", "PYTHONIOENCODING", "PYTHONUTF8", "SystemRoot", "WINDIR", "COMSPEC", "PATHEXT",
+    "APPDATA", "LOCALAPPDATA", "USERPROFILE", "PROGRAMFILES",
+    "PROGRAMDATA", "NUMBER_OF_PROCESSORS", "PROCESSOR_ARCHITECTURE",
+)
+
+
+def verify_env() -> dict[str, str]:
+    """模型产出命令（verify/acceptance）的精确环境：白名单，无宿主密钥。
+
+    bwrap 内有 --clearenv 兜底，但非 Linux 裸跑时旧版继承全量
+    os.environ，一条 ``env`` 验收命令即可读走全部密钥。
+    """
+    _keys = {k.lower() for k in _VERIFY_ENV_KEYS}
+    out = {k: v for k, v in os.environ.items() if k.lower() in _keys}
+    out["PYTHONUNBUFFERED"] = "1"
+    out["PYTHONDONTWRITEBYTECODE"] = "1"
+    return out
 
 
 def wrap(cmd: str, wd: Path, writable_wd: bool = True, *,

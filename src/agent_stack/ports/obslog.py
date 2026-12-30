@@ -101,17 +101,46 @@ KEY_EVENT_PREFIXES = (
     "autonomy.tick", "sandbox.",
 )
 
-# 密钥形状模式的唯一地基（transcripts/audit/mcp_tools 共用，见
+# 密钥形状模式的唯一地基（transcripts/audit/mcp_tools/masking 共用，见
 # 模块 docstring）。每条带替换串：保留键名/结构供复盘，只打码值。
-_SECRET_KEY = (
-    r"api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|"
-    r"id[_-]?token|client[_-]?secret|private[_-]?key|password|passwd|"
-    r"secret|token|x-api-key|x-auth-token")
+# 键名按「段」判：OPENAI_API_KEY / DASH_TOKEN / AWS_SECRET_ACCESS_KEY /
+# MY_PASSWORD 这类 env 名形的敏感段在中间或结尾，旧版只认键名恰好以
+# 敏感词开头（\b 在下划线前不成立），env dump 全线漏打码。
+# *_key 结尾默认敏感（GATEWAY_KEY），仅明确的非凭据键名豁免
+# （sort_key/cache_key/public_key…）；monkey/keyboard 这类无分隔符的
+# 普通词不命中（段必须被 [_-] 或键名边界界定）。
+_BENIGN_KEY_PREFIX = (
+    r"sort|cache|primary|foreign|public|partition|shard|row|column|"
+    r"index|unique|composite|natural|surrogate|routing|lookup|dict|map|"
+    r"hot|cold|group|order")
+_SECRET_SEGMENT = (
+    r"api[_-]?key|access[_-]?key|secret[_-]?key|private[_-]?key|"
+    r"client[_-]?secret|access[_-]?token|refresh[_-]?token|"
+    r"auth[_-]?token|id[_-]?token|password|passwd|secret|token|"
+    r"credentials?|x-api-key|x-auth-token")
+# 完整键名（可带任意前后段）：供 KV 模式与 masking 共用，单一来源。
+SECRET_KEY_PATTERN = (
+    r"(?:(?!(?:(?:" + _BENIGN_KEY_PREFIX + r")[_-]key)(?![A-Za-z0-9]))"
+    r"(?:[A-Za-z0-9]+[_-])*(?:(?:" + _SECRET_SEGMENT + r")"
+    r"(?:[_-][A-Za-z0-9]+)*|key))")
+_SECRET_KEY = SECRET_KEY_PATTERN
+# 已知厂商 token 前缀（单一来源，masking 共用）。
+VENDOR_TOKEN_PATTERN = (
+    r"(?:sk-[A-Za-z0-9_-]{8,}|gh[pousr]_[A-Za-z0-9]{8,}|"
+    r"github_pat_[A-Za-z0-9_]{8,}|(?:AKIA|ASIA)[0-9A-Z]{12,}|"
+    r"xox[baprs]-[A-Za-z0-9-]{10,}|AIza[0-9A-Za-z_-]{20,}|"
+    r"glpat-[A-Za-z0-9_-]{16,}|npm_[A-Za-z0-9]{20,}|"
+    r"gsk_[A-Za-z0-9]{16,}|hf_[A-Za-z0-9]{16,}|r8_[A-Za-z0-9]{16,}|"
+    r"xai-[A-Za-z0-9]{16,}|pplx-[A-Za-z0-9]{16,}|"
+    r"dop_v1_[A-Za-z0-9]{16,}|shpat_[A-Za-z0-9]{16,}|"
+    r"ya29\.[A-Za-z0-9_-]{16,}|sq0atp-[A-Za-z0-9_-]{16,})")
 _SECRET_PATTERNS: list[tuple[re.Pattern, str]] = [
     # 私钥块整段（含跨行）——必须最先，免得内部行被其它模式切碎。
+    # 截断块（无 END，日志截尾常见）同样整段打码到文末/空行。
     (re.compile(
         r"-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?"
-        r"-----END [A-Z ]*PRIVATE KEY-----"), "[REDACTED]"),
+        r"(?:-----END [A-Z ]*PRIVATE KEY-----|(?=\n[ \t]*\n)|$)"),
+     "[REDACTED]"),
     # Authorization: Bearer/Basic/Token …（含 JSON 形 "Authorization": "…"）
     (re.compile(
         r"(?i)([\"']?authorization[\"']?\s*[:=]\s*[\"']?"
@@ -125,14 +154,30 @@ _SECRET_PATTERNS: list[tuple[re.Pattern, str]] = [
     (re.compile(
         r"(?i)([\"'](?:set-)?cookie[\"']\s*:\s*[\"'])[^\"']*([\"'])"),
      r"\1[REDACTED]\2"),
-    # JSON / 带引号键值："api_key": "…"、'password': '…'、x-api-key: "…"
+    # 裸 Bearer/Basic 凭据（无 Authorization 键名时）。
     (re.compile(
-        r"(?i)([\"']?(?:" + _SECRET_KEY + r")[\"']?\s*[:=]\s*[\"'])"
-        r"[^\"']*([\"'])"), r"\1[REDACTED]\2"),
-    # 无引号键值：api_key=… / password: …
-    (re.compile(
-        r"(?i)\b((?:" + _SECRET_KEY + r")\s*[:=]\s*)[^\s\"',;}\]]+"),
+        r"(?i)(\b(?:bearer|basic)\s+)[A-Za-z0-9._~+/=-]{8,}"),
      r"\1[REDACTED]"),
+    # JSON / 带引号键值："api_key": "…"、'OPENAI_API_KEY': '…'。
+    # 键名左侧须是引号或非键名字符，防 xapi_key 这类粘连误判。
+    (re.compile(
+        r"(?i)([\"'](?:" + _SECRET_KEY + r")[\"']\s*[:=]\s*[\"'])"
+        r"[^\"']*([\"'])"), r"\1[REDACTED]\2"),
+    (re.compile(
+        r"(?i)(?<![A-Za-z0-9_-])((?:" + _SECRET_KEY + r")\s*[:=]\s*[\"'])"
+        r"[^\"']*([\"'])"), r"\1[REDACTED]\2"),
+    # 无引号键值：OPENAI_API_KEY=… / DASH_TOKEN=… / password: …
+    (re.compile(
+        r"(?i)(?<![A-Za-z0-9_-])((?:" + _SECRET_KEY + r")\s*[:=]\s*)"
+        r"[^\s\"',;}\]&]+"),
+     r"\1[REDACTED]"),
+    # home 路径用户名（结构保留）：C:\Users\<名>\…、/home/<名>/…、
+    # /Users/<名>/…、UNC \\host\Users\<名>\…。用户名进转录/账本/交付
+    # 即个人信息，且 doctor diff 旧版漏 Windows 形。
+    (re.compile(r"(?i)([A-Za-z]:\\Users\\)[^\\/\s\"']+"), r"\1[REDACTED]"),
+    (re.compile(r"(\\\\[^\\\s\"']+\\Users\\)[^\\/\s\"']+"),
+     r"\1[REDACTED]"),
+    (re.compile(r"(/(?:home|Users)/)[^/\s\"']+"), r"\1[REDACTED]"),
     # URL query 密钥：?key=…&token=…（保留参数名供复盘）
     (re.compile(
         r"(?i)([?&](?:api[_-]?key|access[_-]?token|auth[_-]?token|"
@@ -146,20 +191,14 @@ _SECRET_PATTERNS: list[tuple[re.Pattern, str]] = [
         r"\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\."
         r"[A-Za-z0-9_-]{8,}\b"), "[REDACTED]"),
     # 已知厂商 token 前缀
-    (re.compile(
-        r"\b(?:sk-[A-Za-z0-9_-]{8,}|ghp_[A-Za-z0-9]{8,}|"
-        r"github_pat_[A-Za-z0-9_]{8,}|AKIA[0-9A-Z]{12,}|"
-        r"xox[baprs]-[A-Za-z0-9-]{10,}|AIza[0-9A-Za-z_-]{20,}|"
-        r"glpat-[A-Za-z0-9_-]{16,}|npm_[A-Za-z0-9]{20,})\b"),
-     "[REDACTED]"),
+    (re.compile(r"\b" + VENDOR_TOKEN_PATTERN + r"\b"), "[REDACTED]"),
 ]
-# 敏感键名按词界判：input_tokens/output_tokens 是计数不是凭据，
-# 子串匹配会误打码；token_value/api_key 这类仍整值打码。
+# 敏感键名按段判：input_tokens/output_tokens 是计数不是凭据（tokens
+# 复数段不算 token 段）；OPENAI_API_KEY/DASH_TOKEN/GATEWAY_KEY 整值
+# 打码；sort_key/cache_key/public_key 等明确非凭据键名豁免。
 _SENSITIVE_KEY = re.compile(
-    r"(?i)(?:^|[_-])(?:api[_-]?key|access[_-]?token|refresh[_-]?token|"
-    r"auth[_-]?token|id[_-]?token|client[_-]?secret|private[_-]?key|"
-    r"password|passwd|secret|token|authorization|cookie|x-api-key)"
-    r"(?:$|[_-])")
+    r"(?i:^(?:" + SECRET_KEY_PATTERN + r")$|"
+    r"(?:^|[_-])(?:authorization|cookie)(?:$|[_-]))")
 
 _lock = threading.Lock()
 _counters: dict[tuple[str, tuple[tuple[str, str], ...]], float] = {}
@@ -168,6 +207,27 @@ _persist_path_loaded: str | None = None
 _persist_mtime: float = 0.0
 _configured_sig: tuple[str, str] | None = None
 _handler: logging.Handler | None = None
+
+
+def open_secure_append(path, *, binary: bool = False,
+                       read_write: bool = False):
+    """账本/事件文件安全追加打开：O_NOFOLLOW + 0600 + fchmod 收紧。
+
+    旧版各账本默认 mode 打开，umask 022 即 0644——转录 0600 的
+    口径没贯彻到账本面。已存在的宽权限文件也 fchmod 收紧。
+    Windows 无 POSIX 位，fchmod 尽力而为（ACL 面另行明示）。
+    """
+    flags = ((os.O_RDWR if read_write else os.O_WRONLY)
+             | os.O_CREAT | os.O_APPEND
+             | getattr(os, "O_NOFOLLOW", 0))
+    fd = os.open(path, flags, 0o600)
+    try:
+        os.fchmod(fd, 0o600)
+    except (OSError, AttributeError):  # noqa: swallow（Windows 无 POSIX 位，尽力而为）
+        pass
+    if binary:
+        return os.fdopen(fd, "a+b")
+    return os.fdopen(fd, "a", encoding="utf-8")
 
 
 def redact(text: str) -> str:
@@ -364,7 +424,7 @@ def _persist_row(row: dict) -> None:
     try:
         from agent_stack.ports import filelock as _fl
         path.parent.mkdir(parents=True, exist_ok=True)
-        with path.open("a", encoding="utf-8") as fh:
+        with open_secure_append(path) as fh:
             _fl.lock(fh)
             try:
                 fh.write(json.dumps(row, ensure_ascii=False, default=str)

@@ -293,7 +293,8 @@ def main() -> int:
                if json.loads(line)["kind"] == "point"][:3]
               == ["=2+2", "@SUM(A1)", "-cmd"])
         check("skipped 原因脱敏后保留可读尾段",
-              "…/pw.txt" in erows[-1]["skipped_reason"]
+              "pw.txt" in erows[-1]["skipped_reason"]
+              and "/home/user" not in erows[-1]["skipped_reason"]
               and fake_secret not in erows[-1]["skipped_reason"])
 
         # 清单封顶

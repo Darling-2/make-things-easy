@@ -224,7 +224,7 @@ def unit_checks() -> None:
           _raises(lambda: TR.TriggerConfig(
               name="x", kind="github_issue", secret_env=SECRET_ENV,
               signature_scheme="slack")))
-    generic = TR.TriggerConfig(name="plain", kind="webhook")
+    generic = TR.TriggerConfig(name="plain", kind="webhook", allow_unsigned=True)
     req = TR.normalize(generic, dict(GENERIC))
     check("空 scheme 通用形状行为不变",
           req is not None and req.request_id == "trigger:plain:evt-1")

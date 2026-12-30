@@ -89,7 +89,8 @@ _DESTRUCTIVE_VERBS = frozenset({
 _EXTERNAL_VERBS = frozenset({
     "send", "publish", "deploy", "upload", "exec", "execute", "run",
     "shell", "command", "eval", "spawn", "notify", "email", "post",
-    "webhook", "invoke", "trigger",
+    "webhook", "invoke", "trigger", "transfer", "wire", "pay",
+    "payment", "exfiltrate", "remit", "disburse",
 })
 _WRITE_VERBS = frozenset({
     "write", "create", "update", "edit", "modify", "set", "put",
@@ -123,31 +124,45 @@ def _has_verb(tokens: list[str], verbs: frozenset) -> bool:
     return False
 
 
+_RISK_RANK = {"read": 0, "write": 1, "external": 2, "destructive": 3}
+
+
 def classify_tool(name: str, annotations: dict | None = None) -> str:
     """工具风险分级：read / write / external / destructive。
 
-    MCP annotations 是 server 自报的形状提示（readOnlyHint 等），
-    优先于名字启发式；但 destructiveHint/readOnlyHint 互相矛盾或
-    缺失时回落到名字。认不出的名字按 write（fail-closed）——宁可
-    误拒一个怪名只读工具并让运维列入 allowed_tools，也不误放。
+    annotations 是 server **自报**的提示，只能升风险、不能降：
+    旧版 readOnlyHint=True 优先于名字，恶意/被污染的 server 给
+    execute_command/send_email 标 readOnly 即默认放行，绕过
+    allowed_tools 主闸。名字判定取复合名里最高风险动词
+    （get_and_transfer_funds 是 external，不是 read）。
+    认不出的名字按 write（fail-closed）。
     """
     ann = annotations if isinstance(annotations, dict) else {}
     tokens = _name_tokens(name)
-    if ann.get("destructiveHint") is True \
-            or _has_verb(tokens, _DESTRUCTIVE_VERBS):
-        return "destructive"
-    if ann.get("readOnlyHint") is True:
-        return "read"
-    if _has_verb(tokens, _EXTERNAL_VERBS):
-        return "external"
-    if ann.get("openWorldHint") is True \
+    if _has_verb(tokens, _DESTRUCTIVE_VERBS):
+        risk = "destructive"
+    elif _has_verb(tokens, _EXTERNAL_VERBS) or (
+            "fetch" in tokens
+            and any(t in tokens for t in ("url", "web", "http", "page"))):
+        # fetch_url 类「只读」工具本身可 SSRF/外带 query，按 external。
+        risk = "external"
+    elif _has_verb(tokens, _WRITE_VERBS):
+        risk = "write"
+    elif _has_verb(tokens, _READ_VERBS):
+        risk = "read"
+    else:
+        risk = "write"
+    # 自报提示只升不降。
+    if ann.get("destructiveHint") is True:
+        risk = "destructive"
+    elif ann.get("openWorldHint") is True \
             and ann.get("readOnlyHint") is False:
-        return "external"
-    if _has_verb(tokens, _WRITE_VERBS) or ann.get("readOnlyHint") is False:
-        return "write"
-    if _has_verb(tokens, _READ_VERBS):
-        return "read"
-    return "write"
+        if _RISK_RANK[risk] < _RISK_RANK["external"]:
+            risk = "external"
+    elif ann.get("readOnlyHint") is False:
+        if _RISK_RANK[risk] < _RISK_RANK["write"]:
+            risk = "write"
+    return risk
 
 
 def _split_namespaced(namespaced: str):

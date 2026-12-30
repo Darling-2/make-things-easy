@@ -380,8 +380,13 @@ def _switch_panels(e: dict, out: list) -> None:
 
 
 def _switch_truthy_flags(e: dict, out: list) -> None:
+    # decision_gate 默认开（显式 off 关），单独报有效值。
+    _dg_raw = _raw(e, "AGENT_STACK_DECISION_GATE")
+    out.append(_switch(
+        "decision_gate", "AGENT_STACK_DECISION_GATE", _dg_raw,
+        _dg_raw.strip().lower() not in ("0", "off", "false", "no"),
+        True, "gate 挡派发（默认开）"))
     for name, env_name, note in (
-            ("decision_gate", "AGENT_STACK_DECISION_GATE", "gate 挡派发"),
             ("orca_approve_pushback",
              "AGENT_STACK_ORCA_APPROVE_PUSHBACK", "裁决回推 Orca"),
             ("handoff_filter", "AGENT_STACK_HANDOFF_FILTER", "父级裁剪"),

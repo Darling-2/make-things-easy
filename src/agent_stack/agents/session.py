@@ -689,19 +689,38 @@ def _build_session_env(*, role: str, topic_k: str, skey: str,
         except Exception:  # noqa: swallow（供应商环境变量拿不到就用当前环境起会话）
             pass
 
-    runner_env = env
+    # runner_env 是信任边界：无论沙箱与否都只给白名单。旧版非沙箱
+    # （macOS/Windows auto 降级）把全量宿主 env 交给 agent CLI，
+    # DASH_TOKEN/云厂商 key 一次 env 即外带。运维确需透传的宿主
+    # 变量在 manifest 里显式声明 env_passthrough（点名才给）。
+    passthrough = {
+        str(k) for k in (manifest.get("env_passthrough") or [])
+        if isinstance(k, str) and k}
+    allowed = {
+        "PATH", "HOME", "SHELL", "LANG", "LC_ALL", "LC_CTYPE", "TZ", "TERM",
+        "USER", "LOGNAME", "TMPDIR", "TEMP", "TMP",
+        "PYTHONUNBUFFERED", "PYTHONPATH", "VIRTUAL_ENV",
+        "PYTHONIOENCODING", "PYTHONUTF8",
+        "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME",
+        "CODEX_HOME", "CLAUDE_CONFIG_DIR", "HERMES_HOME",
+        # Windows 进程起动必需（无密钥语义）
+        "SystemRoot", "WINDIR", "COMSPEC", "PATHEXT", "APPDATA",
+        "LOCALAPPDATA", "USERPROFILE", "PROGRAMFILES", "PROGRAMDATA",
+        "NUMBER_OF_PROCESSORS", "PROCESSOR_ARCHITECTURE",
+        "AGENT_STACK_HOME", "AGENT_STACK_TOPICS",
+        "AGENT_STACK_DEPTH", "AGENT_STACK_SELF",
+        "AGENT_STACK_TOOL_APPROVAL",
+        "AGENT_STACK_TOOL_APPROVAL_CONFIG", "AGENT_STACK_TOPIC",
+        "AGENT_STACK_SESSION_KEY", "AGENT_STACK_SESSION_STALL_S",
+        *provider_env, *passthrough,
+    }
+    # Windows env 键大小写不一（Path/SystemRoot）：按小写匹配，
+    # 保留原键名。旧版精确匹配把 Path 挡在白名单外，子进程起不来。
+    _allowed_lower = {k.lower() for k in allowed}
+    runner_env = {k: v for k, v in env.items()
+                  if k.lower() in _allowed_lower}
     if sandbox:
         from agent_stack.runtime import sandbox as SANDBOX
-        allowed = {
-            "PATH", "HOME", "SHELL", "LANG", "LC_ALL", "LC_CTYPE", "TZ", "TERM",
-            "PYTHONUNBUFFERED", "PYTHONPATH", "VIRTUAL_ENV", "TMPDIR",
-            "AGENT_STACK_HOME", "AGENT_STACK_DEPTH", "AGENT_STACK_SELF",
-            "AGENT_STACK_TOOL_APPROVAL",
-            "AGENT_STACK_TOOL_APPROVAL_CONFIG", "AGENT_STACK_TOPIC",
-            "AGENT_STACK_SESSION_KEY", "AGENT_STACK_SESSION_STALL_S",
-            *provider_env,
-        }
-        runner_env = {k: v for k, v in env.items() if k in allowed}
         runner_env[SANDBOX.SANDBOXED_ENV] = "1"
         runner_env["AGENT_STACK_SANDBOX_POLICY"] = "quad-v1"
         runner_env["PYTHONDONTWRITEBYTECODE"] = "1"
@@ -711,8 +730,7 @@ def _build_session_env(*, role: str, topic_k: str, skey: str,
         _stall = _SP.stall_s()
         if _stall > 0 and "AGENT_STACK_SESSION_STALL_S" not in env:
             env["AGENT_STACK_SESSION_STALL_S"] = str(_stall)
-            if not sandbox:
-                runner_env["AGENT_STACK_SESSION_STALL_S"] = str(_stall)
+            runner_env["AGENT_STACK_SESSION_STALL_S"] = str(_stall)
     except Exception:  # noqa: BLE001  # noqa: swallow（读不到旋钮 = 看门狗关，退回总超时）
         pass
     return env, runner_env

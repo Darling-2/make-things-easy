@@ -569,12 +569,28 @@ try:
                 workers = [pool.submit(worker) for _ in range(8)]
             try:
                 admission = [events.get(timeout=60) for _ in range(8)]
-                check(f"并发 processes={processes} cap={cap} HTTP 不超发", admission.count("http") == cap
-                      and admission.count("blocked") == 8 - cap,
-                      f"{admission} reject_reasons={rejects[:4]} last_trace={rateplan.LAST_ERRORS[-2:]}")
+                allowed = admission.count("http")
+                detail_bad = (f"{admission} reject_reasons={rejects[:4]} "
+                              f"last_trace={rateplan.LAST_ERRORS[-2:]}")
+                check(f"并发 processes={processes} cap={cap} HTTP 不超发", allowed == cap
+                      and admission.count("blocked") == 8 - cap, detail_bad)
                 done.set()
-                final = [events.get(timeout=60) for _ in range(cap)]
-                check(f"并发 processes={processes} cap={cap} 允许请求完成", final == ["ok"] * cap, str(final))
+                # 前置放行数不匹配时不再盲等 cap 个完成事件 60s 后抛
+                # queue.Empty 把真正的拒绝原因/traceback 淹没；直接把
+                # 失败记到 check 并让 finally 收尾。放行数匹配时严格等待
+                # 全部 cap 个完成事件并断言都是 ok。
+                if allowed != cap:
+                    check(f"并发 processes={processes} cap={cap} 允许请求完成",
+                          False, f"allowed={allowed}/{cap} {detail_bad}")
+                else:
+                    try:
+                        final = [events.get(timeout=60) for _ in range(cap)]
+                    except queue.Empty:
+                        check(f"并发 processes={processes} cap={cap} 允许请求完成",
+                              False, f"等待完成事件超时 {detail_bad}")
+                    else:
+                        check(f"并发 processes={processes} cap={cap} 允许请求完成",
+                              final == ["ok"] * cap, str(final))
             finally:
                 done.set()
                 if processes:

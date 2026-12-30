@@ -118,8 +118,14 @@ os.environ["SystemRoot"] = "C:\\Windows"
 _env, _runner = _build_session_env(
     role="executor", topic_k="t", skey="s", session=None,
     manifest_local=True, manifest={}, sandbox=False, log=lambda m: None)
-check("runner env keeps Path variant", "Path" in _runner)
-check("runner env keeps SystemRoot", "SystemRoot" in _runner)
+_path_val = next((v for k, v in os.environ.items() if k.upper() == "PATH"), "")
+check("runner env keeps Path variant",
+      any(k.upper() == "PATH" and _runner[k] == _path_val for k in _runner))
+_sysroot = next((v for k, v in os.environ.items()
+                 if k.upper() == "SYSTEMROOT"), "")
+check("runner env keeps SystemRoot",
+      any(k.upper() == "SYSTEMROOT" and _runner[k] == _sysroot
+          for k in _runner))
 check("env_passthrough not blanket", "DASH_TOKEN" not in _runner)
 
 from agent_stack.agents.drivers.local import run_process  # noqa: E402

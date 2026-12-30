@@ -980,13 +980,15 @@ def _reserve_with_retry(model: str, provider: str, attempt_id: str,
     高并发/Windows 下文件锁与原子替换偶发 PermissionError/OSError：这类
     存储瞬态不是上游限速，直接 fail-closed 成 "reservation unavailable"
     会把没超额的请求误拦（test-rateplan 并发实测偶发 8 拒 1）。
-    - 只对 OSError 做短退避重试（0.05/0.15/0.3s）；真正限额违规返回的
-      violations 列表原样立即返回，绝不重试绕过限速；
+    - 只对 OSError 做有界退避重试（0.05/0.1/0.2/0.4/0.8/1.5s，总 ≤3.05s）；
+      高负载 Windows CI 上临时文件创建/替换可能被系统扫描等短暂占用，原
+      0.5s 预算偶发仍不够；真正限额违规返回的 violations 列表原样立即返回，
+      绝不重试绕过限速；
     - 若上一次调用其实已把租约落盘、只是收尾 unlock/close 抛了 OSError，
       重试会撞 'duplicate attempt_id'：这是本次同一请求自己写的占位，
       视为已取得租约返回 []（attempt_id 由调用方按次新生成，不与他人撞）。
     """
-    delays = (0.05, 0.15, 0.3)
+    delays = (0.05, 0.1, 0.2, 0.4, 0.8, 1.5)
     for attempt in range(len(delays) + 1):
         try:
             return _reserve(model, provider, attempt_id, timeout, enforce)

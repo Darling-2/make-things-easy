@@ -1,7 +1,7 @@
 # 入口清单（manifest）
 
 新增/删除入口必须同步本表；`python3 scripts/entrypoint-check.py` 校验。
-核对基线：2026-12-30（main 134faab / v6.86.0）；校验范围含 manifest 条目
+核对基线：2026-12-30（v6.87.0）；校验范围含 manifest 条目
 is_file、`bin/agent-stack` 与 `launchd/` plist、`systemd/` 单元的反向引用
 登记、pyproject `[project.scripts]` 入口可解析且登记、脚本 `src` 路径引导。
 本机专属引用（发布副本排除）登记在 entrypoint-check 的 `LOCAL_ONLY_REFS`

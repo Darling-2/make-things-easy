@@ -8,7 +8,7 @@
 
 面向 Linux / macOS / Windows（三平台原生 OS 沙箱、原生用户服务、原生进程/判活/文件锁/资源指标；
 Linux 另含 Raspberry Pi 模板）的**递归单元式多智能体交付系统**
-（agent-stack v6.86.0）。`sandbox: auto` 在三平台都要求各自原生沙箱，缺后端即 fail-closed，
+（agent-stack v6.87.0）。`sandbox: auto` 在三平台都要求各自原生沙箱，缺后端即 fail-closed，
 不静默降级为无沙箱执行。
 一条目标进入系统后成为 Topic，由根 Unit 先探索、再决定拆分；子 Unit 递归执行，
 所有 Unit 共用**一个项目级隔离工作区**，逐层过 C1/C2/E1/C3/C4 检查并向上汇总，

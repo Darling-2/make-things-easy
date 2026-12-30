@@ -30,7 +30,7 @@
 - [能力上限与分解质量：计量/接地信号/经济学闸门/equal-budget 对照](CAPABILITY_CEILING_ZH.md)
 - [多路并发稳定供应：加权并发池、供应商/设备并发与节奏、事件级判活、当轮改派、持久化与运维](SUPPLY_STABILITY_ZH.md)
 - [企业级可靠性与安全专题：审计 P0、四批修复、行为变更与未证明项](RELIABILITY_SECURITY_ZH.md)
-- [工程完善路线图（v6.86.0 当前口径）](ROADMAP_ZH.md)
+- [工程完善路线图（v6.87.0 当前口径）](ROADMAP_ZH.md)
 - [可认领的新手任务（基于真实卫生扫描数据）](GOOD_FIRST_ISSUES.md)
 
 ## 历史归档（只读，结论以 STATUS_ZH.md 为准）

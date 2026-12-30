@@ -367,11 +367,8 @@ def _safe_failure_verdict(module, text: str, session: str) -> dict:
                 "error": f"{type(exc).__name__}: {exc}"}
 
 
-def cmd_magpie(args) -> int:
-    from agent_stack.core.token_budget import PROBE_TOKENS
-    from agent_stack.gateways.model import external_gateway as EG
-    from agent_stack.gateways.model import magpie as M
-
+def _magpie_missing_args(args) -> tuple[str, list[str]]:
+    """magpie 烧额度前的参数闸：返回 (model, missing)。"""
     missing: list[str] = []
     if not args.yes_live:
         missing.append("--yes-live 未给：一条真请求烧真实账号额度，"
@@ -383,6 +380,108 @@ def cmd_magpie(args) -> int:
     elif model.startswith("auto:"):
         missing.append(f"--model {model!r} 是 magpie 路由伪模型，拒绝："
                        "给明确模型 id")
+    return model, missing
+
+
+def _magpie_probe_missing(probe: dict, base_url: str, model: str) -> list[str]:
+    """探活与模型清单闸：条件不足返回缺失项列表，空列表=可继续。"""
+    if not probe.get("ok"):
+        hint = probe.get("hint") or ""
+        return [f"magpie 探活不过（{base_url}）：{probe.get('error')}"
+                + (f"；{hint}" if hint else
+                   "（magpie 未运行/账号未配/端口不对，先起 magpie "
+                   "并配账号再重跑）")]
+    models = probe.get("models") or []
+    if models and model not in models:
+        return [f"模型 {model!r} 不在 magpie /models 清单里"
+                f"（共 {len(models)} 个，前几个：{models[:5]}）；"
+                "换清单内的明确模型 id"]
+    return []
+
+
+def _magpie_request(EG, M, base_url: str, key: str | None, model: str,
+                    session: str, timeout: float, max_tokens: int,
+                    ) -> tuple[int, dict, str, str]:
+    """发一条极小真补全，返回 (http_status, payload, error_text, content)。"""
+    headers = {"Content-Type": "application/json",
+               M.SESSION_HEADER: session}
+    if key:
+        headers["Authorization"] = f"Bearer {key}"
+    body = json.dumps({
+        "model": model,
+        "messages": [{"role": "user", "content": "只回复：OK"}],
+        "max_tokens": max_tokens,
+    }).encode("utf-8")
+    req = urllib.request.Request(
+        EG.chat_endpoint(base_url), data=body, headers=headers,
+        method="POST")
+    status, payload, error_text = 0, {}, ""
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            status = int(resp.status)
+            payload = json.loads(resp.read().decode("utf-8", "replace"))
+    except urllib.error.HTTPError as exc:
+        status = int(exc.code)
+        error_text = exc.read().decode("utf-8", "replace")[:500]
+    except (urllib.error.URLError, TimeoutError, OSError,
+            ValueError) as exc:
+        error_text = f"{type(exc).__name__}: {exc}"
+    content = ""
+    choices = payload.get("choices") if isinstance(payload, dict) else None
+    if choices and isinstance(choices[0], dict):
+        content = str((choices[0].get("message") or {}).get("content")
+                      or "")
+    return status, payload, error_text, content
+
+
+def _magpie_evidence(M, session: str):
+    """读 route tries 与全账号 rests；各面抛错如实记 error，不冒充读到。"""
+    try:
+        route = M.route(session, timeout=5.0)
+    except Exception as exc:  # noqa: BLE001（证据面抛错如实记，不冒充读到）
+        route = {"ok": False, "route": None,
+                 "error": f"{type(exc).__name__}: {exc}"}
+    tries = ((route.get("route") or {}).get("tries") or []
+             if route.get("ok") else [])
+    try:
+        rests = M.rests(timeout=5.0)
+    except Exception as exc:  # noqa: BLE001（同上）
+        rests = {"ok": False, "count": 0, "rests": [],
+                 "error": f"{type(exc).__name__}: {exc}"}
+    return route, tries, rests
+
+
+def _magpie_outcome(status: int, content: str, saw_429_try: bool,
+                    verdict: dict | None) -> tuple[int, list[str]]:
+    """按 runbook 判据给 magpie 结局：(退出码, notes)。"""
+    if status == 200 and content.strip() and saw_429_try:
+        return EXIT_PASS, [
+            "429 在 magpie 内消化已证明：route tries 含 429 尝试"
+            "且最终 200 返回内容；failure_verdict 判读见 checks。"]
+    if status == 200 and content.strip():
+        return EXIT_INCONCLUSIVE, [
+            "真请求成功，但本次 route tries 无 429 尝试——"
+            "429 消化未被触发，不能宣称已证明（非通过）。"
+            "在账号接近限流时重跑，或按 runbook 用持续 429 "
+            "形态核对 rests/failure_verdict。"]
+    verdict = verdict or {}
+    if status == 429 and verdict.get("verdict") == "busy":
+        return EXIT_INCONCLUSIVE, [
+            "429 冒泡到调用方（全员休息/限流，消化未发生），"
+            "但 failure_verdict 正确判 busy 而非 gone，"
+            "rests/route 证据见 checks——判读面成立、消化面"
+            "未证明（非通过），等休息结束或加账号后重跑。"]
+    return EXIT_FAILED, [
+        f"真请求失败（HTTP {status}），failure_verdict="
+        f"{verdict.get('verdict')}；对照 runbook §4 失败形态表。"]
+
+
+def cmd_magpie(args) -> int:
+    from agent_stack.core.token_budget import PROBE_TOKENS
+    from agent_stack.gateways.model import external_gateway as EG
+    from agent_stack.gateways.model import magpie as M
+
+    model, missing = _magpie_missing_args(args)
     if missing:
         return _finish(args, "magpie", EXIT_MISSING, missing=missing)
 
@@ -398,21 +497,10 @@ def cmd_magpie(args) -> int:
                     "key_env": probe.get("key_env"),
                     "key_present": probe.get("key_present"),
                     "models_seen": len(probe.get("models") or [])}
-    if not probe.get("ok"):
-        hint = probe.get("hint") or ""
-        return _finish(
-            args, "magpie", EXIT_MISSING, checks=checks,
-            missing=[f"magpie 探活不过（{base_url}）：{probe.get('error')}"
-                     + (f"；{hint}" if hint else
-                        "（magpie 未运行/账号未配/端口不对，先起 magpie "
-                        "并配账号再重跑）")])
-    models = probe.get("models") or []
-    if models and model not in models:
-        return _finish(
-            args, "magpie", EXIT_MISSING, checks=checks,
-            missing=[f"模型 {model!r} 不在 magpie /models 清单里"
-                     f"（共 {len(models)} 个，前几个：{models[:5]}）；"
-                     "换清单内的明确模型 id"])
+    missing = _magpie_probe_missing(probe, base_url, model)
+    if missing:
+        return _finish(args, "magpie", EXIT_MISSING, checks=checks,
+                       missing=missing)
 
     # 一条真请求：极小补全 + 独立 session（route 证据按 session 取）。
     run_id = time.strftime("%Y%m%d-%H%M%S") + f"-{os.getpid()}"
@@ -424,46 +512,9 @@ def cmd_magpie(args) -> int:
                        missing=[f"magpie 供给绑定读不通："
                                 f"{type(exc).__name__}: {exc}"
                                 "（修 config/capabilities.json 后重跑）"])
-    headers = {"Content-Type": "application/json",
-               M.SESSION_HEADER: session}
-    if key:
-        headers["Authorization"] = f"Bearer {key}"
-    body = json.dumps({
-        "model": model,
-        "messages": [{"role": "user", "content": "只回复：OK"}],
-        "max_tokens": PROBE_TOKENS,
-    }).encode("utf-8")
-    req = urllib.request.Request(
-        EG.chat_endpoint(base_url), data=body, headers=headers,
-        method="POST")
-    status, payload, error_text = 0, {}, ""
-    try:
-        with urllib.request.urlopen(req, timeout=args.timeout) as resp:
-            status = int(resp.status)
-            payload = json.loads(resp.read().decode("utf-8", "replace"))
-    except urllib.error.HTTPError as exc:
-        status = int(exc.code)
-        error_text = exc.read().decode("utf-8", "replace")[:500]
-    except (urllib.error.URLError, TimeoutError, OSError,
-            ValueError) as exc:
-        error_text = f"{type(exc).__name__}: {exc}"
-    content = ""
-    choices = payload.get("choices") if isinstance(payload, dict) else None
-    if choices and isinstance(choices[0], dict):
-        content = str((choices[0].get("message") or {}).get("content")
-                      or "")
-    try:
-        route = M.route(session, timeout=5.0)
-    except Exception as exc:  # noqa: BLE001（证据面抛错如实记，不冒充读到）
-        route = {"ok": False, "route": None,
-                 "error": f"{type(exc).__name__}: {exc}"}
-    tries = ((route.get("route") or {}).get("tries") or []
-             if route.get("ok") else [])
-    try:
-        rests = M.rests(timeout=5.0)
-    except Exception as exc:  # noqa: BLE001（同上）
-        rests = {"ok": False, "count": 0, "rests": [],
-                 "error": f"{type(exc).__name__}: {exc}"}
+    status, payload, error_text, content = _magpie_request(
+        EG, M, base_url, key, model, session, args.timeout, PROBE_TOKENS)
+    route, tries, rests = _magpie_evidence(M, session)
     saw_429_try = any(int(t.get("status") or 0) == 429
                       for t in tries if isinstance(t, dict))
     checks.update({
@@ -484,40 +535,19 @@ def cmd_magpie(args) -> int:
                    ensure_ascii=False, indent=1, default=str) + "\n",
         encoding="utf-8", newline="\n")
 
-    if status == 200 and content.strip() and saw_429_try:
-        verdict = _safe_failure_verdict(M, "HTTP 429 rate limited",
-                                        session)
-        checks["failure_verdict"] = verdict
-        return _finish(
-            args, "magpie", EXIT_PASS, checks=checks,
-            notes=["429 在 magpie 内消化已证明：route tries 含 429 尝试"
-                   "且最终 200 返回内容；failure_verdict 判读见 checks。"],
-            artifacts=artifacts)
+    verdict_reason = None
     if status == 200 and content.strip():
-        return _finish(
-            args, "magpie", EXIT_INCONCLUSIVE, checks=checks,
-            notes=["真请求成功，但本次 route tries 无 429 尝试——"
-                   "429 消化未被触发，不能宣称已证明（非通过）。"
-                   "在账号接近限流时重跑，或按 runbook 用持续 429 "
-                   "形态核对 rests/failure_verdict。"],
-            artifacts=artifacts)
-    # 请求失败：用 failure_verdict 判读是全员忙还是真下线。
-    verdict = _safe_failure_verdict(
-        M, f"HTTP {status} {error_text}", session)
-    checks["failure_verdict"] = verdict
-    if status == 429 and verdict.get("verdict") == "busy":
-        return _finish(
-            args, "magpie", EXIT_INCONCLUSIVE, checks=checks,
-            notes=["429 冒泡到调用方（全员休息/限流，消化未发生），"
-                   "但 failure_verdict 正确判 busy 而非 gone，"
-                   "rests/route 证据见 checks——判读面成立、消化面"
-                   "未证明（非通过），等休息结束或加账号后重跑。"],
-            artifacts=artifacts)
-    return _finish(
-        args, "magpie", EXIT_FAILED, checks=checks,
-        notes=[f"真请求失败（HTTP {status}），failure_verdict="
-               f"{verdict.get('verdict')}；对照 runbook §4 失败形态表。"],
-        artifacts=artifacts)
+        if saw_429_try:
+            verdict_reason = "HTTP 429 rate limited"
+    else:
+        verdict_reason = f"HTTP {status} {error_text}"
+    verdict = None
+    if verdict_reason is not None:
+        verdict = _safe_failure_verdict(M, verdict_reason, session)
+        checks["failure_verdict"] = verdict
+    code, notes = _magpie_outcome(status, content, saw_429_try, verdict)
+    return _finish(args, "magpie", code, checks=checks, notes=notes,
+                   artifacts=artifacts)
 
 
 # ── (d) overlay bwrap ≥0.10 三断言 ───────────────────────────────

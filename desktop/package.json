@@ -1,7 +1,7 @@
 {
   "name": "mte-desktop",
   "productName": "Make Things Easy",
-  "version": "6.86.0",
+  "version": "6.87.0",
   "description": "Make Things Easy 桌面端：本机多智能体交付系统的原生控制台",
   "main": "main.js",
   "private": true,

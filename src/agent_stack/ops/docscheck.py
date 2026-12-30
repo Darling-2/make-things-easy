@@ -13,6 +13,7 @@ scripts——扫描核心必须住在 src 层，scripts 侧留兼容薄壳
 """
 from __future__ import annotations
 
+import json
 import re
 from pathlib import Path
 
@@ -472,6 +473,9 @@ def version_drift(stack: Path | None = None) -> list[dict]:
 
     为什么是闸门不是约定：__init__.__version__ 曾长期停在 0.2.0 而
     pyproject 已到 6.24.0——没有检查核对时，这种漂移靠人眼发现不了。
+    若树里存在 README（中英徽章与正文）、AGENTS.md、desktop 包清单
+    与说明，这些对外可见的版本声明也必须同值（中文 README 与桌面端
+    版本曾各自漂在旧值）。
     """
     base = Path(stack) if stack else (globals().get("STACK") or _stack_root())
     pats = (
@@ -496,6 +500,64 @@ def version_drift(stack: Path | None = None) -> list[dict]:
         detail = "；".join(f"{rel}={v}" for rel, v in seen.items())
         for rel in seen:
             out.append({"where": rel, "evidence": f"三处版本不一致：{detail}"})
+    ref = seen.get("pyproject.toml") or next(iter(seen.values()), None)
+
+    def _check(rel: str, label: str, vals: list[str]) -> None:
+        vals = [v for v in vals if v]
+        if not vals:
+            out.append({"where": rel,
+                        "evidence": f"找不到版本声明（{label}）"})
+            return
+        bad = [v for v in vals if ref and v != ref]
+        if bad:
+            out.append({"where": rel,
+                        "evidence": f"版本不一致：{rel}={bad[0]}，"
+                                    f"期望 {ref}"})
+
+    readme = base / "README.md"
+    if readme.is_file():
+        text = readme.read_text(encoding="utf-8")
+        _check("README.md", "徽章/正文",
+               re.findall(r"badge/version-([0-9][0-9A-Za-z.+-]*)-"
+                          r"informational", text)
+               + re.findall(r"Version \*\*([0-9][0-9.]*)\*\*", text))
+    zh = base / "README.zh-CN.md"
+    if zh.is_file():
+        text = zh.read_text(encoding="utf-8")
+        _check("README.zh-CN.md", "徽章/正文",
+               re.findall(r"badge/version-([0-9][0-9A-Za-z.+-]*)-"
+                          r"informational", text)
+               + re.findall(r"版本 \*\*([0-9][0-9.]*)\*\*", text))
+    agents = base / "AGENTS.md"
+    if agents.is_file():
+        _check("AGENTS.md", "agent-stack vX",
+               re.findall(r"agent-stack v([0-9]+\.[0-9]+\.[0-9]+)",
+                          agents.read_text(encoding="utf-8")))
+    desktop_readme = base / "desktop" / "README.md"
+    if desktop_readme.is_file():
+        _check("desktop/README.md", "agent-stack vX",
+               re.findall(r"agent-stack v([0-9]+\.[0-9]+\.[0-9]+)",
+                          desktop_readme.read_text(encoding="utf-8")))
+    pkg = base / "desktop" / "package.json"
+    if pkg.is_file():
+        try:
+            data = json.loads(pkg.read_text(encoding="utf-8"))
+            _check("desktop/package.json", "package.json version",
+                   [str(data.get("version") or "")])
+        except (OSError, ValueError) as exc:  # noqa: swallow（坏清单如实报漂移）
+            out.append({"where": "desktop/package.json",
+                        "evidence": f"读不了版本声明：{exc}"})
+    lock = base / "desktop" / "package-lock.json"
+    if lock.is_file():
+        try:
+            data = json.loads(lock.read_text(encoding="utf-8"))
+            root_pkg = (data.get("packages") or {}).get("") or {}
+            _check("desktop/package-lock.json", "lockfile version",
+                   [str(data.get("version") or ""),
+                    str(root_pkg.get("version") or "")])
+        except (OSError, ValueError) as exc:  # noqa: swallow（坏清单如实报漂移）
+            out.append({"where": "desktop/package-lock.json",
+                        "evidence": f"读不了版本声明：{exc}"})
     return out
 
 

@@ -6,6 +6,17 @@
 
 格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)。
 
+## [Unreleased] — 2026-12-30（工程收口：路径隔离闸、版本单一事实源扩面、live-proof 复杂度归零）
+
+### Changed
+- **路径隔离收口**：`agents/context.py::codebuddy_context_meter` 改走 `runtime.paths.home()`，隔离 `AGENT_STACK_HOME` 下不再读宿主真 `~/.codebuddy` 会话转录（隐私/串读修复）；`test_v682_closure.py` 新增 [I] AST 白名单闸，逐项登记 src 剩余裸 `Path.home()` 的宿主口径理由并要求清单与扫描严格一致（新增未登记即红、修好未删即红），另加隔离行为钉。
+- **版本单一事实源扩面**：`ops/docscheck.version_drift` 从三处必查扩到 README 中英徽章/正文、AGENTS.md、desktop/README、desktop/package.json 与 package-lock（文件存在即核同值，坏/缺声明即报），并补负向单测；同步对齐 README.zh-CN（6.86.0→6.87.0）、AGENTS、desktop 包/锁/说明与相关当前口径文档；ACP `initialize.clientInfo.version` 改读 `agent_stack.__version__` 不再手写常量。
+- **复杂度热点归零**：`scripts/live-proof.py::cmd_magpie`（复杂度 46 / 151 行）拆为 `_magpie_missing_args` / `_magpie_probe_missing` / `_magpie_request` / `_magpie_evidence` / `_magpie_outcome`，主流程只做编排与证据落盘；`test_live_proof_script.py` 补结局纯函数与主流程编排单测（打桩不联网）；`hygiene --json` 复杂度热点（≥40）0。
+- **文档口径**：STATUS §8.4/§9 更正路径残留过期清单（原列 mailbox/manager/diagnostics/console/discovery/sandbox pydeps 等均已修复），README 中英当前状态日期/测试基线更新为 2026-12-30 的 378 通过 / 0 失败 / 4 跳过。
+
+### Verification
+- 本地 macOS 全量 `tests/run-local.py` **378 通过 / 0 失败 / 4 跳过**（4 项跳过均为仓库外 Hermes 外部依赖）；`lint` 517 文件、`docscheck`、`arch-map.py --check` 0 失败、`entrypoint-check`、`tests/test-architecture.py` 64/0、`privacy-scan` 1139 文件 0 命中、`hygiene --summary`（死代码 0 / 复杂度热点 0 / 上帝模块 0）全绿；桌面端 `desktop && node scripts/smoke.mjs` 全视图渲染通过。
+
 ## [Unreleased] — 2026-12-30（深度合并：origin/main #13..#30 × 三平台原生能力 × 桌面工作台/简报/实时会话线）
 
 ### Merged

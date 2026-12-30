@@ -344,5 +344,65 @@ class V682Closure(unittest.TestCase):
                 f"缺文件未被报，豁免可能还在: {found}")
 
 
+    # [I] src 裸 Path.home() 收口：只许既有豁免清单（逐项写明理由），
+    # 清单与 AST 实际扫描严格一致（新增未登记/修好未删都红）。豁免均为
+    # 宿主口径（服务安装根、宿主外置工具数据、展示脱敏、诊断兜底）；
+    # 凡作用于控制面状态或会读取用户数据的路径必须走 runtime.paths
+    # 或 AGENT_STACK_HOME 优先兜底形状。另做行为钉：隔离下 CodeBuddy
+    # 上下文遥测不得读宿主真 ~/.codebuddy 转录。
+    def test_i_src_bare_path_home_allowlisted(self):
+        import ast
+        allowed = {
+            "apps/activity.py": "展示面剥宿主真家前缀脱敏，须比对真实家目录",
+            "apps/bootstrap.py": "提示文案路径缩短（~ 展示）",
+            "apps/console_core.py": "宿主外置 free-llm-stack 库有意不随隔离搬家",
+            "apps/discovery.py": "AGENT_STACK_HOME/HOME 之后的最终兜底",
+            "apps/swarm/doctor.py": "doctor 诊断宿主环境，注入 env 缺 HOME 时才兜底",
+            "apps/swarm/doctor_a2a.py": "doctor 诊断宿主环境，注入 env 缺 HOME 时才兜底",
+            "apps/swarm/doctor_gateway_providers.py": "doctor 诊断宿主环境兜底",
+            "apps/swarm/doctor_ledgers.py": "doctor 诊断宿主环境兜底",
+            "core/execution.py": "宿主 Hermes 二进制安装位置（不存在隔离副本）",
+            "gateways/external/a2a_push.py": "AGENT_STACK_HOME 优先，Path.home() 仅兜底",
+            "gateways/external/trigger_ledger.py": "AGENT_STACK_HOME/HOME 优先，仅无 env 时兜底",
+            "gateways/message/denial_ledger.py": "AGENT_STACK_HOME/HOME 优先，仅无 env 时兜底",
+            "ops/manager.py": "报告路径归一化剥宿主前缀，须比对真实家目录",
+            "ops/service_runner.py": "Windows 服务安装根跟随宿主 LOCALAPPDATA/HOME",
+            "ports/event.py": "端口层零依赖不 import runtime，AGENT_STACK_HOME 优先兜底",
+            "ports/obslog.py": "端口层零依赖不 import runtime，AGENT_STACK_HOME 优先兜底",
+            "ports/session.py": "端口层零依赖不 import runtime，AGENT_STACK_HOME 优先兜底",
+            "ports/state.py": "端口层零依赖不 import runtime，AGENT_STACK_HOME 优先兜底",
+            "runtime/paths.py": "规范入口 runtime.paths.home 自身的兜底",
+            "runtime/sandbox_toolchain.py": "宿主路径可见性判断需同时收 HOME/隔离根/真家",
+            "store/session_items.py": "AGENT_STACK_HOME/HOME 优先，Path.home() 仅兜底",
+        }
+        base = ROOT / "src" / "agent_stack"
+        found = []
+        for f in sorted(base.rglob("*.py")):
+            rel = f.relative_to(base).as_posix()
+            tree = ast.parse(f.read_text(encoding="utf-8"))
+            if any(isinstance(n, ast.Call)
+                   and isinstance(n.func, ast.Attribute)
+                   and n.func.attr == "home"
+                   and isinstance(n.func.value, ast.Name)
+                   and n.func.value.id == "Path"
+                   for n in ast.walk(tree)):
+                found.append(rel)
+        self.assertEqual(sorted(found), sorted(allowed),
+                         "裸 Path.home() 清单变化：新增请走 paths.home()/"
+                         "AGENT_STACK_HOME 兜底并在此登记理由；修好请删豁免")
+
+        # 行为：隔离根下 CodeBuddy 遥测不读宿主真 ~/.codebuddy 转录
+        from agent_stack.agents import context as CTX
+        sid = "v682-isolated-codebuddy-sid"
+        host_home = self.home / "host-home"
+        d = host_home / ".codebuddy" / "projects" / "proj"
+        d.mkdir(parents=True)
+        (d / f"{sid}.jsonl").write_text(
+            json.dumps({"type": "context-usage", "contextTokens": 42000})
+            + "\n", encoding="utf-8")
+        with patch.dict(os.environ, {"HOME": str(host_home)}):
+            self.assertEqual(CTX.codebuddy_context_meter(sid), (0, 0, False))
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

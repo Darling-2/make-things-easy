@@ -18,6 +18,8 @@
 - **三平台原生能力（2026-12-30）**：macOS Seatbelt 沙箱、Windows AppContainer + Job Object 沙箱与每会话 overlay 副本、`ops/services.py` 统一用户服务（systemd / launchd / Task Scheduler）、Windows `LockFileEx` 文件锁 / 原生判活与进程树终止 / 真实资源读数、Windows 原生入口 `bin/agent-stack.{py,cmd,ps1}`；`run-local` 不再按平台整文件跳过（仅剩仓库外 Hermes 外部依赖跳过），CI 三平台矩阵 + cross-platform-smoke 实跑；诚实边界见 AGENTS §9。
 - **交付与观测**：任务书 `BRIEF.md`、转录与脱敏捕获、attempt 账本与策略阶梯、交付评分卡/RESULT.md、交付 outbox 幂等回执、控制台 `/console`（13 页签含 delivery-outbox 回执页）与任务驾驶舱 `/cockpit`（提交/介入/验收/决策全通）；2026-12-30 产品四批：驾驶舱闭环、上手一条龙（setup --init 接 bootstrap 发现）、决策写者结构化迁移、console 总览与驾驶舱同源收敛（hero/待办卡/标签表单一事实源）。默认入口仍 `/console`，是否升驾驶舱待用户决定。
 
+- **工程收口（2026-12-30 续）**：src 裸 `Path.home()` 全量分类并由 `test_v682_closure.py` [I] 白名单闸锁定，修掉 `agents/context.py` CodeBuddy 遥测跨隔离读宿主 `~/.codebuddy`；`docscheck.version_drift` 扩面到 README 中英/AGENTS/desktop 包清单与说明（ACP `clientInfo.version` 改走 `__version__`）；`scripts/live-proof.py::cmd_magpie` 拆为参数/探活/请求/证据/结局 helpers（并补编排单测）后 hygiene 复杂度热点（≥40）归零。
+
 **验证口径**：
 - 测试清单：`tests/unit/` **303** 个 `test_*.py` + `tests/` **75** 个顶层 `test*.py`（2026-12-30 实测，与 [TESTING-INVENTORY.md](TESTING-INVENTORY.md) 及 docscheck 计数闸一致）。
 - 最新深度合并基线（2026-12-30：origin/main #13..#30 + 三平台原生能力 `feat/cross-platform` + 本地桌面工作台/子智能体式简报/实时会话线）本地 macOS 全量回归：**378 通过 / 0 失败 / 4 跳过**；PR/CI 以 GitHub Actions 实际结果为准。
@@ -557,10 +559,13 @@ driver/extras，缺失明确失败不伪造、不静默回退）。逐项：
    `session_history.py` / `trigger_pump.py` 已收编到 `runtime.paths`；
    20 个直接 `python3 scripts/*.py` 调用的入口脚本已补齐 `src` 路径引导
    （含 systemd 直起的 `agent-bridge.py` / `supervisor.py`）。
-   路径残留：scripts 豁免两文件（§4.5；eval_paper/react_baseline 的默认输出已改走
-   `runtime.paths.life_dir()`）与 src 散点裸 `Path.home()`（mailbox 默认根、
-   manager 报告、diagnostics、console 账本路径、discovery SOUL、sandbox pydeps 等）
-   仍不认 `AGENT_STACK_HOME`，隔离/多实例下会串到真家目录——下一差距。
+   路径口径已收口：scripts 豁免两文件保留（§4.5；eval_paper/react_baseline 的默认
+   输出已走 `runtime.paths.life_dir()`）；src 裸 `Path.home()` 逐处核对后，mailbox/
+   console 账本/diagnostics/discovery/sandbox pydeps 等状态路径均已走
+   `AGENT_STACK_HOME`/`runtime.paths`，本轮再修 `agents/context.py` CodeBuddy 遥测
+   跨隔离读宿主 `~/.codebuddy` 的串读；剩余裸 `Path.home()` 均为宿主口径
+   （展示脱敏、宿主二进制/外置库、端口层零依赖兜底等），由 `test_v682_closure.py`
+   AST 白名单闸逐一登记理由并锁定（新增未登记即红，修好未删也红）。
 5. **CI 覆盖面**：`.github/workflows/ci.yml` 已补 Python 3.10/3.11/3.12
    矩阵及 hygiene/entrypoint/可执行位闸门；仍缺覆盖率门槛与真实
    agent pilot 联调。
@@ -634,8 +639,8 @@ driver/extras，缺失明确失败不伪造、不静默回退）。逐项：
    真 GitHub/Slack/Linear webhook / 真 OTel collector 联调；
    契约与未证明项清单见 §8。
 3. **CI 与平台**：核实三平台 CI（含 Windows 账本缓存与新增测试）绿证据；
-   引入覆盖率报告并设只增不减棘轮；Linux/Pi 真机全量回归按平台条件补；
-   src 散点裸 `Path.home()` 按 §8.4 清单收尾。
+   引入覆盖率报告并设只增不减棘轮；Linux/Pi 真机全量回归按平台条件补。
+   （src 裸 `Path.home()` 隔离收口已完成，见 §8.4。）
 4. **产品面收敛**：Python CLI 替代 bash、dashboard 大文件收敛、
    配置合并/校验深化、生成模型数据出 git。
 5. **真实运行数据积累后**：复核校准阈值、探索者/管理者提议质量与

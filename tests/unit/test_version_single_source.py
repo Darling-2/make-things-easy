@@ -28,9 +28,70 @@ def _stack(tmp: Path, pyproject: str = "6.24.0", init: str = "6.24.0",
     return tmp
 
 
+def _extras(tmp: Path, version: str = "6.24.0") -> Path:
+    """补对外可见版本声明：README 中英 / AGENTS / desktop 包与说明。"""
+    (tmp / "README.md").write_text(
+        f"![Version](https://img.shields.io/badge/version-{version}-"
+        f"informational)\n\n- Version **{version}**; stdlib-only.\n",
+        encoding="utf-8")
+    (tmp / "README.zh-CN.md").write_text(
+        f"![Version](https://img.shields.io/badge/version-{version}-"
+        f"informational)\n\n- 版本 **{version}**；零依赖。\n",
+        encoding="utf-8")
+    (tmp / "AGENTS.md").write_text(
+        f"面向三平台的交付系统（agent-stack v{version}）。\n",
+        encoding="utf-8")
+    (tmp / "desktop").mkdir(parents=True, exist_ok=True)
+    (tmp / "desktop" / "README.md").write_text(
+        f"面向 agent-stack v{version} 的桌面端。\n", encoding="utf-8")
+    (tmp / "desktop" / "package.json").write_text(
+        f'{{"name": "mte-desktop", "version": "{version}"}}\n',
+        encoding="utf-8")
+    (tmp / "desktop" / "package-lock.json").write_text(
+        f'{{"name": "mte-desktop", "version": "{version}",'
+        f'"packages": {{"": {{"version": "{version}"}}}}}}\n',
+        encoding="utf-8")
+    return tmp
+
+
 def test_consistent() -> None:
     with tempfile.TemporaryDirectory() as t:
         assert DC.version_drift(_stack(Path(t))) == []
+
+
+def test_optional_consistent() -> None:
+    with tempfile.TemporaryDirectory() as t:
+        tree = _extras(_stack(Path(t)))
+        assert DC.version_drift(tree) == []
+
+
+def test_readme_zh_drift() -> None:
+    with tempfile.TemporaryDirectory() as t:
+        tree = _extras(_stack(Path(t)))
+        (tree / "README.zh-CN.md").write_text(
+            "- 版本 **6.23.0**；零依赖。\n", encoding="utf-8")
+        out = DC.version_drift(tree)
+        assert any(d["where"] == "README.zh-CN.md" for d in out), out
+
+
+def test_desktop_package_drift() -> None:
+    with tempfile.TemporaryDirectory() as t:
+        tree = _extras(_stack(Path(t)))
+        (tree / "desktop" / "package.json").write_text(
+            '{"name": "mte-desktop", "version": "6.23.0"}\n',
+            encoding="utf-8")
+        out = DC.version_drift(tree)
+        assert any(d["where"] == "desktop/package.json" for d in out), out
+
+
+def test_optional_missing_declaration() -> None:
+    with tempfile.TemporaryDirectory() as t:
+        tree = _extras(_stack(Path(t)))
+        (tree / "README.md").write_text("# no version here\n",
+                                        encoding="utf-8")
+        out = DC.version_drift(tree)
+        assert any(d["where"] == "README.md"
+                   and "找不到版本声明" in d["evidence"] for d in out), out
 
 
 def test_real_repo_consistent() -> None:
@@ -72,6 +133,10 @@ def test_missing_declaration() -> None:
 def main() -> int:
     try:
         test_consistent()
+        test_optional_consistent()
+        test_readme_zh_drift()
+        test_desktop_package_drift()
+        test_optional_missing_declaration()
         test_real_repo_consistent()
         test_init_drift()
         test_changelog_drift()

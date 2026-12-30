@@ -10,7 +10,7 @@
 [![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-3776AB?logo=python&logoColor=white)](pyproject.toml)
 [![Dependencies: none](https://img.shields.io/badge/dependencies-none-brightgreen)](#快速开始)
 [![Platforms](https://img.shields.io/badge/platform-Linux%20%7C%20macOS%20%7C%20Windows-lightgrey)](#平台支持)
-[![Version](https://img.shields.io/badge/version-6.86.0-informational)](CHANGELOG.md)
+[![Version](https://img.shields.io/badge/version-6.87.0-informational)](CHANGELOG.md)
 
 [English](README.md) · **简体中文**
 
@@ -212,11 +212,11 @@ chmod 600 config/private/secrets.env
 
 **引擎说明：** Quad 是唯一交付引擎——legacy unit 引擎与经典 pipeline 已物理删除（清单见 `scripts/arch-map.py::RETIRED_LEGACY_MODULES`）；intake 显式拒绝 legacy topic，`scripts/legacy-drain.py` 只观测遗留 legacy 记录。模型供给数据带 provenance 清单（`scripts/model-provenance.py`）。
 
-## 当前状态（2026-12-29）
+## 当前状态（2026-12-30）
 
-- 版本 **6.86.0**；核心运行期保持 **零第三方依赖**。
-- 最新本地 macOS 复验：**327 通过 / 0 失败 / 30 跳过**（`tests/run-local.py`）；lint、docscheck、privacy-scan、arch-map、entrypoint-check、test-architecture 全绿。详细证据见 [docs/STATUS_ZH.md](docs/STATUS_ZH.md)。
-- 近期版本：v6.86 收紧 agent 间反馈/交接保真、堵住工具审批绕过与 A2A 外发安全漏洞、物理删除 6 个 legacy 退役模块；v6.85 引入 A2A 客户端/服务端、多触发源、decision gate、护栏裁决与 OTel metrics。完整历史见 [CHANGELOG.md](CHANGELOG.md)。
+- 版本 **6.87.0**；核心运行期保持 **零第三方依赖**。
+- 最新本地 macOS 复验：**378 通过 / 0 失败 / 4 跳过**（`tests/run-local.py`，4 项跳过均为仓库外 Hermes 外部依赖）；lint、docscheck、privacy-scan、arch-map、entrypoint-check、test-architecture 全绿。详细证据见 [docs/STATUS_ZH.md](docs/STATUS_ZH.md)。
+- 近期版本：v6.87 深化交互协议（QUESTION 建决策门、返工收敛与缺陷记忆）；v6.86 收紧 agent 间反馈/交接保真、堵住工具审批绕过与 A2A 外发安全漏洞、物理删除 6 个 legacy 退役模块；v6.85 引入 A2A 客户端/服务端、多触发源、decision gate、护栏裁决与 OTel metrics。完整历史见 [CHANGELOG.md](CHANGELOG.md)。
 
 ## 诚实边界
 

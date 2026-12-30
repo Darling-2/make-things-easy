@@ -31,6 +31,8 @@ import sqlite3
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from agent_stack.runtime.paths import home as _home
+
 METER_FILE = "session_meter.json"
 _METER_MAX_SESSIONS = 500
 
@@ -471,7 +473,9 @@ def codebuddy_context_meter(session_id: str) -> tuple[int, int, bool]:
     if not session_id or "/" in session_id or "\\" in session_id \
             or ".." in session_id:
         return 0, 0, False
-    proj_root = Path.home() / ".codebuddy" / "projects"
+    # 跟随 AGENT_STACK_HOME：隔离环境不得读宿主真 ~/.codebuddy 里的
+    # 会话转录（那是用户真实私人会话，跨实例串读既污染又泄密）。
+    proj_root = _home() / ".codebuddy" / "projects"
     try:
         files = sorted(proj_root.glob(f"*/{session_id}.jsonl"),
                        key=lambda p: p.stat().st_mtime, reverse=True)

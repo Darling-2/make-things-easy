@@ -212,11 +212,11 @@ The shared service abstraction (`agent_stack.ops.services`) exposes `install/uni
 
 **Engine note:** Quad is the sole delivery engine — the legacy unit engine and classic pipeline are physically removed (listed in `scripts/arch-map.py::RETIRED_LEGACY_MODULES`); intake rejects legacy topics and `scripts/legacy-drain.py` only observes leftover legacy records. Model-supply data carries a provenance manifest (`scripts/model-provenance.py`).
 
-## Current status (2026-12-29)
+## Current status (2026-12-30)
 
 - Version **6.87.0**; core runtime stays **stdlib-only**.
-- Latest local macOS verification: **327 passed / 0 failed / 30 skipped** (`tests/run-local.py`); lint, docscheck, privacy-scan, arch-map, entrypoint-check and test-architecture green. See [docs/STATUS_ZH.md](docs/STATUS_ZH.md) for the detailed evidence log.
-- Recent releases: v6.86 tightened agent-to-agent feedback/handoff fidelity, closed approval-bypass and A2A outbound security holes, and removed six retired legacy modules; v6.85 added A2A client/server, multi-source triggers, decision gates, guardrail adjudication and OTel metrics. Full history: [CHANGELOG.md](CHANGELOG.md).
+- Latest local macOS verification: **378 passed / 0 failed / 4 skipped** (`tests/run-local.py`; the 4 skips are all out-of-repo Hermes external dependencies); lint, docscheck, privacy-scan, arch-map, entrypoint-check and test-architecture green. See [docs/STATUS_ZH.md](docs/STATUS_ZH.md) for the detailed evidence log.
+- Recent releases: v6.87 deepened the interaction protocol (QUESTION creates a decision gate, rework convergence and defect memory); v6.86 tightened agent-to-agent feedback/handoff fidelity, closed approval-bypass and A2A outbound security holes, and removed six retired legacy modules; v6.85 added A2A client/server, multi-source triggers, decision gates, guardrail adjudication and OTel metrics. Full history: [CHANGELOG.md](CHANGELOG.md).
 
 ## Honest limits
 

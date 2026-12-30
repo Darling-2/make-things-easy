@@ -44,6 +44,7 @@ import threading
 import time
 from pathlib import Path
 
+from agent_stack import __version__ as _SYSTEM_VERSION
 from agent_stack.agents.drivers.base import RunRequest, RunResult
 
 PROTOCOL = "agent-client-protocol/v1"
@@ -422,7 +423,7 @@ class AcpDriver:
                 "clientCapabilities": {
                     "fs": {"readTextFile": False, "writeTextFile": False},
                     "terminal": False},
-                "clientInfo": {"name": "mte", "version": "6.86.0"}})
+                "clientInfo": {"name": "mte", "version": _SYSTEM_VERSION}})
             version = init.get("protocolVersion")
             if version != PROTOCOL_VERSION:
                 raise AcpError(

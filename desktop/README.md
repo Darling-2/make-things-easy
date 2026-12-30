@@ -1,6 +1,6 @@
 # Make Things Easy 桌面端（desktop/）
 
-面向本机多智能体交付系统（agent-stack v6.86.0）的**原生桌面工作台**：独立窗口、
+面向本机多智能体交付系统（agent-stack v6.87.0）的**原生桌面工作台**：独立窗口、
 原生菜单/快捷键/Dock 角标/托盘/系统通知、本地文件预览与 Finder 集成。界面参考
 [stablyai/orca](https://github.com/stablyai/orca) 的 `monochrome & quiet` 设计语言——
 中性灰阶承载外壳、颜色只留给状态（选中 / Needs you / 成败）、句子式排版、pill 标签页、

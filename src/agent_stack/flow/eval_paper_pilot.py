@@ -39,6 +39,7 @@ from agent_stack.flow.eval_paper_metrics import (
     pass_k,
     pivot,
 )
+from agent_stack.flow.eval_paper_preflight import resolve_task_budgets
 from agent_stack.flow.eval_paper_run import (
     done_keys,
     load_tasks,
@@ -350,16 +351,43 @@ def _pilot_estimate(tasks: list[dict], arms: list[str], k: int,
                                 if cells else 0)}
 
 
+def _pilot_budget_triple_checks(tasks: list[dict], *, budget_tokens,
+                                budget_wall_s, budget_tool_calls,
+                                executor: str,
+                                errors: list[str]) -> None:
+    """live 逐题预算三元组完整性（与 live_preflight 同一解析口径）。
+
+    此前 pilot 层不验 wall/tool、cmd_pilot 也不传，任务集顶层
+    budget 又被 load_tasks 丢弃，live 到 run_matrix 才被逐题拒绝。
+    现在 pilot-preflight 阶段就点名；fake 不强制（行为不变）。
+    """
+    if executor != "live":
+        return
+    for t in tasks:
+        resolved = resolve_task_budgets(
+            t, budget_tokens=budget_tokens, budget_wall_s=budget_wall_s,
+            budget_tool_calls=budget_tool_calls)
+        missing = [dim for dim in ("tokens", "wall_s", "tool_calls")
+                   if resolved[dim] is None]
+        if missing:
+            errors.append(
+                f"任务 {t.get('id')} 缺正数预算 {','.join(missing)}"
+                "（live 三元组必须齐：逐题字段/任务集顶层 budget/"
+                "--budget-* 兜底，同预算无从证明则拒绝）")
+
+
 def pilot_preflight(tasks: list[dict], arms: list[str], k: int, *,
                     budget_tokens: int | None, executor: str,
                     out: str, repo_root: Path = REPO,
-                    probe: bool = True) -> dict:
+                    probe: bool = True, budget_wall_s=None,
+                    budget_tool_calls=None) -> dict:
     """Pilot 前置校验：任务集/臂/预算/供给/续跑账本。纯检查不烧额度。
 
     返回 {ok, errors[], warnings[], estimate{...}}。live 缺供给是
     error（明确指出缺哪个 key_env / 哪个本地网关连不上），fake 只
     warning（capability_claim=false）。probe 只对 localhost 供给做
-    TCP 连通性检查（不发请求、不带密钥），--no-probe 可关。
+    TCP 连通性检查（不发请求、不带密钥），--no-probe 可关。live
+    另验逐题预算三元组（tokens/wall_s/tool_calls 全正数）。
     """
     errors: list[str] = []
     warnings: list[str] = []
@@ -370,6 +398,10 @@ def pilot_preflight(tasks: list[dict], arms: list[str], k: int, *,
     families = _pilot_task_checks(
         tasks, budget_tokens=budget_tokens, errors=errors, warnings=warnings,
         repo_root=Path(repo_root))
+    _pilot_budget_triple_checks(
+        tasks, budget_tokens=budget_tokens, budget_wall_s=budget_wall_s,
+        budget_tool_calls=budget_tool_calls, executor=executor,
+        errors=errors)
     if len(tasks) < PILOT_MIN_TASKS:
         warnings.append(f"任务集只有 {len(tasks)} 题（< {PILOT_MIN_TASKS}）："
                         "只能验管道，capability_claim 不成立")
@@ -470,10 +502,15 @@ def pilot_verdict(rows: list[dict], *, base: str = "S1",
                   arm: str = "Q1") -> dict:
     """按预注册标准机械判读（go/no-go/inconclusive/not_claimable）。
 
-    capability_claim 门槛：全部行 live（非 fake）、用量全已知、
-    配对题数 ≥10、两臂格子齐全（同题同 k 数）。门槛不满足 =
-    not_claimable（数字照报，结论不许宣称）。go 三条件全满足才 go；
-    点估计 ≤0 = no-go；其余 inconclusive（加题不加 k）。
+    capability_claim 门槛取严合一：本层检查（全部行 live、用量全
+    已知、配对题数 ≥10、两臂格子齐全、供给表 sha 不漂移）与
+    quad_bench.equal_budget_audit（同预算/隐藏验收齐全/用量控制面
+    来源/模型-供给一致/题数门槛）必须同时成立——此前两套口径并存，
+    可出现 verdict=go/superiority=true 而 collect 审计 withheld 的
+    自相矛盾报告。审计 withheld 原因逐条进 claim_blockers。门槛不
+    满足 = not_claimable（数字照报，结论不许宣称）。go 三条件全
+    满足才 go（扩样门槛，独立于严格优越性声明）；点估计 ≤0 =
+    no-go；其余 inconclusive（加题不加 k）。
     """
     rep = build_report(rows, base, 1)
     diff = next((d for d in rep["paired_bootstrap"]
@@ -486,7 +523,13 @@ def pilot_verdict(rows: list[dict], *, base: str = "S1",
     cost_ratio = (round(cps_arm / cps_base, 4)
                   if cps_arm and cps_base else None)
     reasons = _pilot_claim_blockers(rows, diff, arm, base)
-    claimable = not reasons
+    audit = rep["equal_budget"]
+    if not audit["capability_claim"]:
+        for reason in audit["withheld_reasons"]:
+            tagged = f"equal_budget_audit: {reason}"
+            if tagged not in reasons:
+                reasons.append(tagged)
+    claimable = not reasons and bool(audit["capability_claim"])
     n_tasks = int((diff or {}).get("n_tasks") or 0)
     mean_diff = (diff or {}).get("mean_diff")
     ci = (diff or {}).get("ci") or [None, None]
@@ -496,6 +539,15 @@ def pilot_verdict(rows: list[dict], *, base: str = "S1",
     per_family = _PS.per_family_paired(rows, base, arm, paired_bootstrap)
     v = {"verdict": verdict, "capability_claim": claimable,
          "claim_blockers": reasons, "arm": arm, "base": base,
+         "equal_budget_audit": {
+             "mode": audit["mode"],
+             "capability_claim": audit["capability_claim"],
+             "equal_budget": audit["equal_budget"],
+             "hidden_complete": audit["hidden_complete"],
+             "model_consistent": audit["model_consistent"],
+             "models": audit["models"],
+             "supply_snapshots": audit["supply_snapshots"],
+             "withheld_reasons": audit["withheld_reasons"]},
          "n_rows": len(rows), "n_tasks_paired": n_tasks,
          "passed_diff": mean_diff, "passed_ci": ci,
          "permutation_p": (perm or {}).get("p_value"),
@@ -576,6 +628,23 @@ def render_pilot_markdown(v: dict, *, runs: str = "") -> str:
     return "\n".join(lines) + "\n"
 
 
+def _apply_pilot_budget_overrides(tasks: list[dict], a) -> None:
+    """--budget-wall-s/--budget-tool-calls 显式覆盖：统一写进每题。
+
+    两臂同帽（equal-budget 不破）、写进 task 后 preflight/矩阵/账本
+    看到的是同一实际帽，不走 CLI-vs-task 冲突拒绝（那是防静默覆盖；
+    这里是操作者显式统一覆盖，判读报告 preflight 段可审计）。
+    --budget-tokens 不覆盖：逐题难度分层帽优先，CLI 只作缺省兜底。
+    """
+    wall = getattr(a, "budget_wall_s", None)
+    tools = getattr(a, "budget_tool_calls", None)
+    for t in tasks:
+        if wall is not None:
+            t["budget_wall_s"] = wall
+        if tools is not None:
+            t["budget_tool_calls"] = tools
+
+
 def cmd_pilot_preflight(a) -> int:
     """pilot 前置校验 CLI（能力线）：格数/帽上限/警告/错误，不烧额度。
 
@@ -589,9 +658,13 @@ def cmd_pilot_preflight(a) -> int:
     except Exception as exc:  # noqa: BLE001（任务集坏 = 明确报错不假跑）
         print(f"pilot-preflight ✗ 任务集读不通：{exc}", file=sys.stderr)
         return 2
+    _apply_pilot_budget_overrides(tasks, a)
     pf = pilot_preflight(tasks, arms, a.k, budget_tokens=a.budget_tokens,
                          executor=a.executor, out=a.out,
-                         probe=not a.no_probe)
+                         probe=not a.no_probe,
+                         budget_wall_s=getattr(a, "budget_wall_s", None),
+                         budget_tool_calls=getattr(
+                             a, "budget_tool_calls", None))
     est = pf["estimate"]
     print(f"pilot-preflight：{est['tasks']} 题 × {','.join(arms)} × k={est['k']}"
           f" = {est['cells']} 格（已完成 {est['cells_done']}，"
@@ -615,9 +688,13 @@ def cmd_pilot(a) -> int:
     except Exception as exc:  # noqa: BLE001
         print(f"pilot ✗ 任务集读不通：{exc}", file=sys.stderr)
         return 2
+    _apply_pilot_budget_overrides(tasks, a)
     pf = pilot_preflight(tasks, arms, a.k, budget_tokens=a.budget_tokens,
                          executor=a.executor, out=a.out,
-                         probe=not a.no_probe)
+                         probe=not a.no_probe,
+                         budget_wall_s=getattr(a, "budget_wall_s", None),
+                         budget_tool_calls=getattr(
+                             a, "budget_tool_calls", None))
     est = pf["estimate"]
     print(f"pilot preflight：{est['cells']} 格（待跑 {est['cells_todo']}），"
           f"token 帽总上限 {est['max_tokens_total']:,}", file=sys.stderr)
@@ -633,8 +710,11 @@ def cmd_pilot(a) -> int:
               f"重跑（待跑 {est['cells_todo']} 格，token 帽上限约 "
               f"{est['max_tokens_todo']:,}）。", file=sys.stderr)
         return 2
-    summary = run_matrix(tasks, arms, a.k, budget_tokens=a.budget_tokens,
-                         executor=a.executor, out=a.out)
+    summary = run_matrix(
+        tasks, arms, a.k, budget_tokens=a.budget_tokens,
+        budget_wall_s=getattr(a, "budget_wall_s", None),
+        budget_tool_calls=getattr(a, "budget_tool_calls", None),
+        executor=a.executor, out=a.out)
     rows = []
     if Path(a.out).expanduser().is_file():
         rows = _load_rows(a.out)

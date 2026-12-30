@@ -439,7 +439,7 @@ Quad 单元的主路径是 `INIT → MICRO_PLANNING → EXPLORING → AGGREGATIN
 
 ## 附：独立测试与拼接
 
-### 14.1 单测清单（282 个，[A14] 会核对这张表）
+### 14.1 单测清单（289 个，[A14] 会核对这张表）
 
 | 文件 | 钉住什么 |
 |---|---|
@@ -523,6 +523,12 @@ Quad 单元的主路径是 `INIT → MICRO_PLANNING → EXPLORING → AGGREGATIN
 | `test_global_index.py` | 跨 Topic FTS5 只读检索（仅定型产物/增量/删除同步/unknown 不写 0）与有界用户记忆（超限报错不淘汰、冻结注入默认关、Agent.act 接线） |
 | `test_cli_parity.py` | CLI parity：skills/search/memory 的 `--json` 契约与 `error: <code>: <message>`、混合存根 `skills get` 按版本取、bin 分发/帮助/bash 语法、docscheck 存根闸正负向 |
 | `test_magpie_real.py` | 真 Magpie 联调（默认跳过，`AGENT_STACK_TEST_REAL_MAGPIE=1`）：隔离 serve + fake 上游，显式模型/route 证据/429 内部消化/持续 429 KeyRest 经 web Cookie 被 rests() 读到 |
+| `test_mcp_real.py` | 真 MCP 联调（默认跳过，`AGENT_STACK_TEST_REAL_MCP=1`）：官方 server-filesystem 真包 stdio+bwrap 沙箱，协商/tools/list/allowed 外拒读/write 默认拒绝/审计账 |
+| `test_otel_real.py` | 真 OTel 联调（默认跳过，`AGENT_STACK_TEST_REAL_OTEL=1`）：真 SDK+otelcol-contrib，traces/metrics 到达与 id/时间/父子保真、collector 宕机不假报 sent、恢复重发 |
+| `test_a2a_official_real.py` | 真官方 A2A SDK 联调（默认跳过，`AGENT_STACK_TEST_REAL_A2A_SDK=1`）：官方 echo 服务纯 v1 card 端点选择/SendMessage/GetTask 到 completed |
+| `test_live_proof_a2a_v1.py` | A2A v1 断裂修复回归：delegate TASK_STATE_* 轮询/流式方言/纯 v1 card 端点/extensions 容忍/push 显式拒绝/双 gateway loopback |
+| `test_live_proof_webhook_proxy.py` | webhook 反代形态真 HTTP：Host 改写+operate token 注入后四签名变体正签受理/错签与过期窗拒绝、直连公网 Host 仍拒、nginx/caddy 样例占位符纪律 |
+| `test_live_proof_script.py` | live-proof 一键脚本：四子命令缺条件 fail-closed 逐项报缺退出 2、用法错误 64、overlay 按本机 bwrap 版本分支断言 |
 | `test_orca_real.py` | 真 Orca 联调（默认跳过，`AGENT_STACK_TEST_REAL_ORCA=1`）：隔离 headless serve + 项目/worktree/coordinator 终端，多行 pretty JSON/runtime.reachable/run+task 建单与查询/未派发 null/缺 agent fail-fast |
 | `test_api_anthropic.py` | api 壳 Anthropic Messages 协议（x-api-key/端点改写/system 提顶层/工具 tool_use↔tool_result/usage/TRUNCATED/EMPTY/HTTP 错误）+ 厂商壳预设可选真机冒烟（MiniMax Flash / Doubao Ark，env 门控默认跳过） |
 | `test_desktop_driver.py` | desktop 桌面 GUI 能力：固定流程驱动（假后端回复/文件 diff/失败/空回复/command 桥/权限 fail-closed/注册表）+ `computer_use` 工具面（apps/ui/ref 点击/输入/按键/读文本/快照 diff/权限错误回传）+ ApiAgent 模型循环真正调用 desktop 工具（tool_calls→role=tool 回填→最终 DONE） |
@@ -544,7 +550,6 @@ Quad 单元的主路径是 `INIT → MICRO_PLANNING → EXPLORING → AGGREGATIN
 | `test_v678_reuse.py` | v6.78 OTel gen_ai 导出/registry+probe 接线 |
 | `test_v679_closure.py` | 探索者模型 analyzer 降级防伪造、MCP 工具注入审计、校准有界调阈回滚、install opt-in/config validate |
 | `test_v680_human.py` | needs-human 编号动作 resolve/snooze/retry、隔离一键恢复幂等、人工审计账 |
-| `test_trust_boundary.py` | 安全信任边界负向语料：脱敏 env 名形/厂商前缀/home 路径、会话 env 白名单、MCP 自报不降级、gate 超时自动批准封堵、坏 limits restrictive、verify 硬黑名单、交付包密钥闸、A2A SSRF 编码/push 注册表、webhook 无签名拒绝、账本 0600 |
 | `test_v680_obslog.py` | 结构化 JSON 日志脱敏/级别、进程内计数器与 Prometheus 导出、接线事件 |
 | `test_v683_portability.py` | per-Unit CLI 混用真接线（manifest/零配置发现/fallback 降级）、网关带鉴权 probe、bootstrap 不覆盖、MCP env 隔离、ApiAgent 参数协商 |
 | `test_mcp_client.py` | MCP stdio JSON-RPC client（initialize/list/call/超时/结构化错误） |
@@ -621,6 +626,7 @@ Quad 单元的主路径是 `INIT → MICRO_PLANNING → EXPLORING → AGGREGATIN
 | `test_swarm_legacy_ledger.py` | 历史账本旧形状兼容/坏账隔离 |
 | `test_swarm_a2a_client.py` | A2A client 拉卡/发任务/归一化 |
 | `test_swarm_guardrail_calibration.py` | 预筛校准语料口径/召回误报门槛 |
+| `test_trust_boundary.py` | 信任边界负向语料（脱敏/env/MCP 分级/gate/webhook/push 主体/SSRF） |
 | `test_swarm_tool_approval.py` | 工具执行前审批分类/gate 裁决 |
 | `test_swarm_a2a_delegate.py` | A2A 远端委派/checker 不直信 |
 | `test_swarm_tool_approval_cli.py` | 工具审批扩 MCP CLI 路径 |
@@ -637,7 +643,8 @@ Quad 单元的主路径是 `INIT → MICRO_PLANNING → EXPLORING → AGGREGATIN
 | `test_swarm_a2a_oauth.py` | A2A OAuth2 client-credentials |
 | `test_swarm_agent_card_security.py` | card securitySchemes 声明一致性 |
 | `test_swarm_doctor_a2a.py` | doctor A2A/OAuth 面 |
-| `test_swarm_agents_sdk2.py` | Agents SDK handoff/guardrail/session 适配 |
+| `test_swarm_agents_sdk2.py` | Agents SDK handoff/guardrail/session/base_url 适配 |
+| `test_agents_sdk_real.py` | 真 openai-agents + 本地假上游 opt-in 真跑（五面/base_url/handoff/session） |
 | `test_swarm_orca_query.py` | Orca driver 只读查询面 |
 | `test_swarm_orca_views.py` | Orca 控制台投影面 |
 | `test_swarm_sdk_session_guard.py` | SDK session 双开拦截 |

@@ -61,6 +61,7 @@
 | `legacy-drain.py` | 旧引擎排空报告：只观测活动 legacy topic，不删不迁 |
 | `paper_datasets.py` | paper-2027 R3 数据集适配器（MBPP/HumanEval/SWE-bench Lite/tau2-bench） |
 | `validate-pilot-tasks.py` | equal-budget pilot 任务集校验（隐藏验收初始必须失败） |
+| `live-proof.py` | 真实证明一键入口：pilot k=1 smoke/Orca 真派/magpie 429 消化/overlay 三断言，缺条件 fail-closed 逐项报缺（判读见 docs/LIVE_PROOF_RUNBOOK_ZH.md） |
 
 ## 5. 开发 / 兼容 / 一次性工具
 

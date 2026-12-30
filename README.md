@@ -10,7 +10,7 @@
 [![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-3776AB?logo=python&logoColor=white)](pyproject.toml)
 [![Dependencies: none](https://img.shields.io/badge/dependencies-none-brightgreen)](#quick-start)
 [![Platforms](https://img.shields.io/badge/platform-Linux%20%7C%20macOS%20%7C%20Windows-lightgrey)](#platform-support)
-[![Version](https://img.shields.io/badge/version-6.86.0-informational)](CHANGELOG.md)
+[![Version](https://img.shields.io/badge/version-6.87.0-informational)](CHANGELOG.md)
 
 **English** · [简体中文](README.zh-CN.md)
 
@@ -201,7 +201,7 @@ See [config/README.md](config/README.md). Optional role backends: `config/agents
 
 ## Current status (2026-12-29)
 
-- Version **6.86.0**; core runtime stays **stdlib-only**.
+- Version **6.87.0**; core runtime stays **stdlib-only**.
 - Latest local macOS verification: **327 passed / 0 failed / 30 skipped** (`tests/run-local.py`); lint, docscheck, privacy-scan, arch-map, entrypoint-check and test-architecture green. See [docs/STATUS_ZH.md](docs/STATUS_ZH.md) for the detailed evidence log.
 - Recent releases: v6.86 tightened agent-to-agent feedback/handoff fidelity, closed approval-bypass and A2A outbound security holes, and removed six retired legacy modules; v6.85 added A2A client/server, multi-source triggers, decision gates, guardrail adjudication and OTel metrics. Full history: [CHANGELOG.md](CHANGELOG.md).
 

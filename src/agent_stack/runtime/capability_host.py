@@ -26,6 +26,14 @@ Magpie 挂了会怎样"。
 零第三方依赖、只读（不写状态、不改配置）；探活带超时并缓存数秒，避免
 热路径反复起子进程。配置缺失 = 所有域按内置保底，行为与今天完全一致。
 
+HTTP 探活鉴权：绑定声明了 `key_env`（或 `probe.key_env`；external 为
+magpie 且未声明时默认 `MAGPIE_KEY`，与 `magpie.credentials()` 同口径）
+且该密钥已配置时，探活带 `Authorization: Bearer <key>`——密钥经
+`config.secret()` 读（进程环境 → config/private/secrets.env →
+config/stack.env），不新造密钥面、不进探活结果/日志。无密钥配置时
+探活不带鉴权头，行为与此前一致。带密钥时不跟随重定向（3xx 判探活
+失败），防 urllib 把 Authorization 转发到异 origin。
+
 坏了怎么办
 ----------
 配置写错（未知 mode、缺 external）直接抛 `CapabilityConfigError`，不猜；
@@ -66,6 +74,12 @@ PROBE_COOLDOWN_BASE_S = 20.0
 PROBE_COOLDOWN_MAX_S = 300.0
 
 _VERSION_RE = re.compile(r"v?(\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?)")
+_ENV_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+#: external=magpie 且绑定未声明 key_env 时的默认密钥名，与
+#: gateways/model/magpie.py::_KEY_ENV_DEFAULT 同一口径（实际发请求
+#: 的 credentials() 就是这么取的；探活不带同一把钥匙，开鉴权的
+#: 网关会恒 401、永远 fallback，等于外部供给被探活误杀）。
+_MAGPIE_KEY_ENV_DEFAULT = "MAGPIE_KEY"
 
 
 class CapabilityConfigError(ValueError):
@@ -152,8 +166,20 @@ def health_state() -> dict:
 
 
 def _cache_key(domain: str, binding: dict, *, resolved_cmd: str = "") -> str:
+    # 探活密钥只进「变量名 + 是否已配置」：health_state() 会把缓存键
+    # 原样暴露给 doctor，密钥值/哈希绝不能进键。配上密钥后 kset 翻转
+    # → 缓存键变化 → 不被此前 401 的缓存/冷却继续误杀。
+    key_env, key = _probe_key(binding)
+    probe = binding.get("probe")
+    if isinstance(probe, dict) and ("key_env" in probe
+                                    or "api_key_env" in probe):
+        # probe 原样进键：key_env 字段只保留合法变量名，防误把密钥
+        # 值写进 key_env 时经缓存键/doctor 泄出。
+        probe = {**probe, "key_env": key_env}
+        probe.pop("api_key_env", None)
     return json.dumps(
-        {"d": domain, "p": binding.get("probe"), "c": resolved_cmd,
+        {"d": domain, "p": probe, "c": resolved_cmd,
+         "kenv": key_env, "kset": bool(key),
          "pin": binding.get("pinned_version"),
          "pin_env": binding.get("pin_env"),
          "penv": (os.environ.get(str(binding.get("pin_env") or ""), "")
@@ -161,6 +187,52 @@ def _cache_key(domain: str, binding: dict, *, resolved_cmd: str = "") -> str:
          "venv": (os.environ.get(str(binding.get("command_env") or ""), "")
                   if binding.get("command_env") else "")},
         sort_keys=True, ensure_ascii=False, default=str)
+
+
+def _probe_key_env(binding: dict) -> str:
+    """探活密钥的环境变量名（只认名字，值另读）。
+
+    优先级：probe.key_env > probe.api_key_env > binding.key_env >
+    binding.api_key_env；都没有且 external=magpie 时默认 MAGPIE_KEY
+    （与 magpie.credentials() 同口径）。形状不是合法环境变量名
+    （如误填密钥值本身）一律当未声明——不读、不发、不进缓存键。
+    """
+    probe = binding.get("probe")
+    if not isinstance(probe, dict):
+        probe = {}
+    for raw in (probe.get("key_env"), probe.get("api_key_env"),
+                binding.get("key_env"), binding.get("api_key_env")):
+        name = str(raw or "").strip()
+        if name:
+            return name if _ENV_NAME_RE.match(name) else ""
+    if str(binding.get("external") or "").strip().lower() == "magpie":
+        return _MAGPIE_KEY_ENV_DEFAULT
+    return ""
+
+
+def _probe_key(binding: dict) -> tuple[str, str]:
+    """(key_env 名, 密钥值)。值经 config.secret() 统一入口读：
+    进程环境 → config/private/secrets.env → config/stack.env，
+    与实际发请求（magpie.credentials / providers）同一密钥面。
+    未声明/未配置/密钥源不可用 → 值为空串，探活不带鉴权头。
+    """
+    name = _probe_key_env(binding)
+    if not name:
+        return "", ""
+    try:
+        from .. import config as _config
+        return name, str(_config.secret(name) or "").strip()
+    except Exception:  # noqa: BLE001  # noqa: swallow（密钥源不可用 = 无鉴权探活，401 会如实降级）
+        return name, ""
+
+
+class _ProbeNoRedirect(urllib.request.HTTPRedirectHandler):
+    """带密钥探活不跟随重定向：urllib 默认跟随且转发 Authorization，
+    302 能把网关密钥搬到异 origin。3xx 按探活失败如实降级，
+    由用户把 probe.url 改到最终地址。"""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
 
 
 def _http_probe(binding: dict) -> dict:
@@ -171,11 +243,17 @@ def _http_probe(binding: dict) -> dict:
         return {"ok": False, "kind": "http", "state": "misconfigured",
                 "error": "probe.url 为空"}
     t0 = time.monotonic()
-    req = urllib.request.Request(
-        url, headers={"User-Agent": "agent-stack-capability-probe/1"},
-        method="GET")
+    headers = {"User-Agent": "agent-stack-capability-probe/1"}
+    _key_env, key = _probe_key(binding)
+    if key:
+        headers["Authorization"] = f"Bearer {key}"
+    req = urllib.request.Request(url, headers=headers, method="GET")
+    # 无密钥保持原 urlopen 行为（含跟随重定向）；带密钥走不跟随
+    # 重定向的 opener，3xx 由 HTTPError 分支判 http_error。
+    open_fn = (urllib.request.build_opener(_ProbeNoRedirect).open
+               if key else urllib.request.urlopen)
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
+        with open_fn(req, timeout=timeout) as resp:
             code = int(getattr(resp, "status", 0) or 0)
             ok = 200 <= code < 400
             return {"ok": ok, "kind": "http", "state": "ok" if ok else "http_error",

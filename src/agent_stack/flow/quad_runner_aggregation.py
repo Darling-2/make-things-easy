@@ -203,7 +203,9 @@ def _aggregating(ctx: QuadContext, u: QuadUnit) -> tuple[str, str]:
     assembler_prompt, assembly_mode = _build_assembler_prompt(
         agg, u, human=human, brief_block=brief_block,
         feedback_text=feedback_text, fact_boundary=fact_boundary,
-        pending_note=pending_note, has_pending=has_pending)
+        pending_note=pending_note, has_pending=has_pending,
+        evidence_text=json.dumps(evidence, ensure_ascii=False,
+                                 default=str))
     try:
         ctx.store.append_event(u.unit_id, {
             "event": "unit.assembly_prompt.delivered", "mode": assembly_mode,

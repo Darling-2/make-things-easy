@@ -25,9 +25,11 @@ worker_done 事件（handoff）。类型写进 ``agent_stack.span_type`` 属性�
 摄入端可按类型过滤；gen_ai 语义属性原样保留。
 
 确定性 id 说明：otel_export 的 trace_id/span_id 是账本字段的 sha256，
-供 JSONL 摄入去重。真管线里 SDK 自行生成 id（OTel 规范不允许外部
-指定），所以同一账本经真管线重复发送会在摄入端产生新 span——
-去重口径以 JSONL 导出为准，真管线定位是实时观测不是账本同步。
+供 JSONL 摄入去重。真管线经自定义 IdGenerator 按账本顺序发回
+同一组 trace_id/span_id，parent 指向与 start/end 时间一并保真
+（2026-12-30 真 collector 联调前修复：此前 _emit 重建 span，
+账本时间/父子/id 全部丢失，collector 里是扁平根 span）。
+重复发送同一账本会在摄入端产生同 id span，去重口径与 JSONL 一致。
 """
 from __future__ import annotations
 
@@ -40,6 +42,7 @@ from agent_stack.ports import obslog
 
 SPAN_TYPES = ("agent", "generation", "function", "guardrail", "handoff")
 ENV_ENDPOINT = "AGENT_STACK_OTEL_ENDPOINT"
+ENV_HEADERS = "AGENT_STACK_OTEL_HEADERS"
 ENV_SERVICE = "AGENT_STACK_OTEL_SERVICE"
 
 _GUARDRAIL_MARKERS = ("guardrail", "tripwire")
@@ -153,6 +156,7 @@ def _load_sdk():
         from opentelemetry.sdk.resources import Resource
         from opentelemetry.sdk.trace import TracerProvider
         from opentelemetry.sdk.trace.export import BatchSpanProcessor
+        from opentelemetry.sdk.trace.id_generator import IdGenerator
         from opentelemetry.trace import Status, StatusCode
     except ImportError:  # noqa: swallow（可选依赖缺失=降级到 JSONL 导出，调用方看 result.status）
         return None
@@ -162,6 +166,7 @@ def _load_sdk():
         "Resource": Resource,
         "TracerProvider": TracerProvider,
         "BatchSpanProcessor": BatchSpanProcessor,
+        "IdGenerator": IdGenerator,
         "Status": Status,
         "StatusCode": StatusCode,
     }
@@ -169,6 +174,43 @@ def _load_sdk():
 
 def sdk_available() -> bool:
     return _load_sdk() is not None
+
+
+def _ledger_id_generator(sdk):
+    """按账本顺序发回确定性 trace/span id 的 IdGenerator。
+
+    SDK 在 start_span 时同步调用 generate_*；flush 前把本批
+    (trace_id, span_id) 队列塞进来，逐个弹出。队列空（账本外
+    的 span）回退随机 id，不编造账本 id。
+    """
+    import random
+
+    base = sdk["IdGenerator"]
+
+    class _LedgerIdGenerator(base):
+        def __init__(self):
+            self.queue: list[tuple[int, int]] = []
+            self._rng = random.Random()
+
+        def generate_trace_id(self) -> int:
+            if self.queue:
+                return self.queue[0][0]
+            return self._rng.getrandbits(128) or 1
+
+        def generate_span_id(self) -> int:
+            if self.queue:
+                return self.queue.pop(0)[1]
+            return self._rng.getrandbits(64) or 1
+
+    return _LedgerIdGenerator()
+
+
+def _hex_id(value, bits: int) -> int:
+    try:
+        parsed = int(str(value or ""), 16)
+    except ValueError:
+        return 0
+    return parsed if 0 < parsed < (1 << bits) else 0
 
 
 @dataclass
@@ -181,6 +223,7 @@ class OtelPipeline:
 
     endpoint: str = ""
     service: str = ""
+    headers: object = None
     batch_size: int = 64
     max_retries: int = 2
     timeout_s: float = 10.0
@@ -189,6 +232,8 @@ class OtelPipeline:
     sleep: object = field(default=time.sleep, repr=False)
     _queue: list = field(default_factory=list, repr=False)
     _provider: object = field(default=None, repr=False)
+    _exporter: object = field(default=None, repr=False)
+    _id_generator: object = field(default=None, repr=False)
     _tracer: object = field(default=None, repr=False)
     _sdk_resolved: bool = field(default=False, repr=False)
 
@@ -198,6 +243,13 @@ class OtelPipeline:
         if not self.service:
             self.service = os.environ.get(
                 ENV_SERVICE, "agent-stack").strip() or "agent-stack"
+        if self.headers is None:
+            self.headers = (os.environ.get(ENV_HEADERS, "")
+                            or os.environ.get(
+                                "OTEL_EXPORTER_OTLP_TRACES_HEADERS", "")
+                            or os.environ.get(
+                                "OTEL_EXPORTER_OTLP_HEADERS", ""))
+        self.headers = otel_metrics.parse_otlp_headers(self.headers)
         self.batch_size = max(1, int(self.batch_size))
         self.max_retries = max(0, int(self.max_retries))
 
@@ -227,8 +279,17 @@ class OtelPipeline:
         sdk = self.sdk
         resource = sdk["Resource"].create(
             {"service.name": self.service})
-        provider = sdk["TracerProvider"](resource=resource)
-        exporter = sdk["OTLPSpanExporter"](endpoint=self.endpoint)
+        provider_kw: dict = {"resource": resource}
+        if sdk.get("IdGenerator") is not None:
+            self._id_generator = _ledger_id_generator(sdk)
+            provider_kw["id_generator"] = self._id_generator
+        provider = sdk["TracerProvider"](**provider_kw)
+        exporter_kw: dict = {"endpoint": self.endpoint}
+        if self.headers:
+            exporter_kw["headers"] = self.headers
+        self._exporter = otel_metrics.ConfirmingExporter(
+            sdk["OTLPSpanExporter"](**exporter_kw))
+        exporter = self._exporter
         provider.add_span_processor(sdk["BatchSpanProcessor"](
             exporter,
             max_export_batch_size=self.batch_size,
@@ -238,20 +299,71 @@ class OtelPipeline:
         return self._tracer
 
     def _emit(self, tracer, span: dict) -> None:
+        """账本 span → SDK span，保真 start/end/parent/id。
+
+        真 SDK 走 start_span(context=父上下文, start_time=账本
+        start) + end(end_time=账本 end)，id 由 IdGenerator 按
+        账本队列发回；假 SDK（无 start_span）回退旧形状。
+        """
         sdk = self.sdk
         attrs = {k: v for k, v in (span.get("attributes") or {}).items()
                  if isinstance(v, (str, bool, int, float))}
-        with tracer.start_as_current_span(
-                str(span.get("name") or "span"),
-                attributes=attrs) as live:
-            status = span.get("status") or {}
-            if status.get("code") == "ERROR":
-                live.set_status(sdk["Status"](
-                    sdk["StatusCode"].ERROR,
-                    str(status.get("message") or "")))
-            for event in span.get("events") or []:
-                if isinstance(event, dict) and event.get("name"):
-                    live.add_event(str(event["name"]))
+        name = str(span.get("name") or "span")
+        start_ns = span.get("start_time_unix_nano")
+        end_ns = span.get("end_time_unix_nano")
+        start_ns = int(start_ns) if isinstance(
+            start_ns, (int, float)) and start_ns > 0 else None
+        end_ns = int(end_ns) if isinstance(
+            end_ns, (int, float)) and end_ns > 0 else None
+        if end_ns is not None and start_ns is not None \
+                and end_ns < start_ns:
+            end_ns = start_ns
+        live = None
+        if hasattr(tracer, "start_span"):
+            context = None
+            trace_api = sdk.get("trace_api")
+            parent_id = _hex_id(span.get("parent_span_id"), 64)
+            trace_id = _hex_id(span.get("trace_id"), 128)
+            if trace_api is not None and parent_id and trace_id:
+                parent = trace_api.NonRecordingSpan(
+                    trace_api.SpanContext(
+                        trace_id=trace_id, span_id=parent_id,
+                        is_remote=True,
+                        trace_flags=trace_api.TraceFlags(
+                            trace_api.TraceFlags.SAMPLED)))
+                context = trace_api.set_span_in_context(parent)
+            live = tracer.start_span(
+                name, context=context, attributes=attrs,
+                start_time=start_ns)
+        if live is None:
+            with tracer.start_as_current_span(
+                    name, attributes=attrs) as fallback:
+                self._finish_span(fallback, span)
+            return
+        try:
+            self._finish_span(live, span)
+        finally:
+            live.end(end_time=end_ns)
+
+    def _finish_span(self, live, span: dict) -> None:
+        sdk = self.sdk
+        status = span.get("status") or {}
+        if status.get("code") == "ERROR":
+            live.set_status(sdk["Status"](
+                sdk["StatusCode"].ERROR,
+                str(status.get("message") or "")))
+        for event in span.get("events") or []:
+            if isinstance(event, dict) and event.get("name"):
+                ts = event.get("ts_unix_nano") or event.get(
+                    "timestamp_unix_nano")
+                if isinstance(ts, (int, float)) and ts > 0:
+                    try:
+                        live.add_event(str(event["name"]),
+                                       timestamp=int(ts))
+                        continue
+                    except TypeError:  # noqa: swallow（假 SDK add_event 无 timestamp 参数，回退无时间戳事件）
+                        pass
+                live.add_event(str(event["name"]))
 
     def flush(self) -> PipelineResult:
         """发送队列。永不抛异常：失败进 result + obslog 留痕。"""
@@ -273,18 +385,31 @@ class OtelPipeline:
                 "degraded", "sdk_missing", spans=len(rows),
                 error="opentelemetry SDK 未安装；保持 JSONL/payload 导出"
                       "（pip install 'agent-stack[otel]'）")
+        if self._exporter is not None:
+            self._exporter.results = []
         attempts = 0
         last_error = ""
         while attempts <= self.max_retries:
             attempts += 1
             try:
                 if attempts == 1:
+                    if self._id_generator is not None:
+                        self._id_generator.queue = [
+                            (_hex_id(r.get("trace_id"), 128),
+                             _hex_id(r.get("span_id"), 64))
+                            for r in rows]
                     for span in rows:
                         self._emit(tracer, span)
                 flushed = self._provider.force_flush(
                     timeout_millis=int(self.timeout_s * 1000))
                 if flushed is False:
                     raise RuntimeError("force_flush 超时未确认送达")
+                if self._exporter is not None and any(
+                        otel_metrics.export_failed(r)
+                        for r in self._exporter.results):
+                    raise RuntimeError(
+                        "OTLP span exporter 返回 FAILURE"
+                        "（collector 不可达/拒绝），不假报 sent")
                 obslog.counter("otel_pipeline_sent")
                 return PipelineResult("sent", spans=len(rows),
                                       attempts=attempts)
@@ -485,7 +610,8 @@ _REGISTERED_HOOK = None
 
 
 __all__ = [
-    "ENV_ENDPOINT", "ENV_SERVICE", "EXPORT_MARKER", "SPAN_TYPES",
+    "ENV_ENDPOINT", "ENV_HEADERS", "ENV_SERVICE", "EXPORT_MARKER",
+    "SPAN_TYPES",
     "OtelPipeline", "PipelineResult", "classify_span", "export_topic",
     "export_topic_on_close", "guardrail_to_span", "handoff_to_span",
     "register_export_hook", "sdk_available", "typed_span",

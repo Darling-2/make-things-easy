@@ -11,6 +11,7 @@
 ### Changed
 - 五条独立 worktree 分支（`feat/coverage-ratchet`、`feat/outbound-webhook`、`feat/otel-logs`、`feat/py-cli-batch`、`feat/config-hygiene`）按序合并入 main，统一收口 `STATUS_ZH` / `CHANGELOG` / `TESTING-INVENTORY` / `ARCHITECTURE_ZH §14.1` / `PUBLICATION_MANIFEST` 计数与索引：`tests/unit` 303→**307**、lint 517→**525** 文件、Git 跟踪文件 1139→**1156**。
 - 整合缺陷修复：`swarm/views_common.py` 恢复 `datetime` re-export（修复 swarm 视图导入链）；`config/webhooks.json` 与示例登记 `discovery.REQUIRED_RESOURCES` 与 pyproject data-files；`config_cli` 接受 `secret:` 与 `_ref` 裸环境名密钥引用；`stack_cli.tasks` 拆 helpers 使复杂度热点归零；`test_v678_reuse` 入口断言改指 `stack_cli`。
+- OTel logs 真机联调补齐：扩展 `tests/unit/test_otel_real.py`，新增 opt-in `RealOtelLogsCollectorTests`，用 `/tmp` 下解包的 `otelcol-contrib` 0.142.0 darwin_arm64 与 file exporter 验证账本派生 logs 经 OTLP/HTTP `/v1/logs` 真实落盘，断言 resource/scope/logRecord、severity/body/`timeUnixNano` 及可证明的 trace/span 关联；真实 collector 非 2xx 或进程关闭后连接失败时，关闭 hook 判 `failed` 且不写成功 marker。生产外部 collector/后端、TLS/鉴权、高吞吐与 partialSuccess 仍未证明。
 
 ### Verification
 - 主工作区 conda Python 3.12.16：`tests/run-local.py` **382 通过 / 0 失败 / 4 跳过（EXIT=0）**；`lint` 525 文件、`docscheck`、`privacy-scan` 1156 文件 0 命中、`arch-map.py --check` 0 失败、`entrypoint-check`、`test-architecture` 64/0、`test-layering` 15/0、`hygiene --summary` 死代码 0 / 复杂度热点 0 / 上帝模块 0、`node desktop/scripts/smoke.mjs` 全部视图渲染通过。

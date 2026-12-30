@@ -515,8 +515,11 @@ def _dacl_grants_appcontainer_read(path: str) -> bool:
                 ace = ctypes.cast(
                     ace_ptr, ctypes.POINTER(_ACCESS_ALLOWED_ACE)
                 ).contents
-                # FILE_GENERIC_READ | FILE_GENERIC_EXECUTE = 0x001200A9
-                if (int(ace.Mask) & 0x001200A9) != 0x001200A9:
+                # FILE_GENERIC_READ | FILE_GENERIC_EXECUTE = 0x001200A9；
+                # OS 内置 ACE 也可能保留 GENERIC_READ|GENERIC_EXECUTE（0xA0000000）。
+                cmask = int(ace.Mask)
+                if ((cmask & 0x001200A9) != 0x001200A9
+                        and (cmask & 0xA0000000) != 0xA0000000):
                     continue
                 sid_start = ctypes.c_void_p(ctypes.addressof(ace) + 8)
                 for target in targets:

@@ -468,12 +468,9 @@ def build_path_plan(
         # 系统根/解释器前缀对所有 AppContainer 公开只读：ACE 只落一次
         # （ALL APPLICATION PACKAGES RX），后续启动复用现有 ACE，避免每次
         # 会话对 Python 等数万文件做 NTFS 继承传播（一次 10-30s，CI 直接超时）。
-        _add_grant(
-            grants, root,
-            READ_GRANT_MASK,
-            inherit=True, expected_kind="dir",
-            required=True, public_read=True,
-        )
+        # 经 add_read 走 protected_roots 跳过：C:\Windows / Program Files
+        # 由 OS 默认 ACL 提供，绝不向整棵系统树传播（一次可挂数分钟）。
+        add_read(root, "system_read", required=True, public_read=True)
     # PATH dirs are best-effort: huge trees (npm/prefix/node_modules, etc.)
     # would trigger very slow NTFS inheritance propagation; launcher skips
     # them fail-closed unless explicitly required.

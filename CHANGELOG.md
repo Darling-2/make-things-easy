@@ -45,6 +45,20 @@
 - 增量测试全绿：`test_otel_logs.py` 10/10，以及 `test_swarm_otel_pipeline`、`test_swarm_otel_metrics`、`test_swarm_otel_topology`、`test_swarm_otel_console`、`test_swarm_console_deps`、`test_swarm_doctor`、`test_swarm_doctor_deps`。
 - `python3 scripts/lint.py`：518 文件通过；`arch-map.py --check`、`tests/test-architecture.py`、docscheck、privacy-scan、entrypoint-check 均通过。完整 `tests/run-local.py` 已跑一次：379 个测试文件中 377 通过、2 失败、4 跳过；两个失败位于未修改的 `test_sandbox_windows.py`（macOS 临时 POSIX 路径被 Windows 路径归一化拒绝）与 `test_demo.py`（unittest 输出文案断言），与本增量无文件交集，需在干净基线/对应平台复核。logs 尚未接真实 otelcol/外部 collector 联调。
 
+## [Unreleased] — 2026-12-30（Python CLI 收敛第一批：共享 stack_cli）
+
+### Added
+- 新增 `src/agent_stack/apps/stack_cli.py`，承接 `version`、`tasks`、`keys`、`unit`、`tools`、`inbox`、`agents`、`task` 的共享实现；路径统一走 `runtime.paths`，子进程使用 list argv，不依赖 POSIX-only 模块。
+- 新增 `tests/unit/test_stack_cli_parity.py`：隔离 `AGENT_STACK_HOME`/`AGENT_STACK_ROOT` 下比较 POSIX bash 与 Windows Python launcher 的 stdout/stderr/退出码，覆盖任务账本、密钥不泄漏、单位语义失败、参数错误、空格路径与不一致负向检测。
+
+### Changed
+- `bin/agent-stack` 中上述命令改为 `python3 -m agent_stack.apps.stack_cli` 薄壳；`cmd_unit` 保留为 doctor 聚合适配器，直接执行仍维持原 bash 退出码 0。
+- `bin/agent-stack.py` 与 `--help` 同步列出已迁移命令和仍由 bash/scripts/平台服务承载的边界，不再把未迁移的重运维命令描述成 Windows 已覆盖。
+- 文档计数同步：`tests/unit` 303→304、lint 覆盖 517→518、ARCHITECTURE §14.1 与 TESTING-INVENTORY/ENTRYPOINTS/STATUS 同步。
+
+### Verification
+- 新增 parity 测试 11/11 通过；`scripts/lint.py`、`scripts/arch-map.py --check`、`scripts/privacy-scan.py`（1141 个 Git 跟踪文件）、`scripts/entrypoint-check.py`、`scripts/docscheck.py`、`tests/test-architecture.py` 均通过。本批未重复跑完整 `tests/run-local.py`，仅通过 `tests/run-local.py stack_cli` 与相关 CLI/入口测试验证。
+
 ## [Unreleased] — 2026-12-30（工程收口：路径隔离闸、版本单一事实源扩面、live-proof 复杂度归零）
 
 ### Changed

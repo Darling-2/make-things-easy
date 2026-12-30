@@ -6,6 +6,22 @@
 
 格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)。
 
+## [Unreleased] — 2026-12-30（出站 webhook 连接层 IP 钉扎：关闭 DNS rebinding TOCTOU）
+
+### Changed
+- **出站 webhook SSRF 从「解析时刻校验」升级为「连接层 IP 钉扎」**（`gateways/external/outbound_webhook.py`，纯 stdlib）：每个端点整轮投递在发送前只做一次 DNS 解析（字面 IP 不解析），对全部结果地址沿用既有 SSRF 分类（回环/私网/链路本地/组播/保留/未指定，`allow_loopback`/`allowed_hosts`/`allowed_cidrs` 例外）；随后经自定义 `http.client` 连接（`_PinnedHTTPConnection`/`_PinnedHTTPSConnection` + 对应 handler）直连本次校验过的具体 IP，底层不再按 hostname 二次解析，多地址按解析顺序尝试、传输层失败可在已校验地址间故障转移。请求 `Host` 头与 HTTPS 的 TLS SNI/证书主机名校验仍使用原始 hostname（不用 IP 校验证书）；重试不重新解析、不更换钉扎地址。解析/校验失败在建立任何 TCP 连接前抛出。
+- **解析与策略 helper 重构**：抽出 `_url_host_port`/`_dns_resolve`/`_resolve_ips`/`_classify_ips`/`_resolve_pinned`；公共 `check_url_allowed` 保持原语义（含 `resolve=False` 与 host 白名单提前返回）。`dispatch_for_row`/`_send_to_endpoint` 新增仅测试用的 `resolver`、`connection_factory` 注入点；显式注入 `opener`（测试替身）的既有契约不变，生产默认 opener 才套钉扎 handler。
+- **httpguard 可追加 handler**：`ports/httpguard.no_redirect_opener(*extra_handlers)` 支持注入自定义 HTTP/HTTPS handler（`build_opener` 的 isinstance 去重会顶替默认 handler），禁重定向与 `ProxyHandler({})` 禁环境代理语义不变。
+
+### Tests
+- `tests/unit/test_outbound_webhook.py` 由 14 组扩到 **20 组**（不新增文件）：单次解析且重试不二次解析、TCP 目标为校验过的 IP 而非域名、解析后 DNS 变化不改变已钉扎目标、被拒地址与 DNS 失败零 TCP 连接、`Host` 头保持原域名、HTTPS `server_hostname`/SNI 用原 hostname、多已校验地址顺序故障转移、字面 IPv6 与 `allowed_hosts` 解析钉扎共存；原有 SSRF/allowlist/loopback/CIDR/重定向/429/退避/超时/脱敏/outbox 语义全部保留。
+
+### Verification
+- 本机 macOS、conda 环境 `make-things-easy` 的 Python 3.12.16：`tests/unit/test_outbound_webhook.py` 20/20 通过；`test_delivery_dispatch.py`、`test_delivery_outbox.py`、`test_delivery_completeness.py`（11）、`test_config_cli_upgrade.py`（17）、`test_live_proof_webhook_proxy.py`（20）均通过。
+- 静态闸：`scripts/lint.py`（525 文件）、`scripts/docscheck.py`、`scripts/arch-map.py --check`、`scripts/entrypoint-check.py`、`tests/test-architecture.py`（64/0）、`tests/test-layering.py`（15/0）、`scripts/privacy-scan.py`（1156 跟踪文件 0 命中）、`scripts/hygiene.py --summary`（复杂度热点 0）通过。
+- 未新增/删除跟踪文件，计数口径不变（`tests/unit` 307、lint 525、Git 跟踪 1156）。
+- 诚实边界：未做真实公网 webhook 端点/TLS 证书链联调；钉扎只关闭「同一轮解析后、连接前被二次解析替换」的窗口，不防御解析当下权威 DNS 即返回被策略允许的地址（或域名在 `allowed_hosts` 内），也未做 TLS 证书钉扎/DoH；详见 `docs/OUTBOUND_WEBHOOK_ZH.md` §7。
+
 ## [Unreleased] — 2026-12-30（五批整合收口：覆盖率棘轮 + 出站 webhook + OTel logs + Python CLI + 配置卫生）
 
 ### Changed

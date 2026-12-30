@@ -1,10 +1,12 @@
 # 出站 Webhook 通道（终态交付事件）
 
-> 状态（2026-12-30，`feat/outbound-webhook`）：纯标准库实现，**出厂默认关闭**；
+> 状态（2026-12-30，`feat/webhook-ip-pinning`）：纯标准库实现，**出厂默认关闭**；
 > 已接入真实交付出口（`flow/delivery_dispatch.py` 的 `default_sink`），
-> 由本地 loopback HTTP 服务器的 14 组断言钉住签名/防重放/幂等/重试/超时/
-> 禁重定向/SSRF/默认关/配置校验/脱敏/outbox 端到端。**未做真实公网端点联调**，
-> 也未做连接层 IP 钉扎（见文末「已知边界」）。
+> 由本地 loopback HTTP 服务器的 20 组断言钉住签名/防重放/幂等/重试/超时/
+> 禁重定向/SSRF/默认关/配置校验/脱敏/outbox 端到端，以及连接层 IP 钉扎
+> （单次解析、TCP 直连已校验 IP、Host/SNI 保留原域名、多地址故障转移）。
+> **未做真实公网端点联调**（真实公网 TLS 证书链、公网 DNS 与网关行为未验证）；
+> 连接层钉扎的剩余边界见文末「已知边界」。
 >
 > 入站 webhook（GitHub/Slack/Linear 回调）走反向代理形态，见
 > [WEBHOOK_REVERSE_PROXY_ZH.md](WEBHOOK_REVERSE_PROXY_ZH.md)；本文只讲系统**主动向外发**的交付通知。
@@ -86,13 +88,21 @@
 | `allowed_hosts` | `[]` | 显式 host 白名单，精确匹配或 `*.example.com` 后缀匹配 |
 | `allowed_cidrs` | `[]` | 显式 CIDR 白名单（IPv4/IPv6），命中即放行 |
 
-配置期对**字面 IP** 立即分类（不做 DNS）；运行时发送前用 `getaddrinfo`
-解析域名并对每个结果分类。DNS 解析失败/无可用地址属于可重试的网络错误，
-而不是策略拒绝。
+配置期对**字面 IP** 立即分类（不做 DNS）；运行时每个端点的整轮投递在发送前
+**只做一次** DNS 解析（字面 IP 不解析），并对全部结果地址分类。DNS 解析失败/
+无可用地址属于可重试的网络错误，而不是策略拒绝。
 
-> 注意：默认拒绝私网地址是 SSRF 防护的**缓解措施而非完整边界**。DNS 解析与
-> 实际 TCP 连接之间仍存在 TOCTOU（DNS rebinding）窗口；严格的「连接到已校验 IP、
-> 但 TLS SNI/Host 仍用域名」需要自定义连接层做 IP 钉扎，当前未实现，见 §7。
+> 连接层 IP 钉扎（关闭 DNS rebinding 的解析/连接 TOCTOU）：校验通过后，实际
+> TCP 连接直接落到本次解析出并校验过的具体 IP（多地址按解析顺序尝试，传输层
+> 失败可在已校验地址间故障转移），底层 `http.client` 不会再按 hostname 重新
+> 解析；请求 `Host` 头仍为原始 hostname，HTTPS 的 TLS SNI 与证书主机名校验也
+> 仍使用原始 hostname（不会拿 IP 校验证书）。重试不重新解析、不更换钉扎地址。
+> 显式 `allowed_hosts` 是运维确认的 host 例外：仍会解析以取得可连 IP，但跳过
+> 地址分类。
+>
+> 仍存在的边界（见 §7）：钉扎只消除「同一轮解析结果在连接时被替换」的窗口，
+> 不防御解析当下权威 DNS 本身返回恶意地址（那是 SSRF 策略/出口代理的信任边界）；
+> 也不做证书钉扎或 DoH。默认拒绝私网地址仍是缓解措施而非完整边界。
 
 ### 2.4 密钥引用（禁止明文）
 
@@ -204,7 +214,8 @@ nonce 判定业务重复。
   避免 urllib 默认把签名头带到重定向目标或跟随到被禁地址）、SSRF 拒绝、
   配置/密钥错误。
 - 代理：复用 `ports.httpguard.no_redirect_opener()`，`ProxyHandler({})` 禁用
-  环境代理，避免 `HTTP_PROXY` 把流量导向非预期出口。
+  环境代理，避免 `HTTP_PROXY` 把流量导向非预期出口；生产 opener 在同一工厂上
+  追加连接层 IP 钉扎的 HTTP/HTTPS handler（禁重定向与禁代理不变）。
 - 多端点：对所有启用端点逐个尝试；任一失败则聚合抛错，错误分类取最保守
   （存在 `non_retryable` 即不可重试，其次 `delayed`，否则 `retryable`）。
 
@@ -228,12 +239,21 @@ delivery_dir 等字段即载荷来源；历史行在重试时仍使用同一幂�
 
 ## 7. 已知边界（诚实声明）
 
-- 只做了本地 loopback HTTP 服务器的真实验证（签名、验签、重放窗口、幂等、
-  退避、429、超时、3xx、SSRF/DNS 失败、配置校验、脱敏、outbox 端到端）；
+- 只做了本地 loopback HTTP 服务器与离线假解析器/假连接的验证（签名、验签、
+  重放窗口、幂等、退避、429、超时、3xx、SSRF/DNS 失败、配置校验、脱敏、
+  outbox 端到端，以及单次解析、TCP 钉到已校验 IP、解析后 DNS 变化不影响
+  钉扎目标、被拒地址零连接、Host/SNI 用原 hostname、多地址故障转移）；
   **未对接真实公网 webhook 端点**，真实 TLS 证书链、公网 DNS、网关行为未验证。
-- DNS 解析到连接之间的 TOCTOU（DNS rebinding）未做连接层 IP 钉扎；
-  高安全要求场景应使用 `allowed_cidrs`/固定出口代理，或后续补自定义
-  `http.client` 连接层。
+- DNS rebinding 的「解析后、连接前被二次解析替换」窗口已由连接层 IP 钉扎关闭：
+  每个端点整轮投递只解析一次，TCP 直连本次校验过的 IP，Host/SNI 保持原域名。
+  但钉扎不覆盖以下残留信任边界：
+  - 解析当下权威 DNS 就返回被策略允许的地址（或域名本身在 `allowed_hosts`
+    白名单内）时，系统无法识别该地址的真实归属；高安全要求场景仍应配合
+    `allowed_cidrs`、固定出口代理或网络层隔离。
+  - 未做 TLS 证书钉扎（SPKI pinning）、DNS-over-HTTPS/DoT，也未限制解析器
+    自身的可信性；HTTPS 仍依赖系统信任库与域名证书校验。
+  - 钉扎作用于本次投递的连接层；若端点在 HTTP 响应中要求跳转到新 URL，
+    仍受「不跟随重定向」约束（3xx 原样失败），不会用新 URL 发起二次请求。
 - 接收方 nonce 去重、业务幂等落地由外部端点负责；本通道只保证键稳定与
   签名新鲜。
 - 载荷可能包含本机 `delivery_dir` 与任务摘要；端点 URL 与密钥应按敏感基础设施
@@ -265,7 +285,11 @@ PYTHONPATH=src python3 tests/unit/test_outbound_webhook.py
 11. `config/webhooks.json` 经 `config_cli validate` 与运行时加载一致；
 12. 异常/日志脱敏（无密钥、签名、Authorization）；
 13. `default_sink` + outbox 端到端：成功 delivered 且记 `delivery.sent`，
-    5xx 可重试留队，401 不可重试进 dead，关闭时不发请求。
+    5xx 可重试留队，401 不可重试进 dead，关闭时不发请求；
+14. 连接层 IP 钉扎：每端点整轮仅一次解析（重试不重解析）、TCP 目标为已校验
+    IP 而非域名、解析后 DNS 变化不改变钉扎目标、被拒/DNS 失败在连接前抛出且
+    零 TCP 连接、Host 头与 HTTPS SNI/证书校验使用原 hostname、多已校验地址
+    按序故障转移、字面 IPv6 与 `allowed_hosts` 解析钉扎共存。
 
 相关既有回归：`tests/unit/test_delivery_dispatch.py`、
 `test_delivery_outbox.py`、`test_delivery_completeness.py`、

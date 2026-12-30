@@ -34,6 +34,8 @@ PRIV_192 = "192.168." + "9.9"
 PRIV_10_0 = "10." + "0.0.1"
 PRIV_10_1 = "10.1." + "2.3"
 PRIV_10_NET = "10." + "0.0.0" + "/8"
+PRIV_10_5 = "10." + "0.0.5"
+PRIV_10_66 = "10." + "0.0.66"
 
 
 def check(name: str, cond: bool, detail: str = "") -> None:
@@ -91,6 +93,25 @@ def start_server() -> tuple[ThreadingHTTPServer, _State, str]:
     thread = threading.Thread(target=srv.serve_forever, daemon=True)
     thread.start()
     return srv, state, f"http://127.0.0.1:{srv.server_address[1]}/hook"
+
+
+def recording_socket_factory(targets: list, *, refuse=()):
+    """生成连接工厂：记录实际 TCP 目标 ``(host, port)`` 并委托真实建连。
+
+    ``refuse`` 中的 host 直接抛连接拒绝，用于确定性地模拟某个已校验
+    地址不可达、验证多地址顺序故障转移；不产生任何外网访问。
+    """
+    real_create = socket.create_connection
+
+    def factory(address, timeout=None, source_address=None):
+        host, port = address
+        targets.append((host, port))
+        if host in refuse:
+            raise ConnectionRefusedError(
+                111, f"simulated refusal for {host}")
+        return real_create((host, port), timeout, source_address)
+
+    return factory
 
 
 def endpoint(url: str, **over) -> dict:
@@ -680,6 +701,214 @@ def main() -> int:
                 os.environ.pop("AGENT_STACK_WEBHOOK_CONFIG", None)
 
     run("outbox/default_sink 真实接线", t_outbox_integration)
+
+    # ── 15. 连接层 IP 钉扎：单次解析/IP 直连/Host+SNI/故障转移 ────
+    def t_pin_happy():
+        srv, state, url = start_server()
+        try:
+            port = srv.server_address[1]
+            domain = "hook.example.com"
+            calls: list[tuple] = []
+
+            def resolver(host, p, scheme):
+                calls.append((host, p, scheme))
+                # 模拟解析后 DNS 被改：若被第二次调用，返回恶意私网地址。
+                # 钉扎路径每轮投递只解析一次，这个值永远不会被使用。
+                if len(calls) == 1:
+                    return ["127.0.0.1"]
+                return [PRIV_10_66]
+
+            targets: list[tuple] = []
+            ep = endpoint(
+                f"http://{domain}:{port}/hook",
+                ssrf={"allow_loopback": True})
+            r = W.dispatch_for_row(
+                row(), config=cfg([ep]),
+                now=lambda: 1_700_000_000.0, sleep=lambda _d: None,
+                resolver=resolver,
+                connection_factory=recording_socket_factory(targets))
+            check("钉扎投递成功",
+                  r["endpoints"][0]["status"] == 200, str(r))
+            check("整轮投递只解析一次",
+                  len(calls) == 1 and calls[0][0] == domain
+                  and calls[0][1] == port, str(calls))
+            check("TCP 实际连到校验过的 IP 而非域名",
+                  bool(targets)
+                  and all(h == "127.0.0.1" for h, _ in targets)
+                  and not any(h == domain for h, _ in targets),
+                  str(targets))
+            req = state.requests[-1]
+            check("Host 头保持原始 hostname",
+                  req["headers"].get("Host") == f"{domain}:{port}",
+                  req["headers"].get("Host"))
+            check("请求路径保持不变", req["path"] == "/hook")
+
+            # 有限重试：DNS 仍只解析一次，且每次都连同一钉扎 IP。
+            state.statuses = [503, 503, 200]
+            calls.clear()
+            targets.clear()
+            r2 = W.dispatch_for_row(
+                row(), config=cfg([ep]),
+                now=lambda: 1_700_000_100.0, sleep=lambda _d: None,
+                resolver=resolver,
+                connection_factory=recording_socket_factory(targets))
+            check("重试后成功",
+                  r2["endpoints"][0]["status"] == 200, str(r2))
+            check("重试不触发第二次 DNS", len(calls) == 1, str(calls))
+            check("三次尝试均连同一已校验 IP",
+                  len(targets) == 3
+                  and all(h == "127.0.0.1" for h, _ in targets),
+                  str(targets))
+        finally:
+            srv.shutdown()
+
+    run("连接层钉扎：单次解析/IP 直连/Host 保留/重试不重解析",
+        t_pin_happy)
+
+    def t_pin_failover():
+        srv, state, url = start_server()
+        try:
+            port = srv.server_address[1]
+            targets: list[tuple] = []
+
+            def resolver(host, p, scheme):
+                # 两个回环地址都满足 allow_loopback；第一个模拟拒连，
+                # 应按解析顺序故障转移到第二个（真实监听地址）。
+                return ["127.0.0.2", "127.0.0.1"]
+
+            ep = endpoint(
+                f"http://hook.example.com:{port}/hook",
+                ssrf={"allow_loopback": True})
+            r = W.dispatch_for_row(
+                row(), config=cfg([ep]),
+                now=lambda: 1_700_000_000.0, sleep=lambda _d: None,
+                resolver=resolver,
+                connection_factory=recording_socket_factory(
+                    targets, refuse={"127.0.0.2"}))
+            check("首个已校验 IP 传输失败后顺序转移成功",
+                  r["endpoints"][0]["status"] == 200, str(r))
+            check("按解析顺序先试 .2 再试 .1",
+                  [h for h, _ in targets] == ["127.0.0.2", "127.0.0.1"],
+                  str(targets))
+        finally:
+            srv.shutdown()
+
+    run("多已校验地址按序尝试与传输故障转移", t_pin_failover)
+
+    def t_pin_blocked_no_connect():
+        targets: list[tuple] = []
+
+        def resolver(host, p, scheme):
+            return ["127.0.0.1"]
+
+        ep = endpoint(
+            "http://evil.example.com/h",
+            ssrf={"allow_loopback": False, "allowed_hosts": [],
+                  "allowed_cidrs": []})
+        try:
+            W.dispatch_for_row(
+                row(), config=cfg([ep]), sleep=lambda _d: None,
+                resolver=resolver,
+                connection_factory=recording_socket_factory(targets))
+            check("解析到受限地址应在建立连接前拒绝", False)
+        except W.WebhookSSRFBlocked:
+            check("解析到受限地址应在建立连接前拒绝", True)
+        check("被拒地址绝不建立 TCP 连接", targets == [], str(targets))
+
+    run("SSRF 拒绝在连接前发生且零连接", t_pin_blocked_no_connect)
+
+    def t_pin_dns_failure():
+        targets: list[tuple] = []
+
+        def resolver(host, p, scheme):
+            raise socket.gaierror(-2, "simulated nxdomain")
+
+        ep = endpoint("http://no-such.example/h",
+                      ssrf={"allow_loopback": True})
+        try:
+            W.dispatch_for_row(
+                row(), config=cfg([ep]), sleep=lambda _d: None,
+                resolver=resolver,
+                connection_factory=recording_socket_factory(targets))
+            check("DNS 失败应抛可重试错误", False)
+        except W.WebhookDeliveryError as exc:
+            check("DNS 失败分类 retryable 且不连接",
+                  exc.error_category == "retryable" and targets == [],
+                  f"{exc.error_category}/{targets}")
+
+    run("DNS 失败可重试且不建立连接", t_pin_dns_failure)
+
+    def t_pin_https_sni():
+        connect_addr: dict = {}
+
+        class _FakeSocket:
+            def setsockopt(self, *args):  # noqa: D401
+                pass
+
+            def close(self):
+                pass
+
+        class _FakeContext:
+            def __init__(self):
+                self.server_hostname = None
+
+            def wrap_socket(self, sock, server_hostname=None):
+                self.server_hostname = server_hostname
+                return _FakeSocket()
+
+        def factory(address, timeout=None, source_address=None):
+            connect_addr["a"] = address
+            return _FakeSocket()
+
+        ctx = _FakeContext()
+        conn = W._PinnedHTTPSConnection(
+            "hook.example.com", 443, pin_ip="127.0.0.1",
+            socket_factory=factory, context=ctx)
+        conn.connect()
+        check("HTTPS 底层 TCP 钉到校验 IP",
+              connect_addr.get("a") == ("127.0.0.1", 443),
+              str(connect_addr))
+        check("TLS SNI/证书主机名校验使用原 hostname",
+              ctx.server_hostname == "hook.example.com",
+              str(ctx.server_hostname))
+        check("连接对象 host 保持原 hostname（供 Host 头）",
+              conn.host == "hook.example.com")
+
+    run("HTTPS SNI 与证书校验不使用 IP", t_pin_https_sni)
+
+    def t_pin_ipv6_and_allowlist():
+        ep6 = endpoint("http://[::1]:9/h",
+                       ssrf={"allow_loopback": True})
+        target = W._resolve_pinned(
+            "http://[::1]:9/h", ep6["ssrf"])
+        check("字面 IPv6 不触发 DNS 且原样保留",
+              target.host == "::1"
+              and str(target.ips[0]) == "::1", str(target))
+
+        ep6bad = endpoint(
+            "http://[::1]:9/h",
+            ssrf={"allow_loopback": False, "allowed_hosts": [],
+                  "allowed_cidrs": []})
+        try:
+            W._resolve_pinned("http://[::1]:9/h", ep6bad["ssrf"])
+            check("IPv6 回环默认仍拒绝", False)
+        except W.WebhookSSRFBlocked:
+            check("IPv6 回环默认仍拒绝", True)
+
+        # 显式 allowed_hosts 域名：仍解析以获得钉扎 IP，但跳过地址分类。
+        ep_host = endpoint(
+            "http://hook.example.com/h",
+            ssrf={"allow_loopback": False,
+                  "allowed_hosts": ["hook.example.com"],
+                  "allowed_cidrs": []})
+        allowed = W._resolve_pinned(
+            "http://hook.example.com/h", ep_host["ssrf"],
+            resolver=lambda h, p, s: [PRIV_10_5])
+        check("allowed_hosts 解析并钉住、不被私网分类拦截",
+              [str(x) for x in allowed.ips] == [PRIV_10_5],
+              str(allowed))
+
+    run("IPv6 字面量与 allowed_hosts 钉扎共存", t_pin_ipv6_and_allowlist)
 
     print("=" * 60)
     if failures:

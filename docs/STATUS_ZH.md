@@ -511,6 +511,18 @@ driver/extras，缺失明确失败不伪造、不静默回退）。逐项：
   `test_sandbox_windows.py`（macOS 临时 POSIX 路径进入 Windows 路径归一化）
   与 `test_demo.py`（子进程 unittest 输出文案断言），与 OTel logs 改动无
   文件交集，需主集成方在干净基线/对应平台复核。
+- 2026-12-30 OTel logs 真 collector 补证（独立 worktree `feat/otel-real-logs`）：
+  `otelcol-contrib` 0.142.0 darwin_arm64 仅解包在 `/tmp/mte-otel-real-bin`，
+  未装入仓库/conda。执行
+  `PYTHONPATH=src AGENT_STACK_TEST_REAL_OTEL=1 AGENT_STACK_OTELCOL_BIN=/tmp/mte-otel-real-bin/otelcol-contrib <conda-python> tests/unit/test_otel_real.py -v`
+  后，`RealOtelLogsCollectorTests` 通过：file exporter 实际落盘 5 条 logs，
+  输出摘要为 `call_time=1798624800000000000 trace=801b5a26bb158bda98dffd813ffd971e span=aab7c0c7ce485855 audit_time=1798624802000000000 blocked_without_ids=True non2xx_http=404 down_status=failed marker_exists=False`。
+  同次运行的 traces/metrics 真机类因该 conda Python 未安装 `opentelemetry`
+  模块而明确 skip，本次未重跑这两个信号；`test_otel_logs.py` 等 9 个指定
+  回归文件及 `lint`/`docscheck`/`arch-map --check`/`entrypoint-check`/
+  `test-architecture`/`test-layering`/`privacy-scan`/`hygiene --summary`
+  均通过。本次只扩展既有测试与文档，未新增/删除跟踪文件，单测文件计数仍为
+  307 个、顶层测试仍为 75 个。
 - 深度合并基线（2026-12-30：origin/main #13..#30 + 三平台原生能力 `feat/cross-platform` +
   本地桌面工作台/子智能体式简报/实时会话线）本地 macOS 全量回归：`run-local`
   **378 通过 / 0 失败 / 4 跳过（EXIT=0）**；静态闸：`lint`（519 文件）、
@@ -703,9 +715,13 @@ driver/extras，缺失明确失败不伪造、不静默回退）。逐项：
    （2026-12-30 otelcol-contrib 0.142.0：traces/metrics
    真到达、账本 trace/span/parent id 与 start/end 保真、
    collector 宕机判 failed 不假报 sent 且不写 marker、恢复
-   重发成功，opt-in `test_otel_real.py`；logs 面已在本次增量实现
-   纯 stdlib `/v1/logs` 导出与本地 fake collector 测试，但尚未用真实
-   otelcol/外部 collector 联调）。
+   重发成功，opt-in `test_otel_real.py`）；logs 面同日补齐真实
+   otelcol file exporter 联调：纯 stdlib `/v1/logs` 请求确实落盘，
+   断言 resource/scope/logRecord、severity/body/`timeUnixNano` 与
+   可证明的 trace/span 关联，真实 collector 非 2xx/宕机时关闭 hook
+   判失败且不写成功 marker。仍未证明的是生产外部 collector/后端、
+   TLS/鉴权、高吞吐与部分成功响应；5xx/partialSuccess 等继续由
+   本地 fake HTTP 测试覆盖。
    其余契约由假 CLI/假模块/本地假服务器/真 HMAC 测试钉
    形状；magpie 探活已带绑定 `key_env` 的 Bearer 鉴权（经
    `config.secret()` 读 env/secrets.env，magpie 未声明时默认

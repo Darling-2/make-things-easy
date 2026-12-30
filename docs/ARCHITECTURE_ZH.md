@@ -567,7 +567,7 @@ preload 窄 IPC 代理调用同一组 `/api/console/*` 只读数据层与既有�
 | `test_stack_cli_parity.py` | Python CLI 收敛第一批：`version/tasks/keys/unit/tools/inbox/agents/task` 的 bash/Python 双路径输出、stderr 与退出码一致；隔离 `AGENT_STACK_HOME`/`AGENT_STACK_ROOT`、密钥不泄漏、空格路径、Windows 安全拼接与不一致负向检测 |
 | `test_magpie_real.py` | 真 Magpie 联调（默认跳过，`AGENT_STACK_TEST_REAL_MAGPIE=1`）：隔离 serve + fake 上游，显式模型/route 证据/429 内部消化/持续 429 KeyRest 经 web Cookie 被 rests() 读到 |
 | `test_mcp_real.py` | 真 MCP 联调（默认跳过，`AGENT_STACK_TEST_REAL_MCP=1`）：官方 server-filesystem 真包 stdio+bwrap 沙箱，协商/tools/list/allowed 外拒读/write 默认拒绝/审计账 |
-| `test_otel_real.py` | 真 OTel 联调（默认跳过，`AGENT_STACK_TEST_REAL_OTEL=1`）：真 SDK+otelcol-contrib，traces/metrics 到达与 id/时间/父子保真、collector 宕机不假报 sent、恢复重发 |
+| `test_otel_real.py` | 真 OTel 联调（默认跳过，`AGENT_STACK_TEST_REAL_OTEL=1`）：真 SDK+otelcol-contrib，traces/metrics 到达与 id/时间/父子保真、collector 宕机不假报 sent、恢复重发；logs 经 OTLP/HTTP 到 file exporter 落盘并校验字段/时间/可证明 trace 关联，非 2xx/宕机关闭失败不写 marker |
 | `test_a2a_official_real.py` | 真官方 A2A SDK 联调（默认跳过，`AGENT_STACK_TEST_REAL_A2A_SDK=1`）：官方 echo 服务纯 v1 card 端点选择/SendMessage/GetTask 到 completed |
 | `test_live_proof_a2a_v1.py` | A2A v1 断裂修复回归：delegate TASK_STATE_* 轮询/流式方言/纯 v1 card 端点/extensions 容忍/push 显式拒绝/双 gateway loopback |
 | `test_live_proof_webhook_proxy.py` | webhook 反代形态真 HTTP：Host 改写+operate token 注入后四签名变体正签受理/错签与过期窗拒绝、直连公网 Host 仍拒、nginx/caddy 样例占位符纪律 |

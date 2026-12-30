@@ -151,6 +151,8 @@ src/agent_stack/           ← 主体。依赖只能向下，AST 锁死（script
 | 外部提交 / 拓扑投影 | `gateways/external/`、`plugins/agent_stack/` |
 | CLI 引擎模板 / 沙箱策略 | `core/execution.py`、`core/sandbox_policy.py`、`config/runtime.json` |
 | 控制台 | `apps/console.py` + `dashboard/console.html`（HTTP 服务 `scripts/agent-dashboard.py`，端口 9200） |
+| 桌面工作台（Electron 渲染层 / smoke） | `desktop/`（`renderer/views/`、`components/session-card.js`、`scripts/smoke.mjs`） |
+| Agent 简报人话渲染 / 会话卡片投影 | `flow/agent_brief.py`、`apps/console_sessions.py`、`flow/prompt_pack.py` |
 | 模型选模 / 额度 / 计量 | `gateways/model/policy.py`、`rateplan.py`、`usage.py`；账本 `~/.hermes/state/llm/calls*.jsonl` |
 | 自主探索 / 管理者 | `flow/autonomy.py`、`scripts/autonomy.py`、`scripts/manager.py` |
 | 面板旋钮合法域 | `limits.py`（范围）+ `config/limits.json`（当前值） |
@@ -213,6 +215,7 @@ python3 tests/test-architecture.py    # AST 分层锁 + 测试纪律
 python3 scripts/entrypoint-check.py   # 入口清单一致
 python3 scripts/hygiene.py --summary  # 长期卫生周检（报告型，不拦门）
 ./bin/agent-stack doctor              # 部署体检（含 running_stale）
+cd desktop && node scripts/smoke.mjs  # 桌面 Electron 冒烟（真实主题，写 desktop/.smoke/ 截图）
 ```
 
 `run-local.py` 在 `config/agents.json` 存在或缺失时均可运行；当前真实运行验收平台为
@@ -222,7 +225,7 @@ bwrap 沙箱、systemd 等 Linux 专属路径仅保留模板与离线/可移植�
 非 Linux 上 `sandbox: auto` 会显式关闭 OS 隔离，只限可信任务。全绿 ≠ 功能正确：
 闸门查的是它声明查的东西，先看清检查内容再引用结论。
 
-## 9. 当前主要缺口（2026-12-28；最新口径见 docs/STATUS_ZH.md）
+## 9. 当前主要缺口（2026-12-30；最新口径见 docs/STATUS_ZH.md）
 
 - 多目标自由定向返工仍走现有升级（任意层父级 `reject_child` 逐层打回已实现，见 §2）。
 - C1/C2/E1/C3/C4/F1 仍共用 checker 接口；测试阶段按用户约定统一路由 doubao，允许同模型在独立上下文检查；
@@ -232,8 +235,7 @@ bwrap 沙箱、systemd 等 Linux 专属路径仅保留模板与离线/可移植�
 - 项目级单工作区的写集锁按路径粒度工作；真正冲突的写仍会排队。跨 Topic 的
   调度仍由单一 `agent-flow` 驱动，文件层互不影响，但“多个 Topic 同时跑”属于
   调度策略，不是工作区隔离能自动提供的。
-- 控制台尚未单列 `delivery-outbox` 回执页。
-- 当前真实运行验收以 macOS 本机为唯一平台（2026-12-28：`run-local` 325 通过 / 0 失败 / 31 跳过；
+- 当前真实运行验收以 macOS 本机为唯一平台（2026-12-30：`run-local` 332 通过 / 0 失败 / 30 跳过；
   `e2e-example` 10/10、`e2e-example` 21/21 verify 判据（holdout 生成降级未执行）、scorecard 100、F1 pass、`closed/succeeded`）。
   Linux / Pi 与 Windows 保持可移植与测试可跑，但不在本阶段做真机验收，不作为阻塞缺口。
 - 外部驱动（http/mailbox）与跨平台执行器已有离线契约与 macOS 真实链路验证；

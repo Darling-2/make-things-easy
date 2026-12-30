@@ -161,6 +161,9 @@ python3 scripts/flow.py cockpit           # what's running, what's blocked, what
 python3 scripts/flow.py result my-task    # delivery result card (--json for machines)
 python3 scripts/agent-gateway.py --port 9300 --token <TOKEN>
 python3 scripts/agent-dashboard.py --port 9200
+
+# Native desktop app (Electron): own window/menu/tray/notifications, starts the local control plane
+cd desktop && npm install && npm start    # see desktop/README.md
 ```
 
 After closure, `~/deliverables/<topic>/` contains `RESULT.md`, `BRIEF.md`, `report.md`, `scorecard.json`, `manifest.json` and `files/`.
@@ -195,6 +198,7 @@ See [config/README.md](config/README.md). Optional role backends: `config/agents
 | `src/agent_stack/gateways/`, `apps/`, `ops/` | Model routing, console data layer, leases/audit/hygiene |
 | `scripts/`, `bin/` | CLI entry points (see [docs/ENTRYPOINTS.md](docs/ENTRYPOINTS.md)), operations, diagnostics |
 | `dashboard/`, `roles/`, `skills/`, `config/`, `systemd/` | Web console, role prompts, skills, config templates, service units |
+| `desktop/` | Native Electron desktop app (own window/menu/tray/notifications; probes and drives the local control plane) |
 | `tests/` | Script-style offline tests with negative cases for gates |
 
 **Engine note:** Quad is the sole delivery engine — the legacy unit engine and classic pipeline are physically removed (listed in `scripts/arch-map.py::RETIRED_LEGACY_MODULES`); intake rejects legacy topics and `scripts/legacy-drain.py` only observes leftover legacy records. Model-supply data carries a provenance manifest (`scripts/model-provenance.py`).

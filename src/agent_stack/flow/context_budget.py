@@ -602,8 +602,13 @@ def _append_tier1_items(lines: list[str], items) -> None:
 def _append_contracts(lines: list[str], contracts) -> None:
     if not contracts:
         return
-    lines.append("\n### 兄弟接口契约（仅接口可见）\n"
-                 + json.dumps(contracts, ensure_ascii=False, sort_keys=True)[:2400])
+    # 给 agent 读的可见性材料：契约渲染成一行一条的人话；完整 JSON 仍
+    # 在 contracts/current.json，超预算时写明还有几条未展开。
+    from agent_stack.flow import agent_brief as AB
+    brief = AB.sibling_contracts_brief(contracts, limit=1600)
+    if not brief:
+        brief = json.dumps(contracts, ensure_ascii=False, sort_keys=True)[:2400]
+    lines.append("\n### 兄弟接口契约（仅接口可见）\n" + brief)
 
 
 def _append_recommended(lines: list[str], view: dict, recommended) -> None:

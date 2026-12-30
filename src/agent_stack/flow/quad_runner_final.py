@@ -818,6 +818,7 @@ def _ensure_reverse_plan(ctx: QuadContext, u: QuadUnit,
     rel_path = f"reverse/{u.unit_id}/integration.md"
     reverse_task = {
         "id": "reverse-integrate", "kind": "executor", "purpose": "integrate",
+        "title": "反向整合交付",
         "goal": (f"读取 {len(children)} 个已完成子 Unit 的真实交付（{child_bits}）"
                  f"并完成父级反向整合，产出：{deliverable}"),
         "deliverable": deliverable,

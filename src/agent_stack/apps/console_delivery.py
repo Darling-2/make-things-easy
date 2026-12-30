@@ -32,6 +32,7 @@ from agent_stack.store.jsonio import read_json
 from agent_stack.store.topic import TopicStore
 from agent_stack.apps.needs_human import needs_human as _needs_human
 from agent_stack.apps.console_blackboard import blackboard_state
+from agent_stack.apps.console_sessions import decorate_sessions, live_agents, session_card
 
 
 # ── topic ───────────────────────────────────────────────────
@@ -476,7 +477,8 @@ def topic_detail(store: TopicStore, name: str) -> dict:
         "roster": list(t.roster or []),
         "suspend_ts": float(t.suspend_ts or 0),
         "workstreams": [w.to_dict() for w in wss],
-        "sessions": sessions(store, name),
+        "sessions": decorate_sessions(store, name, sessions(store, name)),
+        "live_agents": live_agents(store, name),
         "interventions": IV.summary(store, name),
         "events": events(store, name, limit=60),
         "report": report,
@@ -669,7 +671,8 @@ def quad_unit_detail(store: TopicStore | None = None, name: str = "",
     interventions, interventions_truncated = _unit_interventions(
         root, unit_id, read_errors)
     session_file = read_json(store.dir(name) / "sessions.json", {}) or {}
-    unit_sessions = _unit_session_rows(session_file, unit_id, unit)
+    unit_sessions = decorate_sessions(
+        store, name, _unit_session_rows(session_file, unit_id, unit))
 
     phase_feedback_files = sorted(root.glob("*_feedback.txt"))
     return {
@@ -783,7 +786,7 @@ def topic_graph(store: TopicStore, name: str) -> dict:
         "path": path, "agents": list(agents.values()),
         "workstreams": [w.to_dict() for w in wss],
         "reviews": list(reviews.values()),
-        "sessions": sessions(store, name),
+        "sessions": decorate_sessions(store, name, sessions(store, name)),
         "interventions": IV.summary(store, name),
     }
 
@@ -858,9 +861,9 @@ def _sm_query_db(db: str, sid: str, cap: int, hard: int, offset: int):
         con.close()
 
 
-def session_messages(store: TopicStore, name: str, key: str,
-                     seq: int = -1, limit: int = 80,
-                     full: bool = False, offset: int = 0) -> dict:
+def _session_messages_core(store: TopicStore, name: str, key: str,
+                           seq: int = -1, limit: int = 80,
+                           full: bool = False, offset: int = 0) -> dict:
     """某条会话槽的**具体对话记录**（读 Hermes 会话库，只读）。
 
     "点进去能看到具体会话记录"落在这一格：sessions.json 只记 id 与条数，
@@ -913,6 +916,23 @@ def session_messages(store: TopicStore, name: str, key: str,
             "next_offset": offset + len(shown), "offset": offset,
             "content_truncated": content_truncated,
             "messages": shown}
+
+
+def session_messages(store: TopicStore, name: str, key: str,
+                     seq: int = -1, limit: int = 80,
+                     full: bool = False, offset: int = 0) -> dict:
+    """会话消息 + 这条会话的 agent 卡片（状态/标题/摘要，界面页头用）。"""
+    res = _session_messages_core(store, name, key, seq=seq, limit=limit,
+                                 full=full, offset=offset)
+    if isinstance(res, dict) and res.get("ok"):
+        try:
+            card = session_card(store, name, key,
+                                session_id=str(res.get("session_id") or ""))
+        except Exception:  # noqa: BLE001  # noqa: swallow（卡片只是页头装饰：派生失败不带 card，消息本身照常返回）
+            card = None
+        if card:
+            res = {**res, "card": card}
+    return res
 
 
 # ── 架构 ────────────────────────────────────────────────────

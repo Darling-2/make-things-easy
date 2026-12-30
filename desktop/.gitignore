@@ -1,0 +1,5 @@
+node_modules/
+dist/
+.smoke/
+assets/icon.icns
+assets/icon.iconset/

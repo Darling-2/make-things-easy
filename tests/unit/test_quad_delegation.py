@@ -495,14 +495,14 @@ class DynamicDelegationIntegrationTests(unittest.TestCase):
                     encoding="utf-8")
             elif "本任务：retry bad module" in prompt:
                 (cwd / "bad.txt").write_text("bad retry\n", encoding="utf-8")
-            elif ('"partial_delivery":' in _prompt_with_pack(prompt)
+            elif ("失败子单元" in _prompt_with_pack(prompt)
+                    or '"partial_delivery":' in _prompt_with_pack(prompt)
                     or '"partial_delivery_resolved":' in _prompt_with_pack(prompt)):
                 text = _prompt_with_pack(prompt)
                 partial_calls.append(text)
                 if len(partial_calls) == 1:
-                    failed_id = re.search(
-                        r'"failed": \[{.*?"unit_id": "([^"]+)"',
-                        text).group(1)
+                    # 人话简报里的失败子单元行带完整 unit_id=…（委派替代要精确引用）。
+                    failed_id = re.search(r"unit_id=([0-9a-f]{8,})", text).group(1)
                     return 0, "DELEGATION_JSON: " + json.dumps({
                         "reason": "失败模块可隔离换策略重试，收益大于协调成本",
                         "parent_retains": "整合 good 与 retry 结果并完成交付",

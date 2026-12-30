@@ -49,6 +49,7 @@
 
 - [入口清单（manifest）](ENTRYPOINTS.md)
 - [产品与交互：任务驾驶舱契约](PRODUCT_UX_ZH.md)
+- [桌面端（Electron 原生控制台）：使用、架构与边界](../desktop/README.md)
 - [测试清单与验证边界](TESTING-INVENTORY.md)
 - [仓库地图：哪份是源码，哪份是历史](PROJECT-MAP.md)
 - [安全配置与公开发布](SECURITY_AND_GITHUB_ZH.md)

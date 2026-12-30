@@ -16,6 +16,7 @@
 | `scripts/agent-inbox.py` | 外部信箱 |
 | `scripts/supervisor.py` | 监督/恢复 |
 | `scripts/quad-bench.py` | Quad/single 同预算基准 |
+| `scripts/agent-hooks.py` | 会话实时状态 hook 安装/检查（codebuddy 每轮 --settings 自动注入；copilot/codex 显式 install/uninstall，保留他人条目） |
 | `scripts/legacy-drain.py` | legacy 排空观测 |
 | `scripts/model-provenance.py` | 模型生成数据 provenance |
 | `scripts/entrypoint-check.py` | 本清单校验 |

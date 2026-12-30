@@ -95,7 +95,12 @@ RANK_FILE = "model-rank.json"    # R8.3 供给表快照对象（与 eval_paper �
 DEFAULT_MAX_ROUNDS = 15          # ReAct 原文常见 6-8 步；交付型任务放宽到 15
 OBS_TAIL = 400                   # Observation 截尾（ExecResult.tail 同口径）
 CMD_TIMEOUT_S = 120.0            # 单条 Action/verify 命令超时
-DEFAULT_OUT = str(Path.home() / "life" / "eval" / "paper" / "runs.jsonl")
+
+
+def default_out() -> str:
+    """默认 runs.jsonl：<life>/eval/paper/runs.jsonl（调用时求值，认 AGENT_STACK_HOME）。"""
+    from agent_stack.runtime.paths import life_dir
+    return str(life_dir() / "eval" / "paper" / "runs.jsonl")
 
 ENV_KEYS = ("HOME", "AGENT_STACK_HOME", "AGENT_STACK_ROOT",
             "AGENT_STACK_TOPICS", "AGENT_STACK_LIFE_DIR",
@@ -595,7 +600,7 @@ def _parse_args(argv: list[str]) -> argparse.Namespace:
                     help="每 run token 帽（R6；缺省不限）")
     pr.add_argument("--max-rounds", type=int, default=DEFAULT_MAX_ROUNDS,
                     help=f"ReAct 轮数上限（默认 {DEFAULT_MAX_ROUNDS}）")
-    pr.add_argument("--out", default=DEFAULT_OUT,
+    pr.add_argument("--out", default=default_out(),
                     help="runs.jsonl（只追加）")
     pr.add_argument("--executor", default="fake", choices=["fake", "live"],
                     help="fake=离线 staging（默认，测试/CI）；live=真供给"

@@ -38,7 +38,7 @@ systemd 服务模板、离线测试、无密钥配置样例与公开文档。
 内部删除计划文档；这些内容只保留在 Git 历史中，不再作为当前源码或文档入口。
 
 **测试口径（2026-12-28）**：`tests/unit/` 275 个单测文件、`tests/` 75 个顶层回归脚本；
-`tests/run-local.py` 在当前 macOS 验收基线为 **325 通过 / 0 失败 / 31 跳过**；
+`tests/run-local.py` 在当前 macOS 验收基线为 **331 通过 / 0 失败 / 30 跳过**（2026-12-30）；
 `docs/TESTING-INVENTORY.md` 记录跳过原因与平台边界。Linux/Windows 保持可移植与测试可跑，
 当前真实运行验收以 macOS 为准。
 

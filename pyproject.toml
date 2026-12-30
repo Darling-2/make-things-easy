@@ -1,5 +1,5 @@
 [build-system]
-requires = ["setuptools>=68"]
+requires = ["setuptools>=77"]
 build-backend = "setuptools.build_meta"
 
 [project]
@@ -10,14 +10,15 @@ name = "agent-stack"
 version = "6.86.0"
 description = "可跨平台的多智能体交付系统：递归单元编排 / 可插拔 agent 后端 / 交付与转录"
 readme = "README.md"
-license = {file = "LICENSE"}
+license = "MIT"
+license-files = ["LICENSE"]
 requires-python = ">=3.10"
 keywords = ["multi-agent", "orchestration", "recursive", "delivery",
             "agent-runtime", "raspberry-pi"]
+authors = [{ name = "Make Things Easy contributors" }]
 classifiers = [
   "Development Status :: 4 - Beta",
   "Intended Audience :: Developers",
-  "License :: OSI Approved :: MIT License",
   "Operating System :: POSIX :: Linux",
   "Operating System :: MacOS",
   "Operating System :: Microsoft :: Windows",
@@ -29,6 +30,12 @@ classifiers = [
 # 运行期只用标准库。这是刻意的：4GB 设备上每多一个依赖都是一种风险，
 # 而且这些脚本要在最小系统上也能跑起来做恢复。
 dependencies = []
+
+[project.urls]
+Homepage = "https://github.com/Darling-2/make-things-easy"
+Repository = "https://github.com/Darling-2/make-things-easy"
+Issues = "https://github.com/Darling-2/make-things-easy/issues"
+Changelog = "https://github.com/Darling-2/make-things-easy/blob/main/CHANGELOG.md"
 
 [project.optional-dependencies]
 dev = ["pyyaml"]

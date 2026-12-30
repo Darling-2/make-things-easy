@@ -47,7 +47,16 @@ CAPTURE_STAGES = ("root", "checking", "merged_verify")
 ARMS = ("S0", "C0", "R1", "R0", "Q1", "S1")
 #: 终态相位集合（经典链与容器链同值；paused/quarantined 也算停住）。
 TERMINAL_PHASES = {"closed", "failed", "paused", "quarantined"}
-DEFAULT_OUT = str(Path.home() / "life" / "eval" / "paper" / "runs.jsonl")
+
+
+def default_out() -> str:
+    """默认 runs.jsonl：<life>/eval/paper/runs.jsonl。
+
+    调用时求值（认 AGENT_STACK_HOME / AGENT_STACK_LIFE_DIR），不在 import 时
+    冻结 Path.home()——隔离运行不应写到真 ~/life。
+    """
+    from agent_stack.runtime import paths as _paths
+    return str(_paths.life_dir() / "eval" / "paper" / "runs.jsonl")
 SUBMITTER = "eval-paper"
 
 # MAST 三类十四模式（Cemri et al. 2025, "Why Do Multi-Agent LLM Systems

@@ -114,15 +114,10 @@ _QUEUED_PHASES = frozenset({"received", "tagged"})
 #: needs-human 动作的人话语义与后果。resolve/snooze 不唤醒工作，
 #: 必须明说——旧 UI 只给按钮名，人以为点了任务就会继续。
 DECISION_OPTIONS = {
-    "resolve": ("标记已处理",
-                "只打收据关闭这条提醒，不会唤醒任何任务；"
-                "适合你已在系统外处理完的情况"),
-    "snooze": ("稍后再说",
-               "挂起一段时间后自动重新提醒；任务保持现状，不推进"),
-    "retry": ("恢复推进",
-              "把隔离中的任务放回队列继续推进，并关闭这条提醒"),
-    "recover": ("一键恢复",
-                "把隔离中的任务恢复到隔离前阶段继续推进"),
+    "resolve": ("标记已处理", "只关闭提醒，不会唤醒任务"),
+    "snooze": ("稍后再说", "稍后重新提醒，任务不动"),
+    "retry": ("恢复推进", "放回队列继续跑"),
+    "recover": ("一键恢复", "恢复到隔离前继续跑"),
 }
 
 
@@ -206,8 +201,7 @@ def _decision(item: dict) -> dict:
                           or "需要你处理", 160),
         "problem": _clip(item.get("problem"), 200),
         "options": options,
-        "default_if_no_decision": "保持阻塞：相关任务不会自行推进，"
-                                  "这条提醒会一直挂着",
+        "default_if_no_decision": "保持阻塞，任务不会自己推进",
         "deadline": None,
         "deadline_unknown_reason": "条目未记录截止时间",
         "structured": False,
@@ -240,33 +234,33 @@ def _next_actions(state: str, name: str, *, has_decision: bool) -> list[dict]:
         acts.append({"action": action, "label": label, "cmd": cmd})
 
     if state == "done":
-        add("result", "看交付结果", f"python3 scripts/flow.py result {name}")
+        add("result", "查看成果", f"python3 scripts/flow.py result {name}")
         add("accept", "验收通过", f"python3 scripts/flow.py accept {name}")
         add("reject", "打回返工",
             f'python3 scripts/flow.py reject {name} --reason "<原因>"')
         return acts
     if state == "failed":
-        add("result", "看失败原因与已有成果",
+        add("result", "查看失败原因",
             f"python3 scripts/flow.py result {name}")
-        add("retry", "处理后放回队列重跑",
+        add("retry", "重跑",
             f"python3 scripts/flow.py retry {name}")
         return acts
     if state == "legacy":
-        add("submit", "以新引擎重新提交目标",
+        add("submit", "重新提交",
             'python3 scripts/flow.py submit "<目标>"')
         return acts
-    add("watch", "盯着它推进", f"python3 scripts/flow.py watch {name}")
+    add("watch", "查看进展", f"python3 scripts/flow.py watch {name}")
     if state in ("running", "queued", "blocked"):
-        add("pause", "暂停（可带新要求重规划）",
+        add("pause", "暂停",
             f"python3 scripts/flow.py pause {name}")
-        add("steer", "中途补一句要求",
+        add("steer", "补充要求",
             f'python3 scripts/flow.py steer {name} "<要求>"')
     if state == "paused":
-        add("resume", "恢复推进", f"python3 scripts/flow.py resume {name}")
+        add("resume", "继续", f"python3 scripts/flow.py resume {name}")
     if has_decision:
-        add("decide", "处理待决定事项",
+        add("decide", "去处理",
             "agent-stack needs-human list")
-    add("brief", "看系统如何理解目标",
+    add("brief", "查看任务书",
         f"python3 scripts/flow.py brief {name}")
     return acts
 
@@ -565,6 +559,14 @@ def _verdict(counts: dict[str, int], tasks: list[dict]) -> str:
     if counts.get("blocked"):
         return f"{counts['blocked']} 个任务卡住了"
     if counts.get("running"):
+        # 超过 1 小时没有状态更新的 running 任务要点名：否则页面说
+        # 「正在推进，无需介入」，实际早就停死在旧账本上。
+        stale = sum(1 for t in tasks
+                    if (t.get("state") or {}).get("code") == "running"
+                    and (t.get("freshness") or {}).get("stale"))
+        if stale:
+            return (f"{counts['running']} 个任务正在推进"
+                    f"（{stale} 个超过 1 小时没有更新，疑似停滞）")
         return f"{counts['running']} 个任务正在推进，无需你介入"
     if tasks:
         return "没有正在推进的任务"

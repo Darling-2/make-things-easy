@@ -22,7 +22,9 @@ from __future__ import annotations
 
 import os
 import re
+import threading
 import time
+import uuid
 from pathlib import Path
 from typing import Any, Callable
 
@@ -264,42 +266,117 @@ def _run_via_driver(driver, *, role: str, prompt: str, cwd: Path,
         difficulty=difficulty, session=session, store=store, fresh=fresh,
         resume_id=resume_id, topic_k=topic_k, skey=skey,
         toolsets=toolsets, model=model, log=log)
-    res = _driver_run(run_driver, driver, req, role=role, prompt=prompt,
-                      topic_k=topic_k, skey=skey, model=model, cwd=cwd,
-                      started=started, store=store, shell_meta=shell_meta,
-                      log=log)
-    if isinstance(res, _S.SessionResult):
-        return res
-    elapsed = float(res.elapsed or round(time.time() - started, 1))
-    rc, out, error, guard_hits, conversation = _driver_guard(
-        res, role, modes, log)
-    sid = _driver_sid(res, inc)
-    if sid and session:
-        _driver_record_session(store, topic_k, skey, sid, res.model or model,
-                               model, fresh=fresh, fresh_note=fresh_note,
-                               resume_id=resume_id, log=log)
-    note = _driver_note(res, fresh, guard_hits)
-    guard_meta = _driver_guard_meta(guard_hits, input_hits)
-    _S._transcribe(root=(getattr(store, "root", None) or _S.topics_root()),
-                role=role, driver=driver.name, topic=topic_k, key=skey,
-                prompt=prompt, out=out, rc=rc,
-                model=res.model or model, session_id=sid,
-                input_tokens=res.input_tokens,
-                output_tokens=res.output_tokens, elapsed=elapsed,
-                error=error, note=note, files=res.files, cwd=cwd,
-                conversation=conversation,
-                meta={**res.meta, **shell_meta, **guard_meta,
-                      "sandbox": "external"},
-                log=log)
-    if sid and topic_k:
-        _driver_record_meter(sid, topic_k, res.meta, conversation,
-                             int(res.output_tokens or 0), store)
-    _driver_usage_sink(role, cwd, res, model)
-    log(f"  ← {role}（{label}）结束 rc={rc}"
-        f"（{elapsed}s，输出 {len(out or '')} 字）")
-    resumed = bool(resume_id and sid and sid == resume_id)
-    return _driver_result(res, model=model, sid=sid, resumed=resumed,
-                          rc=rc, out=out, error=error, elapsed=elapsed)
+    live = _live_driver_writer(store, topic_k, skey, role)
+    live_stop = None
+    live_thread = None
+    slive = None
+    live_ended = False
+    if live is not None:
+        live.emit("session.start", session_id=str(resume_id or ""),
+                  model=str(model or ""), agent=str(getattr(driver, "name", "") or ""),
+                  driver=str(getattr(driver, "name", "") or ""),
+                  resumed=bool(resume_id))
+        from agent_stack.store import session_live as slive
+        live_stop = threading.Event()
+        live_thread = slive.start_watchdog(live, live_stop, started)
+
+    def _stop_live_watch() -> None:
+        nonlocal live_thread
+        if live_stop is not None:
+            live_stop.set()
+        if live_thread is not None:
+            if live_thread.is_alive():
+                live_thread.join(timeout=1.0)
+            live_thread = None
+
+    def _end_live(**fields) -> None:
+        nonlocal live_ended
+        _stop_live_watch()
+        if live is not None:
+            live.emit("session.end", **fields)
+            live_ended = True
+            if slive is not None:
+                slive.forget_emit(live.ledger_path, live.key)
+
+    try:
+        try:
+            res = _driver_run(run_driver, driver, req, role=role, prompt=prompt,
+                              topic_k=topic_k, skey=skey, model=model, cwd=cwd,
+                              started=started, store=store, shell_meta=shell_meta,
+                              log=log)
+        except Exception as exc:  # noqa: BLE001
+            _end_live(rc=1,
+                      elapsed=round(time.time() - started, 1),
+                      session_id=str(resume_id or ""),
+                      error=f"{type(exc).__name__}: {exc}"[:200])
+            raise
+        if isinstance(res, _S.SessionResult):
+            _end_live(rc=int(res.rc),
+                      elapsed=float(res.elapsed or round(time.time() - started, 1)),
+                      session_id=str(res.session_id or ""),
+                      stopped=bool(getattr(res, "stopped", False)),
+                      error=str(res.error or "")[:200],
+                      model=str(res.model or model or ""))
+            return res
+        elapsed = float(res.elapsed or round(time.time() - started, 1))
+        rc, out, error, guard_hits, conversation = _driver_guard(
+            res, role, modes, log)
+        sid = _driver_sid(res, inc)
+        if sid and session:
+            _driver_record_session(store, topic_k, skey, sid, res.model or model,
+                                   model, fresh=fresh, fresh_note=fresh_note,
+                                   resume_id=resume_id, log=log)
+        note = _driver_note(res, fresh, guard_hits)
+        guard_meta = _driver_guard_meta(guard_hits, input_hits)
+        _S._transcribe(root=(getattr(store, "root", None) or _S.topics_root()),
+                    role=role, driver=driver.name, topic=topic_k, key=skey,
+                    prompt=prompt, out=out, rc=rc,
+                    model=res.model or model, session_id=sid,
+                    input_tokens=res.input_tokens,
+                    output_tokens=res.output_tokens, elapsed=elapsed,
+                    error=error, note=note, files=res.files, cwd=cwd,
+                    conversation=conversation,
+                    meta={**res.meta, **shell_meta, **guard_meta,
+                          "sandbox": "external"},
+                    log=log)
+        if sid and topic_k:
+            _driver_record_meter(sid, topic_k, res.meta, conversation,
+                                 int(res.output_tokens or 0), store)
+        _driver_usage_sink(role, cwd, res, model)
+        log(f"  ← {role}（{label}）结束 rc={rc}"
+            f"（{elapsed}s，输出 {len(out or '')} 字）")
+        resumed = bool(resume_id and sid and sid == resume_id)
+        final = _driver_result(res, model=model, sid=sid, resumed=resumed,
+                               rc=rc, out=out, error=error, elapsed=elapsed)
+        _end_live(rc=int(rc), elapsed=elapsed,
+                  session_id=sid or "", stopped=False,
+                  error=str(error or "")[:200],
+                  model=str(res.model or model or ""))
+        return final
+    finally:
+        _stop_live_watch()
+        if live is not None and slive is not None:
+            if not live_ended:
+                # 意外异常绕过正常收口分支时也不能在账本里留「运行中」残影。
+                live.emit("session.end", rc=1,
+                          elapsed=round(time.time() - started, 1),
+                          error="unexpected exception before session end")
+            slive.forget_emit(live.ledger_path, live.key)
+
+
+
+def _live_driver_writer(store, topic_k: str, skey: str, role: str):
+    """外部驱动（HTTP/信箱/API 壳）的实时状态写端；路径非绝对则跳过。"""
+    try:
+        from agent_stack.store import session_live as SLIVE
+        root = Path(getattr(store, "root", None) or _S.topics_root()).expanduser()
+    except Exception:  # noqa: BLE001  # noqa: swallow（路径不可得 = 不记实时状态，驱动照常）
+        return None
+    if not root.is_absolute() or not skey:
+        return None
+    token = uuid.uuid4().hex
+    return SLIVE.LiveWriter(SLIVE.live_path(root, topic_k), key=skey,
+                            token=token, role=role, topic=topic_k or "")
 
 
 # ── 会话存储 / 用量计量 ─────────────────────────────────────

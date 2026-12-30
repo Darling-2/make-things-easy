@@ -1,0 +1,905 @@
+// app.js — Make Things Easy 桌面端渲染层入口
+// 壳：侧栏 + 标题栏 + 主视图；数据全部经 preload → 主进程 → 本机控制面 HTTP API。
+import { h, icon, clear, topicState, relTime, fmtInt, fmtDuration, clip } from './dom.js';
+import { setOverlayRoots, toast, openModal, confirmDialog, promptDialog, isModalOpen } from './overlay.js';
+
+import * as CockpitView from './views/cockpit.js';
+import * as ProjectsView from './views/projects.js';
+import * as TopicsView from './views/topics.js';
+import * as DeliveriesView from './views/deliveries.js';
+import * as AgentsView from './views/agents.js';
+import * as LiveView from './views/live.js';
+import * as DiagnosticsView from './views/diagnostics.js';
+import * as SettingsView from './views/settings.js';
+
+const NAV = [
+  { id: 'cockpit', icon: 'cockpit', label: '驾驶舱', title: '驾驶舱' },
+  { id: 'projects', icon: 'topology', label: '项目', title: '项目' },
+  { id: 'topics', icon: 'topics', label: '任务', title: '任务' },
+  { id: 'deliveries', icon: 'deliveries', label: '交付物', title: '交付物' },
+  { id: 'agents', icon: 'agents', label: '执行者', title: '执行者' },
+  { id: 'live', icon: 'live', label: '实时', title: '实时' },
+  { id: 'diagnostics', icon: 'diagnostics', label: '诊断', title: '诊断' },
+  { id: 'settings', icon: 'settings', label: '设置', title: '设置' },
+];
+
+const VIEW_MODULES = {
+  cockpit: CockpitView,
+  projects: ProjectsView,
+  topics: TopicsView,
+  deliveries: DeliveriesView,
+  agents: AgentsView,
+  live: LiveView,
+  diagnostics: DiagnosticsView,
+  settings: SettingsView,
+};
+
+const state = {
+  info: null,
+  backend: { phase: 'starting', repo: '', error: '' },
+  themeSource: 'system',
+  view: 'cockpit',
+  topic: '',
+  sidebarCollapsed: false,
+  topics: [],
+  cockpit: null,
+  overview: null,
+  readyHandled: false,
+  refreshing: false,
+  activeView: null,
+  mountedOnce: false,
+};
+
+let pollTimer = null;
+let currentBundle = null;
+
+// ── API 封装 ──────────────────────────────────────────────────────
+
+async function apiGet(path) {
+  const res = await window.mte.api.get(path);
+  if (!res || !res.ok) {
+    const err = new Error((res && res.error) || '请求失败');
+    err.status = res && res.status;
+    throw err;
+  }
+  return res.data;
+}
+
+async function apiPost(path, body) {
+  const res = await window.mte.api.post(path, body);
+  if (!res || !res.ok) {
+    const detail = (res && res.data && (res.data.why || res.data.error)) || (res && res.error) || '操作失败';
+    throw new Error(detail);
+  }
+  return res.data;
+}
+
+const ctx = {
+  state,
+  api: { get: apiGet, post: apiPost },
+  navigate,
+  toast,
+  confirm: confirmDialog,
+  prompt: promptDialog,
+  refresh: (opts) => refreshAll(opts),
+  action: async (payload, okMessage = '已生效') => {
+    const data = await apiPost('/api/console/action', payload);
+    toast(okMessage, 'ok');
+    await refreshAll({ force: true });
+    return data;
+  },
+  cockpitAction: async (payload, okMessage = '已生效') => {
+    const data = await apiPost('/api/console/cockpit_action', payload);
+    toast(okMessage, 'ok');
+    await refreshAll({ force: true });
+    return data;
+  },
+  actionRaw: (payload) => apiPost('/api/console/action', payload),
+  cockpitActionRaw: (payload) => apiPost('/api/console/cockpit_action', payload),
+  flow: (verb, topic, text) => window.mte.app.flow(verb, topic, text),
+  openTopic: (name) => navigate({ view: 'topics', topic: name }),
+  setTopic: (name) => {
+    state.topic = name || '';
+    window.mte.app.setSetting('lastTopic', state.topic);
+    renderSidebar();
+    renderTitlebar();
+  },
+  openComposer,
+  openPalette,
+  copy: async (text, label = '已复制') => {
+    await window.mte.app.copy(String(text ?? ''));
+    toast(label, 'ok');
+  },
+  errorBlock: (err, retry) => {
+    const msg = err && err.message ? err.message : String(err || '未知错误');
+    return h('div', { class: 'card bad' },
+      h('div', { class: 'row' }, icon('alert', 16, 'bad'), h('b', { text: '读取失败' })),
+      h('div', { class: 'small muted', style: { marginTop: '6px' }, text: msg }),
+      retry ? h('div', { class: 'actions-row' },
+        h('button', { class: 'btn sm', on: { click: () => retry() } }, icon('refresh', 13), '重试'),
+      ) : null,
+    );
+  },
+};
+
+// ── 主题 ──────────────────────────────────────────────────────────
+
+function applyTheme(dark) {
+  document.documentElement.dataset.theme = dark ? 'dark' : 'light';
+}
+
+// ── 侧栏 ──────────────────────────────────────────────────────────
+
+function sidebarSummary() {
+  const ck = state.cockpit;
+  const tasks = ck && Array.isArray(ck.tasks) ? ck.tasks : [];
+  const attentionIds = new Set((ck && Array.isArray(ck.attention) ? ck.attention : []).map((a) => a.task).filter(Boolean));
+  const byCode = new Map();
+  const staleIds = new Set();
+  for (const t of tasks) {
+    byCode.set(t.id, (t.state && t.state.code) || '');
+    if (t.freshness && t.freshness.stale) staleIds.add(t.id);
+  }
+  const attention = [];
+  const running = [];
+  const recent = [];
+  const sorted = [...state.topics].sort((a, b) => String(b.updated_at || '').localeCompare(String(a.updated_at || '')));
+  for (const t of sorted) {
+    const code = byCode.get(t.name) || topicState(t).code;
+    const stale = staleIds.has(t.name);
+    if (attentionIds.has(t.name) || code === 'needs_you') attention.push({ topic: t, code, stale });
+    else if (code === 'running' || code === 'paused' || code === 'queued') running.push({ topic: t, code, stale });
+    else recent.push({ topic: t, code, stale });
+  }
+  return { attention, running, recent: recent.slice(0, 28), needsYou: attention.length, runningCount: running.length };
+}
+
+function topicRow(item) {
+  const { topic, code, stale } = item;
+  const st = topicState(topic);
+  // running 但超过 1 小时没更新：别再说「运行中」，标成疑似停滞提醒人看一眼。
+  const stalled = Boolean(stale) && (code === 'running' || code === 'blocked');
+  const tone = code === 'needs_you' ? 'warn' : code === 'failed' ? 'bad' : stalled ? 'warn' : st.tone;
+  const label = code === 'needs_you' ? '需要你' : stalled ? '疑似停滞' : st.label;
+  const wss = topic.workstreams || {};
+  const pct = wss.total ? Math.min(100, Math.round((Number(wss.succeeded) || 0) / Number(wss.total) * 100)) : 0;
+  return h('button', {
+    class: `topic-row ${state.view === 'topics' && state.topic === topic.name ? 'on' : ''}`,
+    title: clip(topic.goal || topic.name, 220),
+    dataset: { topic: topic.name },
+    on: { click: () => navigate({ view: 'topics', topic: topic.name }) },
+  },
+    h('span', { class: `dot ${tone}` }),
+    h('span', { class: 'topic-row-body' },
+      h('span', { class: 'topic-row-name', text: topic.name }),
+      h('span', { class: 'topic-row-sub' },
+        h('span', { class: (code === 'needs_you' || stalled) ? 'warn' : '', text: label }),
+        h('span', { text: '·' }),
+        h('span', { text: relTime(topic.updated_at) }),
+      ),
+      wss.total ? h('span', { class: 'side-mini-bar' }, h('i', { style: { width: `${pct}%` } })) : null,
+    ),
+  );
+}
+
+function renderSidebar() {
+  const el = document.getElementById('sidebar');
+  if (!el) return;
+  const prevList = el.querySelector('.topic-list');
+  const prevScroll = prevList ? prevList.scrollTop : 0;
+
+  const summary = sidebarSummary();
+  const ck = state.cockpit;
+  const nav = h('div', { class: 'sidebar-nav' });
+  for (const [label, items] of [['你的任务', NAV.slice(0, 4)], ['系统与运行', NAV.slice(4)]]) {
+    const group = h('div', { class: 'nav-group' });
+    group.appendChild(h('div', { class: 'nav-group-label', text: label }));
+    for (const item of items) {
+      let count = null;
+      let countClass = 'nav-count';
+      if (item.id === 'cockpit' && summary.needsYou > 0) {
+        count = summary.needsYou;
+        countClass += ' attention';
+      } else if (item.id === 'topics' && state.topics.length) {
+        count = state.topics.length;
+      }
+      group.appendChild(h('button', {
+        class: `nav-item ${state.view === item.id ? 'on' : ''}`,
+        title: item.label,
+        dataset: { view: item.id },
+        attrs: state.view === item.id ? { 'aria-current': 'page' } : {},
+        on: { click: () => navigate({ view: item.id, topic: '' }) },
+      },
+        icon(item.icon, 16),
+        h('span', { class: 'nav-label', text: item.label }),
+        count !== null ? h('span', { class: countClass, text: String(count) }) : null,
+      ));
+    }
+    nav.appendChild(group);
+  }
+
+  const list = h('div', { class: 'topic-list' });
+  const groups = [
+    ['需要你决定', summary.attention],
+    ['正在推进', summary.running],
+    ['最近', summary.recent],
+  ];
+  let rendered = 0;
+  for (const [title, items] of groups) {
+    if (!items.length) continue;
+    list.appendChild(h('div', { class: `side-group-title ${title === '需要你决定' ? 'attention' : ''}`.trim() },
+      h('span', { text: title }),
+      h('span', { class: 'mono', text: String(items.length) }),
+    ));
+    for (const item of items) list.appendChild(topicRow(item));
+    rendered += items.length;
+  }
+  if (!rendered) list.appendChild(h('div', { class: 'side-empty', text: state.backend.phase === 'ready' ? '还没有任务' : '等待控制面…' }));
+  list.scrollTop = prevScroll;
+
+  const backend = state.backend || {};
+  const repoName = backend.repo ? backend.repo.split('/').filter(Boolean).slice(-1)[0] : 'agent-stack';
+  const version = state.info ? state.info.version : '';
+
+  const foot = h('div', { class: 'sidebar-foot' },
+    h('div', { class: 'side-foot-row' },
+      h('span', { class: 'ellipsis mono', title: backend.repo || '' }, repoName),
+      h('button', {
+        class: 'side-add',
+        title: '命令面板 (⌘K)',
+        attrs: { 'aria-label': '打开命令面板' },
+        on: { click: () => openPalette() },
+      }, icon('search', 13)),
+    ),
+  );
+
+  clear(el);
+  el.append(
+    h('div', { class: 'sidebar-brand' },
+      h('span', { class: 'brand-mark' }, icon('brand', 18)),
+      h('div', { class: 'brand-text' },
+        h('b', { text: 'Make Things Easy' }),
+        h('small', { text: '多智能体交付工作台' }),
+      ),
+      h('span', { class: 'brand-ver mono', text: version ? `v${version}` : '' }),
+    ),
+    nav,
+    h('div', { class: 'sidebar-topics' },
+      h('div', { class: 'side-topics-head' },
+        h('span', { class: 'side-label', text: '工作区任务' }),
+        h('button', { class: 'side-add', title: '新建任务 (⌘N)', attrs: { 'aria-label': '新建任务' }, on: { click: openComposer } }, icon('plus', 13)),
+      ),
+      list,
+    ),
+    foot,
+  );
+  renderStatusBar();
+}
+
+function renderStatusBar() {
+  const el = document.getElementById('statusbar');
+  if (!el) return;
+  const b = state.backend || {};
+  const phase = b.phase || 'starting';
+  const phaseText = phase === 'ready' ? '已连接'
+    : phase === 'starting' ? '启动中…'
+      : phase === 'needs-repo' ? '待选仓库'
+        : phase === 'needs-python' ? '缺 Python' : '未连接';
+  const ov = state.overview || {};
+  const health = ov.health || {};
+  const mem = health.mem_avail_mb !== null && health.mem_avail_mb !== undefined
+    ? `${(Number(health.mem_avail_mb) / 1024).toFixed(1)} GB` : '—';
+  const summary = sidebarSummary();
+  clear(el);
+  el.append(
+    h('button', { class: 'sb-item sb-conn', title: b.error || '本机回环控制面', on: { click: () => navigate({ view: 'settings' }) } },
+      h('span', { class: `conn-dot${phase === 'ready' ? '' : phase === 'starting' ? ' starting' : ' error'}` }),
+      h('span', { text: phaseText }),
+      b.port ? h('span', { class: 'mono sb-dim', text: `:${b.port}` }) : null,
+    ),
+    h('span', { class: 'sb-sep' }),
+    h('span', { class: 'sb-item', title: '系统当前可用内存', text: `可用内存 ${mem}` }),
+    h('span', { class: 'sb-sep' }),
+    h('span', { class: 'sb-item', text: `${state.topics.length} 个任务` }),
+    h('span', { class: `sb-item ${summary.needsYou ? 'warn' : ''}`.trim(), text: `待你处理 ${summary.needsYou}` }),
+    h('span', { class: 'grow' }),
+    h('span', { class: 'sb-item sb-hint', text: '⌘K 命令面板' }),
+  );
+}
+
+// ── 标题栏 ────────────────────────────────────────────────────────
+
+function renderTitlebar() {
+  const el = document.getElementById('titlebar');
+  if (!el) return;
+  const meta = NAV.find((v) => v.id === state.view) || NAV[0];
+  const crumbs = h('div', { class: 'tb-crumbs' },
+    icon(meta.icon, 15, 'tb-ic'),
+    h('span', { class: 'tb-view', text: meta.title }),
+  );
+  // 标题栏只保留「在哪 · 哪个任务」，不重复页面里已有的解释文案。
+  if ((state.view === 'topics' || state.view === 'projects') && state.topic) crumbs.appendChild(h('span', { class: 'tb-sub', text: state.topic }));
+
+  clear(el);
+  el.append(
+    h('button', { class: 'tb-btn', title: '切换侧栏 (⌥⌘S)', attrs: { 'aria-label': '切换侧栏', 'aria-expanded': state.sidebarCollapsed ? 'false' : 'true' }, on: { click: toggleSidebar } }, icon('sidebar', 16)),
+    crumbs,
+    h('div', { class: 'tb-actions' },
+      h('button', { class: 'tb-btn', title: '搜索与命令 (⌘K)', attrs: { 'aria-label': '搜索与命令' }, on: { click: openPalette } }, icon('search', 16)),
+      h('button', { class: 'tb-btn', title: '刷新 (⌘R)', attrs: { 'aria-label': '刷新' }, on: { click: () => refreshAll({ force: true, toast: true }) } }, icon('refresh', 15)),
+      h('button', { class: 'tb-new', title: '新建任务 (⌘N)', on: { click: openComposer } },
+        icon('plus', 14),
+        h('span', { text: '新建任务' }),
+        h('span', { class: 'tb-kbd', text: '⌘N' }),
+      ),
+    ),
+  );
+}
+
+function toggleSidebar() {
+  state.sidebarCollapsed = !state.sidebarCollapsed;
+  document.getElementById('app').classList.toggle('sidebar-collapsed', state.sidebarCollapsed);
+  const toggle = document.querySelector('#titlebar .tb-btn[aria-label="切换侧栏"]');
+  if (toggle) toggle.setAttribute('aria-expanded', state.sidebarCollapsed ? 'false' : 'true');
+  window.mte.app.setSetting('sidebarCollapsed', state.sidebarCollapsed);
+}
+
+// ── 导航与视图生命周期 ───────────────────────────────────────────
+
+function navigate({ view, topic } = {}) {
+  const nextView = view || state.view;
+  const targetView = NAV.some((v) => v.id === nextView) ? nextView : 'cockpit';
+  const nextTopic = topic !== undefined ? topic : state.topic;
+  const changed = targetView !== state.view || nextTopic !== state.topic;
+  state.view = targetView;
+  state.topic = nextTopic || '';
+  window.mte.app.setSetting('lastView', state.view);
+  if (state.topic) window.mte.app.setSetting('lastTopic', state.topic);
+  renderSidebar();
+  if (changed || !currentBundle) {
+    mountView();
+    refreshAll({ force: true }).catch(() => {});
+  } else {
+    renderTitlebar();
+  }
+}
+
+function mountView() {
+  if (currentBundle && typeof currentBundle.destroy === 'function') {
+    try {
+      currentBundle.destroy();
+    } catch {
+      // 旧视图清理失败不影响新视图
+    }
+  }
+  const container = document.getElementById('view');
+  clear(container);
+  container.scrollTop = 0;
+  const page = h('div', { class: 'page' });
+  container.appendChild(page);
+  const mod = VIEW_MODULES[state.view] || VIEW_MODULES.cockpit;
+  currentBundle = mod.mount(ctx, page, { topic: state.topic });
+  state.activeView = currentBundle;
+  renderTitlebar();
+}
+
+async function refreshAll({ force = false, toast: withToast = false } = {}) {
+  if (!state.backend || state.backend.phase !== 'ready') return;
+  if (state.refreshing) return;
+  state.refreshing = true;
+  try {
+    let viewError = null;
+    await refreshSidebarData().catch(() => {});
+    if (currentBundle && typeof currentBundle.refresh === 'function') {
+      try {
+        await currentBundle.refresh(force);
+      } catch (err) {
+        viewError = err;
+        if (currentBundle && currentBundle.showError) currentBundle.showError(err);
+      }
+    }
+    if (withToast) toast(viewError ? `刷新失败：${viewError.message}` : '已刷新', viewError ? 'bad' : 'ok', 2200);
+  } finally {
+    state.refreshing = false;
+  }
+}
+
+let overviewAt = 0;
+
+async function refreshSidebarData() {
+  const [cockpitRes, topicsRes] = await Promise.allSettled([
+    apiGet('/api/console/cockpit'),
+    apiGet('/api/console/topics'),
+  ]);
+  if (cockpitRes.status === 'fulfilled' && cockpitRes.value) state.cockpit = cockpitRes.value;
+  if (topicsRes.status === 'fulfilled' && topicsRes.value) state.topics = topicsRes.value.topics || [];
+  renderSidebar();
+  pushSummary();
+  if (Date.now() - overviewAt > 12000) {
+    overviewAt = Date.now();
+    apiGet('/api/console/overview').then((value) => {
+      if (value) {
+        state.overview = value;
+        renderSidebar();
+      }
+    }).catch(() => {});
+  }
+}
+
+function pushSummary() {
+  const ck = state.cockpit;
+  if (!ck) return;
+  const attention = (ck.attention || []).map((a) => ({
+    id: a.id || '',
+    task: a.task || '',
+    question: a.question || a.problem || '',
+    problem: a.problem || '',
+  }));
+  const counts = ck.counts || {};
+  const needsYou = Math.max(attention.length, Number(counts.needs_you) || 0);
+  window.mte.app.updateSummary({
+    needsYou,
+    running: Number(counts.running) || 0,
+    failed: Number(counts.failed) || 0,
+    verdict: ck.verdict || '',
+    attention,
+  });
+}
+
+function startPolling() {
+  stopPolling();
+  const ms = Math.max(1500, Math.min(60000, Number(state.info && state.info.settings && state.info.settings.pollMs) || 4000));
+  pollTimer = setInterval(() => {
+    if (document.hidden) return;
+    if (!state.backend || state.backend.phase !== 'ready') return;
+    refreshAll({ force: false }).catch(() => {});
+  }, ms);
+}
+
+function stopPolling() {
+  if (pollTimer) {
+    clearInterval(pollTimer);
+    pollTimer = null;
+  }
+}
+
+// ── 启动遮罩 / 状态提示 ─────────────────────────────────────────
+
+function showBootCard({ title, text, actions = [], log = '', meta = '', markIcon = 'brand' }) {
+  const boot = document.getElementById('boot');
+  clear(boot);
+  boot.classList.add('show');
+  boot.appendChild(h('div', { class: 'boot-card' },
+    h('div', { class: 'boot-mark' }, icon(markIcon, 22)),
+    h('div', { class: 'boot-title', text: title }),
+    h('div', { class: 'boot-text', text }),
+    actions.length ? h('div', { class: 'boot-actions' }, actions) : null,
+    log ? h('pre', { class: 'boot-log', text: log }) : null,
+    meta ? h('div', { class: 'boot-meta', text: meta }) : null,
+  ));
+}
+
+function showBootSpinner(title = '正在启动本机控制面', text = '连接 agent-stack 数据层（仅本地回环）。首次拉起通常需要一两秒。') {
+  const boot = document.getElementById('boot');
+  clear(boot);
+  boot.classList.add('show');
+  boot.appendChild(h('div', { class: 'boot-card' },
+    h('div', { class: 'boot-mark' }, icon('brand', 22)),
+    h('div', { class: 'boot-title', text: title }),
+    h('div', { class: 'boot-text', text }),
+    h('div', { class: 'loading' }, h('span', { class: 'spinner' }), h('span', { text: '正在等待控制面响应…' })),
+  ));
+}
+
+function hideBoot() {
+  const boot = document.getElementById('boot');
+  boot.classList.remove('show');
+  clear(boot);
+}
+
+function renderBanner() {
+  const host = document.getElementById('banner');
+  clear(host);
+  const phase = state.backend.phase;
+  const hadData = Boolean(state.cockpit || state.topics.length);
+  if (phase === 'ready' || !hadData) return;
+  if (phase === 'starting') {
+    host.appendChild(h('div', { class: 'banner' },
+      h('span', { class: 'spinner' }),
+      h('span', { class: 'grow', text: state.backend.error || '控制面重启中，界面保留上一帧数据…' }),
+    ));
+    return;
+  }
+  host.appendChild(h('div', { class: 'banner bad' },
+    icon('alert', 15, 'bad'),
+    h('span', { class: 'grow', text: state.backend.error || '本机控制面已断开' }),
+    h('button', { class: 'btn sm', on: { click: () => window.mte.app.restartBackend() } }, icon('refresh', 12), '重试'),
+  ));
+}
+
+function renderBackendState() {
+  const phase = state.backend.phase;
+  const boot = document.getElementById('boot');
+  const hadData = Boolean(state.cockpit || state.topics.length);
+  renderBanner();
+  if (phase === 'ready') {
+    hideBoot();
+    return;
+  }
+  if (phase === 'starting') {
+    if (hadData) {
+      hideBoot();
+      return;
+    }
+    showBootSpinner(state.backend.error || undefined);
+    return;
+  }
+  if (phase === 'needs-repo') {
+    showBootCard({
+      title: '选择 agent-stack 仓库目录',
+      text: '桌面端需要本机已有 agent-stack 源码树来启动只读数据层。请选择包含 scripts/agent-dashboard.py 与 config/frozen.json 的目录（例如 ~/orca/make-things-easy）。',
+      actions: [
+        h('button', { class: 'btn primary', on: { click: () => window.mte.app.pickRepo() } }, icon('folder', 14), '选择仓库目录…'),
+        h('button', { class: 'btn ghost', on: { click: () => window.mte.app.openLogs() } }, '查看日志'),
+      ],
+      log: (state.backend.logTail || []).join('\n'),
+      meta: state.backend.error || '',
+      markIcon: 'folder',
+    });
+    return;
+  }
+  if (phase === 'needs-python') {
+    showBootCard({
+      title: '需要 Python 3.10+ 解释器',
+      text: '找不到可用的 Python。推荐保留本机 conda 环境 make-things-easy，或把解释器路径写进环境变量 MTE_PYTHON 后重新启动桌面端。',
+      actions: [
+        h('button', { class: 'btn primary', on: { click: () => window.mte.app.restartBackend() } }, icon('refresh', 14), '重新检测'),
+        h('button', { class: 'btn ghost', on: { click: () => window.mte.app.openLogs() } }, '查看日志'),
+      ],
+      log: (state.backend.logTail || []).join('\n'),
+      meta: state.backend.repo ? `仓库：${state.backend.repo}` : '',
+      markIcon: 'terminal',
+    });
+    return;
+  }
+  showBootCard({
+    title: '本机控制面连接失败',
+    text: state.backend.error || '控制面未能启动或被异常终止。',
+    actions: [
+      h('button', { class: 'btn primary', on: { click: () => window.mte.app.restartBackend() } }, icon('refresh', 14), '重试'),
+      h('button', { class: 'btn', on: { click: () => window.mte.app.pickRepo() } }, icon('folder', 14), '选择仓库目录…'),
+      h('button', { class: 'btn ghost', on: { click: () => window.mte.app.openLogs() } }, '查看日志'),
+    ],
+    log: (state.backend.logTail || []).join('\n'),
+    meta: [state.backend.repo, state.backend.python].filter(Boolean).join(' · '),
+    markIcon: 'alert',
+  });
+  if (!hadData) boot.classList.add('show');
+}
+
+function setBackend(next) {
+  state.backend = next || { phase: 'starting' };
+  renderSidebar();
+  renderBackendState();
+  if (state.backend.phase === 'ready') {
+    if (!state.readyHandled) {
+      state.readyHandled = true;
+      startPolling();
+      mountView();
+      refreshAll({ force: true }).catch(() => {});
+    }
+
+  } else {
+    state.readyHandled = false;
+  }
+}
+
+// ── 新建任务 ──────────────────────────────────────────────────────
+
+function openComposer() {
+  const textarea = h('textarea', {
+    class: 'input-area',
+    placeholder: '要交付什么，怎样算完成？\n例如：实现 textstat 模块（word_count / longest_word / top_words），并写 unittest 验证。',
+    rows: 7,
+  });
+  const error = h('div', { class: 'field-error', role: 'alert', attrs: { 'aria-live': 'assertive' }, text: '' });
+  const submitLabel = h('span', { text: '提交任务' });
+  const submitBtn = h('button', { class: 'btn primary' }, icon('send', 14), submitLabel);
+  const cancelBtn = h('button', { class: 'btn', text: '取消', on: { click: () => handle.close() } });
+  const dialog = h('div', { class: 'modal-card wide composer', role: 'dialog', attrs: { 'aria-modal': 'true', 'aria-label': '新建任务' } },
+    h('div', { class: 'modal-head' }, h('div', { class: 'modal-title', text: '新建任务' })),
+    h('div', { class: 'modal-body' },
+      h('label', { class: 'field' },
+        h('span', { class: 'field-label', text: '任务目标' }),
+        textarea,
+        error,
+      ),
+    ),
+    h('div', { class: 'modal-foot' }, h('span', { class: 'small faint grow', text: '⌘↵ 提交' }), cancelBtn, submitBtn),
+  );
+  const handle = openModal(dialog);
+
+  async function submit() {
+    const goal = textarea.value.trim();
+    if (!goal) {
+      error.textContent = '请先写下任务目标';
+      textarea.focus();
+      return;
+    }
+    submitBtn.disabled = true;
+    submitLabel.textContent = '提交中…';
+    try {
+      const data = await apiPost('/api/console/action', { action: 'submit', goal });
+      handle.close();
+      toast(`已提交：${data.topic || '新任务'}`, 'ok');
+      state.topic = data.topic || '';
+      navigate({ view: 'topics', topic: state.topic });
+      refreshSidebarData().catch(() => {});
+    } catch (err) {
+      error.textContent = err.message || '提交失败';
+      submitBtn.disabled = false;
+      submitLabel.textContent = '提交任务';
+    }
+  }
+
+  submitBtn.addEventListener('click', submit);
+  textarea.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) {
+      e.preventDefault();
+      submit();
+    }
+  });
+  setTimeout(() => textarea.focus(), 50);
+}
+
+// ── 命令面板 ──────────────────────────────────────────────────────
+
+function paletteEntries() {
+  const entries = [];
+  for (const item of NAV) {
+    entries.push({
+      group: '跳转',
+      label: item.label,
+      hint: `⌘${NAV.indexOf(item) + 1}`,
+      icon: item.icon,
+      run: () => navigate({ view: item.id }),
+    });
+  }
+  entries.push(
+    { group: '动作', label: '新建任务…', hint: '⌘N', icon: 'plus', run: openComposer },
+    { group: '动作', label: '刷新数据', hint: '⌘R', icon: 'refresh', run: () => refreshAll({ force: true, toast: true }) },
+    {
+      group: '动作',
+      label: '切换外观（跟随系统 / 浅色 / 深色）',
+      icon: 'settings',
+      run: async () => {
+        const order = ['system', 'light', 'dark'];
+        const cur = (state.info && state.info.settings && state.info.settings.theme) || 'system';
+        const next = order[(order.indexOf(cur) + 1) % order.length];
+        const res = await window.mte.app.setSetting('theme', next);
+        if (res && res.settings) {
+          state.info.settings = res.settings;
+          toast(`外观：${{ system: '跟随系统', light: '浅色', dark: '深色' }[next]}`, 'ok');
+        }
+      },
+    },
+    { group: '动作', label: '打开仓库目录', icon: 'folder', run: () => window.mte.app.reveal('repo') },
+    { group: '动作', label: '打开交付目录', icon: 'folder', run: () => window.mte.app.reveal('deliverables') },
+    { group: '动作', label: '打开任务目录', icon: 'folder', run: () => window.mte.app.reveal('topics') },
+    { group: '动作', label: '重启本机控制面', icon: 'refresh', run: () => window.mte.app.restartBackend() },
+  );
+  const seen = new Set();
+  for (const topic of state.topics) {
+    if (seen.has(topic.name)) continue;
+    seen.add(topic.name);
+    const st = topicState(topic);
+    entries.push({
+      group: '任务',
+      label: topic.name,
+      sub: clip(topic.goal, 64),
+      hint: st.label,
+      icon: 'topics',
+      run: () => navigate({ view: 'topics', topic: topic.name }),
+    });
+  }
+  return entries;
+}
+
+function openPalette() {
+  const listId = 'palette-list';
+  const optionId = (index) => `palette-opt-${index}`;
+  const input = h('input', {
+    class: 'palette-input',
+    type: 'text',
+    placeholder: '搜索任务、视图或动作…',
+    autofocus: true,
+    attrs: {
+      role: 'combobox',
+      'aria-expanded': 'true',
+      'aria-controls': listId,
+      'aria-autocomplete': 'list',
+      'aria-label': '搜索命令、视图或任务',
+    },
+  });
+  const list = h('div', { class: 'palette-list', id: listId, role: 'listbox', attrs: { 'aria-label': '匹配的命令与任务' } });
+  let filtered = [];
+  let active = 0;
+
+  function render() {
+    const q = input.value.trim().toLowerCase();
+    const all = paletteEntries();
+    filtered = !q ? all : all.filter((e) => `${e.label} ${e.sub || ''} ${e.group}`.toLowerCase().includes(q));
+    if (active >= filtered.length) active = Math.max(0, filtered.length - 1);
+    clear(list);
+    if (!filtered.length) {
+      input.removeAttribute('aria-activedescendant');
+      list.appendChild(h('div', { class: 'empty', role: 'status' }, h('div', { class: 'empty-title', text: '没有匹配项' })));
+      return;
+    }
+    let lastGroup = '';
+    filtered.forEach((entry, index) => {
+      if (entry.group !== lastGroup) {
+        lastGroup = entry.group;
+        list.appendChild(h('div', { class: 'palette-group', role: 'presentation', text: entry.group }));
+      }
+      const row = h('div', {
+        class: `palette-item ${index === active ? 'on' : ''}`,
+        id: optionId(index),
+        role: 'option',
+        attrs: { 'aria-selected': index === active ? 'true' : 'false' },
+        on: {
+          mousemove: () => {
+            if (active !== index) {
+              active = index;
+              updateActive();
+            }
+          },
+          click: () => run(entry),
+        },
+      },
+        icon(entry.icon || 'dot', 15),
+        h('span', { class: 'ellipsis', text: entry.label }),
+        entry.sub ? h('span', { class: 'faint small ellipsis', style: { maxWidth: '200px' }, text: entry.sub }) : null,
+        entry.hint ? h('span', { class: 'p-hint', text: entry.hint }) : null,
+      );
+      list.appendChild(row);
+    });
+    updateActive();
+  }
+
+  function updateActive() {
+    const rows = list.querySelectorAll('.palette-item');
+    rows.forEach((row, i) => {
+      row.classList.toggle('on', i === active);
+      row.setAttribute('aria-selected', i === active ? 'true' : 'false');
+    });
+    const on = rows[active];
+    if (on) {
+      input.setAttribute('aria-activedescendant', on.id);
+      on.scrollIntoView({ block: 'nearest' });
+    } else {
+      input.removeAttribute('aria-activedescendant');
+    }
+  }
+
+  let handle = null;
+  function run(entry) {
+    if (!entry) return;
+    handle.close();
+    setTimeout(() => entry.run(), 0);
+  }
+
+  const palette = h('div', { class: 'palette', role: 'dialog', attrs: { 'aria-modal': 'true', 'aria-label': '命令面板' } },
+    h('div', { class: 'palette-input-wrap' }, icon('search', 17), input, h('span', { class: 'palette-kbd', text: 'ESC' })),
+    list,
+  );
+  handle = openModal(palette);
+  input.addEventListener('input', () => {
+    active = 0;
+    render();
+  });
+  input.addEventListener('keydown', (e) => {
+    if (!filtered.length) return;
+    if (e.key === 'ArrowDown') {
+      e.preventDefault();
+      active = Math.min(filtered.length - 1, active + 1);
+      updateActive();
+    } else if (e.key === 'ArrowUp') {
+      e.preventDefault();
+      active = Math.max(0, active - 1);
+      updateActive();
+    } else if (e.key === 'Home') {
+      e.preventDefault();
+      active = 0;
+      updateActive();
+    } else if (e.key === 'End') {
+      e.preventDefault();
+      active = filtered.length - 1;
+      updateActive();
+    } else if (e.key === 'Enter') {
+      e.preventDefault();
+      run(filtered[active]);
+    }
+  });
+  render();
+  setTimeout(() => input.focus(), 40);
+}
+
+// ── 主进程事件 ────────────────────────────────────────────────────
+
+function handleMenuAction(payload) {
+  const action = payload && payload.action;
+  if (action === 'new-task') openComposer();
+  else if (action === 'refresh') refreshAll({ force: true, toast: true });
+  else if (action === 'palette') openPalette();
+  else if (action === 'toggle-sidebar') toggleSidebar();
+}
+
+function bindMainEvents() {
+  window.mte.on.backend((next) => setBackend(next));
+  window.mte.on.theme((payload) => {
+    if (payload && typeof payload.dark === 'boolean') applyTheme(payload.dark);
+  });
+  window.mte.on.menu((payload) => handleMenuAction(payload));
+  window.mte.on.navigate((payload) => {
+    if (!payload) return;
+    if (payload.view) navigate({ view: payload.view });
+    if (payload.action) handleMenuAction(payload);
+    if (payload.task) navigate({ view: 'topics', topic: payload.task });
+    else if (payload.attention) navigate({ view: 'cockpit' });
+  });
+  window.addEventListener('keydown', (e) => {
+    // 弹窗打开时快捷键交给弹窗自己处理，避免叠出第二个弹窗或误跳视图。
+    if (isModalOpen()) return;
+    const mod = e.metaKey || e.ctrlKey;
+    if (mod && e.key.toLowerCase() === 'k') {
+      e.preventDefault();
+      openPalette();
+    } else if (mod && e.key.toLowerCase() === 'n') {
+      e.preventDefault();
+      openComposer();
+    } else if (mod && !e.shiftKey && /^[1-8]$/.test(e.key)) {
+      const item = NAV[Number(e.key) - 1];
+      if (item) {
+        e.preventDefault();
+        navigate({ view: item.id, topic: item.id === 'topics' ? state.topic : '' });
+      }
+    }
+  });
+}
+
+// ── 启动 ──────────────────────────────────────────────────────────
+
+async function boot() {
+  setOverlayRoots({
+    toasts: document.getElementById('toasts'),
+    modal: document.getElementById('modal-root'),
+  });
+  bindMainEvents();
+  state.info = await window.mte.app.info();
+  const info = state.info;
+  state.backend = info.backend || { phase: 'starting' };
+  state.themeSource = (info.theme && info.theme.source) || 'system';
+  state.sidebarCollapsed = Boolean(info.settings && info.settings.sidebarCollapsed);
+  document.body.classList.add(`platform-${info.platform}`);
+  document.getElementById('app').classList.toggle('sidebar-collapsed', state.sidebarCollapsed);
+  if (info.theme && typeof info.theme.dark === 'boolean') applyTheme(info.theme.dark);
+
+  const savedView = (info.settings && info.settings.lastView) || 'cockpit';
+  state.view = NAV.some((v) => v.id === savedView) ? savedView : 'cockpit';
+  state.topic = (info.settings && info.settings.lastTopic) || '';
+
+  renderSidebar();
+  renderTitlebar();
+  renderBackendState();
+  if (state.backend.phase === 'ready') setBackend(state.backend);
+}
+
+boot().catch((err) => {
+  showBootCard({
+    title: '桌面端初始化失败',
+    text: (err && err.message) || String(err),
+    actions: [h('button', { class: 'btn primary', on: { click: () => location.reload() } }, '重新加载')],
+    markIcon: 'alert',
+  });
+});

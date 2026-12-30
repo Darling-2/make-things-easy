@@ -248,13 +248,12 @@ class V682Closure(unittest.TestCase):
     # [G] scripts 路径冻结收尾：裸 Path.home() 不认 AGENT_STACK_HOME，
     # 隔离环境会读/写真 ~/life、~/.hermes、~/topics。只许作
     # AGENT_STACK_HOME 的兜底出现（runtime.paths.home 同口径），
-    # 或走 runtime.paths 推导。豁免：eval_paper/react_baseline/
-    # self_evolve/daily_digest 由各自批次负责（daily_digest 的
-    # 异地日志默认落真 ~/.hermes 是既有语义）。
+    # 或走 runtime.paths 推导。豁免：self_evolve/daily_digest
+    # 由各自批次负责（daily_digest 的异地日志默认落真 ~/.hermes 是既有语义）。
+    # eval_paper / react_baseline 已改用 runtime.paths.life_dir() 默认输出。
     def test_g_scripts_no_bare_path_home(self):
         import ast
-        exempt = {"eval_paper.py", "react_baseline.py",
-                  "self_evolve.py", "daily_digest.py"}
+        exempt = {"self_evolve.py", "daily_digest.py"}
         bad = []
         for f in sorted((ROOT / "scripts").glob("*.py")):
             if f.name in exempt:

@@ -192,6 +192,38 @@ Quad 单元的主路径是 `INIT → MICRO_PLANNING → EXPLORING → AGGREGATIN
 各路由顶层字段集合冻结在 `tests/fixtures/external_api_schema.json`，由 `tests/unit/test_agent_gateway.py`
 逐路由比对（增删字段或 bump 版本不刷新快照都会红；`AGENT_STACK_UPDATE_SCHEMA_SNAPSHOT=1` 刷新）。
 
+## 桌面端（desktop/）
+
+`desktop/` 是面向本机的 Electron 桌面工作台（Make Things Easy）：独立窗口 + 原生菜单，
+不套壳网页，也不改写控制面数据。主进程按需拉起 `scripts/agent-dashboard.py` 於回环随机
+端口并生成一次性 `AGENT_DASH_TOKEN`（异常退出自动重启 ≤3 次，退出时清理）；渲染层经
+preload 窄 IPC 代理调用同一组 `/api/console/*` 只读数据层与既有写动作白名单。
+
+- 入口与分层：`desktop/main.js`（窗口/协议/菜单/托盘/通知/IPC/受限文件访问）、
+  `desktop/preload.js`、`desktop/src/{backend,api,settings}.js`、
+  `desktop/renderer/`（无构建步骤的 ES modules 视图 + `components/{unit-tree,topology-graph,transcript}.js`）。
+- 视图（深色优先专业桌面主题，底部状态栏 + 面板工具栏 + 标签页 + 右侧抽屉）：
+  驾驶舱；**项目**（合并自网页控制台「项目/拓扑」：项目栏、阶段轨、
+  Quad Unit 树图表（横向布局 + SVG 连线 + 折叠/缩放/平移）、真实 agent 拓扑 SVG
+  （流水线分列 + 检查者折叠 + 边标签）、阶段分布流水线、右侧抽屉查看单元契约/检查/
+  会话转录/事件并可暂停/恢复/下达重规划指令、概览含任务书/评分卡/交付/黑板/报告）；
+  任务（概览 / 单元树图表 + 检查器 / 会话转录 / 时间线 / 交付与文件内联预览 / 事件）；
+  交付物（交付包 + 外部回执 outbox）；执行者；实时（消息拓扑图 + 活动/消息/事件流）；
+  诊断；设置（桌面偏好 + limits 旋钮）；⌘K 命令面板、⌘N 新建任务、⌘R 刷新、
+  ⌘1–8 切视图、⌥⌘S 切侧栏。
+- 合并口径：项目/拓扑页、flow 实时拓扑、交付回执来自 `dashboard/` 既有只读投影，
+  复用同一组 `/api/console/*` 与 `/api/flow`，不新增第二套数据逻辑；网页端独有的
+  Swarm 面、`/obs` 观测台与运行逻辑/运行时架构/代码分层页暂未搬入。
+- 原生能力：macOS 隐藏式标题栏与侧栏毛玻璃、Dock 角标、菜单栏托盘数字与待决定列表、
+  待决定系统通知（点击聚焦并跳任务）、Finder 揭示/打开交付目录、明暗/跟随系统主题
+  （默认深色）。
+- 安全边界：`contextIsolation` + `sandbox` 开、无 `nodeIntegration`；页面经
+  `mte://app/` 安全协议加载，CSP `connect-src 'none'`；渲染层不能直接联网或读文件；
+  文件读取只放行 `~/topics/<topic>/workspace/` 与 `~/deliverables/<topic>/` 并对路径越界
+  与大小设限；外部链接只允许 http/https。
+- 验证：`desktop/scripts/smoke.mjs` 经 CDP 逐视图截图并断言无渲染错误（开发态与打包
+  `.app` 均跑过）；`npm run pack` 产出 `desktop/dist/`。详见 `desktop/README.md`。
+
 ## 可观测性：诊断页与深度追踪
 
 控制台第 06 页「诊断」回答的不是"现在在跑什么"（那是总览与运行逻辑），
@@ -439,7 +471,7 @@ Quad 单元的主路径是 `INIT → MICRO_PLANNING → EXPLORING → AGGREGATIN
 
 ## 附：独立测试与拼接
 
-### 14.1 单测清单（280 个，[A14] 会核对这张表）
+### 14.1 单测清单（283 个，[A14] 会核对这张表）
 
 | 文件 | 钉住什么 |
 |---|---|
@@ -469,6 +501,8 @@ Quad 单元的主路径是 `INIT → MICRO_PLANNING → EXPLORING → AGGREGATIN
 | `test_console_api.py` | 控制台数据层每个数字来自账本 |
 | `test_console_agents.py` | 控制台执行者视图：空配置不伪造可用、驱动/角色/回退/沙箱/MCP 声明、probe 只证二进制与版本、坏配置点名不抛、quad_budget 面板值 |
 | `test_console_outbox_view.py` | 外部投递回执箱只读视图：pending/sent/failed/dead 归并口径、failed 与 dead 重叠、目录缺失真零与统计失败 unknown、过滤截断和 GET 路由 |
+| `test_console_session_cards.py` | 会话/agent 卡片投影：标题去套话与收口、轮次状态（已完成/失败/已开始/待开始）、摘要与 token 累加、旧键兜底、unit 详情与 session_messages 集成、running 主题「正在进行」派生 |
+| `test_agent_brief.py` | 子智能体式简报：任务短名（显式 title/单模块目录/源码文件/purpose/动宾短语）、去前置与清单截首项、契约/继承上下文/兄弟契约/子工件检索的人话渲染、裁剪保身份与摘要、TASK.md 与提示词集成、unit_tasks 保留 title |
 | `test_dashboard_bind.py` | 控制台默认回环、非回环必须配置令牌、`--once` 不启动端口 |
 | `test_dashboard_drain.py` | 超限/跨域/login 拒绝的请求体 drain 总时限、413/403 与连接复用或关闭 |
 | `test_delivery_completeness.py` | 缺件/哈希失败/无 sha/空包/链接逃逸/父目录 TOCTOU/旧清单 unknown 与 partial 回执降级 |
@@ -723,4 +757,4 @@ Quad 单元的主路径是 `INIT → MICRO_PLANNING → EXPLORING → AGGREGATIN
 | `test_unit_tasks.py` | task DAG 与可选并行 |
 | `test_write_set_paths.py` | 文件/目录写集包含、嵌套互斥、提交与聚合路径一致性 |
 | `test_version_single_source.py` | 版本单一事实源 |
-
+| `test_session_live.py` | 会话实时状态层：账本折叠/token 隔离/终态防复活/心跳判活、语义状态优先与截断耗时反推、流式活跃度上报与停滞看门狗、整组杀进程树、标准 hook 上报器、hook 安装保留他人条目、会话级看门狗与重试换 token 隔离、外部驱动账本/异常收口、控制台 live_agents 实时/心跳超时状态覆盖 |

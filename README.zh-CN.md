@@ -161,6 +161,9 @@ python3 scripts/flow.py cockpit           # 驾驶舱：在干什么/卡在哪/�
 python3 scripts/flow.py result my-task    # 交付结果卡（--json 机器可读）
 python3 scripts/agent-gateway.py --port 9300 --token <TOKEN>
 python3 scripts/agent-dashboard.py --port 9200
+
+# 原生桌面端（Electron）：独立窗口/菜单/托盘/通知，自动拉起本机控制面
+cd desktop && npm install && npm start    # 详见 desktop/README.md
 ```
 
 关闭后 `~/deliverables/<topic>/` 含 `RESULT.md`、`BRIEF.md`、`report.md`、`scorecard.json`、`manifest.json` 与 `files/`。
@@ -195,6 +198,7 @@ chmod 600 config/private/secrets.env
 | `src/agent_stack/gateways/`、`apps/`、`ops/` | 模型路由、控制台数据层、租约/审计/卫生 |
 | `scripts/`、`bin/` | CLI 入口（见 [docs/ENTRYPOINTS.md](docs/ENTRYPOINTS.md)）、运维、诊断 |
 | `dashboard/`、`roles/`、`skills/`、`config/`、`systemd/` | Web 控制台、角色提示、技能、配置模板、服务单元 |
+| `desktop/` | 原生 Electron 桌面端（独立窗口/菜单/托盘/通知；自动探测并驱动本机控制面） |
 | `tests/` | 脚本式离线测试，闸门带负向用例 |
 
 **引擎说明：** Quad 是唯一交付引擎——legacy unit 引擎与经典 pipeline 已物理删除（清单见 `scripts/arch-map.py::RETIRED_LEGACY_MODULES`）；intake 显式拒绝 legacy topic，`scripts/legacy-drain.py` 只观测遗留 legacy 记录。模型供给数据带 provenance 清单（`scripts/model-provenance.py`）。

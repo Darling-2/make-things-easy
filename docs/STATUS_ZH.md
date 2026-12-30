@@ -16,9 +16,9 @@
 - **交付与观测**：任务书 `BRIEF.md`、转录与脱敏捕获、attempt 账本与策略阶梯、交付评分卡/RESULT.md、交付 outbox 幂等回执、控制台 `/console` 与只读驾驶舱（含 delivery-outbox 回执页）。
 
 **验证口径**：
-- 测试清单：`tests/unit/` **280** 个 `test_*.py` + `tests/` **75** 个顶层 `test*.py`（2026-12-30 实测，与 [TESTING-INVENTORY.md](TESTING-INVENTORY.md) 及 docscheck 计数闸一致）。
-- 最新已提交基线（2026-12-30 质量优化批）本地 macOS 全量回归：**329 通过 / 0 失败 / 30 跳过**；PR/CI 以 GitHub Actions 实际结果为准。
-- 本轮（2026-12-30）复跑静态闸：`lint` 487 文件、`docscheck`、`privacy-scan` 1046 文件 0 命中、`arch-map.py --check` 0 失败、`entrypoint-check`、`test-architecture` 50/0 全绿（证据见 §7）。
+- 测试清单：`tests/unit/` **283** 个 `test_*.py` + `tests/` **75** 个顶层 `test*.py`（2026-12-30 实测，与 [TESTING-INVENTORY.md](TESTING-INVENTORY.md) 及 docscheck 计数闸一致）。
+- 最新本地工作树基线（2026-12-30 桌面工作台卡片 / 子智能体式简报 / 三轮界面精简与质量收尾批，待提交）：本地 macOS 全量回归 **332 通过 / 0 失败 / 30 跳过**；PR/CI 以 GitHub Actions 实际结果为准。
+- 本轮（2026-12-30）复跑静态闸：`lint` 493 文件、`docscheck`、`privacy-scan` 1082 文件 0 命中、`arch-map.py --check` 0 失败、`entrypoint-check`、`test-architecture` 50/0、`hygiene --summary`（死代码 0 / 复杂度热点 0 / 上帝模块 0）全绿（证据见 §7）。
 
 **未做项（摘要，详见 §8 / §9）**：
 - 真实 equal-budget 单 agent 对照 pilot 尚未运行（Quad 优于单 agent **未证明**；目前只有 fake executor harness 证据）。
@@ -265,9 +265,11 @@ fetcher/runner 测试）；真实运行数据积累前，提议质量未经检�
   eval_baseline/freeze_benchmark/legacy-drain/messaging-platform/
   patch-rsi/programmatic_profile_compression/wake 等散点统一走
   `runtime.paths` 或同口径 env 表达式，2 个零引用死常量删除；
-  `test_v682_closure` [G] AST 扫描锁死（豁免 eval_paper/
-  react_baseline/self_evolve/daily_digest 四个由各自批次负责的
-  文件）。src 内仍有散点裸 `Path.home()`（见 §8.4），未宣称全仓清零。
+  `test_v682_closure` [G] AST 扫描锁死（豁免 self_evolve/
+  daily_digest 两个由各自批次负责的文件；eval_paper 与
+  react_baseline 的默认输出已改走 `runtime.paths.life_dir()`
+  调用时求值，移出豁免）。src 内仍有散点裸 `Path.home()`
+  （见 §8.4），未宣称全仓清零。
   坏配置抛 `ConfigError` 不静默回落。
 
 ### 4.6 结构化 / 自进化
@@ -358,7 +360,7 @@ driver/extras，缺失明确失败不伪造、不静默回退）。逐项：
 - **可靠性 attempt 账本缓存**（`b5c7ed2`）：账本读缓存消除
   O(n²) 重读（Windows CI 超时根因），`test_v273_calibration`
   增回归断言；与 Swarm 合并同批纳入。
-- 测试面：`tests/unit/test_swarm_*.py` 覆盖 Swarm 面；全仓 `tests/unit/` 280 个 + 顶层 75 个（§7）。
+- 测试面：`tests/unit/test_swarm_*.py` 覆盖 Swarm 面；全仓 `tests/unit/` 282 个 + 顶层 75 个（§7）。
 
 结构债如实标注：Swarm 视图与 doctor 已按模块拆分（入口为
 `apps/swarm_doctor.py` / `apps/swarm_views.py`，核心逻辑在 `apps/swarm/` 子模块），
@@ -450,18 +452,25 @@ driver/extras，缺失明确失败不伪造、不静默回退）。逐项：
 
 ## 7. 验证证据
 
-- 测试清单：`tests/unit/` **280** 个 `test_*.py` + `tests/` **75** 个顶层 `test*.py`
+- 测试清单：`tests/unit/` **283** 个 `test_*.py` + `tests/` **75** 个顶层 `test*.py`
   （2026-12-30 实测，与 [TESTING-INVENTORY.md](TESTING-INVENTORY.md) 及 docscheck 计数闸一致）。
-- 最新已提交基线（2026-12-30 质量优化批）本地 macOS 全量回归：`run-local`
-  **329 通过 / 0 失败 / 30 跳过**；lint 487 文件、docscheck、privacy-scan
-  （Git 跟踪口径 **1046** 文件 0 命中）、arch-map `--check` 0 失败、
-  entrypoint-check、test-architecture **50/0**、`bash -n bin/agent-stack` 全绿。
-- 2026-12-30 质量批复跑静态闸：`lint`（487 文件）、`docscheck`（含跟踪文件计数闸）、
-  `privacy-scan`（1046 文件 0 命中）、`arch-map.py --check`（0 失败）、
-  `entrypoint-check`、`test-architecture`（50/0）全部通过；本批含 Archify 热点
-  复杂度优化、控制台 delivery-outbox 回执页与打包/CI 冒烟（`packaging-smoke` +
-  `.github/workflows/security.yml`）；并修复 `bin/agent-stack` 可执行位与非 POSIX
-  平台保留期死 pid 断言的兼容性。
+- 最新本地工作树基线（2026-12-30 桌面工作台卡片 / 子智能体式简报 / 三轮界面精简与质量收尾批）：
+  `run-local` **332 通过 / 0 失败 / 30 跳过**；lint 493 文件、docscheck、
+  privacy-scan（Git 跟踪口径 **1082** 文件 0 命中）、arch-map `--check` 0 失败、
+  entrypoint-check、test-architecture **50/0**、hygiene（死代码 0 / 复杂度热点 0 /
+  上帝模块 0）全绿；桌面 Electron smoke 通过（会话卡短标题、中文单元标签、无 task_id
+  chip、角色说明默认折叠、去重复页头与接口路径、目标展开收起、高级参数默认折叠与
+  展开可见；第二轮补充：角色/工具/事件/检查结论中文化、单元树与检查器去哈希、驾驶舱
+  失败任务独立分组、状态栏去引擎/重复版本号、实时事件附加字段翻译；第三轮补充：
+  状态词统一「正在推进」、交付包路径剥离 `files/units/` 哈希层、概览去重复空卡与
+  重复总结、执行者后端中文化与实时卡片去重复角色、设置导航高亮与平台中文名；
+  第四轮按 WCAG 2.2 / WAI-ARIA APG 补齐模态焦点陷阱与焦点归还、命令面板 combobox、
+  页签与单元树键盘语义、导航地标/图标无障碍名，并按 PEP 621+639 规范打包元数据与
+  Electron 响应安全头）。
+- 2026-12-30 会话实时状态批：新增 `store/session_live.py` 实时账本、`local.py` 流式读输出/空闲停滞看门狗与活跃度上报、`hooks/agent-session-hook.py` + `ops/agent_hooks.py` 标准 hook 上报与安装器（CodeBuddy 每轮 `--settings` 注入；Copilot/Codex 可显式 install/uninstall 且保留他人条目），控制台 `live_agents` 实时覆盖状态标签并清除已收口残影/心跳超时标「状态未知」；账本折叠守卫终态防复活与换轮字段隔离，外部驱动同样入账并带会话级看门狗，重试/续会话回退/换模型前换 token 隔离上一轮终态与迟到事件，超时收尸整组 SIGTERM→宽限→SIGKILL；Doubao CLI 改用 `stream-json` 输出。
+- 2026-12-30 质量优化批：Archify 热点复杂度优化、控制台 delivery-outbox 回执页与
+  打包/CI 冒烟（`packaging-smoke` + `.github/workflows/security.yml`）；并修复
+  `bin/agent-stack` 可执行位与非 POSIX 平台保留期死 pid 断言的兼容性。
 - CI：`.github/workflows/ci.yml` 三平台（Ubuntu/Windows/macOS）跑全量回归 +
   静态闸门 + Python 3.10–3.12 矩阵 + `packaging-smoke` 打包安装冒烟；
   `.github/workflows/security.yml` 跑 CodeQL 与咨询式 pip-audit；
@@ -502,10 +511,10 @@ driver/extras，缺失明确失败不伪造、不静默回退）。逐项：
    `session_history.py` / `trigger_pump.py` 已收编到 `runtime.paths`；
    20 个直接 `python3 scripts/*.py` 调用的入口脚本已补齐 `src` 路径引导
    （含 systemd 直起的 `agent-bridge.py` / `supervisor.py`）。
-   路径残留：scripts 豁免四文件（§4.5）与 src 散点裸
-   `Path.home()`（mailbox 默认根、manager 报告、diagnostics、
-   console 账本路径、discovery SOUL、sandbox pydeps 等）仍不认
-   `AGENT_STACK_HOME`，隔离/多实例下会串到真家目录——下一差距。
+   路径残留：scripts 豁免两文件（§4.5；eval_paper/react_baseline 的默认输出已改走
+   `runtime.paths.life_dir()`）与 src 散点裸 `Path.home()`（mailbox 默认根、
+   manager 报告、diagnostics、console 账本路径、discovery SOUL、sandbox pydeps 等）
+   仍不认 `AGENT_STACK_HOME`，隔离/多实例下会串到真家目录——下一差距。
 5. **CI 覆盖面**：`.github/workflows/ci.yml` 已补 Python 3.10/3.11/3.12
    矩阵及 hygiene/entrypoint/可执行位闸门；仍缺覆盖率门槛与真实
    agent pilot 联调。

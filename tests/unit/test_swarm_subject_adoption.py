@@ -45,13 +45,13 @@ def check(name: str, cond: bool, detail: str = "") -> None:
 
 
 print("\n[A] triggers submitted_by 走 trigger_subject")
-cfg = TR.TriggerConfig(name="ci", kind=TR.WEBHOOK)
+cfg = TR.TriggerConfig(name="ci", kind=TR.WEBHOOK, allow_unsigned=True)
 req = TR.normalize_webhook(cfg, {"id": "e1", "title": "跑一次巡检任务"})
 check("submitted_by 逐字节不变", req.submitted_by == "trigger:ci",
       req.submitted_by)
 check("request_id 幂等键不变", req.request_id == "trigger:ci:e1",
       req.request_id)
-long_cfg = TR.TriggerConfig(name="n" * 250, kind=TR.WEBHOOK)
+long_cfg = TR.TriggerConfig(name="n" * 250, kind=TR.WEBHOOK, allow_unsigned=True)
 long_req = TR.normalize_webhook(long_cfg, {"id": "e2",
                                            "title": "长名字触发任务"})
 check("submitted_by 200 字截断口径不变",
@@ -59,7 +59,7 @@ check("submitted_by 200 字截断口径不变",
       and len(long_req.submitted_by) == 200, long_req.submitted_by)
 for bad in ("my trigger", "a:b", "@ci", "ci>root", " ci", "ci "):
     try:
-        TR.TriggerConfig(name=bad, kind=TR.WEBHOOK)
+        TR.TriggerConfig(name=bad, kind=TR.WEBHOOK, allow_unsigned=True)
         check(f"非法触发源名配置期拒绝：{bad!r}", False)
     except TR.TriggerError:
         check(f"非法触发源名配置期拒绝：{bad!r}", True)

@@ -116,19 +116,19 @@ with tempfile.TemporaryDirectory() as td:
                               topic="dg", unit_id="root",
                               asked_by="test")["gate"]
 
-        print("[A] 显式开关关：pending gate 不挡（opt-out 行为）")
+        print("[A] 显式 off：pending gate 不挡（逃生口）")
         with patch.dict(os.environ, {"AGENT_STACK_DECISION_GATE": "off"}):
             action, why = QR.step("dg", topics=store)
         check("关时照常推进", action == "advance", f"{action} {why}")
         check("root 已进微观规划",
               qs.load("root").phase == "MICRO_PLANNING")
 
-        print("[B] 开关开：pending gate 挡派发，STAY 不判失败")
+        print("[B] 默认开：pending gate 挡派发，STAY 不判失败")
         store2, qs2 = make_topic(home, "dg2")
         gate2 = DG.create_gate("选哪条路？", options=["a", "b"],
                                topic="dg2", unit_id="root",
                                asked_by="test")["gate"]
-        with patch.dict(os.environ, {"AGENT_STACK_DECISION_GATE": "on"}):
+        if True:
             action, why = QR.step("dg2", topics=store2)
             check("全挡时 STAY", action == "stay", f"{action} {why}")
             check("why 点名 gate", gate2["gate_id"] in why, why)

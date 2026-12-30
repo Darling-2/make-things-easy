@@ -156,7 +156,7 @@ class AuditLog:
             clean_detail = {"detail": OBS.redact(str(detail))[:2000]}
         try:
             self.path.parent.mkdir(parents=True, exist_ok=True)
-            fh = self.path.open("a+b")
+            fh = OBS.open_secure_append(self.path, binary=True, read_write=True)
         except OSError as exc:
             raise AuditError(f"审计账打不开：{self.path}（{exc}）") from exc
         with fh:
@@ -166,9 +166,9 @@ class AuditLog:
                 row = {
                     "seq": (int(last["seq"]) + 1) if last else 1,
                     "ts_utc": datetime.now(timezone.utc).isoformat(),
-                    "actor": str(actor or "unknown")[:128],
-                    "action": str(action or "")[:128],
-                    "target": str(target or "")[:512],
+                    "actor": OBS.redact(str(actor or "unknown"))[:128],
+                    "action": OBS.redact(str(action or ""))[:128],
+                    "target": OBS.redact(str(target or ""))[:512],
                     "detail": clean_detail,
                     "prev_hash": str(last["hash"]) if last else GENESIS_HASH,
                 }

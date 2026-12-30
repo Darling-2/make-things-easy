@@ -56,7 +56,7 @@ cfg.write_text(json.dumps({"triggers": [
      "signature_scheme": "github", "secret_env": "GH_SECRET_ENV"},
     {"name": "repo-issues", "kind": "github_issue",
      "signature_scheme": "github", "secret_env": "GH_SECRET_ENV"},
-    {"name": "plain-hook", "kind": "webhook"},
+    {"name": "plain-hook", "kind": "webhook", "allow_unsigned": True},
     {"name": "nightly", "kind": "schedule", "goal_template": "巡检",
      "interval_minutes": 60},
 ]}), encoding="utf-8")

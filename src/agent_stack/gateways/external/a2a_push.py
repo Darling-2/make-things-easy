@@ -253,8 +253,13 @@ def load_sent_tasks(path: Path | str | None = None) -> dict:
     """
     target = sent_task_registry_path(path)
     data = _read_json_object(target)
-    if not isinstance(data, dict):
-        return {}
+    if not isinstance(data, dict) or (
+            not data and target.exists() and target.stat().st_size > 2):
+        # 注册表损坏按空处理 = 归属/凭据校验整体失效（fail-open）。
+        # 损坏必须 fail-closed 抛错，运维修文件后恢复。
+        raise A2APushError(
+            "A2A sent-tasks 注册表损坏，拒绝按空账本放行回调",
+            status_code=500)
     tasks = data.get("tasks")
     if isinstance(tasks, dict):
         data = tasks
@@ -383,7 +388,8 @@ def verify_push_authentication(body: dict, *, auth_header: str = "",
     else:
         digest = _credential_digest(str(expected))
     if not digest:
-        return True
+        # 期望凭据为空摘要不等于验签通过（旧版 fail-open）。
+        return False
     for candidate in _incoming_credentials(body, auth_header):
         if hmac.compare_digest(_credential_digest(candidate), digest):
             return True
@@ -449,7 +455,13 @@ def record_push_event(payload: dict, *,
     expected = expected_credentials
     if isinstance(expected_credentials, dict):
         expected = expected_credentials.get(row["task_id"])
-    if expected is not None and not verify_push_authentication(
+    # 登记时无凭据的任务（digest 空）不在此层验签，靠网关层
+    # push 专用凭据/角色令牌；登记了凭据就必须对上。
+    _has_expected = bool(expected) and not (
+        isinstance(expected, dict)
+        and not _text(expected.get("credential_sha256")
+                      or expected.get("sha256")))
+    if _has_expected and not verify_push_authentication(
             payload if isinstance(payload, dict) else {},
             auth_header=auth_header, expected=expected):
         raise A2APushError(

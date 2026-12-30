@@ -484,6 +484,30 @@ def _digest_proposal_outcomes() -> str:
         return f"# 自己提案的结局\n- 读不到：{type(exc).__name__}: {exc}"
 
 
+def _digest_denials() -> str:
+    """通信拒绝账本进 manager digest：拒绝不再只展示不驱动。
+
+    矩阵拒绝（谁想给谁发什么被挡）是补边/查滥发的证据；manager
+    看到后可提议补通信边或调查滥发，而不是账本恒空/无人消费。
+    """
+    try:
+        from agent_stack.gateways.message.denial_ledger import (
+            denial_summary)
+        summary = denial_summary()
+    except Exception as exc:  # noqa: BLE001  # noqa: swallow（账本读不到写明，不猜）
+        return f"# 通信拒绝\n- 读不到：{type(exc).__name__}: {exc}"
+    if summary.get("disabled") or summary.get("unconfigured"):
+        return "# 通信拒绝\n- 拒绝账本未启用/未配置（计数未知，不写 0）"
+    total = summary.get("count")
+    if not total:
+        return "# 通信拒绝\n- 扫描窗口内无拒绝记录"
+    lines = [f"# 通信拒绝（窗口内 {total} 条，考虑补边或查滥发）"]
+    for row in (summary.get("pairs") or [])[:6]:
+        if isinstance(row, dict):
+            lines.append(f"- {row.get('name')} ×{row.get('count')}")
+    return "\n".join(lines)
+
+
 def digest(store: TopicStore, *, max_chars: int = 7000) -> str:
     """控制面采集的系统实况。**不是模型自述**，每条都能被第三方核对。"""
     lines: list[str] = [f"# 时间\n{now()}"]
@@ -495,6 +519,7 @@ def digest(store: TopicStore, *, max_chars: int = 7000) -> str:
     lines.extend(_digest_topic_sections(store, topics))
     lines.append(_digest_events(store, topics))
     lines.append(_digest_proposal_outcomes())
+    lines.append(_digest_denials())
     lines.append(_digest_module_sizes())
     return "\n\n".join(lines)[:max_chars]
 
@@ -538,8 +563,8 @@ def _manager_poll_governance(store: TopicStore, log) -> list:
 def _manager_raw_index(rep: dict) -> dict:
     """模型原始 proposals/problems 按 problem 与 where:what 建索引。
 
-    to_findings 把 alternatives/touched_paths 写死为空、effort 写死
-    medium（agents/manager.py）；这里保留原始报告，供 findings 补字段。
+    to_findings 已直通 alternatives/touched_paths/effort（FLOW_SCHEMA
+    要求模型输出）；这里保留原始报告作兼容补齐，防旧报告形状丢字段。
     """
     raw_by_problem: dict = {}
     for _src in list(rep.get("proposals") or []) + list(
@@ -896,11 +921,14 @@ def _personal_due() -> bool:
 
 
 def _consume_personal_proposals(store: TopicStore, *, log=None) -> int:
-    """已批准的个人提案 → 立项（主人点「已处理」+note）。
+    """已批准的个人提案 → 立项（主人点选项或「已处理」+note）。
 
-    note 含「推进/批准/同意」→ 按行内 `goal` 全文自主立项（origin=
-    autonomous，跳复杂度闸——提案已过检查者评审）；note 含「不/拒绝/否」
-    → 只归档。行打 consumed 标记，幂等不重复处理。
+    判定优先读结构化 ``resolved.choice``（approve→立项、
+    reject→归档，驾驶舱点选项即落账）；无 choice 的旧行才走
+    note 关键词兜底（含「推进/批准/同意」→立项，含「不/拒绝/否」
+    →归档）。立项按行内 `goal` 全文（origin=autonomous，跳
+    复杂度闸——提案已过检查者评审）。行打 consumed 标记，
+    幂等不重复处理；choice 存在但未知时不消费、不猜。
     """
     from agent_stack.ports import state as PSTATE
     from agent_stack.flow import intake
@@ -926,11 +954,16 @@ def _consume_personal_proposals(store: TopicStore, *, log=None) -> int:
             note = str(res.get("note") or "")
             if not (res.get("at") or res.get("by")):
                 continue
-            if any(w in note for w in ("不做", "拒绝", "否", "取消", "算了")):
+            choice = str(res.get("choice") or "").strip()
+            if choice and choice not in ("approve", "reject"):
+                continue  # 未知 choice 不猜，留待人复核
+            if choice == "reject" or (not choice and any(
+                    w in note for w in ("不做", "拒绝", "否", "取消", "算了"))):
                 r["consumed"] = {"at": now(), "decision": "rejected"}
                 done += 1
                 log("  · 主人婉拒个人提案，已归档")
-            elif any(w in note for w in ("推进", "批准", "同意", "做", "ok", "OK")):
+            elif choice == "approve" or (not choice and any(
+                    w in note for w in ("推进", "批准", "同意", "做", "ok", "OK"))):
                 goal = str(r.get("goal") or "").strip()
                 if goal:
                     ir = intake.submit(goal, origin=Origin.AUTONOMOUS.value,

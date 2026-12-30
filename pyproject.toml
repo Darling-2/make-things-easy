@@ -7,7 +7,7 @@ name = "agent-stack"
 # 版本口径（用户 2026-11-07 定）：一个系统一个版本——这里与 git tag 的
 # v6.x 系列同步（6.2.0 = v6.2 系列），不再用 0.x 的"打包版本"说另一套话。
 # apps/console.py 的 _VERSION 与此同步，tests/unit/test_metrics.py 钉住两者。
-version = "6.86.0"
+version = "6.87.0"
 description = "可跨平台的多智能体交付系统：递归单元编排 / 可插拔 agent 后端 / 交付与转录"
 readme = "README.md"
 license = {file = "LICENSE"}
@@ -39,6 +39,12 @@ otel = ["opentelemetry-sdk", "opentelemetry-exporter-otlp-proto-http"]
 # AGENT_STACK_TOKENIZER=tiktoken 才启用；缺失/未开时字符口径，
 # 核心运行期仍零依赖。
 tokenizer = ["tiktoken"]
+# OpenAI Agents SDK driver（agents/drivers/openai_agents.py）：可选，
+# 显式配置 openai_agents driver 才 import；缺失明确失败不静默换
+# driver。真包 0.30.0 已实测五面形状 + 本地兼容端点真跑
+# （2026-12-30，opt-in tests/unit/test_agents_sdk_real.py）；
+# 旧版形状未验，driver 运行时兼容矩阵兜底明确失败。
+agents = ["openai-agents>=0.30"]
 
 # console entry point 只放 bootstrap，且不叫 agent-stack——
 # 真入口 bin/agent-stack 是 bash，同名会冲突。pip/pipx 装完先跑
@@ -79,6 +85,8 @@ agent_stack = ["README.md"]
   "config/a2a-delegates.example.json",
   "config/hermes-profiles.example.json",
   "config/tool-approval.example.json", "config/triggers.example.json",
+  "config/webhook-proxy.nginx.example.conf",
+  "config/webhook-proxy.caddy.example",
 ]
 "share/agent-stack/config/schemas" = ["config/schemas/runtime.schema.json"]
 "share/agent-stack/roles" = ["roles/*.md"]

@@ -189,7 +189,7 @@ class Verdict(Contract):
         if self.route_to:
             lines.append(
                 f"检查者建议下一棒由 {self.route_to} 接手（route_to）："
-                "已记录，派发不自动换人。")
+                "返工前控制面先派该工种先遣侦察，结论注入返工上下文。")
         return "\n".join(lines) or "（检查者未给出具体缺陷）"
 
 

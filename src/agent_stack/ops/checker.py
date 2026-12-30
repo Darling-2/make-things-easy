@@ -654,8 +654,14 @@ GATE_SCHEMA = """只输出 JSON：
  "complete":true|false,
  "defects":[{"where":"具体位置","what":"具体问题","fix":"怎么改",
              "severity":"blocker|major|minor","category":"correctness|security|coupling|testability|scope|performance|docs|conflict|duplication|reuse",
+             "target_task":"（可选）缺陷归属的 task id，材料 Task Specs 里有则填",
              "repro":{"cmd":"复现命令","steps":[],"expected":"期望","actual":"实际"}}],
- "suggestions":["能直接执行的优化建议：改哪个文件、补哪条命令、怎么验；第一条写下一回合最划算的那件事"]}
+ "suggestions":["能直接执行的优化建议：改哪个文件、补哪条命令、怎么验；第一条写下一回合最划算的那件事"],
+ "rebuttal_rulings":[{"defect_id":"材料申辩段给的 id","ruling":"withdrawn|upheld","reason":"裁决理由"}],
+ "prior_defect_status":[{"defect_id":"上一轮缺陷 id","status":"fixed|persistent","note":"核对依据"}]}
+条件字段：材料含「生产者申辩复核」段时必须给 rebuttal_rulings 逐条裁决；
+材料含「上一轮缺陷清单」时必须给 prior_defect_status 逐条标注
+fixed/persistent（已修不要再列入 defects，仍在的列入 defects 并标 persistent）。
 口径（程序会按这个核对，不是装饰）：
 - `confidence` / `evidence_coverage` 取 0.0-1.0。程序阈值：常态 0.5，单家族降级审查 0.75。
   低于阈值 → 本轮 pass 被降级返工；单家族降级时**不给分数**等于不合格。

@@ -1062,6 +1062,32 @@ def merge(topic: str, task: dict, ws: Path) -> tuple[bool, str]:
 
 
 # ── 验证 ────────────────────────────────────────────────────
+def _verify_excerpt(text: str, *, limit: int = 2000) -> str:
+    """verify 输出摘录：保头+保尾、保留换行，traceback 的 file:line 不丢。
+
+    此前只留压平换行后的前 100 字，executor 拿不到完整报错位置，
+    一轮修不对就多烧一轮。超限时头 1/4 + 尾 3/4（报错结论在尾部），
+    中间显式标注省略字数，不假装完整。
+    """
+    body = str(text or "").strip()
+    if len(body) <= limit:
+        return body
+    head = limit // 4
+    tail = limit - head
+    omitted = len(body) - head - tail
+    return (body[:head] + f"\n…（中间省略 {omitted} 字）…\n"
+            + body[-tail:])
+
+
+def _verify_join(details: list[str], commands: list[str], idx: int) -> str:
+    """拼 verify 结果；首条失败即停时显式列出未运行的后续命令。"""
+    rest = commands[idx + 1:]
+    if rest:
+        details = [*details, "未运行（前条失败即停）：" + " ; ".join(
+            str(c)[:200] for c in rest[:6])]
+    return "; ".join(details)
+
+
 def verify(task: dict, wd: Path, *, timeout: int = 120) -> tuple[bool, str]:
     """控制面**直接**跑验证命令。不过 → 不进检查者。
 
@@ -1076,7 +1102,9 @@ def verify(task: dict, wd: Path, *, timeout: int = 120) -> tuple[bool, str]:
     from agent_stack.core import sandbox_policy as SPOLICY
     _enabled, required, policy_why = SPOLICY.decision()
     details: list[str] = []
-    for c in task.get("verify_commands") or []:
+    commands = [str(c) for c in (task.get("verify_commands") or [])]
+    for idx, raw_c in enumerate(commands):
+        c = raw_c
         # 解释器归一：模型产出的判据爱写 `python -m …`，本机只有 python3。
         # 不归一的话 rc=127 永远过不了，执行者会为一个不可能的验证
         # 空转到 stalled（实测 health_demo-m1 两个部分烧了 8 轮）。
@@ -1087,8 +1115,8 @@ def verify(task: dict, wd: Path, *, timeout: int = 120) -> tuple[bool, str]:
         c = _normalize_verify_command(str(c))
         why = SANDBOX.refuse_reason(c)
         if why:
-            details.append(_verify_neutralize(f"✗ {str(c)[:60]} {why}"))
-            return False, "; ".join(details)
+            details.append(_verify_neutralize(f"✗ {str(c)[:300]} {why}"))
+            return False, _verify_join(details, commands, idx)
         argv, note = SANDBOX.wrap(c, wd)
         # 策略要求 OS 隔离（Linux 默认 fail-closed）却没有真正隔离：拒绝
         # 无隔离执行模型产出的命令。按环境问题上交（不烧产物轮数），等
@@ -1096,8 +1124,8 @@ def verify(task: dict, wd: Path, *, timeout: int = 120) -> tuple[bool, str]:
         isolated = str(note).startswith(("bwrap 已隔离", "已在沙箱内"))
         if required and not isolated:
             details.append(_verify_neutralize(
-                f"✗ {str(c)[:60]} 沙箱不可用（{policy_why}）：{note}"))
-            return False, "; ".join(details) + "||VERIFY_ENV"
+                f"✗ {str(c)[:300]} 沙箱不可用（{policy_why}）：{note}"))
+            return False, _verify_join(details, commands, idx) + "||VERIFY_ENV"
         try:
             r = PEXEC.run(argv, capture_output=True, text=True,
                           timeout=timeout, cwd=str(wd))
@@ -1105,24 +1133,23 @@ def verify(task: dict, wd: Path, *, timeout: int = 120) -> tuple[bool, str]:
                 # 命令本身不存在——这是**验证命令的问题**（环境/拼写），
                 # 不是产物的错。照 infra 处理：不判产物不过，把它当
                 # "命令不可执行"上交，让控制面/重试去修命令而不是烧轮数。
-                tail = _verify_neutralize(
-                    ((r.stdout or "") + (r.stderr or "")).strip()
-                    .replace("\n", " ")[:100])
+                tail = _verify_neutralize(_verify_excerpt(
+                    (r.stdout or "") + (r.stderr or ""), limit=600))
                 details.append(_verify_neutralize(
-                    f"✗ {str(c)[:60]} rc=127 命令不可执行（环境问题，不记产物） {tail}"))
-                return False, "; ".join(details) + "||VERIFY_ENV"
+                    f"✗ {str(c)[:300]} rc=127 命令不可执行（环境问题，不记产物） {tail}"))
+                return False, _verify_join(details, commands, idx) + "||VERIFY_ENV"
             ok = r.returncode == 0
-            tail = _verify_neutralize(
-                ((r.stdout or "") + (r.stderr or "")).strip()
-                .replace("\n", " ")[:100])
+            tail = _verify_neutralize(_verify_excerpt(
+                (r.stdout or "") + (r.stderr or "")))
             details.append(_verify_neutralize(
-                f"{'✓' if ok else '✗'} {str(c)[:60]} "
+                f"{'✓' if ok else '✗'} {str(c)[:300]} "
                 f"rc={r.returncode} {tail}"))
             if not ok:
-                return False, "; ".join(details)
+                return False, _verify_join(details, commands, idx)
         except Exception as exc:  # noqa: BLE001
-            details.append(_verify_neutralize(f"✗ {str(c)[:60]} {type(exc).__name__}"))
-            return False, "; ".join(details)
+            details.append(_verify_neutralize(
+                f"✗ {str(c)[:300]} {type(exc).__name__}: {exc}"[:600]))
+            return False, _verify_join(details, commands, idx)
     return True, "; ".join(details)
 
 

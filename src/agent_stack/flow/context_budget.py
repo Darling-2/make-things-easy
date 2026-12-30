@@ -216,6 +216,28 @@ def _shape(row: dict, goal_max: int, artifacts_max: int | None,
     }
     # 失败状态是父级决策的第一信息，此前被 shape 整个丢掉：
     # phase/failure_reason 必须进有界摘要（截断但不消失）。
+    # spec 关键字段随行：父级整合要核对子 acceptance/interface/
+    # write_set，此前有界视图整体丢 spec，只能翻全量文件。
+    spec = row.get("spec") if isinstance(row.get("spec"), dict) else {}
+    spec_view = {k: (_clip(str(spec[k]), 300) if isinstance(spec.get(k), str)
+                     else list(spec.get(k) or [])[:16])
+                 for k in ("acceptance", "interface", "deliverable",
+                           "write_set", "kind")
+                 if spec.get(k)}
+    if spec_view:
+        out["spec"] = spec_view
+    # handoff.deliverables 指纹随行（path+sha 前缀+snapshot），
+    # snapshot 语义不再在有界视图消失。
+    handoff_src = row.get("handoff") if isinstance(
+        row.get("handoff"), dict) else {}
+    deliverables = [
+        {"path": str(d.get("path") or ""),
+         "sha256": str(d.get("sha256") or "")[:16],
+         "snapshot": bool(d.get("snapshot"))}
+        for d in (handoff_src.get("deliverables") or [])[:8]
+        if isinstance(d, dict) and d.get("path")]
+    if deliverables:
+        out["deliverables"] = deliverables
     if row.get("phase"):
         out["phase"] = str(row["phase"])
     if str(row.get("failure_reason") or "").strip():

@@ -17,7 +17,7 @@
         "timeout_s": 1.5
       },
       "untrusted_allowed": false,
-      "note": "Magpie 负责账号池/协议互译/429 休息/测活；我方只选模型与预算，请求带明确模型 id 与 X-Magpie-Session。真机 0.1.7433：/api/providers 只在 magpie serve --web / magpie web 的页面端口上（用 MAGPIE_WEB_KEY 换 Cookie），故配 admin_url + admin_key_env；不配则 rests() 如实报 404 并回退 route(session)/本地保底。探活不过→providers.json 直连保底并记 fallback。"
+      "note": "Magpie 负责账号池/协议互译/429 休息/测活；我方只选模型与预算，请求带明确模型 id 与 X-Magpie-Session。真机 0.1.7433：/api/providers 只在 magpie serve --web / magpie web 的页面端口上（用 MAGPIE_WEB_KEY 换 Cookie），故配 admin_url + admin_key_env；不配则 rests() 如实报 404 并回退 route(session)/本地保底。探活带 key_env 的 Bearer 鉴权（密钥经 config.secret() 读 env/secrets.env；无密钥不带头），开鉴权的网关不会恒 401。探活不过→providers.json 直连保底并记 fallback；prefer_external 选定 external 后请求遇 401/403/5xx/连接类失败直连重试一次（429/external_only/预算耗尽不重试）。"
     },
     "agent.execution": {
       "mode": "prefer_external",

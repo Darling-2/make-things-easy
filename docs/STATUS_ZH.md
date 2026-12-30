@@ -1,6 +1,6 @@
 # 系统现状（STATUS）
 
-> 更新：2026-12-30 · 当前版本 **6.86.0**（`pyproject.toml` / `src/agent_stack/__init__.py` / `CHANGELOG.md` 三处一致）。
+> 更新：2026-12-30 · 当前版本 **6.87.0**（`pyproject.toml` / `src/agent_stack/__init__.py` / `CHANGELOG.md` 三处一致）。
 > 本文件是**当前口径**；带日期的批次流水已归档到 [docs/archive/STATUS_BATCH_LOG_ZH.md](archive/STATUS_BATCH_LOG_ZH.md)，不代表当前状态。版本历史见 [CHANGELOG.md](../CHANGELOG.md)。
 > 验收范围：macOS 本机为当前唯一实际运行验收平台；新增/修改功能保持跨平台可移植与测试可跑，其他平台不作为阻塞缺口。
 > 测试阶段路由：`config/agents.json` 当前将各角色统一路由到 `doubao`；同模型独立上下文检查沿用单家族降级机制（阈值 0.75），跨家族检查能力保留在配置/代码中。
@@ -13,16 +13,17 @@
 - **引擎**：递归 Quad Unit 树，Unit 九态状态机、C1/C2/E1/C3/C4/F1 独立闸门、自适应委派与探索后重规划、typed spec/handoff/port、子树预算信封与硬预算闸、合并前验绿与失败局部化。
 - **legacy 收口**：legacy unit 引擎与经典 pipeline 的退役模块已物理删除（清单 `scripts/arch-map.py::RETIRED_LEGACY_MODULES` 共 10 项：`unit_runner` / `decompose` / `microfix` / `turnaround` / `budget` / `assembly` / `delivery_gate` / `escalation` / `slots` / `workstream`，其中 v6.86 删除 6 个共 2461 行），arch-map 退役闸防复活；`flow/runner.py` 是推进器入口、`flow/final_review.py` 是现役 F1 终审实现，均非 legacy 模块；legacy Topic 由 intake 显式拒绝，`scripts/legacy-drain.py` 只读观测遗留记录。
 - **安全与外部接入**：默认拒绝最小可见沙箱（Linux bwrap；verify 默认无网络）、冻结区 fail-closed、工具执行审批、决策闸门、护栏裁决、账本轮转、A2A 客户端/服务端与 Agent Card、多触发源（GitHub/Slack/Linear）、MCP client 与工具面审计、OTel 导出/metrics。
-- **交付与观测**：任务书 `BRIEF.md`、转录与脱敏捕获、attempt 账本与策略阶梯、交付评分卡/RESULT.md、交付 outbox 幂等回执、控制台 `/console` 与只读驾驶舱（含 delivery-outbox 回执页）。
+- **交互协议（6.87.0）**：QUESTION 提问建 decision gate 且推进默认咨询、裁决答案回注 prompt；route_to 先遣侦察真消费；返工指纹内容键跨轮收敛、objective 反馈合并、checker 跨轮缺陷记忆与 convergence 指标、申辩内容键摘除；子 Unit 层级状态不下沉、动态委派契约 finalize 合并、READY 载荷注入；compact_context 字段级装配；CI 五平台为绿证据。
+- **交付与观测**：任务书 `BRIEF.md`、转录与脱敏捕获、attempt 账本与策略阶梯、交付评分卡/RESULT.md、交付 outbox 幂等回执、控制台 `/console`（13 页签含 delivery-outbox 回执页）与任务驾驶舱 `/cockpit`（提交/介入/验收/决策全通）；2026-12-30 产品四批：驾驶舱闭环、上手一条龙（setup --init 接 bootstrap 发现）、决策写者结构化迁移、console 总览与驾驶舱同源收敛（hero/待办卡/标签表单一事实源）。默认入口仍 `/console`，是否升驾驶舱待用户决定。
 
 **验证口径**：
-- 测试清单：`tests/unit/` **282** 个 `test_*.py` + `tests/` **75** 个顶层 `test*.py`（2026-12-30 实测，与 [TESTING-INVENTORY.md](TESTING-INVENTORY.md) 及 docscheck 计数闸一致）。
+- 测试清单：`tests/unit/` **289** 个 `test_*.py` + `tests/` **75** 个顶层 `test*.py`（2026-12-30 实测，与 [TESTING-INVENTORY.md](TESTING-INVENTORY.md) 及 docscheck 计数闸一致）。
 - 最新已提交基线（2026-12-30 质量优化批）本地 macOS 全量回归：**329 通过 / 0 失败 / 30 跳过**；PR/CI 以 GitHub Actions 实际结果为准。
-- 本轮（2026-12-30）复跑静态闸：`lint` 489 文件、`docscheck`、`privacy-scan` 1052 文件 0 命中、`arch-map.py --check` 0 失败、`entrypoint-check`、`test-architecture` 50/0 全绿（证据见 §7）。
+- 本轮（2026-12-30）复跑静态闸：`lint` 491 文件、`docscheck`、`privacy-scan` 1065 文件 0 命中、`arch-map.py --check` 0 失败、`entrypoint-check`、`test-architecture` 50/0 全绿（证据见 §7）。
 
 **未做项（摘要，详见 §8 / §9）**：
-- 真实 equal-budget 单 agent 对照 pilot 尚未运行（Quad 优于单 agent **未证明**；目前只有 fake executor harness 证据）。
-- 真网关 HTTP / 真 Orca 桌面端 / 真远端 A2A / 真 OAuth IdP / 真 GitHub/Slack/Linear / 真 OTel collector 等联调未完成。
+- 真实 equal-budget 单 agent 对照 pilot 尚未运行（Quad 优于单 agent **未证明**；目前只有 fake executor harness 证据）。live 一键路径接线阻塞已修（见 §8.1），但真实 pilot 仍未跑。
+- 真网关 HTTP（真账号供给）/ 真 Orca 桌面端 / 公网真远端 A2A / 真 OAuth IdP / 真 GitHub/Slack/Linear webhook 公网联调未完成（反代形态样例+威胁模型+本地真 HTTP 模拟已落地，见 [WEBHOOK_REVERSE_PROXY_ZH.md](WEBHOOK_REVERSE_PROXY_ZH.md)；出站 webhook 未实现）；需用户设备/密钥的四件（pilot k=1 smoke/Orca 真派/magpie 429 消化/overlay bwrap≥0.10）一键脚本 `scripts/live-proof.py` 与判读标准 [LIVE_PROOF_RUNBOOK_ZH.md](LIVE_PROOF_RUNBOOK_ZH.md) 已落地，四件本身待真机真账号跑；MCP 真包、官方 A2A SDK 本地服务、真 OTel collector 已联调（§8.2/§8.8）。
 - Linux / Pi 真机全量验收本轮不做；三平台 CI 绿证据以 Actions 为准。
 - 覆盖率门槛未建立；产品面收敛（Python CLI 替代 bash、dashboard 体量、配置合并、生成模型数据出 git）未完成。
 - 真实运行数据积累前，委派/调度/校准阈值未经实证校准；探索者/管理者提议质量未实证。
@@ -306,8 +307,10 @@ driver/extras，缺失明确失败不伪造、不静默回退）。逐项：
 - **A2A 全面**（`gateways/external/a2a_client.py`、`a2a_push.py`、
   `agent_card.py`、`flow/a2a_delegate.py`）：agent card 投影与
   securitySchemes 声明、client 拉卡校验/message-send/tasks-get、
-  SSE `message/stream`、push notification 双向（回调同鉴权、
-  重放幂等）、OAuth2 client-credentials（凭据只读环境变量、
+  SSE 流式（v0.2 `message/stream` / v1 `SendStreamingMessage`
+  随方言）、push notification 接收面（回调同鉴权、重放幂等；
+  服务端不发送 push，带 pushNotificationConfig 显式拒绝）、
+  OAuth2 client-credentials（凭据只读环境变量、
   401 刷新一次、不降级匿名）；远端委派编排结果过既有 C2/E1
   checker 不直信，`AGENT_STACK_A2A_DELEGATE` 默认关。
 - **多触发源 intake**（`gateways/external/triggers.py`）：webhook/
@@ -352,11 +355,17 @@ driver/extras，缺失明确失败不伪造、不静默回退）。逐项：
   `openai_agents.py`）：Orca 只读查询面（按核实命令面实现、
   无此命令明示派生不发明）、版本 pin/漂移检测（只警告不拦
   派发）；Agents SDK session/guardrail/handoff 形状适配。
-  真后端均未联调（§8）。
+  Orca 真 headless 已联调；Agents SDK 真包 openai-agents
+  0.30.0 形状已验（五面矩阵全 true，修 on_handoff 一参断裂与
+  子 agent 默认模型名漏出）、base_url/endpoint 配置面已补
+  （magpie/本地兼容端点，默认 Chat Completions + 关云端
+  tracing，密钥只从环境）、pyproject 已补 `agents` extra，
+  本地假上游真 HTTP 真跑（opt-in `test_agents_sdk_real.py`）；
+  真 OpenAI 云端仍未联调（§8）。
 - **OTel metrics 与 span 生产面**（`apps/otel_metrics.py`、
   `otel_pipeline.py`）：可选 extras 真管线、endpoint 显式配置
   才发、缺 SDK 降级 JSONL；metrics 独立开关、关闭 hook 账本
-  派生、marker 分面去重。真 collector 未联调。
+  派生、marker 分面去重。真 collector 已联调（§8.8）。
 - **session 上限与真空**（`store/session_items.py`、
   `scripts/session-vacuum.py`）：条数/字节/session 数三上限
   裁剪 + LRU 淘汰留痕；存量库 auto_vacuum 显式 opt-in
@@ -367,7 +376,7 @@ driver/extras，缺失明确失败不伪造、不静默回退）。逐项：
 - **可靠性 attempt 账本缓存**（`b5c7ed2`）：账本读缓存消除
   O(n²) 重读（Windows CI 超时根因），`test_v273_calibration`
   增回归断言；与 Swarm 合并同批纳入。
-- 测试面：`tests/unit/test_swarm_*.py` 覆盖 Swarm 面；全仓 `tests/unit/` 282 个 + 顶层 75 个（§7）。
+- 测试面：`tests/unit/test_swarm_*.py` 覆盖 Swarm 面；全仓 `tests/unit/` 289 个 + 顶层 75 个（§7）。
 
 结构债如实标注：Swarm 视图与 doctor 已按模块拆分（入口为
 `apps/swarm_doctor.py` / `apps/swarm_views.py`，核心逻辑在 `apps/swarm/` 子模块），
@@ -459,7 +468,7 @@ driver/extras，缺失明确失败不伪造、不静默回退）。逐项：
 
 ## 7. 验证证据
 
-- 测试清单：`tests/unit/` **282** 个 `test_*.py` + `tests/` **75** 个顶层 `test*.py`
+- 测试清单：`tests/unit/` **289** 个 `test_*.py` + `tests/` **75** 个顶层 `test*.py`
   （2026-12-30 实测，与 [TESTING-INVENTORY.md](TESTING-INVENTORY.md) 及 docscheck 计数闸一致）。
 - 最新已提交基线（2026-12-30 质量优化批）本地 macOS 全量回归：`run-local`
   **329 通过 / 0 失败 / 30 跳过**；lint 487 文件、docscheck、privacy-scan
@@ -485,7 +494,12 @@ driver/extras，缺失明确失败不伪造、不静默回退）。逐项：
 
 1. **价值未证明**：Q1 同预算基准只有 fake executor 数据，真实 agent
    pilot（Quad vs 单 agent、同预算、隐藏验收）未跑；委派/调度阈值
-   未用真实账本证明最优。
+   未用真实账本证明最优。live 一键路径此前在代码层是断的（pilot
+   要求 Q1,S1 双臂而 run_matrix live 只放 Q1、任务集顶层 budget
+   被丢弃致 wall/tool 帽缺失、verdict 与 equal_budget_audit 两套
+   claim 口径、模型一致性闸对 Q1 多值标签不可达），已修通并加
+   负向测试；无密钥环境 pilot live 实测 fail-closed 拒绝、不写
+   账本。接线修通不等于已证明——真实 pilot 仍未跑。
 2. **真实联调部分完成**：Magpie 0.1.7433（隔离 `magpie serve --web` +
    本地 fake 上游，零外网/零真模型：显式模型/`X-Magpie-Session`/
    `/v1/magpie/route`/429 内消化/KeyRest 经 web Cookie 读取）与 Orca CLI
@@ -493,11 +507,18 @@ driver/extras，缺失明确失败不伪造、不静默回退）。逐项：
    零真实 agent：多行 JSON/`runtime.reachable`/`run-create`/
    `task-create --run`/`task-list`/`dispatch-show`/`check --peek`/
    worker-start 拒绝非 agent 终端）已联调通过；LiteLLM 仍只有预设+probe
-   未实机联调；MCP 真 server、探索者 fetcher 实网、模型 analyzer、CLI agent
-   按工具清单调用，均只经 fake 测试；Claude/Codex 混跑未在真实
+   未实机联调；MCP 真 server 已联调（2026-12-30 官方
+   server-filesystem 2.6.0 真包 stdio + bwrap 沙箱：协商
+   2024-11-05、18 工具、allowed 外路径拒读、write 默认拒绝、
+   审计账落盘，opt-in `test_mcp_real.py`；远程托管 MCP 与
+   OAuth 型 MCP 未联调，client 无 OAuth 发现）；探索者 fetcher
+   实网、模型 analyzer、CLI agent 按工具清单调用，仍只经
+   fake 测试；Claude/Codex 混跑未在真实
    设备端到端验证；strict/overlay 沙箱下真实 Hermes 会话未真机跑过
    （证据为 argv 断言 + 等价手工 bwrap + CI 边界测试；overlay 真实
-   执行需 bwrap ≥0.10 复跑）；Orca 真桌面端 UI 与 worker-start 真派真实
+   执行需 bwrap ≥0.10 复跑，一键判据 `scripts/live-proof.py overlay`
+   三断言，本机 bwrap 0.9.0 已真跑验证 fail-closed 报版本不足）；
+   Orca 真桌面端 UI 与 worker-start 真派真实
    agent（会调用真模型）仍未联调。
 3. **token 用量接缝部分闭合、未实机验证**：网关 HTTP 路径
    usage 已回流 Quad 硬预算结算（§4.2），无 usage 按预留估算
@@ -528,12 +549,43 @@ driver/extras，缺失明确失败不伪造、不静默回退）。逐项：
    task-create `--run`、task-list、dispatch-show（未派发 null）、
    check `--peek`、coordinator 终端身份、worker-start 拒绝非 agent
    终端）已联调通过；真 Orca 桌面端 UI、worker-start 真派真实 agent
-   （会调用真模型）、真 Agents SDK、真远端
-   A2A agent（含 stream/push 回调）、真 OAuth IdP（仅
-   client_secret_basic，client_secret_post 未做）、真
-   GitHub/Slack/Linear webhook、真 OTel SDK+collector
-   均未联调，契约由假 CLI/假模块/本地假服务器/真 HMAC
-   测试钉形状；guardrail 预筛语料内 100%/0% 有过拟合
+   （会调用真模型）、真 OpenAI 云端 Agents SDK（真包 0.30.0
+   形状已验 + 本地兼容假上游真跑 + base_url/agents extra 已补，
+   见 §4.7；云端真账号未联调）、公网真远端
+   A2A agent（含 stream/push 回调；本地官方 a2a-sdk 1.4.1
+   echo 服务已真连：纯 v1 card 端点选择/SendMessage/GetTask
+   到 TASK_STATE_COMPLETED，opt-in `test_a2a_official_real.py`；
+   v1 三处断裂——delegate 状态归一、流式方法/版本头、端点
+   选择——已修复并由 `test_live_proof_a2a_v1.py` 真 HTTP
+   loopback + 双 gateway 钉住）、真 OAuth IdP（仅
+   client_secret_basic，client_secret_post 未做；tokenUrl 默认
+   必须与 card 同 origin，异域名 IdP 须用户把 IdP origin 显式
+   列入 `AGENT_STACK_A2A_OAUTH_TOKEN_ORIGIN_ALLOWLIST`（https
+   精确 origin、无通配符，http 非回环列名也拒）才放行——双
+   loopback origin 假 IdP 全链已由 `test_swarm_a2a_oauth.py`
+   钉住；本机无 docker，Keycloak 等真 IdP 仍未真连）、
+   真 GitHub/Slack/Linear webhook 公网回调（入站
+   路由在 gateway 鉴权后且 Host 守卫只认 localhost/IP，公网
+   回调必须反代改写 Host+注入 operate token；此形态已提供：
+   nginx/caddy 样例 `config/webhook-proxy.*.example*` + 威胁
+   模型 [WEBHOOK_REVERSE_PROXY_ZH.md](WEBHOOK_REVERSE_PROXY_ZH.md)
+   + 本地真 HTTP 模拟四签名变体从严/直连仍拒
+   `test_live_proof_webhook_proxy.py`，但真平台公网回调未
+   联调；出站 webhook 未实现）均未联调；真 OTel SDK+collector 已联调
+   （2026-12-30 otelcol-contrib 0.142.0：traces/metrics
+   真到达、账本 trace/span/parent id 与 start/end 保真、
+   collector 宕机判 failed 不假报 sent 且不写 marker、恢复
+   重发成功，opt-in `test_otel_real.py`；logs 面未做）。
+   其余契约由假 CLI/假模块/本地假服务器/真 HMAC 测试钉
+   形状；magpie 探活已带绑定 `key_env` 的 Bearer 鉴权（经
+   `config.secret()` 读 env/secrets.env，magpie 未声明时默认
+   `MAGPIE_KEY`，无密钥不带头、带密钥不跟随重定向），且
+   prefer_external 选定 external 后请求遇 401/403/5xx/连接类
+   失败会直连重试一次（新 attempt 过全部闸、账本两行各自
+   结算；429 保留 Magpie 休息语义、external_only 绝不回退、
+   预算耗尽不重试）——假网关真 HTTP 已钉住
+   （`test_capability_host.py`/`test_magpie_supply.py`），
+   但开鉴权的真 Magpie 网关仍未实机联调；guardrail 预筛语料内 100%/0% 有过拟合
    风险，真实分布误报率未证明，裁决无自动判定、actor
    鉴权靠部署约定；checker 面板真模型分歧率无数据；
    拒绝趋势/doctor 耗时/告警等阈值非实测标定；账本轮转
@@ -547,9 +599,11 @@ driver/extras，缺失明确失败不伪造、不静默回退）。逐项：
 
 ## 9. 下一步（按证据价值排序）
 
-1. **真实 equal-budget pilot**：Q1 live adapter vs 单 agent 基线
-   （隐藏验收；`scripts/quad-bench.py` / `scripts/eval_paper.py --arms Q1`），
-   并实机核对真实模型 usage 字段形状与估算精度。
+1. **真实 equal-budget pilot**：`scripts/eval_paper.py pilot
+   --executor live --yes-live` 一条命令（Q1,S1 双臂、同预算三元组、
+   隐藏验收、供给快照预注册），先 k=1 smoke 核对 S1 usage 回报与
+   Q1 model 标签形状，再 20 题 k=3；并实机核对真实模型 usage
+   字段形状与估算精度。
 2. **真实联调**：允许额度下跑 worker-start 真 agent/真模型，
    真网关 HTTP / LiteLLM / Orca 桌面端 / 真远端 A2A / 真 OAuth IdP /
    真 GitHub/Slack/Linear webhook / 真 OTel collector 联调；

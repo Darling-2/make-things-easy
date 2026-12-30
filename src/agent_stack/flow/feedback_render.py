@@ -71,7 +71,47 @@ def defect_id(gate: str, round_no: int, index: int, defect: dict) -> str:
     return f"{label}-r{int(round_no or 0)}-{int(index) + 1}-{digest}"
 
 
+def defect_content_key(defect: dict) -> str:
+    """缺陷内容键：只含 where/what/fix/category，不含 gate/轮次/序号。
+
+    defect_id 含轮次是给申辩引用用的（必须对着当前文本）；策略阶梯指纹
+    若用含轮次的渲染全文，同一缺陷跨轮永远不同、阶梯永不升级。内容键
+    是跨轮识别"同一缺陷"的稳定身份。
+    """
+    canonical = json.dumps(
+        {k: _text(defect.get(k)).lower() for k in
+         ("where", "what", "fix", "category")},
+        ensure_ascii=False, sort_keys=True)
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()[:16]
+
+
+def feedback_fingerprint(verdict: dict, defects: list[dict] | None = None) -> str:
+    """返工指纹：缺陷内容键集合 + 理由（剥离 defect_id/轮次噪声）。
+
+    同一缺陷下一轮重现（哪怕 checker 换了 severity 或 defect_id 轮次号
+    变了）得到同一指纹，策略阶梯才能真正升级；缺陷集合变化则指纹变化。
+    无结构化缺陷时退回理由文本指纹（objective verify 失败走这条）。
+    """
+    verdict = verdict if isinstance(verdict, dict) else {}
+    if defects is None:
+        defects = annotate_defects(verdict)
+    keys = sorted(defect_content_key(d) for d in defects
+                  if _text(d.get("where")) or _text(d.get("what")))
+    if keys:
+        return hashlib.sha256(" ".join(keys).encode()).hexdigest()[:16]
+    reasons = " ".join(_str_list(verdict.get("reasons"), limit=12, chars=600))
+    reasons = _DEFECT_ID_RE.sub("", reasons)
+    tokens = sorted(set(re.findall(r"[a-z0-9_./-]+|[\u4e00-\u9fff]",
+                                   reasons.lower())))
+    return hashlib.sha256(" ".join(tokens).encode()).hexdigest()[:16]
+
+
 def is_actionable(defect: dict) -> bool:
+    # anchor_unverified：where 的文件路径在 checker 材料+证据里定位不到
+    # （ops.checker.defect_anchors 判定），疑似编造位置——降为待补证，
+    # 不进必修、不烧返工轮次，但仍渲染给生产者看。
+    if defect.get("anchor_unverified"):
+        return False
     return bool(_text(defect.get("where")) and _text(defect.get("fix")))
 
 
@@ -113,9 +153,15 @@ def annotate_defects(verdict: dict, *, gate: str = "",
 
 
 def split_defects(defects: list[dict]) -> tuple[list[dict], list[dict]]:
-    """(必修, 待补证)：minor actionable 仍列必修区但标注非阻断由渲染层处理。"""
-    must = [d for d in defects if d.get("actionable")]
-    vague = [d for d in defects if not d.get("actionable")]
+    """(必修, 待补证/非阻断)：minor 不进必修。
+
+    minor 口径是"只是建议，不阻塞放行"（GATE_SCHEMA），此前却进必修
+    清单让 executor 为不阻塞项烧轮次。现在 minor 与 vague 同区渲染
+    （顺手修、不烧轮次），必修只含 blocker/major actionable。
+    """
+    must = [d for d in defects if d.get("actionable")
+            and d.get("severity") != "minor"]
+    vague = [d for d in defects if d not in must]
     return must, vague
 
 
@@ -191,6 +237,9 @@ def _render_defect(d: dict) -> list[str]:
             parts.append(f"actual={_text(repro.get('actual'), 200)}")
         if parts:
             lines.append("  复现：" + "；".join(parts))
+    if d.get("anchor_unverified"):
+        lines.append("  定位核验：where 的文件路径未出现在检查材料/证据中，"
+                     "疑似编造位置，已降为待补证（不作为必修）。")
     if d.get("repro_ok") is not None:
         lines.append(f"  复现重放：{'成立' if d.get('repro_ok') else '未复现'}")
     return lines
@@ -199,8 +248,8 @@ def _render_defect(d: dict) -> list[str]:
 def route_note(verdict: dict) -> tuple[str, bool, str]:
     """route_to 校验与留痕文案。返回 (route, valid, note)。
 
-    Quad 派发当前不消费 route_to 换人；这里显式标注「已记录、未自动
-    换人」，不假装生效。非法角色直接判 invalid 留痕。
+    route_to=explorer/planner 时控制面真消费：返工前先遣侦察注入
+    上下文（quad_runner._run_shared_task）。非法角色判 invalid 留痕。
     """
     route = _text((verdict or {}).get("route_to")).lower()
     if not route:
@@ -209,10 +258,15 @@ def route_note(verdict: dict) -> tuple[str, bool, str]:
         return route, False, (
             f"检查者 route_to={route} 不是合法角色"
             f"（{'/'.join(sorted(VALID_ROUTES))}），已忽略并留痕。")
+    if route in ("explorer", "planner"):
+        return route, True, (
+            f"检查者建议下一棒由 {route} 接手（route_to）：控制面将在"
+            f"返工会话前先派 {route} 先遣侦察（只读调研/重规划），"
+            "其结论注入返工上下文；原生产者仍负责交付并过同一闸门复判。")
     return route, True, (
-        f"检查者建议下一棒由 {route} 接手（route_to）：已记录，"
-        "Quad 派发不自动换人，仍由原生产者返工；"
-        "若根因确属缺该工种，在回复中说明并用委派/QUESTION 通道提出。")
+        f"检查者建议下一棒由 {route} 接手（route_to）：该工种不走先遣"
+        "侦察，仍由原生产者返工；若根因确属缺该工种，用委派/QUESTION "
+        "通道提出。")
 
 
 def render_feedback(verdict: dict, *, gate: str = "", round_no: int = 0,
@@ -251,6 +305,17 @@ def render_feedback(verdict: dict, *, gate: str = "", round_no: int = 0,
     if suggestions:
         lines.append("检查者建议（逐条落实后再提交）：")
         lines += [f"- {s}" for s in suggestions]
+        lines.append("")
+    rulings = [r for r in (verdict.get("rebuttal_rulings") or [])
+               if isinstance(r, dict)]
+    if rulings:
+        lines.append("申辩裁决（checker 复核结论）：")
+        for r in rulings:
+            lines.append(
+                f"- [{r.get('defect_id')}] {r.get('ruling')}"
+                + (f"：{r.get('reason')}" if r.get("reason") else "")
+                + ("（缺陷撤回，不必再改）" if r.get("ruling") == "withdrawn"
+                   else "（缺陷维持，按必修处理，不要重复申辩同一理由）"))
         lines.append("")
     uncertainties = _str_list(
         verdict.get("uncertainties") or verdict.get("unresolved"))

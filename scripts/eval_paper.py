@@ -123,7 +123,7 @@ fake 模式同走该路径；测试另有进程内 run_one() 直调（隔离靠�
 
 真实 pilot 准备（preflight + equal-budget 报告口径）
 ----------------------------------------------------
-`preflight`（函数 live_preflight）是 Q1 live 的确定性就绪检查，逐项
+`preflight`（函数 live_preflight）是 Q1/S1 live 的确定性就绪检查，逐项
 点名、缺项 fail-closed：agent 后端可用（agents.shell.backend_status）、
 模型供应探活（pick 计划/审查模型 + gateway health 真探一次，极短补全）、
 预算参数齐全为正（tokens/wall_s/tool_calls 逐题解析，live 不接受
@@ -132,13 +132,15 @@ fake 模式同走该路径；测试另有进程内 run_one() 直调（隔离靠�
 供给 config 文件齐。executor=fake 时明确标注 mode=fake /
 live_ready=false / capability_claim=false，绝不冒充 live 就绪。
 `run`/`run-matrix`/`run_one` 的 live 路径强制先过 preflight，不过不跑
-（父进程过一遍并把结果嵌进 spec，子进程校验嵌套结果与任务/预算匹配；
+（父进程过一遍并把结果嵌进 spec，子进程校验嵌套结果与臂/任务/预算匹配；
 直调 run_one 无嵌套结果时自己跑一遍）。
 
 报告口径（quad_bench.equal_budget_audit 单一事实源）：collect/report
 生成前强制审计——fake/未知行混入 live、或已知 budget_tokens 同题各臂
 不一致 → 拒绝出结论（rc=2，不写产物）；capability_claim 仅当全部行
-live + 同预算（已知正数且一致）+ 隐藏验收逐行齐全时为 true，其余
+live + 同预算（已知正数且一致）+ 隐藏验收逐行齐全 + 用量控制面来源
++ 模型/供给一致（单一已知标签或全行同一 supply_snapshot）+ 题数
+达门槛时为 true，pilot verdict 与此审计取严合一，其余
 （纯 fake、预算未知、隐藏验收缺失）只出描述性汇总并逐条列
 withheld 原因。单行 capability_claim 恒 false——同预算是跨臂属性，
 只能由报告层判定。
@@ -579,7 +581,12 @@ def _parse_args(argv: list[str]) -> argparse.Namespace:
     ppf.add_argument("--arms", default="Q1,S1")
     ppf.add_argument("--k", type=int, default=3)
     ppf.add_argument("--executor", default="live", choices=["fake", "live"])
-    ppf.add_argument("--budget-tokens", type=int, default=300000)
+    ppf.add_argument("--budget-tokens", type=int, default=None,
+                     help="逐题缺 budget_tokens 时的兜底帽（逐题难度分层帽优先）")
+    ppf.add_argument("--budget-wall-s", type=float, default=None,
+                     help="统一覆盖每题 wall 秒帽（两臂同帽；缺省取任务集顶层 budget）")
+    ppf.add_argument("--budget-tool-calls", type=int, default=None,
+                     help="统一覆盖每题 tool_calls 帽（两臂同帽；缺省取任务集顶层 budget）")
     ppf.add_argument("--out", default=str(Path.home() / "life" / "eval" / "pilot.jsonl"))
     ppf.add_argument("--no-probe", action="store_true",
                      help="跳过本地网关 TCP 连通性检查")
@@ -591,7 +598,12 @@ def _parse_args(argv: list[str]) -> argparse.Namespace:
     ppi.add_argument("--k", type=int, default=3)
     ppi.add_argument("--executor", default="live", choices=["fake", "live"],
                      help="live 烧真实额度（须 --yes-live）；fake 只验管道")
-    ppi.add_argument("--budget-tokens", type=int, default=300000)
+    ppi.add_argument("--budget-tokens", type=int, default=None,
+                     help="逐题缺 budget_tokens 时的兜底帽（逐题难度分层帽优先）")
+    ppi.add_argument("--budget-wall-s", type=float, default=None,
+                     help="统一覆盖每题 wall 秒帽（两臂同帽；缺省取任务集顶层 budget）")
+    ppi.add_argument("--budget-tool-calls", type=int, default=None,
+                     help="统一覆盖每题 tool_calls 帽（两臂同帽；缺省取任务集顶层 budget）")
     ppi.add_argument("--out", default=str(Path.home() / "life" / "eval" / "pilot.jsonl"))
     ppi.add_argument("--report", default="",
                      help="判读报告 md 路径（缺省 <out>.report.md）")

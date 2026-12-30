@@ -171,12 +171,12 @@ function phaseStepper(phase) {
   const idx = PHASES.indexOf(phase), closed = phase === "closed";
   const steps = PHASES.map((p, i) => {
     const st = closed || i < idx ? "done" : i === idx ? "cur" : "";
-    return `<div class="st ${st}"><span class="sd">${st === "done" ? svgI("check", 3) : ""}</span><span class="sl">${esc(PHASE_CN[p])}</span></div>`;
+    return `<div class="st ${st}"><span class="sd">${st === "done" ? svgI("check", 3) : ""}</span><span class="sl">${esc(phaseLabel(p))}</span></div>`;
   }).join("");
   return `<div class="stepper${closed ? " closed" : ""}">${steps}</div>` +
     (idx < 0 ? `<div class="note">${phase === "quarantined"
       ? "已隔离：保留失败史与产物，不占队列；人工明确重试才会回到流程。"
-      : `当前处于「${esc(PHASE_CN[phase] || phase)}」，不在主流程上。`}</div>` : "");
+      : `当前处于「${esc(phaseLabel(phase))}」，不在主流程上。`}</div>` : "");
 }
 
 function segSync(seg) {
@@ -249,39 +249,9 @@ const PHASES = ["received","tagged","discovering","planning","dispatched","runni
   "assembling","merging","final_review","closed"];
 const QUAD_PHASES = ["INIT","MICRO_PLANNING","EXPLORING","EXECUTING","AGGREGATING",
   "MACRO_PLANNING","WAITING_CHILDREN","COMPLETED","FAILED"];
-const PHASE_CN = {received:"收到",tagged:"已标记",discovering:"探索",planning:"规划",
-  dispatched:"已派发",running:"执行",assembling:"汇总",merging:"合并",
-  final_review:"终审",closed:"结束",paused:"暂停",failed:"失败",legacy:"v2 遗留",
-  quarantined:"隔离", executing:"推进中", planned:"已计划", landed:"已落地",
-  released:"已发布", active:"进行中", pending:"等待", blocked:"阻塞",
-  stalled:"停滞", cancelled:"取消",
-  // B2 容器相位（unit_runner round2 消费；备而不发=现在零变化）
-  skeleton_planning:"骨架规划", expanding:"递归展开",
-  research_dispatching:"探索派发", interface_refining:"接口精炼",
-  execution_dispatching:"执行派发", merged_verify:"合并复验",
-  tail_planning:"收尾规划",
-  INIT:"初始化", MICRO_PLANNING:"微规划", EXPLORING:"探索", EXECUTING:"执行",
-  AGGREGATING:"汇总", MACRO_PLANNING:"宏规划", WAITING_CHILDREN:"等待子单元",
-  COMPLETED:"完成", FAILED:"失败"};
-const PHASE_EN = {received:"Received",tagged:"Tagged",discovering:"Discovery",planning:"Planning",
-  dispatched:"Dispatched",running:"Execution",assembling:"Assembly",merging:"Merge",
-  final_review:"Final review",closed:"Closed",paused:"Paused",failed:"Failed",legacy:"v2 legacy",
-  quarantined:"Quarantined", executing:"Running", planned:"Planned", landed:"Landed",
-  released:"Released", active:"Active", pending:"Pending", blocked:"Blocked",
-  stalled:"Stalled", cancelled:"Cancelled",
-  skeleton_planning:"Skeleton planning", expanding:"Expanding",
-  research_dispatching:"Research dispatch", interface_refining:"Interface refining",
-  execution_dispatching:"Execution dispatch", merged_verify:"Merged verify",
-  tail_planning:"Tail planning",
-  INIT:"Init", MICRO_PLANNING:"Micro planning", EXPLORING:"Exploring",
-  EXECUTING:"Executing", AGGREGATING:"Aggregating",
-  MACRO_PLANNING:"Macro planning", WAITING_CHILDREN:"Waiting children",
-  COMPLETED:"Completed", FAILED:"Failed"};
-const WS_EN = {succeeded:"Succeeded", running:"Running", verifying:"Verifying",
-  reviewing:"Reviewing", revising:"Reworking", pending:"Pending",
-  blocked:"Blocked", stalled:"Stalled", cancelled:"Cancelled",
-  // B2 单元角色相位：explorer 两阶段派发的在飞态
-  exploring:"Exploring", explorer_check:"Awaiting check"};
+// phase/state 标签单一事实源在后端 apps/cockpit.labels()，随
+// overview/pulse/cockpit 投影下发（批4 同源收敛）；前端不再自带
+// 自有译名表，读不到标签时回退英文原词，不编造译名。
 
 const state = { tab: "overview", topics: [], current: "", detail: null,
   overview: null, settings: null, arch: null, events: [], evsrc: "",
@@ -307,7 +277,7 @@ const state = { tab: "overview", topics: [], current: "", detail: null,
   swarm: null, swarmAt: 0, swarmTopic: "",
   agents: null, agentsAt: 0,
   outbox: null, outboxAt: 0, outboxBucket: "all", outboxLoading: false,
-  topicFilter: "", lang: "zh" };
+  topicFilter: "", lang: "zh", labels: null };
 // 主题表排序持久化：用户的阅读习惯跨会话保留（坏值回落默认序）。
 try { state.topicSort = JSON.parse(localStorage.getItem("agentstack.topicsort") || "") || { k: "", dir: 1 }; }
 catch (e) { state.topicSort = { k: "", dir: 1 }; }
@@ -323,8 +293,10 @@ state.topicSort = {
 // 用户数据（topic 名、目标原文、消息正文）不经过任何词表替换，避免误译。
 try { state.lang = localStorage.getItem("agentstack.lang") === "en" ? "en" : "zh"; } catch (e) { /* 隐私模式：只对本次生效 */ }
 const tr = (zh, en) => state.lang === "en" ? en : zh;
-const phaseLabel = (p) => tr(PHASE_CN[p] || p, PHASE_EN[p] || PHASE_CN[p] || p);
-const statusLabel = (s) => tr(PHASE_CN[s] || WS_CN[s] || s, PHASE_EN[s] || WS_EN[s] || WS_CN[s] || s);
+const _phaseLabels = () => (state.labels && state.labels.phase) || {};
+const _phaseLabelsEn = () => (state.labels && state.labels.phase_en) || {};
+const phaseLabel = (p) => tr(_phaseLabels()[p] || p, _phaseLabelsEn()[p] || p);
+const statusLabel = (s) => phaseLabel(s);
 // 服务端 agent 标题里的阶段后缀（checker · 规划）属于界面标签，不是用户数据。
 const trTitle = (t) => {
   const s = String(t == null ? "" : t);
@@ -420,6 +392,7 @@ async function api(path, body) {
       let d;
       try { d = JSON.parse(t); } catch (e) { d = { ok: false, why: t.slice(0, 200) || `HTTP ${r.status}` }; }
       if (!r.ok && d && d.why === undefined) d.why = "HTTP " + r.status;
+      if (d && d.labels) state.labels = d.labels;
       const etag = r.headers.get("ETag");
       if (r.ok && d && d.ok !== false && etag) httpCachePut(path, d, etag, t.length);
       if (r.status === 401) HTTP_CACHE.delete(path);
@@ -468,40 +441,44 @@ function svcRows(items) {
   }).join("");
 }
 
-// 一句话说清系统此刻怎么样：标题给结论，副标题给事实。
-// 2026-11-18 诚实化：healthy 必须带着"查过什么"——阻塞/暂停/隔离都摊开，
-// 健康是一个有出处的判断，不是口头禅。严重度分层：急停/服务挂 > 阻塞
-// 工作流 > 待你处理 > 正常。
+// 首屏两条结论并列（批4 同源收敛）：
+// 主结论 = 驾驶舱 verdict（overview 内嵌的 cockpit 摘要，与
+// /cockpit 同一份投影），回答「任务怎么样、需要我什么」；
+// 次级警示条 = 机器健康（急停/服务失败/诊断），安全信号不能
+// 被任务结论盖住。此前 hero 是前端现算的优先级链，与驾驶舱
+// 两套口径，同一时刻两页答案不同。
 function renderHero(x) {
   const now = new Date();
   const d = `${now.getFullYear()}.${String(now.getMonth() + 1).padStart(2, "0")}.${String(now.getDate()).padStart(2, "0")}`;
   $("#hero-eyebrow").textContent = `01 · Overview / ${d} · 星期${"日一二三四五六"[now.getDay()]}`;
-  let tone = "ok", icon = "check", title = tr("一切运行正常", "Everything is healthy");
   const dg = x.dg || {}, dc = dg.counts || {};
   const dgErr = dc.error == null ? 0 : dc.error;
   const dgWarn = dc.warn == null ? 0 : dc.warn;
   const dgUnk = dc.unknown == null ? 0 : dc.unknown;
   const failedN = x.failed == null ? 0 : x.failed.length;
-  // 诚实化（c386a8c 残留）：诊断拉取失败 / 本机服务管理不可用时，"未知"不能
-  // 被默认绿色盖住——局部单元格写「未知」而首屏写「一切正常」是自相矛盾。
   const dgUnknown = x.dg == null;
   const svcUnknown = x.servicesUnknown === true;
-  if (x.eng.halted) { tone = "bad"; icon = "stop"; title = tr("推进器已急停", "Engine halted"); }
-  else if (failedN) { tone = "bad"; icon = "alert"; title = tr(`有 ${failedN} 个服务异常`, `${failedN} services failed`); }
-  else if (dgErr || dg.verdict === "error") { tone = "bad"; icon = "alert"; title = tr(`诊断发现 ${dgErr || "?"} 项错误`, `${dgErr || "?"} diagnostic errors`); }
-  else if (x.blockedWs) { tone = "warn"; icon = "alert"; title = tr(`有 ${x.blockedWs} 条工作流阻塞`, `${x.blockedWs} workflows blocked`); }
-  else if (svcUnknown) { tone = "warn"; icon = "alert"; title = tr("服务状态未知（本机服务管理不可用）", "Service status unknown (service manager unavailable)"); }
-  else if (dgUnknown) { tone = "warn"; icon = "alert"; title = tr("诊断状态未知（诊断接口拉取失败）", "Diagnostics unavailable"); }
-  else if (x.nh == null) { tone = "warn"; icon = "alert"; title = tr("待人工状态读取失败", "Human-action status unavailable"); }
-  else if (x.nh) { tone = "warn"; icon = "alert"; title = tr(`系统运转中，有 ${x.nh} 件事等你决定`, `${x.nh} items need you`); }
-  else if (dg.verdict === "warn" || dgWarn || dgUnk) {
-    tone = "warn"; icon = "alert";
-    title = tr(`诊断提示 ${dgWarn} 项警告、${dgUnk} 项未知`, `Diagnostics: ${dgWarn} warnings, ${dgUnk} unknown`);
-  }
+  const ck = x.cockpit || null;
+  const attn = ck ? ck.attention_total : null;
+  // 机器警示：逐条摊开，不与任务结论抢标题。
+  const alerts = [];
+  if (x.eng.halted) alerts.push(tr("推进器已急停：不再推进任何主题，解除急停后才会继续", "Engine halted"));
+  if (failedN) alerts.push(tr(`有 ${failedN} 个服务异常`, `${failedN} services failed`));
+  if (dgErr || dg.verdict === "error") alerts.push(tr(`诊断发现 ${dgErr || "?"} 项错误`, `${dgErr || "?"} diagnostic errors`));
+  if (x.blockedWs) alerts.push(tr(`有 ${x.blockedWs} 条工作流阻塞`, `${x.blockedWs} workflows blocked`));
+  if (svcUnknown) alerts.push(tr("服务状态未知（本机服务管理不可用）", "Service status unknown"));
+  if (dgUnknown) alerts.push(tr("诊断状态未知（诊断接口拉取失败）", "Diagnostics unavailable"));
+  if (!ck) alerts.push(tr("任务驾驶舱摘要读不到，任务结论未知", "Cockpit summary unavailable"));
+  else if (dg.verdict === "warn" || dgWarn || dgUnk)
+    alerts.push(tr(`诊断提示 ${dgWarn} 项警告、${dgUnk} 项未知`, `Diagnostics: ${dgWarn} warnings, ${dgUnk} unknown`));
+  const machineBad = !!(x.eng.halted || failedN || dgErr || dg.verdict === "error");
+  let tone = "ok", icon = "check";
+  let title = ck ? ck.verdict : tr("任务状态未知", "Task status unknown");
+  if (machineBad) { tone = "bad"; icon = x.eng.halted ? "stop" : "alert"; }
+  else if (!ck || attn > 0 || (ck.counts && ck.counts.blocked) || alerts.length) { tone = "warn"; icon = "alert"; }
   const calls = x.tk.calls == null ? tr("今日模型调用次数读不到", "Model call count unavailable today")
     : tr(`今日调用模型 ${x.tk.calls} 次${x.tk.fail ? `（失败 ${x.tk.fail} 次）` : ""}`,
       `${x.tk.calls} model calls today${x.tk.fail ? ` (${x.tk.fail} failed)` : ""}`);
-  // 证据链（在跑/阻塞/暂停/隔离/待处理）——副标题摊开判定依据。
   const bp = x.byPhase || {};
   const facts = [
     x.eng.halted ? tr("推进器停止", "engine stopped")
@@ -510,17 +487,25 @@ function renderHero(x) {
       : tr("无阻塞", "no blocks"),
     bp.paused ? tr(`暂停 ${bp.paused}`, `paused ${bp.paused}`) : "",
     bp.quarantined ? tr(`隔离 ${bp.quarantined}`, `quarantined ${bp.quarantined}`) : "",
-    x.nh == null ? tr("待处理读不到", "human actions unknown") : tr(`待处理 ${x.nh}`, `todo ${x.nh}`),
+    attn == null ? tr("待决定读不到", "decisions unknown") : tr(`待决定 ${attn} 件`, `${attn} decisions`),
     dg && dg.verdict ? tr(`诊断 ${dg.verdict}（警告 ${dgWarn} · 未知 ${dgUnk} · 错误 ${dgErr}）`,
       `diagnostics ${dg.verdict} (${dgWarn} warn · ${dgUnk} unknown · ${dgErr} error)`) : "",
+    ck && ck.generated_at ? tr(`驾驶舱数据 ${String(ck.generated_at).slice(11, 19)}`, `cockpit ${String(ck.generated_at).slice(11, 19)}`) : "",
   ].filter(Boolean).join(" · ");
-  const sub = x.eng.halted ? tr("推进器不再推进任何主题，解除急停后才会继续。", "The engine will not advance any theme until the kill switch is cleared.")
-    : `${facts}${tr("；", "; ")}${calls}${x.temp != null ? tr(`；设备 ${x.temp}°C`, `; device ${x.temp}°C`) : ""}${tr("。", ".")}`;
+  const sub = `${facts}${tr("；", "; ")}${calls}${x.temp != null ? tr(`；设备 ${x.temp}°C`, `; device ${x.temp}°C`) : ""}${tr("。", ".")}`;
   const ico = $("#hero-ico");
   if (ico.dataset.k !== tone + icon) { ico.dataset.k = tone + icon; ico.className = "hs-ico " + tone; ico.innerHTML = svgI(icon, 2.6); }
   $("#hero-title").textContent = title;
   $("#hero-sub").textContent = sub;
-  const act = $("#hero-act"), want = x.nh > 0 && !x.eng.halted ? "nh" : "";
+  const mach = $("#hero-machine");
+  if (mach) {
+    mach.textContent = alerts.length
+      ? tr("机器警示：", "Machine alerts: ") + alerts.join(tr("；", "; "))
+      : "";
+    mach.hidden = !alerts.length;
+    mach.className = "hero-machine" + (machineBad ? " bad" : " warn");
+  }
+  const act = $("#hero-act"), want = attn > 0 && !x.eng.halted ? "nh" : "";
   if (act.dataset.k !== want) {
     act.dataset.k = want;
     act.innerHTML = want ? `<button class="btn primary" onclick="document.getElementById('ov-human').scrollIntoView({behavior:'smooth',block:'center'})">查看待办</button>` : "";
@@ -537,8 +522,6 @@ function renderOverview(o, dg = null) {
   const ws = inflight.reduce((a, x) => a + (x.workstreams ? x.workstreams.total : 0), 0);
   const human = inflight.filter((x) => x.priority === 0).length;
   const tk = o.tokens || {};
-  const nh = o.needs_human || {}, nhItems = nh.items || [];
-  const nhUnknown = nh.count == null || !!nh.unreadable;
   const sh = o.selfheal || { healed: [], watching: [], failed_streak: 0 };
   const failedRaw = h.failed_units;
   // null = 问不到 systemd，不是「没有失败单元」；空列表才是真的没有。
@@ -629,8 +612,8 @@ function renderOverview(o, dg = null) {
   // 常态但要摊出来），给 hero 的判定带证据。诊断 verdict 是最高优先结论。
   const blockedWs = inflight.reduce((a, x) => a + ((x.workstreams || {}).blocked || 0), 0);
   const byPhase = (o.topics || {}).by_phase || {};
-  renderHero({ eng, failed, nh: nh.count, tk, open, ws, temp: h.temp_c,
-    blockedWs, byPhase, dg,
+  renderHero({ eng, failed, tk, open, ws, temp: h.temp_c,
+    blockedWs, byPhase, dg, cockpit: o.cockpit || null,
     servicesUnknown: !!(o.services && o.services.available === false) });
 
   const ev = (o.eval || {}).latest;
@@ -655,23 +638,42 @@ function renderOverview(o, dg = null) {
         ${mini("中位轮数", ev && ev.median_rounds != null ? esc(ev.median_rounds) : "–")}
       </div></div>`,
 
-    `<div class="card s4" id="ov-human"><h3>${esc(tr("待你处理", "Needs you"))}<span class="r ${nhUnknown ? "bad" : nh.count ? "warn" : "ok"}">${nhUnknown ? esc(tr("读不到", "unavailable")) : nh.count ? esc(nh.count) + esc(tr(" 件", " items")) : esc(tr("没有", "none"))}</span> · <a href="/cockpit">${esc(tr("驾驶舱", "Cockpit"))} ›</a></h3>
-      ${nhUnknown ? `<div class="note" style="color:var(--bad)">${esc(nh.unreadable || tr("待人工账本状态不可用", "Human-action ledger unavailable"))}</div>` : ""}
-      ${nhItems.length ? `<div class="list">${nhItems.slice(0, 4).map((x) => {
-        const tag = x.kind === "exhausted-escalation" ? `<span class="pill p1">自动已尽力 · 上升</span> `
-          : (x.by === "program-fallback" ? `<span class="pill">程序降级</span> ` : "");
-        const prob = String(x.problem || "").replace(/^topic「[^」]*」\s*/, "");
-        // 动作只认后端给的 id/actions（与 CLI needs-human 同源）；
-        // 旧 sig 直写双轨已删，无 id 就不渲染按钮，不猜处置路径。
-        const acts = (Array.isArray(x.actions) && x.id) ? x.actions : [];
-        const nhLabels = { resolve: tr("已处理", "Resolve"), snooze: tr("挂起 7 天", "Snooze 7d"), retry: tr("重试恢复", "Retry"), recover: tr("放回流程", "Recover") };
-        const nhBtns = acts.length ? `<div style="margin-top:6px;display:flex;gap:8px;flex-wrap:wrap;align-items:center">
-          <span class="pill">${esc(x.id)}</span>
-          ${acts.map((op) => `<button class="btn${op === "resolve" ? " primary" : ""}" onclick="nhDo('${jsArg(op)}','${jsArg(x.id)}')">${esc(nhLabels[op] || op)}</button>`).join("")}</div>` : "";
-        return `<div class="li" title="${esc(x.reason || "")}">
-          <div class="lt"><div class="l1">${x.topic ? `<button class="linkish" onclick="openTopic('${jsArg(x.topic)}')">${esc(x.topic)}</button>` : esc(x.topic || "队列级问题")}</div>
-            <div class="l2">${tag}${esc(prob)}</div>${x.needs ? `<div class="l3">${esc(x.needs)}</div>` : ""}${x.blocked_by ? `<div class="l3">⏸ ${esc(x.blocked_by)}</div>` : ""}${nhBtns}</div>${x.topic ? CHEV : ""}</div>`;
-      }).join("")}</div>` : nhUnknown ? `<div class="empty"><b>待人工状态不可用</b>不能据此判断没有待办</div>` : `<div class="empty"><b>没有需要你的事</b>系统在自己推进</div>`}</div>`,
+    (() => {
+      // 待办卡与驾驶舱 attention 同源（批4）：问题/选项/后果都
+      // 来自 cockpit 投影，按钮文案含 resolve 不唤醒明说；
+      // gate 裁决走 gate_option、业务选项走 choice，与驾驶舱
+      // 同 handler 形状。此前只显示前 4 条且不讲后果。
+      const ck = o.cockpit || null;
+      const attn = ck ? (ck.attention || []) : [];
+      const total = ck ? ck.attention_total : null;
+      const head = `<h3>${esc(tr("待你处理", "Needs you"))}<span class="r ${!ck ? "bad" : total ? "warn" : "ok"}">${!ck ? esc(tr("读不到", "unavailable")) : total ? esc(total) + esc(tr(" 件", " items")) : esc(tr("没有", "none"))}</span> · <a href="/cockpit">${esc(tr("驾驶舱", "Cockpit"))} ›</a></h3>`;
+      if (!ck) return `<div class="card s4" id="ov-human">${head}
+        <div class="note" style="color:var(--bad)">${esc(o.cockpit_error || tr("驾驶舱摘要不可用，不能据此判断没有待办", "Cockpit summary unavailable"))}</div></div>`;
+      if (!attn.length) return `<div class="card s4" id="ov-human">${head}
+        <div class="empty"><b>没有需要你的事</b>系统在自己推进</div></div>`;
+      const rows = attn.map((c) => {
+        const choiceBtns = (!c.gate_id ? (c.choices || []) : []).map((ch) =>
+          `<div style="margin-top:6px"><button class="btn primary" onclick="nhDo('resolve','${jsArg(c.id)}','${jsArg(ch.id)}')">${esc(ch.label)}</button> <span class="l3">${esc(ch.effect)}</span></div>`).join("");
+        const optBtns = (c.options || []).map((op) => {
+          const call = op.action === "recover"
+            ? `nhDo('recover','${jsArg(c.id)}')`
+            : ["resolve", "snooze", "retry"].includes(op.action)
+              ? `nhDo('${jsArg(op.action)}','${jsArg(c.id)}')`
+              : `nhDo('gate_option','${jsArg(c.id)}','${jsArg(op.action)}')`;
+          return `<div style="margin-top:6px"><button class="btn" onclick="${call}">${esc(op.label)}</button> <span class="l3">${esc(op.effect)}</span></div>`;
+        }).join("");
+        return `<div class="li"><div class="lt">
+          <div class="l1">${c.task ? `<button class="linkish" onclick="openTopic('${jsArg(c.task)}')">${esc(c.task)}</button>` : esc(tr("队列级问题", "Queue-level"))}${c.waiting_label ? ` <span class="pill">${esc(c.waiting_label)}</span>` : ""}</div>
+          <div class="l2">${esc(c.question)}</div>
+          ${c.problem && c.problem !== c.question ? `<div class="l3">${esc(c.problem)}</div>` : ""}
+          ${choiceBtns}${optBtns}
+          <div class="l3">${esc(tr("不决定：", "If undecided: "))}${esc(c.default_if_no_decision || "")}${c.deadline ? esc(tr(" · 截止：", " · deadline: ")) + esc(c.deadline) : ""}</div>
+        </div></div>`;
+      }).join("");
+      const more = total > attn.length
+        ? `<div class="note">${esc(tr(`还有 ${total - attn.length} 件未显示，去`, `${total - attn.length} more in `))}<a href="/cockpit">${esc(tr("驾驶舱", "Cockpit"))}</a>${esc(tr("处理", ""))}</div>` : "";
+      return `<div class="card s4" id="ov-human">${head}<div class="list">${rows}</div>${more}</div>`;
+    })(),
 
     // v6.5.4 系统自愈卡：自愈是系统自己的事（全自愈口径），不进待人工卡——
     // 但"系统自己在修什么"应该可读：透明，而不是静默。
@@ -762,10 +764,15 @@ async function dismissProposal(id) {
   await act({ action: "strategy_dismiss", item: id });
 }
 
-async function nhDo(op, id) {
-  // 待人工处置（与 CLI needs-human 同源，按稳定编号）：resolve / snooze(168h) / retry / recover
+async function nhDo(op, id, extra) {
+  // 待人工处置（与 CLI needs-human / 驾驶舱同源，按稳定编号）：
+  // resolve（可带 choice 业务选项）/ snooze(168h) / retry /
+  // recover / gate_option（extra=gate 裁决选项 id，allow/deny
+  // 等真裁决；批4 前 console 白名单不认，按钮点了回未知动作）。
   const payload = { action: "nh_do", op, id };
   if (op === "snooze") payload.hours = 168;
+  if (op === "gate_option") payload.option = extra || "";
+  if (op === "resolve" && extra) payload.choice = extra;
   await act(payload);
 }
 
@@ -928,11 +935,6 @@ function clearTopicHash() {
   if (location.hash) history.replaceState(null, "", location.pathname + location.search);
 }
 
-const WS_CN = { succeeded: "成功", running: "在跑", verifying: "验收中",
-  reviewing: "审查中", revising: "返工中", pending: "等待", blocked: "阻塞",
-  stalled: "停滞", cancelled: "已取消",
-  // B2 单元角色相位：explorer 两阶段派发的在飞态（非终态）
-  exploring: "探索中", explorer_check: "回执待检" };
 const WS_PH = { succeeded: "closed", running: "running", verifying: "running",
   reviewing: "running", revising: "running", pending: "legacy",
   blocked: "failed", stalled: "paused", cancelled: "failed",
@@ -1120,7 +1122,7 @@ function renderArchitecture(rt) {
     lines: [
       "Quad 引擎 · Topic / Unit 九态 · 递归拆分",
       "C1/C2/E1/C3/C4 · 根 F1 终审 · 容量准入",
-      "当前：" + (PHASE_CN[curPhase] || curPhase || "空闲") + " · " + curShort,
+      "当前：" + (curPhase ? phaseLabel(curPhase) : "空闲") + " · " + curShort,
       "心跳 " + String(hb.at || "—").slice(11, 19) + " · flow.json " + String(loop.at || "—").slice(11, 16),
     ],
     tip: "scripts/flow.py → flow/engine_router.step → flow/quad_runner（engine_version=quad_step_v1）；经典十相位机已删，一次推一个可运行 Unit",
@@ -1294,7 +1296,7 @@ function renderArchitecture(rt) {
   $("#arch-meta").innerHTML = [
     `<span class="chip-live"><span class="dot ${eng.halted ? "off" : ""}"></span>推进器 <b>${esc(engLabel)}</b></span>`,
     `<span class="chip-live">租约 <b>${esc((eng.lease || {}).loop || "无人")}</b></span>`,
-    `<span class="chip-live">当前 <b>${esc(PHASE_CN[curPhase] || curPhase || "空闲")}</b></span>`,
+    `<span class="chip-live">当前 <b>${esc(curPhase ? phaseLabel(curPhase) : "空闲")}</b></span>`,
     `<span class="chip-live" ${quarN ? `onclick="topoGo('quarantined')" title="查看隔离主题"` : ""}>隔离 <b style="${quarN ? "color:var(--bad)" : ""}">${quarN}</b></span>`,
     svcAvailable ? `<span class="chip-live">服务 <b>${svcOn}/${services.length}</b> 在运行</span>` : '<span class="chip-live">服务状态未知</span>',
     `<span class="chip-live">${esc(rt.at || "")}</span>`,
@@ -1564,7 +1566,7 @@ function renderLogicLive(d, g) {
         p === d.quad_tree.phase ? `<b>${phasePill(p)}</b>` : phasePill(p)).join("")}</div>`
     : PHASES.map((p, i) => {
         const st = d.phase === "closed" || i < idx ? "done" : i === idx ? "cur" : "";
-        return `<div class="ms ${st}"><div class="md">${st === "done" ? "✓" : ""}</div><span>${esc(PHASE_CN[p] || p)}</span></div>`;
+        return `<div class="ms ${st}"><div class="md">${st === "done" ? "✓" : ""}</div><span>${esc(phaseLabel(p))}</span></div>`;
       }).join("");
   const ws = d.workstreams || [];
   const prog = {
@@ -1577,21 +1579,18 @@ function renderLogicLive(d, g) {
   const ROUND_CN = { discovery: "探索", discovering: "探索", plan: "规划", planning: "规划", execute: "执行", running: "执行", assembly: "汇总", assembling: "汇总", final: "终审", final_review: "终审" };
   const ROUND_EN = { discovery: "discovery", discovering: "discovery", plan: "planning", planning: "planning", execute: "execution", running: "execution", assembly: "assembly", assembling: "assembly", final: "final review", final_review: "final review" };
   const roundName = (k) => tr(ROUND_CN[k] || k, ROUND_EN[k] || ROUND_CN[k] || k);
-  const WS_EN = { succeeded: "succeeded", running: "running", verifying: "verifying",
-    reviewing: "reviewing", revising: "reworking", pending: "pending",
-    blocked: "blocked", stalled: "stalled", cancelled: "cancelled" };
   const rounds = Object.entries(d.rounds || {}).filter(([k, n]) => n && ROUND_CN[k]);
   const wsRows = ws.slice(0, 6).map((w) => {
     const col = WS_ST[w.state] || _phaseColor(w.state);
     return `<div class="lx-ws"><span class="wid">${esc(w.id)}</span>
       <span class="wpart" title="${esc(w.part || "")}">${esc(w.agent)} · ${esc(short(w.part, 30))}</span>
-      <span class="wst" style="color:${col}">${esc(tr(WS_CN[w.state] || w.state, WS_EN[w.state] || w.state))}${w.rounds ? " · " + esc(w.rounds) + esc(tr(" 轮", " rounds")) : ""}</span></div>`;
+      <span class="wst" style="color:${col}">${esc(statusLabel(w.state))}${w.rounds ? " · " + esc(w.rounds) + esc(tr(" 轮", " rounds")) : ""}</span></div>`;
   }).join("");
   const reviewRows = reviews.map((r) =>
     `<div class="lx-kv"><span class="k">${esc(roundName(r.gate))}${esc(tr("审查", " review"))}</span><span class="v">${esc(r.count)}${esc(tr(" 次", "×"))} · ${esc(r.last_outcome || "?")}</span></div>`).join("");
   const paused = d.phase === "paused"
     ? `<div class="lx-next" style="background:rgba(var(--warn-rgb),.08);box-shadow:inset 0 0 0 1px rgba(var(--warn-rgb),.22)">
-        <span style="color:var(--warn)">${esc(tr("暂停中", "Paused"))}</span><b>${esc(d.paused_by || tr("未知原因", "unknown reason"))}${d.paused_at_phase ? esc(tr(" · 停在 ", " · stopped at ")) + esc(tr(PHASE_CN[d.paused_at_phase] || d.paused_at_phase, roundName(d.paused_at_phase))) : ""}</b></div>`
+        <span style="color:var(--warn)">${esc(tr("暂停中", "Paused"))}</span><b>${esc(d.paused_by || tr("未知原因", "unknown reason"))}${d.paused_at_phase ? esc(tr(" · 停在 ", " · stopped at ")) + esc(tr(phaseLabel(d.paused_at_phase), roundName(d.paused_at_phase))) : ""}</b></div>`
     : d.phase === "failed"
       ? `<div class="lx-next" style="background:rgba(var(--bad-rgb),.07);box-shadow:inset 0 0 0 1px rgba(var(--bad-rgb),.2)">
         <span style="color:var(--bad)">${esc(tr("已判死", "Failed"))}</span><b>${esc(d.failed_at_phase ? tr("失败于 ", "failed at ") + roundName(d.failed_at_phase) : tr("等待人工", "waiting for a human"))} · ${esc(d.closed_reason || tr("无原因记录", "no reason recorded"))}</b></div>`
@@ -1639,7 +1638,7 @@ async function selectLogicTopic(name, quiet) {
     renderLogicSeq(up);
     const cur = $("#logic-current");
     if (cur) cur.textContent = tr(
-      `选中：${PHASE_CN[d.phase] || d.phase}${eff && eff !== d.phase ? " · 停在 " + (PHASE_CN[eff] || eff) : ""} · ${short(d.name, 26)}`,
+      `选中：${phaseLabel(d.phase)}${eff && eff !== d.phase ? " · 停在 " + phaseLabel(eff) : ""} · ${short(d.name, 26)}`,
       `Selected: ${phaseLabel(d.phase)}${eff && eff !== d.phase ? " · stopped at " + phaseLabel(eff) : ""} · ${short(d.name, 26)}`);
   }
   renderLogicLive(d, g);
@@ -1649,7 +1648,7 @@ function renderLogic(rt) {
   const cur = rt.current || {};
   renderLogicMeta(rt);
   $("#logic-current").textContent = cur.phase
-    ? tr(`当前：${PHASE_CN[cur.phase] || cur.phase} · ${short(cur.name || "", 34)}`,
+    ? tr(`当前：${phaseLabel(cur.phase)} · ${short(cur.name || "", 34)}`,
          `Current: ${phaseLabel(cur.phase)} · ${short(cur.name || "", 34)}`)
     : tr("当前空闲", "Idle now");
   renderLogicTopicSelect(rt);
@@ -1660,7 +1659,7 @@ function renderLogic(rt) {
     renderLogicSeq(up);
     const cur = $("#logic-current");
     if (cur) cur.textContent = tr(
-      `选中：${PHASE_CN[state.logicDetail.phase] || state.logicDetail.phase}${eff && eff !== state.logicDetail.phase ? " · 停在 " + (PHASE_CN[eff] || eff) : ""} · ${short(state.logicDetail.name, 26)}`,
+      `选中：${phaseLabel(state.logicDetail.phase)}${eff && eff !== state.logicDetail.phase ? " · 停在 " + phaseLabel(eff) : ""} · ${short(state.logicDetail.name, 26)}`,
       `Selected: ${phaseLabel(state.logicDetail.phase)}${eff && eff !== state.logicDetail.phase ? " · stopped at " + phaseLabel(eff) : ""} · ${short(state.logicDetail.name, 26)}`);
     renderLogicLive(state.logicDetail, state.logicGraph);
     selectLogicTopic(state.logicTopic, true);   // 活字段静默刷新，不清空面板
@@ -1727,7 +1726,7 @@ function _paletteGroups(q) {
   const projectItems = projects.map((t) => ({
     type: "project", name: t.name,
     label: t.name, sub: t.goal || "没有目标描述",
-    ico: "P", meta: PHASE_CN[t.phase] || t.phase || "项目"
+    ico: "P", meta: t.phase ? phaseLabel(t.phase) : "项目"
   }));
   const actions = [
     { type: "action", action: "new", label: "提交新目标", sub: "人提交 · P0 最高优先", ico: "+", meta: "ACTION" },
@@ -3904,7 +3903,7 @@ async function loadTreeChat(sel, opts = {}) {
           reviewing: "reviewing", revising: "reworking", pending: "pending",
           blocked: "blocked", stalled: "stalled", cancelled: "cancelled" };
         const bits = [tr("执行判位账本", "Execution verdict ledger"),
-          tr(`状态：${WS_CN[w.state] || w.state}`, `Status: ${wsEn[w.state] || w.state}`),
+          tr(`状态：${statusLabel(w.state)}`, `Status: ${wsEn[w.state] || w.state}`),
           tr(`轮数：${w.rounds || 0}`, `Rounds: ${w.rounds || 0}`)];
         if ((w.last_defects || []).length) bits.push(tr(`最近缺陷：${w.last_defects.join("；")}`,
           `Recent defects: ${w.last_defects.join("; ")}`));
@@ -7137,7 +7136,7 @@ function fromHash() {
   const tab = String(sp.get("tab") || (htab ? htab[1] : "") || "").trim();
   const qtopic = clean("topic");
   const qphaseRaw = clean("phase");
-  const qphase = qphaseRaw && qphaseRaw.split(",").every((p) => hasOwn(PHASE_CN, p)) ? qphaseRaw : "";
+  const qphase = qphaseRaw && qphaseRaw.split(",").every((p) => hasOwn(_phaseLabels(), p) || PHASES.includes(p) || QUAD_PHASES.includes(p)) ? qphaseRaw : "";
   const qproject = clean("project");
   const qnode = clean("node");
   const qedge = clean("edge");

@@ -27,7 +27,15 @@ def _build_needs_human_item(d: dict, nowkey: str, seq: int, HA):
             "kind": str(d.get("kind") or ""),
             "by": str(d.get("by") or ""),
             "sig": str(d.get("sig") or ""),
-            "blocked_by": str(d.get("blocked_by") or "")[:200]}
+            "blocked_by": str(d.get("blocked_by") or "")[:200],
+            # 决策证据随行：人拍板时要看到 evidence/risks/options，
+            # 此前投影直接丢弃，清单只是"看得懂的通知"。
+            "evidence": [str(x)[:300] for x in (d.get("evidence") or [])
+                         if str(x).strip()][:6],
+            "risks": [str(x)[:200] for x in (d.get("risks") or [])
+                      if str(x).strip()][:6],
+            "options": [o for o in (d.get("options") or [])
+                        if isinstance(o, dict)][:6]}
 
 
 def _attach_human_actions(kept: list, HA) -> None:

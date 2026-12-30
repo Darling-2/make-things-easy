@@ -198,6 +198,12 @@ def check(collected: dict) -> list[str]:
         # 无工具判定用 uncertainties；inspect 会话允许再写一份 unresolved
         # （它是 uncertainties 的同义别名，agents/checker.py::to_verdict 会读）。
         allowed = set(REQUIRED_TOP_KEYS)
+        if idx_row == 0:
+            # 条件字段（材料含申辩/上一轮缺陷时才输出），均有消费者：
+            # rebuttal_rulings 被 quad_rebuttal 消费，
+            # prior_defect_status 被收敛指标对照。与 test_explorer_recall
+            # [R4] 白名单同口径。
+            allowed |= {"rebuttal_rulings", "prior_defect_status"}
         if idx_row > 0:
             allowed |= {"unresolved"}
         extra = row["top_keys"] - allowed

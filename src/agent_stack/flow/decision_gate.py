@@ -498,16 +498,62 @@ def _delete_excess_segments(excess: list, rotation: dict) -> None:
                 + f"旧段 {seg.name} 删除失败：{exc}"
 
 
+#: gate 选项的通用后果文案（allow/deny 等已知 id 给真语义，
+#: 其余选项明说按裁决结果继续/换路，不编造业务细节）。
+_GATE_OPTION_EFFECTS = {
+    "allow": "裁决放行：被挡住的动作将真正执行，任务继续推进",
+    "deny": "裁决拒绝：被挡住的动作不执行，执行者换一条路继续",
+    "provided": "裁决为已提供信息：执行者按裁决备注里的信息继续",
+    "proceed_without": "裁决为无此信息继续：执行者换路推进",
+}
+
+
+def _gate_decision(gate: DecisionGate) -> dict:
+    """gate → 结构化 decision 字段（镜像行与驾驶舱同源渲染）。
+
+    此前镜像只透传 question 前 160 字 + 选项 id 串，options
+    label/deadline/timeout_policy 全丢，卡片比自由文本行还简陋。
+    """
+    from agent_stack.flow.human_decision import build_decision
+    options = [{
+        "id": str(o.get("id") or ""),
+        "label": str(o.get("label") or o.get("id") or ""),
+        "effect": _GATE_OPTION_EFFECTS.get(
+            str(o.get("id") or ""),
+            f"裁决为「{o.get('label') or o.get('id')}」："
+            "被阻塞的动作按此结果继续或换路"),
+    } for o in gate.options if isinstance(o, dict)]
+    if gate.timeout_policy == "default_option":
+        default_label = next(
+            (str(o.get("label") or o.get("id"))
+             for o in gate.options
+             if isinstance(o, dict)
+             and str(o.get("id") or "") == gate.default_option),
+            gate.default_option)
+        default = (f"到截止未裁决将自动按「{default_label}」裁决"
+                   "（创建时显式声明的默认选项）")
+    elif gate.timeout_policy == "escalate":
+        default = "到截止未裁决只标升级、仍保持阻塞，永不自动放行"
+    else:
+        default = "不裁决一直阻塞，永不自动放行"
+    return build_decision(
+        question=gate.question[:500], options=options,
+        default_if_no_decision=default,
+        deadline=gate.deadline or None)
+
+
 def _mirror_gate_needs_human(life, gate: DecisionGate) -> None:
     _state(life).append(NEEDS_HUMAN_FILE, {
         "sig": gate.mirrored_sig, "kind": ESCALATION_KINDS[gate.kind],
         "problem": f"decision gate 待裁决：{gate.question[:160]}",
         "reason": (f"阻塞 topic={gate.topic or '-'} "
                    f"unit={gate.unit_id or '-'}，裁决人 {gate.decider}"),
-        "needs": "用 decision_gate resolve 裁决（选项 "
+        "needs": "请裁决（选项 "
                  + "/".join(gate.option_ids) + "）",
         "topic": gate.topic, "by": gate.asked_by or "system",
-        "at": gate.created_at, "gate_id": gate.gate_id,
+        "at": gate.created_at, "first_seen": gate.created_at,
+        "gate_id": gate.gate_id,
+        "decision": _gate_decision(gate),
     })
 
 
@@ -590,6 +636,9 @@ def _persist_gate_creation(life: Path | None, gate: DecisionGate,
                 target=gate.gate_id, now=base)
             return None, error_response
         rotation["expired"] = [t["gate_id"] for t in tombstones]
+        rotation["_expired_mirrored_sigs"] = [
+            t["mirrored_sig"] for t in tombstones
+            if t.get("mirrored_sig")]
         _delete_excess_segments(excess, rotation)
     return {"result": "ok", "gate": gate}, None
 
@@ -634,6 +683,12 @@ def create_gate(question: str, *, options=None, kind: str = "blocker",
     if error_response is not None:
         return error_response
     _audit_rotated_expirations(life, rotation, base)
+    for _sig in rotation.pop("_expired_mirrored_sigs", []):
+        # 轮转过期同步收口镜像行，与 resolve/cancel 同口径，
+        # 不留指向已过期 gate 的僵尸卡。
+        close_mirrored_row(
+            life, _sig, note="decision gate 轮转清理过期，阻塞解除",
+            who="system", now=base)
     gate = outcome["gate"]
     if outcome["result"] == "ok" and gate.mirrored_sig:
         _mirror_gate_needs_human(life, gate)
@@ -723,13 +778,72 @@ _WIRING_ENV = "AGENT_STACK_DECISION_GATE"
 _TRUTHY = ("1", "on", "true", "yes")
 
 
+_FALSY = ("0", "off", "false", "no")
+
+
 def wiring_enabled() -> bool:
     """推进安全点咨询 can_advance / Orca 自动建 gate 的总开关。
 
-    默认关：关时 quad_runner 不咨询谓词、Orca driver 不建 gate，
-    行为与接线前一致。写错词按关处理（笔误不能悄悄改变调度语义）。
+    默认开（交互协议深化）：gate 是本地 agent 提问（QUESTION:）与
+    裁决回注的默认主路径，默认关等于装了没通电——建了 gate 也不挡
+    派发、答案也不回流。无 pending gate 时咨询成本只是一次账本读。
+    显式 AGENT_STACK_DECISION_GATE=0/off/false/no 才关；写错词按开
+    处理（笔误不能悄悄关掉阻塞语义）。
     """
-    return os.environ.get(_WIRING_ENV, "").strip().lower() in _TRUTHY
+    return os.environ.get(_WIRING_ENV, "").strip().lower() not in _FALSY
+
+
+def gate_from_question(question: str, *, topic: str, unit_id: str,
+                       task_id: str = "", asked_by: str = "",
+                       life: Path | None = None) -> dict:
+    """本地 agent 的 QUESTION: → question gate（镜像 needs-human）。
+
+    此前提示词教 agent 写 QUESTION:、解析器解析、然后无人消费——
+    提问被静默吞掉。现在建 gate 绑 topic/unit/task，unit 停在推进
+    安全点等裁决，裁决 option+note 经 resolved_answers 回注下一拍
+    prompt。dedupe_key 按 topic/unit/task/问题哈希，重复提问不重复建。
+    """
+    q = str(question or "").strip()[:1000]
+    dedupe = "question:" + hashlib.sha256(
+        "|".join([topic, unit_id, task_id, q]).encode("utf-8")
+    ).hexdigest()[:24]
+    return create_gate(
+        q, kind="question",
+        options=[{"id": "provided",
+                  "label": "已提供所需信息（见裁决备注）"},
+                 {"id": "proceed_without",
+                  "label": "无此信息继续（换路/做可逆假设）"}],
+        topic=topic, unit_id=unit_id, task_id=task_id,
+        asked_by=asked_by or "agent", dedupe_key=dedupe,
+        mirror_needs_human=True, life=life)
+
+
+def resolved_answers(*, topic: str = "", unit_id: str = "",
+                     life: Path | None = None) -> list[dict]:
+    """已裁决 gate 的答案（question/option/note），供回注 agent prompt。
+
+    此前 resolve_gate 只改状态放行，裁决备注 agent 永远看不到——
+    question 类 gate 的"已提供信息（见备注）"是空话。现在推进安全点
+    把答案写进 unit inherit_context.decision_answers，下一拍派发
+    的 prompt 带上，提问—裁决—回注才成闭环。
+    """
+    out = []
+    for row in _rows(life):
+        gate = DecisionGate.from_dict(row)
+        if gate.status != "resolved":
+            continue
+        if topic and gate.topic and gate.topic != topic:
+            continue
+        if unit_id and gate.unit_id != unit_id:
+            continue
+        res = gate.resolution or {}
+        out.append({
+            "gate_id": gate.gate_id, "question": gate.question[:500],
+            "option": str(res.get("option") or ""),
+            "note": str(res.get("note") or "")[:1000],
+            "by": str(res.get("by") or ""), "at": str(res.get("at") or ""),
+            "kind": gate.kind, "task_id": gate.task_id})
+    return out
 
 
 def _orca_notice_question(ntype: str, subject: str, body: str) -> str:
@@ -797,7 +911,10 @@ def gate_from_orca_notice(notice: dict, *, topic: str = "",
         question, kind=kind, options=options,
         topic=topic, unit_id=unit_id, task_id=bound_task_id,
         asked_by="orca-worker", external=external,
-        dedupe_key=dedupe_key, life=life)
+        dedupe_key=dedupe_key, life=life,
+        # Orca escalation 此前不镜像：gate 挡住人却在
+        # needs-human/驾驶舱完全不可见。统一镜像出口。
+        mirror_needs_human=True)
 
 
 def install_orca_gate_sink(*, life: Path | None = None) -> bool:
@@ -1358,6 +1475,13 @@ def cancel_gate(gate_id: str, *, by: str = "human", reason: str = "",
     else:
         out = {"ok": True, "result": state["result"], "gate": row,
                "detail": f"gate {gate_id} 已取消，阻塞解除"}
+        if state["result"] == "ok" and row.get("mirrored_sig"):
+            # 与 resolve 同口径收口镜像行，不留指向已取消
+            # gate 的僵尸卡。
+            close_mirrored_row(
+                life, row["mirrored_sig"],
+                note=f"decision gate 已取消：{reason}",
+                who=by, now=now)
     return _finish(life, out, who=by, action="gate_cancel",
                    target=gate_id, now=now)
 

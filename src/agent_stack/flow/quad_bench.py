@@ -27,7 +27,9 @@
 - 两臂交错执行（ABBA，seed 钉死）防供给漂移与时段效应；
 - 主指标 = 隐藏验收通过率的题级配对差 + bootstrap 95% CI；
   同题多次重复先题内取均值，题数才是有效样本（伪重复不冒充 n）；
-- capability_claim 只在真实模式、全行用量已知、模型一致、
+- capability_claim 只在真实模式、全行用量已知、模型/供给一致
+  （单一已知 model 标签，或全行同一 supply_snapshot 且 model 全已知；
+  Q1 跨家族时标签多值拼接，快照一致才是同供给池的控制变量）、
   题数达门槛时为真；fake 永远为假。
 
 真实臂实现见 scripts/eval_paper.py（Q1 Quad 臂 + S1 单 lead 臂，
@@ -137,7 +139,8 @@ def _empty_audit() -> dict:
             "withheld_reasons": ["no_rows: 无任何 run 行"],
             "budgets_by_arm": {}, "n": 0, "n_live": 0, "n_fake": 0,
             "n_unknown_mode": 0, "n_hidden_present": 0,
-            "n_tasks": 0, "models": []}
+            "n_tasks": 0, "models": [], "supply_snapshots": [],
+            "model_consistent": False}
 
 
 def _bench_mode(rows: list[dict], modes: list[str]) -> tuple[str, list[str]]:
@@ -242,19 +245,68 @@ def _non_control_usage_count(rows: list[dict]) -> int:
     return len(non_control_usage_rows(rows))
 
 
+def _model_tokens(row: dict) -> list[str]:
+    """行 model 标签拆成模型名列表（Q1 是 planner+producer 逗号拼接）。"""
+    return [t.strip() for t in str(row.get("model") or "").split(",")
+            if t.strip()]
+
+
+def _supply_snapshots(rows: list[dict]) -> list[str]:
+    """行 supply_snapshot 的有效值集合（fake/unknown/空不算证据）。"""
+    return sorted({str(r.get("supply_snapshot") or "").strip()
+                   for r in rows} - {"", "fake", "unknown"})
+
+
+def _model_consistency(rows: list[dict], models: list[str],
+                       snapshots: list[str]) -> tuple[bool, list[str]]:
+    """模型/供给一致性判定（取严，跑前可预注册、跑后可审计）。
+
+    两条等价严格路径，任一成立才算一致：
+      a) 全行单一已知 model 标签（历史/外部行口径）；
+      b) 全行同一 supply_snapshot（preflight 预注册的供给表 sha，
+         两臂 staged config 同源）且每行 model 已知——Q1 跨家族审查
+         时 model 标签必然是 planner+producer 多值拼接，S1 是单值，
+         字符串单一性对真实行不可达；供给快照一致才是「同供给池、
+         差异归因于编排」的正确控制变量。快照漂移（多值）、快照缺失
+         且标签多值、任一行 model 未知（含拼接中的 unknown）一律
+         withheld，不给事后解释留口。
+    """
+    reasons: list[str] = []
+    unknown_rows = [_row_label(r) for r in rows
+                    if not _model_tokens(r)
+                    or "unknown" in _model_tokens(r)]
+    if unknown_rows:
+        reasons.append(
+            "model_unknown: 以下行模型未知，差异无法归因于编排层 "
+            + ", ".join(unknown_rows[:8])
+            + (f" 等 {len(unknown_rows)} 行"
+               if len(unknown_rows) > 8 else ""))
+    if len(snapshots) > 1:
+        reasons.append(
+            f"supply_snapshot_inconsistent: 供给快照不一致 {snapshots}，"
+            "跑中供给漂移，差异无法归因于编排层")
+    single_label = len(models) == 1 and models != ["unknown"]
+    snapshot_proof = (
+        len(snapshots) == 1
+        and all(str(r.get("supply_snapshot") or "").strip() == snapshots[0]
+                for r in rows))
+    if not single_label and not snapshot_proof and not unknown_rows:
+        reasons.append(
+            f"model_inconsistent: 臂间模型不一致或未知 {models}，"
+            "且无同一 supply_snapshot 证明同供给池，"
+            "差异无法归因于编排层")
+    return not reasons, reasons
+
+
 def _claim_withheld(mode: str, n_tasks: int, models: list[str],
                     withheld: list[str]) -> None:
     """统计资格（capability 线）不满足时的 withheld 原因。"""
-    # 题数不足只能叫 smoke/pilot；臂间模型不一致则差异无法归因于编排。
-    # 未知模型（缺失/unknown）不冒充一致——与用量未知同理，量不到 ≠ 已证明。
+    # 题数不足只能叫 smoke/pilot；模型/供给一致性由 _model_consistency
+    # 单独判定（未知模型不冒充一致——量不到 ≠ 已证明）。
     if mode == "live" and n_tasks < MIN_TASKS_FOR_CLAIM:
         withheld.append(
             f"too_few_tasks: 题数 {n_tasks} < {MIN_TASKS_FOR_CLAIM}，"
             "只能叫 smoke/pilot 管道验证")
-    if mode == "live" and (len(models) != 1 or models == ["unknown"]):
-        withheld.append(
-            f"model_inconsistent: 臂间模型不一致或未知 {models}，"
-            "差异无法归因于编排层")
 
 
 def equal_budget_audit(rows: list[dict]) -> dict:
@@ -267,7 +319,7 @@ def equal_budget_audit(rows: list[dict]) -> dict:
       equal_budget    全部行预算已知正数且同题各臂一致
       hidden_complete 全部行 hidden_acceptance_passed 为 bool
       capability_claim 仅 live + equal_budget + hidden_complete +
-                      用量全已知 + 模型一致 + 题数≥MIN_TASKS_FOR_CLAIM
+                      用量全已知 + 模型/供给一致 + 题数≥MIN_TASKS_FOR_CLAIM
                       时 True（整合裁决：两线口径合一取严，单一事实源）
       problems        硬违规逐条点名（consistent=False 的原因）
       withheld_reasons 结论 withheld 的原因（证据不齐/纯 fake 等）
@@ -295,13 +347,18 @@ def equal_budget_audit(rows: list[dict]) -> dict:
             "非控制面（自报/fake/未知外部来源），禁止 capability_claim")
     n_tasks = len({t for t in (_row_task(r) for r in rows) if t})
     models = sorted({str(r.get("model") or "unknown") for r in rows})
+    snapshots = _supply_snapshots(rows)
+    model_consistent, model_reasons = _model_consistency(
+        rows, models, snapshots)
     _claim_withheld(mode, n_tasks, models, withheld)
+    if mode == "live":
+        withheld += model_reasons
     consistent = not problems
     capability = bool(consistent and mode == "live" and equal_budget
                       and hidden_complete and not n_usage_unknown
                       and n_non_control_usage == 0
                       and n_tasks >= MIN_TASKS_FOR_CLAIM
-                      and len(models) == 1 and models != ["unknown"])
+                      and model_consistent)
     return {"mode": mode, "consistent": consistent,
             "equal_budget": bool(equal_budget),
             "hidden_complete": bool(hidden_complete),
@@ -314,7 +371,9 @@ def equal_budget_audit(rows: list[dict]) -> dict:
             "n": len(rows), "n_live": n_live, "n_fake": n_fake,
             "n_unknown_mode": n_unknown, "n_hidden_present": n_hidden,
             "n_non_control_usage": n_non_control_usage,
-            "n_tasks": n_tasks, "models": models}
+            "n_tasks": n_tasks, "models": models,
+            "supply_snapshots": snapshots,
+            "model_consistent": model_consistent}
 
 def require_reportable(rows: list[dict]) -> dict:
     """报告生成前的强制闸：硬违规抛 ReportRefusedError，否则返回审计。"""

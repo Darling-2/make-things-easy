@@ -49,7 +49,7 @@ from .enums import (
 )
 from .handoff import REQUIRED_FIELDS, HandoffPackage
 from .intervention import Intervention
-from .proposal import Finding, Integration, Proposal
+from .proposal import Finding
 from .records import (
     DueTask,
     Event,
@@ -66,7 +66,7 @@ from .workstream import Workstream, WorkstreamResult
 
 ALL = (
     # v2 原有（顺序保持不变：`tests/test-contracts.py` 遍历它做往返测试）
-    Task, Proposal, Verdict, Integration, Message, Event, Health,
+    Task, Verdict, Message, Event, Health,
     ModelRef, DueTask, LedgerEntry, Target,
     # v3 新增
     Finding, Topic, TopicTag, Workstream, WorkstreamResult,
@@ -82,7 +82,7 @@ __all__ = [
     "MessageType", "Origin", "PausedBy", "ReviewGate", "Risk", "TaskState", "TopicPhase",
     "VerdictKind", "WorkstreamState", "InterventionMode", "InterventionScope",
     # contracts
-    "REQUIRED_FIELDS", "HandoffPackage", "Finding", "Integration", "Proposal",
+    "REQUIRED_FIELDS", "HandoffPackage", "Finding",
     "DueTask", "Event", "Health", "LedgerEntry", "Message", "ModelRef",
     "Defect", "ReviewRound", "Verdict", "Target", "Task", "Topic", "TopicTag",
     "Workstream", "WorkstreamResult", "VERDICTS", "Intervention",

@@ -10,7 +10,7 @@
 [![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-3776AB?logo=python&logoColor=white)](pyproject.toml)
 [![Dependencies: none](https://img.shields.io/badge/dependencies-none-brightgreen)](#quick-start)
 [![Platforms](https://img.shields.io/badge/platform-Linux%20%7C%20macOS%20%7C%20Windows-lightgrey)](#platform-support)
-[![Version](https://img.shields.io/badge/version-6.86.0-informational)](CHANGELOG.md)
+[![Version](https://img.shields.io/badge/version-6.87.0-informational)](CHANGELOG.md)
 
 **English** · [简体中文](README.zh-CN.md)
 
@@ -135,12 +135,17 @@ Unit phases: `INIT → MICRO_PLANNING → EXPLORING → AGGREGATING → MACRO_PL
 
 ## Quick start
 
-**Requirements:** Python ≥ 3.10, standard library only at runtime. The installer's config check also uses PyYAML (`python3 -m pip install pyyaml`) if you run `install.sh` or installer tests on Linux.
+**Requirements:** Python ≥ 3.10, standard library only at runtime. The installer's config check also uses PyYAML (`python3 -m pip install pyyaml`) if you run `install.sh` or installer tests on Linux. Note: `install.sh` is **not** the new-user installer — it re-applies customization to an existing Hermes deployment; new users follow the path below.
+
+One path end to end — demo → generate config → confirm → submit →
+run → cockpit → result:
 
 ```bash
 python3 scripts/demo.py                # 30s, zero keys — start here
-python3 scripts/bootstrap.py --check   # capability matrix, zero writes
-python3 scripts/bootstrap.py           # generate config from what is installed
+python3 scripts/flow.py setup --init   # generate config from installed agents (never overwrites, no secrets)
+# full equivalent: python3 scripts/bootstrap.py --check   # capability matrix, zero writes
+python3 scripts/bootstrap.py           # ...or bootstrap directly (also merges secrets.env template keys)
+python3 scripts/flow.py setup          # confirm: ready or not, and the one next command
 # development checks:
 python3 tests/run-local.py          # full portable regression (script-style, not pytest)
 python3 scripts/lint.py
@@ -155,10 +160,11 @@ python3 tests/test-architecture.py
 
 ```bash
 python3 scripts/flow.py submit "Build a tool that organizes my desktop files, must be cross-platform" --origin human --name my-task
-python3 scripts/flow.py run --topic my-task   # advance one round (or --loop / agent-flow daemon)
+python3 scripts/flow.py run --topic my-task   # advance one round — submit only accepts, it does not run (or --loop / agent-flow daemon)
 python3 scripts/flow.py brief my-task     # how the system understood the goal
 python3 scripts/flow.py cockpit           # what's running, what's blocked, what needs you
 python3 scripts/flow.py result my-task    # delivery result card (--json for machines)
+python3 scripts/flow.py accept my-task    # accept the delivery (or reject --reason "...")
 python3 scripts/agent-gateway.py --port 9300 --token <TOKEN>
 python3 scripts/agent-dashboard.py --port 9200
 ```
@@ -201,7 +207,7 @@ See [config/README.md](config/README.md). Optional role backends: `config/agents
 
 ## Current status (2026-12-29)
 
-- Version **6.86.0**; core runtime stays **stdlib-only**.
+- Version **6.87.0**; core runtime stays **stdlib-only**.
 - Latest local macOS verification: **327 passed / 0 failed / 30 skipped** (`tests/run-local.py`); lint, docscheck, privacy-scan, arch-map, entrypoint-check and test-architecture green. See [docs/STATUS_ZH.md](docs/STATUS_ZH.md) for the detailed evidence log.
 - Recent releases: v6.86 tightened agent-to-agent feedback/handoff fidelity, closed approval-bypass and A2A outbound security holes, and removed six retired legacy modules; v6.85 added A2A client/server, multi-source triggers, decision gates, guardrail adjudication and OTel metrics. Full history: [CHANGELOG.md](CHANGELOG.md).
 

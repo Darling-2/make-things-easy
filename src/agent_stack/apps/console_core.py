@@ -619,8 +619,16 @@ def pulse() -> dict:
             return {"engine": None, "why": f"读不到：{type(exc).__name__}: {exc}",
                     "lease": {}, "halted": None}
 
+    # labels 随心跳下发：非总览页深链进来时 phase 标签也要有
+    # 单一事实源（批4 前 console.js 自带 PHASE_CN 表）。
+    from agent_stack.apps import cockpit as _CK
     return {"engine": _cached("pulse_engine", 2.0, _load_engine),
-            "services": units()}
+            "services": units(), "labels": _CK.labels()}
+
+
+def _labels() -> dict:
+    from agent_stack.apps import cockpit as _CK
+    return _CK.labels()
 
 
 def overview(store: TopicStore | None = None) -> dict:
@@ -666,8 +674,24 @@ def overview(store: TopicStore | None = None) -> dict:
         tokens = {"calls": None, "ok": None, "fail": None, "tokens": None,
                   "error": f"{type(exc).__name__}: {exc}"}
 
+    # 驾驶舱摘要内嵌（批4 同源收敛）：hero 主结论与待办卡改渲染
+    # 这一份，与 /cockpit 同 verdict/attention 口径，不再前端现算。
+    # 读不到写 null + 原因，前端明说未知，不拿机器健康冒充任务结论。
+    cockpit_summary = None
+    cockpit_error = ""
+    try:
+        from agent_stack.apps import cockpit as _CK
+        cockpit_summary = _cached(
+            "cockpit_summary", 5.0, lambda: _CK.summary(store))
+    except Exception as exc:  # noqa: BLE001  # 摘要读不到是结果不是整页失败
+        cockpit_error = f"{type(exc).__name__}: {exc}"
+
     return {
         "at": base.get("at"),
+        "cockpit": cockpit_summary,
+        "cockpit_error": cockpit_error,
+        # 标签表与摘要成败无关，独立下发（前端删自有表后靠它）。
+        "labels": _labels(),
         "engine": eng,
         "states": states,
         "health": base.get("health"),

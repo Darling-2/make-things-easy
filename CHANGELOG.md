@@ -6,6 +6,32 @@
 
 格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)。
 
+## [Unreleased] — 2026-12-30（产品与可观测四批：驾驶舱闭环/上手一条龙/决策闭环/同源收敛）
+
+### Added / Changed
+- 批1 驾驶舱闭环：snapshot 新增 recent_done 分区修验收死链（accept 按钮此前永远等不到数据）；驾驶舱补 submit/steer/pause 带 instruction/reject UI 形态；gate allow/deny 进 Web 白名单真裁决；attention 完整、verdict 按件计含 orphan；决策卡渲染 choices/deadline/等待时长；任务卡深链控制台。
+- 批2 上手一条龙：`setup --init` 接 bootstrap 发现生成可用配置（退役复制样例假向导，探测不到不生成假配置）；next-step 统一 submit→run→cockpit；watch 无推进器显形；UserError 推广到老命令、顶层异常收敛；不存在任务不再误报 legacy；指南/README 对齐一条路。
+- 批3 决策闭环：decision schema 下沉 `flow/human_decision.py` 单一事实源，五类系统写者迁移结构化 decision；gate 镜像带 options/deadline、Orca gate 可见、cancel/轮转收口僵尸卡；choice 落账 `resolved.choice` 消费端优先；单一动作契约测试防白名单漂移；ask 加锁/校验。
+- 批4 同源收敛：console 总览 hero 与待办卡改渲染 overview 内嵌 cockpit 摘要（机器健康降并列警示条）；console 白名单补 gate_option/choice；phase 标签后端 `cockpit.labels()` 下发、console.js 删自有译名表；cockpit/flow 条件请求+超时+旧数据标注、obs 限额失败显形；docscheck 补根 README/裸命令/flow.py 子命令/help 反向完整性；docs/README 补 §5 体检分工。
+
+### Verification
+- 各批相关单测与五闸门全绿（test_cockpit、test_console_api、test-obs 等）；未证明项不变：默认入口待用户决定、doctor bash 收敛、通知催办、outbox affordance、SSE 未做。
+## [6.87.0] — 2026-12-30（交互协议深化：机制变默认主路径）
+
+### Added / Changed
+- 返工收敛地基：策略阶梯指纹改用缺陷内容键（跨轮同缺陷指纹一致，level 2/3 与 fresh_session 真正可达）；objective verify 证据合并进 task_feedback 不再覆盖 guidance/阶梯；verify 输出摘录保头+保尾、未运行命令显式列出；defect_anchors 接线，编造位置缺陷降为待补证。
+- 提问协议：agent 输出 `QUESTION:` 建 decision gate（镜像 needs-human、dedupe），推进安全点默认咨询 gate（显式 off 才关），裁决答案回注 `decision_answers` 进下一拍 prompt；`route_to=explorer/planner` 真消费——返工前先遣侦察注入上下文。
+- 交接统一：子 Unit 创建层级状态不下沉（sibling/export/partial 等），动态委派与 Macro 共用 finalize_contracts（merge 不覆盖），depends_on 契约带 provider 语义，export READY 载荷注入消费者 `ready_exports`。
+- checker 跨轮记忆：上一轮缺陷清单进 evidence 受保护节 + `prior_defect_status`，控制面确定性算 convergence 指标；申辩段移入 evidence 头部、withdrawn 按内容键摘除、裁决理由回写反馈；panel 与单裁判同形；minor 不进必修、低分降级无可行动缺陷退轮次补证。
+- 上下文装配：compact_context 结构字段子字段级收缩（永不输出截断 JSON）、超预算跳过大键、优先级顺序输出；assembler inline 内联 evidence；父级投影保留 spec 关键字段与 deliverables 指纹。
+- 提案/账本：manager FLOW_SCHEMA 要求 alternatives/touched_paths/effort/new_dimensions 并直通 Finding；通信拒绝账本进 manager digest；needs-human 投影保留 evidence/risks/options；A2A 委派带 verify_commands/rubric/write_set/child_contract。
+
+### Removed
+- 删除零实例化死契约 `contracts.Proposal` / `contracts.Integration`，proposal 形状收敛为 Finding + autonomy dict。
+
+### Verification
+- 相关单测（test_prompt_pack 52、decision gate wiring 26、test-contracts、test-ports、test-architecture 50/0）与五闸门全绿；本地 VM bwrap 基线失败为环境问题，CI 为绿证据。真实 equal-budget pilot、真网关/Orca/A2A 联调仍未证明。
+
 ## [6.86.0] — 2026-12-29（agent 间交互质量：反馈/交接保真、安全闭环与结构收敛）
 
 ### Added / Changed

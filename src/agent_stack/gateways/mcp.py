@@ -11,9 +11,10 @@ HTTP），agent 工具面就能发现并调用它的工具，不为每个工具�
 一份适配代码，也不引入第三方 SDK 依赖（4GB 设备上每多一个
 依赖都是一种风险，见 pyproject）。
 
-协议面（请求 protocolVersion 2024-11-05，两种传输同口径）
+协议面（缺省请求 protocolVersion 2024-11-05；显式 stateless
+走 2026-07-28 每请求 _meta/头、不握手，两种传输同口径）
 ---------------------------------------------------------
-- ``initialize`` 握手 → ``notifications/initialized`` 通知；
+- legacy/auto：``initialize`` 握手 → ``notifications/initialized`` 通知；
   协商接受对端返回的 ``protocolVersion`` 并记录（版本不同不硬
   失败——新版 server 说旧方言通常仍可通话；缺失才算不对端）；
 - ``tools/list``（跟随 ``nextCursor`` 分页）/ ``tools/call``；
@@ -732,6 +733,14 @@ class McpClient:
                              (self._proc.stderr, self._pump_stderr)):
             threading.Thread(target=sink, args=(stream,),
                              daemon=True).start()
+        if self.protocol_mode == PROTOCOL_MODE_STATELESS:
+            # 与 HTTP 口径一致：stateless 不发 initialize/initialized，
+            # 每请求 _meta 自描述（此前 stdio 无条件握手，两传输不一致）。
+            self.protocol_version = (
+                self.protocol_version or STATELESS_PROTOCOL_VERSION)
+            self.negotiated_protocol_version = self.protocol_version
+            self._meta_enabled = True
+            return self
         try:
             self._initialize()
         except BaseException:
@@ -1076,9 +1085,12 @@ class McpHttpClient(McpClient):
             or PROTOCOL_VERSION)
         if protocol_version:
             headers["MCP-Protocol-Version"] = protocol_version
-        if rpc_method:
+        # Mcp-Method/Mcp-Name 是 2026-07-28 stateless 的每请求头；
+        # legacy/auto 未协商到新版前不发——不发未协商的头，严格
+        # server 可能拒未知头（此前 legacy 请求无条件带）。
+        if self._meta_enabled and rpc_method:
             headers["Mcp-Method"] = rpc_method
-        if rpc_name:
+        if self._meta_enabled and rpc_name:
             headers["Mcp-Name"] = rpc_name
         return headers
 

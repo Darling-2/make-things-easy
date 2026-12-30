@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
-"""Agents SDK driver 能力补全测试（第二十三批）。
+"""Agents SDK driver 能力补全测试（第二十三批 + 批次3 base_url）。
 
-假 SDK 模块钉形状（真 SDK 未联调）：
+假 SDK 模块钉形状（真包 0.30.0 形状已验，真跑见 opt-in
+test_agents_sdk_real.py）：
   · handoff 工具面：sdk.handoff(tool_name/description/input_filter/
     on_handoff) 与 Agent.as_tool；重名/非法配置明确失败；
   · guardrail 原生形状：Input/OutputGuardrail + async 函数 +
@@ -10,11 +11,16 @@
     未显式配置无面则跳过并 meta 明说；
   · session 适配：async 四方法传给 Runner，历史真存取、
     篡改 run 前明确失败；
+  · base_url/endpoint 面：OpenAIProvider+RunConfig 接线、
+    默认 chat_completions+关 tracing、密钥只从环境、缺
+    model/密钥/SDK 面明确失败、子 agent model 回落主模型；
   · 无 SDK 明确失败不伪造（既有口径复钉）。
 """
 from __future__ import annotations
 
 import asyncio
+import inspect
+import os
 import sqlite3
 import sys
 import tempfile
@@ -47,7 +53,7 @@ class OutputGuardrailTripwireTriggered(Exception):
 
 
 def make_fake_sdk(*, guardrails=True, handoff_fn=True, as_tool=True,
-                  final_output="完成", do_handoff=False):
+                  final_output="完成", do_handoff=False, provider=True):
     """按 SDK 公开 API 形状造假模块；Runner 真执行护栏/session。"""
     sdk = types.ModuleType("agents")
     seen: dict = {"handoffs": [], "tools": [], "session_items": None}
@@ -96,9 +102,10 @@ def make_fake_sdk(*, guardrails=True, handoff_fn=True, as_tool=True,
 
     class Runner:
         @staticmethod
-        def run_sync(agent, prompt, max_turns=10, session=None):
+        def run_sync(agent, prompt, max_turns=10, session=None,
+                     run_config=None):
             seen.update(agent=agent, prompt=prompt, max_turns=max_turns,
-                        session=session)
+                        session=session, run_config=run_config)
             in_results = []
             for g in agent.input_guardrails:
                 out = asyncio.run(g.guardrail_function(None, agent, prompt))
@@ -146,7 +153,21 @@ def make_fake_sdk(*, guardrails=True, handoff_fn=True, as_tool=True,
                 input_guardrail_results=in_results,
                 output_guardrail_results=out_results)
 
+    class OpenAIProvider:
+        def __init__(self, base_url=None, api_key=None,
+                     use_responses=None):
+            self.base_url, self.api_key = base_url, api_key
+            self.use_responses = use_responses
+            seen["provider"] = self
+
+    class RunConfig:
+        def __init__(self, model_provider=None, tracing_disabled=False):
+            self.model_provider = model_provider
+            self.tracing_disabled = tracing_disabled
+
     sdk.Agent, sdk.Runner = Agent, Runner
+    if provider:
+        sdk.OpenAIProvider, sdk.RunConfig = OpenAIProvider, RunConfig
     if guardrails:
         sdk.InputGuardrail = _Guardrail
         sdk.OutputGuardrail = _Guardrail
@@ -323,6 +344,118 @@ def main() -> int:
               and asyncio.run(adapter.get_items()) == []
               and adapter.session_id == "s1")
         items.close()
+
+    # ── base_url / endpoint 面（批次3）───────────────────────
+    saved_env = {k: os.environ.get(k) for k in
+                 ("OPENAI_API_KEY", "OPENAI_BASE_URL", "MTE_TEST_SDK_KEY")}
+    for k in saved_env:
+        os.environ.pop(k, None)
+    try:
+        os.environ["MTE_TEST_SDK_KEY"] = "fake-key-for-test"
+        sdk, seen = make_fake_sdk()
+        r = run_with(sdk, {"model": "local-1",
+                           "base_url": "http://127.0.0.1:8317/v1/",
+                           "api_key_env": "MTE_TEST_SDK_KEY",
+                           "handoffs": [{"name": "reviewer",
+                                         "instructions": "复核"}],
+                           "tools": [{"name": "researcher",
+                                      "instructions": "调研",
+                                      "model": "local-2"}]})
+        prov = seen.get("provider")
+        check("base_url 跑通+meta 明示", r.rc == 0
+              and r.meta.get("base_url") == "http://127.0.0.1:8317/v1"
+              and r.meta.get("base_url_source") == "opts.base_url"
+              and r.meta.get("api_style") == "chat_completions"
+              and r.meta.get("tracing_disabled") is True, str(r.meta))
+        check("provider 接线（chat+环境密钥直传）", prov is not None
+              and prov.base_url == "http://127.0.0.1:8317/v1"
+              and prov.api_key == "fake-key-for-test"
+              and prov.use_responses is False
+              and seen["run_config"].tracing_disabled is True)
+        check("密钥不进 meta", "fake-key-for-test" not in str(r.meta))
+        check("子 agent model 回落主模型/显式优先",
+              seen["agent"].handoffs[0].model == "local-1"
+              and seen["tools"][0].agent.model == "local-2")
+        # endpoint 别名 + responses 风格
+        sdk, seen = make_fake_sdk()
+        r = run_with(sdk, {"model": "m1",
+                           "endpoint": "https://magpie.example/v1",
+                           "api_style": "responses",
+                           "api_key_env": "MTE_TEST_SDK_KEY"})
+        check("endpoint 别名+responses", r.rc == 0
+              and r.meta.get("base_url_source") == "opts.endpoint"
+              and seen["provider"].use_responses is True, r.error)
+        # 环境变量回落
+        os.environ["OPENAI_BASE_URL"] = "http://localhost:11434/v1"
+        os.environ["OPENAI_API_KEY"] = "fake-env-key"
+        sdk, seen = make_fake_sdk()
+        r = run_with(sdk, {"model": "m1"})
+        check("OPENAI_BASE_URL 环境回落", r.rc == 0
+              and r.meta.get("base_url_source") == "env:OPENAI_BASE_URL"
+              and seen["provider"].api_key == "fake-env-key", r.error)
+        os.environ.pop("OPENAI_BASE_URL")
+        os.environ.pop("OPENAI_API_KEY")
+        # 负向：缺密钥 / 缺 model / 内嵌凭据 / 双名冲突 / 坏风格
+        sdk, seen = make_fake_sdk()
+        r = run_with(sdk, {"model": "m1",
+                           "base_url": "http://127.0.0.1:8317/v1"})
+        check("base_url 缺密钥明确失败不跑", r.rc == 1
+              and r.meta.get("config_error") is True
+              and "agent" not in seen, r.error)
+        sdk, seen = make_fake_sdk()
+        r = run_with(sdk, {"base_url": "http://127.0.0.1:8317/v1",
+                           "api_key_env": "MTE_TEST_SDK_KEY"})
+        check("base_url 缺 model 明确失败", r.rc == 1
+              and r.meta.get("config_error") is True, r.error)
+        sdk, seen = make_fake_sdk()
+        r = run_with(sdk, {"model": "m1",
+                           "base_url": "http://user:pass@127.0.0.1:8317/v1",
+                           "api_key_env": "MTE_TEST_SDK_KEY"})
+        check("base_url 内嵌凭据拒绝", r.rc == 1
+              and r.meta.get("config_error") is True
+              and "pass" not in str(r.meta), r.error)
+        sdk, seen = make_fake_sdk()
+        r = run_with(sdk, {"model": "m1",
+                           "base_url": "http://a.example/v1",
+                           "endpoint": "http://b.example/v1",
+                           "api_key_env": "MTE_TEST_SDK_KEY"})
+        check("base_url/endpoint 冲突明确失败", r.rc == 1
+              and r.meta.get("config_error") is True, r.error)
+        sdk, seen = make_fake_sdk()
+        r = run_with(sdk, {"model": "m1", "api_style": "bogus"})
+        check("api_style 非法明确失败", r.rc == 1
+              and r.meta.get("config_error") is True, r.error)
+        # SDK 缺 provider 面 + 配置了 base_url → 明确失败不静默忽略
+        sdk, seen = make_fake_sdk(provider=False)
+        r = run_with(sdk, {"model": "m1",
+                           "base_url": "http://127.0.0.1:8317/v1",
+                           "api_key_env": "MTE_TEST_SDK_KEY"})
+        check("SDK 缺 OpenAIProvider 面明确失败", r.rc == 1
+              and r.meta.get("config_error") is True
+              and "agent" not in seen, r.error)
+        # 无 base_url/api_style：不传 run_config（旧形状不变）
+        sdk, seen = make_fake_sdk()
+        r = run_with(sdk, {"model": "m1"})
+        check("未配置端点不传 run_config", r.rc == 0
+              and seen.get("run_config") is None
+              and "base_url" not in r.meta, r.error)
+        # on_handoff 恰一参（真 SDK 0.30 签名检查，批次3 实测断裂）
+        sdk, seen = make_fake_sdk(do_handoff=True)
+        r = run_with(sdk, {"handoffs": [{
+            "name": "reviewer", "instructions": "复核",
+            "tool_name": "transfer_to_reviewer"}]})
+        on_h = seen["handoffs"][0].on_handoff
+        check("on_handoff 恰一参", r.rc == 0 and on_h is not None
+              and len(inspect.signature(on_h).parameters) == 1
+              and r.meta.get("handoff_events") == [
+                  {"to": "reviewer", "tool": "transfer_to_reviewer"}],
+              str(r.meta))
+    finally:
+        for k, v in saved_env.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
 
     print(f"\n通过 {_ok} / 失败 {len(_bad)}")
     if _bad:

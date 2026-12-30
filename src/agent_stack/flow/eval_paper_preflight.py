@@ -1,4 +1,4 @@
-"""paper-2027 P1 评测器：Q1 live preflight 就绪检查（fail-closed）（自 scripts/eval_paper.py 拆出）。
+"""paper-2027 P1 评测器：Q1/S1 live preflight 就绪检查（fail-closed）（自 scripts/eval_paper.py 拆出）。
 
 行为与原脚本一致；公开/私有名字仍由 scripts/eval_paper.py 显式 re-export，
 外部调用与测试不感知拆分。
@@ -303,7 +303,7 @@ def live_preflight(tasks: list[dict], *, arm: str = "Q1",
                    executor: str = "live", budget_tokens=None,
                    budget_wall_s=None, budget_tool_calls=None,
                    repo_root: Path = REPO, probes: dict | None = None) -> dict:
-    """Q1 live adapter 就绪检查：确定性、逐项点名、缺项 fail-closed。
+    """Q1/S1 live adapter 就绪检查：确定性、逐项点名、缺项 fail-closed。
 
     检查项（顺序固定，problems 与 checks 同序）：
       arm / executor / tasks 形状 → 逐题预算三元组 → 逐题隐藏验收
@@ -347,7 +347,7 @@ def require_live_preflight(tasks: list[dict], **kw) -> dict:
     result = live_preflight(tasks, **kw)
     if not result["ok"]:
         raise LivePreflightError(
-            "Q1 live preflight 未通过，拒绝启动 live run（缺项逐条）：\n  - "
+            "live preflight 未通过，拒绝启动 live run（缺项逐条）：\n  - "
             + "\n  - ".join(result["problems"]))
     return result
 
@@ -376,6 +376,7 @@ def _gate_live_spec(spec: dict, task: dict, *, budget_tokens,
     emb_budgets = (embedded.get("budgets") or {}).get(tid) or {}
     matches = (
         isinstance(embedded, dict) and embedded.get("ok") is True
+        and embedded.get("arm") == arm
         and embedded.get("mode") == "live"
         and embedded.get("fake") is False
         and embedded.get("capability_claim") is False

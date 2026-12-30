@@ -12,6 +12,9 @@
     资源端零命中，错误消息不带 secret/token。
   * card 未声明 oauth2 却走 OAuth / 声明了不支持的 flow 假装
     支持 → 明确 unsupported，联网前拒绝。
+  * tokenUrl 异 origin（真实 IdP 独立域名）：默认拒绝且 IdP 零
+    命中；只有显式 allowlist 列名的 https origin（回环 http 供
+    本机联调）放行，http 非回环/通配符/带路径条目一律拒绝。
 本地假 token+资源服务器（随机端口），不连外网。假凭据动态拼装，
 不写字面密钥形状（privacy-scan 口径）。
 """
@@ -74,6 +77,7 @@ def reset(**over):
         "expires_in": 3600, "token_status": 200, "token_body": None,
         "reject_first_resource": False, "always_401": False,
         "card_mode": "oauth",     # oauth / plain / authcode
+        "token_url": "",          # 非空 → card 的 tokenUrl 改指异 origin
     })
     STATE.update(over)
     A2A.clear_oauth_token_cache()
@@ -106,7 +110,8 @@ class Handler(BaseHTTPRequestHandler):
             card["securitySchemes"] = {"oauth": {
                 "type": "oauth2",
                 "flows": {"clientCredentials": {
-                    "tokenUrl": self._base() + "/oauth/token",
+                    "tokenUrl": STATE.get("token_url")
+                    or self._base() + "/oauth/token",
                     "scopes": {"a2a.send": "发任务",
                                "a2a.admin": "管理"}}}}}
             card["security"] = [{"oauth": ["a2a.send"]}]
@@ -440,6 +445,149 @@ check("delegate 配置解析 oauth 环境变量名",
       len(cfgs) == 1 and cfgs[0].oauth_client_id_env == ID_ENV
       and cfgs[0].oauth_client_secret_env == SECRET_ENV
       and cfgs[0].oauth_scope == "a2a.send", repr(cfgs))
+
+# --- tokenUrl 异 origin：allowlist 放宽（双 loopback origin 全链） ---
+ALLOW_ENV = A2A.OAUTH_TOKEN_ORIGIN_ALLOWLIST_ENV
+
+
+class IdPHandler(BaseHTTPRequestHandler):
+    """假 IdP：独立 loopback origin（与 A2A 服务不同端口）。"""
+
+    state = {"hits": 0, "auth": [], "forms": []}
+
+    def log_message(self, *args):
+        pass
+
+    def do_POST(self):  # noqa: N802
+        length = int(self.headers.get("Content-Length") or 0)
+        raw = self.rfile.read(length)
+        st = type(self).state
+        st["hits"] += 1
+        st["auth"].append(self.headers.get("Authorization") or "")
+        st["forms"].append(dict(urllib.parse.parse_qsl(raw.decode())))
+        body = json.dumps({"access_token": "tok-idp1",
+                           "token_type": "Bearer",
+                           "expires_in": 3600}).encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+
+IDP = ThreadingHTTPServer(("127.0.0.1", 0), IdPHandler)
+threading.Thread(target=IDP.serve_forever, daemon=True).start()
+IDP_BASE = f"http://127.0.0.1:{IDP.server_address[1]}"
+check("假 IdP 与假 A2A 是两个不同 origin（端口不同）",
+      IDP.server_address[1] != SERVER.server_port,
+      f"{IDP_BASE} vs {BASE}")
+_saved_allow = os.environ.get(ALLOW_ENV)
+try:
+    # 未列名异 origin：fetch_card 即拒绝，IdP 零命中，secret 不进错误
+    reset(token_url=IDP_BASE + "/oauth/token")
+    set_creds()
+    os.environ.pop(ALLOW_ENV, None)
+    IdPHandler.state.update(hits=0, auth=[], forms=[])
+    exc = _raises(lambda: A2A.fetch_card(BASE))
+    check("未列名异 origin tokenUrl 拒绝（默认同 origin 不放松）",
+          isinstance(exc, A2A.A2AClientError) and exc.kind == "bad_url"
+          and ALLOW_ENV in str(exc), repr(exc))
+    check("被拒时 IdP 零命中、secret 不进错误消息",
+          IdPHandler.state["hits"] == 0
+          and CLIENT_SECRET not in str(exc), str(IdPHandler.state))
+
+    # 列了别的 origin（端口不对）仍拒绝
+    os.environ[ALLOW_ENV] = "http://127.0.0.1:9"
+    exc = _raises(lambda: A2A.fetch_card(BASE))
+    check("allowlist 列名但 origin 不精确匹配仍拒绝",
+          isinstance(exc, A2A.A2AClientError) and exc.kind == "bad_url"
+          and IdPHandler.state["hits"] == 0, repr(exc))
+
+    # 列名正确 loopback origin：取 token（IdP）→ 带 token 打 A2A 全链
+    os.environ[ALLOW_ENV] = IDP_BASE
+    card = A2A.fetch_card(BASE)
+    result = A2A.send_task(card, "异 origin IdP 调研",
+                           skill_id="research", **KW)
+    check("列名异 origin 全链跑通（IdP 取 token → A2A 完成）",
+          result.completed and result.text == "OAuth 任务结果",
+          repr(result))
+    expected_basic = "Basic " + base64.b64encode(
+        f"{CLIENT_ID}:{CLIENT_SECRET}".encode()).decode()
+    check("client_secret 只发给列名 IdP（Basic）",
+          IdPHandler.state["hits"] == 1
+          and IdPHandler.state["auth"] == [expected_basic]
+          and IdPHandler.state["forms"][0].get("grant_type")
+          == "client_credentials", str(IdPHandler.state))
+    check("A2A 端点收到 IdP 签发的 Bearer token",
+          STATE["resource_auth"] == ["Bearer " + "tok-idp1"],
+          str(STATE["resource_auth"]))
+
+    # https 异 origin：列名放行（validate 层）、未列名拒绝
+    raw_card = {
+        "name": "remote", "url": "https://agent.example.invalid/a2a",
+        "capabilities": {}, "skills": [{"id": "research", "name": "调研"}],
+        "securitySchemes": {"oauth": {"type": "oauth2", "flows": {
+            "clientCredentials": {
+                "tokenUrl": "https://idp.example.invalid/oauth/token",
+                "scopes": {}}}}},
+        "security": [{"oauth": []}],
+    }
+    os.environ[ALLOW_ENV] = "https://idp.example.invalid"
+    card = A2A.validate_card(
+        raw_card, source_url="https://agent.example.invalid"
+        "/.well-known/agent-card.json")
+    check("列名 https 异 origin IdP 通过 card 校验",
+          card.declares_oauth, repr(card))
+    os.environ.pop(ALLOW_ENV, None)
+    exc = _raises(lambda: A2A.validate_card(
+        raw_card, source_url="https://agent.example.invalid"
+        "/.well-known/agent-card.json"))
+    check("未列名 https 异 origin 仍拒绝",
+          isinstance(exc, A2A.A2AClientError) and exc.kind == "bad_url",
+          repr(exc))
+
+    # http 非回环：列了名也拒绝（明文不发 client_secret）
+    raw_http = json.loads(json.dumps(raw_card))
+    raw_http["securitySchemes"]["oauth"]["flows"]["clientCredentials"][
+        "tokenUrl"] = "http://idp.example.invalid/oauth/token"
+    os.environ[ALLOW_ENV] = "http://idp.example.invalid"
+    exc = _raises(lambda: A2A.validate_card(
+        raw_http, source_url="https://agent.example.invalid"
+        "/.well-known/agent-card.json"))
+    check("http 非回环异 origin 列名也拒绝",
+          isinstance(exc, A2A.A2AClientError) and exc.kind == "bad_url",
+          repr(exc))
+
+    # 通配符 / 带路径条目：allowlist 形状非法 fail-closed
+    for bad_entry in ("https://*.example.invalid",
+                      "https://idp.example.invalid/realms/x"):
+        os.environ[ALLOW_ENV] = bad_entry
+        exc = _raises(lambda: A2A.validate_card(
+            raw_card, source_url="https://agent.example.invalid"
+            "/.well-known/agent-card.json"))
+        check(f"allowlist 非法条目拒绝：{bad_entry}",
+              isinstance(exc, A2A.A2AClientError)
+              and exc.kind == "bad_url", repr(exc))
+
+    # 云元数据 origin 列名也不能放行（SSRF 硬线优先）
+    raw_meta = json.loads(json.dumps(raw_card))
+    raw_meta["securitySchemes"]["oauth"]["flows"]["clientCredentials"][
+        "tokenUrl"] = "https://169.254.169.254/latest/meta-data/"
+    os.environ[ALLOW_ENV] = "https://169.254.169.254"
+    exc = _raises(lambda: A2A.validate_card(
+        raw_meta, source_url="https://agent.example.invalid"
+        "/.well-known/agent-card.json"))
+    check("元数据端点列名 allowlist 仍拒绝",
+          isinstance(exc, A2A.A2AClientError) and exc.kind == "bad_url",
+          repr(exc))
+finally:
+    if _saved_allow is None:
+        os.environ.pop(ALLOW_ENV, None)
+    else:
+        os.environ[ALLOW_ENV] = _saved_allow
+    reset()
+    IDP.shutdown()
+    IDP.server_close()
 
 SERVER.shutdown()
 print(f"\n通过 {_ok} / 失败 {len(_bad)}")

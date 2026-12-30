@@ -12,7 +12,10 @@
       `/v1/magpie/route?session=`；`failure_verdict` 区分全员忙与真下线；
   [E] 外部供给模式下 `policy._dead` 不看本地 probe 快照/原 provider 凭据；
   [F] 降级：Magpie 探活失败 → gateway 回到直连路径（fallback 留痕）；
-  [G] 会话层：外部供给判"全员忙"时不换家族、不记本地失败（保留上下文）。
+  [G] 会话层：外部供给判"全员忙"时不换家族、不记本地失败（保留上下文）；
+  [H] 供给 failover 第二档：prefer_external 选定 external 后网关
+      401/5xx/连不上 → 直连重试一次（新 attempt、账本两行各自
+      结算）；429/预算耗尽/external_only/同端点不重试。
 """
 from __future__ import annotations
 
@@ -412,6 +415,124 @@ check("外部供给全员忙：只调用一次、不换模型",
 check("外部供给全员忙：不记本地模型失败",
       llm.failures == [], str(llm.failures))
 check("如实返回失败（不伪装成功）", res.rc != 0, str(res.rc))
+
+print("\n[H] 供给 failover：external 请求失败 → 直连重试一次（有界）")
+from agent_stack.gateways.model import attempts as _ATT  # noqa: E402
+from agent_stack.gateways.model import rateplan as _RP  # noqa: E402
+
+
+class _Direct(_Magpie):
+    state = {"probe_code": 200, "chat_replies": [], "chat_hits": [],
+             "providers": [], "route": None, "hits": []}
+
+
+_direct_srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _Direct)
+threading.Thread(target=_direct_srv.serve_forever, daemon=True).start()
+DIRECT_BASE = f"http://127.0.0.1:{_direct_srv.server_address[1]}"
+_real_gate, _real_release = _RP.gate, _RP.release
+_RP.gate = lambda *a, **kw: ""
+_RP.release = lambda *a, **kw: None
+_real_client_for_h = GW.client_for
+GW.client_for = lambda model, provider="": GW._Client(
+    DIRECT_BASE + "/v1", "direct-" + "key", "custom")
+try:
+    _set_caps("prefer_external")
+    # [H1] Magpie chat 503 → 直连真 HTTP 成功；账本两行、attempt 各异
+    _reset_state()
+    _Direct.state.update(chat_replies=[{"content": "direct-pong"}],
+                         chat_hits=[])
+    _Magpie.state["chat_replies"] = [{"code": 503,
+                                      "payload": {"error": "down"}}]
+    rows_before = len(_usage_store.read_lines(usage.LEDGER))
+    budget = _ATT.Budget(limit=3)
+    token = _ATT.current.set(budget)
+    try:
+        out = g.chat("model-a", "hello", agent="reviewer", timeout=10)
+    finally:
+        _ATT.current.reset(token)
+    check("Magpie 503 → 直连重试成功返回正文", out == "direct-pong", str(out))
+    check("直连端点真收到一次 chat（无 Magpie 会话头）",
+          len(_Direct.state["chat_hits"]) == 1
+          and not _Direct.state["chat_hits"][0].get("session"),
+          str(_Direct.state["chat_hits"]))
+    rows = _usage_store.read_lines(usage.LEDGER)[rows_before:]
+    check("账本两行各自结算：magpie 失败行 + direct 成功行",
+          len(rows) == 2 and rows[0].get("supply") == "magpie"
+          and rows[0].get("ok") == 0 and rows[1].get("ok") == 1
+          and not rows[1].get("supply"), str(rows))
+    check("两次 attempt_id 各异、预算计 2 次（不重复结算同一次）",
+          rows[0].get("attempt_id") != rows[1].get("attempt_id")
+          and budget.used == 2, f"{rows} used={budget.used}")
+
+    # [H2] Magpie 401（key 不对）同样直连；直连也失败则两错都留痕
+    _reset_state()
+    _Direct.state.update(chat_replies=[{"code": 500,
+                                        "payload": {"error": "boom"}}],
+                         chat_hits=[])
+    _Magpie.state["chat_replies"] = [{"code": 401,
+                                      "payload": {"error": "bad key"}}]
+    out = g.chat("model-a", "hello", agent="reviewer", timeout=10)
+    check("Magpie 401 → 直连重试；直连 500 时错误串含两段",
+          str(out).startswith(GW.ERR) and "HTTP 500" in str(out)
+          and "magpie 先行失败" in str(out) and "401" in str(out), str(out))
+
+    # [H3] 429 不直连重试（Magpie 休息语义，cool= 交上层）
+    _reset_state()
+    _Direct.state.update(chat_hits=[])
+    _Magpie.state["chat_replies"] = [{
+        "code": 429, "payload": {"error": "rate limited"},
+        "headers": {"Retry-After": "7"}}]
+    out = g.chat("model-a", "hello", agent="reviewer", timeout=10)
+    check("Magpie 429 不直连重试、cool= 原样返回",
+          "429" in str(out) and "cool=7" in str(out)
+          and _Direct.state["chat_hits"] == [], str(out))
+
+    # [H4] attempt 预算耗尽 → 不重试、原样返回 Magpie 错误
+    _reset_state()
+    _Direct.state.update(chat_hits=[])
+    _Magpie.state["chat_replies"] = [{"code": 503,
+                                      "payload": {"error": "down"}}]
+    budget = _ATT.Budget(limit=1)
+    token = _ATT.current.set(budget)
+    try:
+        out = g.chat("model-a", "hello", agent="reviewer", timeout=10)
+    finally:
+        _ATT.current.reset(token)
+    check("预算只够 1 次时不直连重试、返回首错",
+          "HTTP 503" in str(out) and "ATTEMPT_BUDGET" not in str(out)
+          and _Direct.state["chat_hits"] == [] and budget.used == 1,
+          f"{out} used={budget.used}")
+
+    # [H5] external_only：网关失败绝不回退直连（密钥不落本机语义）
+    _set_caps("external_only")
+    _reset_state()
+    _Direct.state.update(chat_hits=[])
+    _Magpie.state["chat_replies"] = [{"code": 503,
+                                      "payload": {"error": "down"}}]
+    out = g.chat("model-a", "hello", agent="reviewer", timeout=10)
+    check("external_only 失败不直连重试",
+          str(out).startswith(GW.ERR) and "503" in str(out)
+          and _Direct.state["chat_hits"] == [], str(out))
+
+    # [H6] 直连端点与 Magpie 同 base_url → 不重试同一个死端点
+    _set_caps("prefer_external")
+    _reset_state()
+    GW.client_for = lambda model, provider="": GW._Client(
+        BASE + "/v1", "same-" + "key", "magpie")
+    _Magpie.state["chat_replies"] = [{"code": 503,
+                                      "payload": {"error": "down"}}]
+    hits_before = len(_Magpie.state["chat_hits"])
+    out = g.chat("model-a", "hello", agent="reviewer", timeout=10)
+    check("同端点不重试（Magpie 只收到一次 chat）",
+          "503" in str(out)
+          and len(_Magpie.state["chat_hits"]) == hits_before + 1, str(out))
+finally:
+    GW.client_for = _real_client_for_h
+    _RP.gate, _RP.release = _real_gate, _real_release
+    _direct_srv.shutdown()
+    _direct_srv.server_close()
+    _set_caps("prefer_external")
+    _reset_state()
 
 print("\n" + "=" * 50)
 print(f"通过 {_ok} / 失败 {len(_bad)}")

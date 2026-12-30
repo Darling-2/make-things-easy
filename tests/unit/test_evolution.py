@@ -156,8 +156,10 @@ class EvolutionTest(unittest.TestCase):
         self.assertEqual(EV.risk_grade(
             {"problem": "改 src/agent_stack/flow/autonomy.py"},
             frozen=[]), "guarded")
+        # landed 未兑现验证封顶 0.6（交付≠变好，见
+        # test_evolution_experiment 的 confirmed/regressed 分档）
         self.assertEqual(EV.fitness(
-            {"state": "landed", "outcome": {"rounds_total": 4}}), 0.8)
+            {"state": "landed", "outcome": {"rounds_total": 4}}), 0.52)
         self.assertLess(EV.fitness({"state": "failed", "outcome": {}}), 0)
         self.assertIsNone(EV.fitness({"state": "expired", "outcome": {}}))
 

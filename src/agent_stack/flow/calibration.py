@@ -188,8 +188,9 @@ def _shape_group_stats(items: list[dict]) -> dict:
     """单形状组的成功率/成本统计；无成本或无成功时对应指标记 None。"""
     n = len(items)
     ok = sum(1 for r in items if _is_success(r))
-    per_row = [float(r.get("tokens_in") or 0)
-               + float(r.get("tokens_out") or 0) for r in items]
+    per_row = [(float(r.get("tokens_in") or 0)
+                + float(r.get("tokens_out") or 0))
+               or float(r.get("actual_tokens") or 0) for r in items]
     known = [t for t in per_row if t > 0]
     tokens = int(sum(per_row))
     return {
@@ -204,12 +205,36 @@ def _shape_group_stats(items: list[dict]) -> dict:
 
 
 def _shape_stats(rows: list[dict]) -> dict:
+    """solo/split 对比统计。标签口径优先 Unit 终态对账行。
+
+    此前只吃 attempt 行的逐闸 verdict：一个 Unit 在 C1 过了、
+    最终失败，账上仍记一次 pass——委派阈值学的是"闸门好过"
+    不是"拆分真的交付"。对账行（record_kind=reconciliation，
+    outcome=completed/failed，一 Unit 一行）才是终态标签。
+    两组对账样本都达 MIN_N 才整表切换（单组切换会让两组
+    口径不可比）；不足时退回 attempt 口径并在 stats 标注
+    label_source，学习信号的成色可核对。
+    """
+    recon: dict[str, list[dict]] = {"solo": [], "split": []}
     groups: dict[str, list[dict]] = {"solo": [], "split": []}
     for row in rows or []:
-        group = _shape_group(row)
-        if group is not None:
+        if not isinstance(row, dict):
+            continue
+        shape = str(row.get("shape") or "")
+        group = ("solo" if shape in ("solo", "scout_solo")
+                 else "split" if shape in _SPLIT_SHAPES else None)
+        if group is None:
+            continue
+        if row.get("record_kind") == "reconciliation":
+            recon[group].append(row)
+        else:
             groups[group].append(row)
-    return {name: _shape_group_stats(items)
+    if all(len(recon[g]) >= MIN_N for g in recon):
+        return {name: {**_shape_group_stats(items),
+                       "label_source": "unit_outcome"}
+                for name, items in recon.items()}
+    return {name: {**_shape_group_stats(items),
+                   "label_source": "gate_verdict"}
             for name, items in groups.items()}
 
 
@@ -428,6 +453,14 @@ def tune(rows: list[dict], *, path: Path | None = None,
                for h in history):
             return {"changed": False, "values": values, "changes": {},
                     "reason": "同一账本指纹已调过，不重复调整",
+                    "stats": stats, "version": state["version"],
+                    "state_note": note}
+        if state.get("pending_evaluation"):
+            # 实验注册纪律：上次调参的评估未结案（新样本不足）
+            # 时冻结新调。否则 pending 单槽被新基线覆盖、回滚
+            # 目标不断前移，持续调参时评估永远攒不满样本。
+            return {"changed": False, "values": values, "changes": {},
+                    "reason": "调后评估未结案，冻结新调参直至样本达标",
                     "stats": stats, "version": state["version"],
                     "state_note": note}
         changes: dict[str, dict] = {}

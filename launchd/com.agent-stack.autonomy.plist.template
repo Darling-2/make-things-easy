@@ -1,0 +1,46 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  macOS 版自主探索驱动器（等价于 Linux 的 systemd --user
+  agent-autonomy.service）：管理者体检 + 探索者调研 + 检查者
+  评估 → 立项。没有它，mac 上自进化闭环没有常驻触发器。
+  安装前把 __STACK__ / __PYTHON__ / __HOME__ 换成你的绝对路径，
+  见 launchd/README.md。自主可单独关：
+  launchctl bootout "gui/$(id -u)/com.agent-stack.autonomy"
+  节律/配额/开关判定都在 flow/autonomy.py，模板里不重复。
+-->
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>com.agent-stack.autonomy</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>__PYTHON__</string>
+    <string>__STACK__/scripts/autonomy.py</string>
+    <string>--loop</string>
+    <string>--interval</string>
+    <string>60</string>
+  </array>
+  <key>WorkingDirectory</key>
+  <string>__STACK__</string>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>PYTHONUNBUFFERED</key>
+    <string>1</string>
+    <key>AGENT_STACK_ROOT</key>
+    <string>__STACK__</string>
+    <key>PYTHONPATH</key>
+    <string>__STACK__/src</string>
+  </dict>
+  <key>RunAtLoad</key>
+  <true/>
+  <key>KeepAlive</key>
+  <true/>
+  <key>ThrottleInterval</key>
+  <integer>30</integer>
+  <key>StandardOutPath</key>
+  <string>__HOME__/life/logs/agent-autonomy.out.log</string>
+  <key>StandardErrorPath</key>
+  <string>__HOME__/life/logs/agent-autonomy.err.log</string>
+</dict>
+</plist>

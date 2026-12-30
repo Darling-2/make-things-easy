@@ -17,9 +17,9 @@
 - **交付与观测**：任务书 `BRIEF.md`、转录与脱敏捕获、attempt 账本与策略阶梯、交付评分卡/RESULT.md、交付 outbox 幂等回执、控制台 `/console` 与只读驾驶舱（含 delivery-outbox 回执页）。
 
 **验证口径**：
-- 测试清单：`tests/unit/` **280** 个 `test_*.py` + `tests/` **75** 个顶层 `test*.py`（2026-12-30 实测，与 [TESTING-INVENTORY.md](TESTING-INVENTORY.md) 及 docscheck 计数闸一致）。
+- 测试清单：`tests/unit/` **281** 个 `test_*.py` + `tests/` **75** 个顶层 `test*.py`（2026-12-30 实测，与 [TESTING-INVENTORY.md](TESTING-INVENTORY.md) 及 docscheck 计数闸一致）。
 - 最新已提交基线（2026-12-30 质量优化批）本地 macOS 全量回归：**329 通过 / 0 失败 / 30 跳过**；PR/CI 以 GitHub Actions 实际结果为准。
-- 本轮（2026-12-30）复跑静态闸：`lint` 487 文件、`docscheck`、`privacy-scan` 1046 文件 0 命中、`arch-map.py --check` 0 失败、`entrypoint-check`、`test-architecture` 50/0 全绿（证据见 §7）。
+- 本轮（2026-12-30）复跑静态闸：`lint` 488 文件、`docscheck`、`privacy-scan` 1049 文件 0 命中、`arch-map.py --check` 0 失败、`entrypoint-check`、`test-architecture` 50/0 全绿（证据见 §7）。
 
 **未做项（摘要，详见 §8 / §9）**：
 - 真实 equal-budget 单 agent 对照 pilot 尚未运行（Quad 优于单 agent **未证明**；目前只有 fake executor harness 证据）。
@@ -281,6 +281,15 @@ fetcher/runner 测试）；真实运行数据积累前，提议质量未经检�
   管理者内省指标；探索者外部提议。反馈环已接线（不再是只写账本）。
 - 自进化边界：提议必须经检查者审查才立项；冻结区不可自动落地；
   校准调整有界可回滚。系统不会未经审查改自己的核心。
+- 自进化二期（2026-12-30）：提案带可证伪实验契约
+  （`flow/evolution_experiment.py`：指标注册表/立项实测基线/
+  护栏/观察窗），landed 后观察窗满自动判
+  confirmed/regressed/inconclusive，fitness 从奖交付改为奖
+  兑现（未验证封顶 0.6、regressed 转负并自动生成回滚提案）；
+  调度 backlog 感知修 discover 结构性饿死（默认节律下先消费
+  提案再生产）；parent_id/variant_note 谱系使反思变体豁免
+  新颖度抑制（每父 ≤3）。真实兑现判定需真实运行数据积累，
+  未实证。
 
 ### 4.7 Swarm 批次 13–70 全量纳入（v6.85.0 能力提升逐项）
 

@@ -215,6 +215,17 @@ def _commit_delegation_wave(ctx: QuadContext, fresh: QuadUnit,
             made = ctx.store.create_children(
                 fresh.unit_id, specs,
                 max_units=QR._unit_total_budget(ctx), append=True)
+            # 动态委派与 Macro 共用契约 finalize（merge 不覆盖既有
+            # 兄弟契约）：本波子 Unit 同样拿到 sibling contracts /
+            # export promises / export deps，不再是二等公民。
+            try:
+                from agent_stack.flow import quad_contracts as QC
+                QC.finalize_contracts(ctx.store, fresh.unit_id, {},
+                                      specs, made, merge=True)
+            except Exception as exc:  # noqa: BLE001  # noqa: swallow（契约区失败留痕，不阻断委派）
+                ctx.store.append_event(fresh.unit_id, {
+                    "event": "unit.contracts.error",
+                    "why": f"{type(exc).__name__}: {exc}"[:240]})
         context = dict(fresh.inherit_context or {})
         context["delegation_waves"] = wave
         context["last_delegation"] = {

@@ -103,7 +103,11 @@ top_keys = set(re.findall(r'^ "(\w+)":', _schema_body, re.M))
 check("schema 只含有消费者的键",
       top_keys == {"verdict", "route_to", "confidence",
                    "evidence_coverage", "uncertainties", "reasons",
-                   "complete", "defects", "suggestions"},
+                   "complete", "defects", "suggestions",
+                   # 条件字段，均有消费者：rebuttal_rulings 被
+                   # quad_rebuttal 消费，prior_defect_status 被
+                   # quad_runner_check 跨轮收敛指标消费。
+                   "rebuttal_rulings", "prior_defect_status"},
       str(sorted(top_keys)))
 check("GATE_HELP 不再教被丢弃的 next_step，改走 suggestions",
       "next_step" not in GATE._GATE_HELP and "suggestions" in GATE._GATE_HELP)

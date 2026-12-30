@@ -1,11 +1,15 @@
-"""提案与发现。
+"""发现（Finding）——探索者交给检查者的**证据包**。
 
-`Proposal` 是自主线内部"要改什么"的形状（v2 已有）。
-`Finding` 是 v3 新增：探索者交给检查者的**证据包**。
+旧 Proposal/Integration 契约已删除（2026-12-30 交互协议深化）：
+全仓零实例化，life 环用裸 dict、autonomy 用 proposal dict，三套
+形状并存只会误导后续 agent 以为字段已被消费。现行两套形状：
+Finding（立项审查材料）+ autonomy proposal dict（入队形状），
+映射在 flow/autonomy_roles.normalize_proposal。
 
-为什么要单独一个契约：v2 的探索者直接把结论塞进 proposal 的 `problem` 字段，
-检查者看到的是"应该加个 X"，看不到"为什么应该""证据在哪""还有什么替代方案"。
-没有证据的判断无法被批判——检查者只能选择相信或不信，而两种都不是审查。
+为什么要单独一个契约：探索者直接把结论塞进 problem 字段，检查者
+看到的是"应该加个 X"，看不到"为什么应该""证据在哪""还有什么替代
+方案"。没有证据的判断无法被批判——检查者只能选择相信或不信，
+而两种都不是审查。
 """
 
 from __future__ import annotations
@@ -13,52 +17,6 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 
 from .base import Contract
-from .enums import Risk
-from .task import Target
-
-
-@dataclass(frozen=True)
-class Proposal(Contract):
-    """一次改动的方案。`kind` 决定走哪条路：
-
-    system   → 白名单动作，执行后跑验证，不看模型判断
-    manual   → 该人来（冻结区/需特权/需决策），不进实现与审计
-    patch    → 常规代码改动，走 沙箱实现 → 盲审 → 风险分级落地
-    """
-
-    kind: str = "patch"
-    problem: str = ""
-    action: str = ""
-    targets: list[Target] = field(default_factory=list)
-    acceptance: list[str] = field(default_factory=list)
-    risk: str = Risk.AUTO.value
-    reason: str = ""
-
-    @classmethod
-    def from_dict(cls, d):
-        from .base import _from_dict
-        if isinstance(d, dict) and isinstance(d.get("targets"), list):
-            d = {**d, "targets": [Target.from_dict(t) if isinstance(t, dict) else t
-                                  for t in d["targets"]]}
-        return _from_dict(cls, d)
-
-
-@dataclass(frozen=True)
-class Integration(Contract):
-    """落地结论。`applied=False` 时 `why` 必须写明原因——
-    "没落地"和"落地失败"是两种不同的结局，只有 `why` 能区分它们。"""
-
-    applied: bool = False
-    files: list[str] = field(default_factory=list)
-    commit: str = ""
-    checkpoint: str = ""
-    risk: str = ""
-    why: str = ""
-
-    @classmethod
-    def from_dict(cls, d):
-        from .base import _from_dict
-        return _from_dict(cls, d)
 
 
 @dataclass(frozen=True)

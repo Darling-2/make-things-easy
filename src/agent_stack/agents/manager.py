@@ -46,7 +46,11 @@ FLOW_SCHEMA = """只输出 JSON：
   ],
   "proposals": [
     {"problem": "要解决什么", "evidence": ["证据"], "proposal": "建议做什么",
-     "expected_benefit": "会好多少", "risks": ["可能弄坏什么"]}
+     "expected_benefit": "会好多少", "risks": ["可能弄坏什么"],
+     "alternatives": ["考虑过的替代方案及为何不选"],
+     "touched_paths": ["预计改动的文件路径"],
+     "effort": "small|medium|large",
+     "new_dimensions": ["本轮新发现的维度（没有可空）"]}
   ]
 }"""
 
@@ -165,9 +169,12 @@ def _proposal_finding(p: dict, index: int, author: str, problem: str) -> Finding
         proposal=str(p.get("proposal") or "").strip()[:1200],
         expected_benefit=str(p.get("expected_benefit") or "").strip()[:600],
         risks=[str(x) for x in (p.get("risks") or [])][:6],
-        alternatives=[],
-        effort="medium",
-        touched_paths=[],
+        alternatives=[str(x) for x in (p.get("alternatives") or [])][:6],
+        effort=(str(p.get("effort") or "medium").strip().lower()
+                if str(p.get("effort") or "").strip().lower()
+                in ("small", "medium", "large") else "medium"),
+        touched_paths=[str(x) for x in (p.get("touched_paths") or [])][:16],
+        new_dimensions=[str(x) for x in (p.get("new_dimensions") or [])][:6],
         created_at=_finding_created_at(),
         author=author,
     )
@@ -183,10 +190,13 @@ def _problem_finding(p: dict, index: int, author: str,
         evidence=[f"{where}：{what}"[:800]],
         proposal=fix[:1200],
         expected_benefit=str(p.get("impact") or "").strip()[:600],
-        risks=[],
-        alternatives=[],
-        effort="medium",
-        touched_paths=[],
+        risks=[str(x) for x in (p.get("risks") or [])][:6],
+        alternatives=[str(x) for x in (p.get("alternatives") or [])][:6],
+        effort=(str(p.get("effort") or "medium").strip().lower()
+                if str(p.get("effort") or "").strip().lower()
+                in ("small", "medium", "large") else "medium"),
+        touched_paths=([str(x) for x in (p.get("touched_paths") or [])][:16]
+                       or ([where.split(":")[0]] if where else [])),
         created_at=_finding_created_at(),
         author=author,
     )

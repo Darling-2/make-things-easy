@@ -6,6 +6,23 @@
 
 格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)。
 
+## [Unreleased] — 2026-12-30（出站 Webhook 通道：默认关闭、HMAC 签名、接入交付终态）
+
+### Added
+- **出站 webhook 通道**（`gateways/external/outbound_webhook.py`，纯 stdlib）：默认 `enabled=false`、配置缺失即关、`AGENT_STACK_WEBHOOK_DISABLE` 紧急开关，关闭时零网络请求。支持多端点、事件订阅（`delivery.finalized` / `topic.succeeded|partial|failed|cancelled` / `*`）、HMAC-SHA256 时间戳签名（`X-Webhook-Signature` 等头）+ ±300s 防重放窗口、稳定 `Idempotency-Key` 与确定性 body、有限指数退避（仅网络/超时/5xx/408/409/425/429，429 尊重 `Retry-After`）、禁跟随重定向与禁环境代理、SSRF 解析后地址分类（回环/私网/链路本地/组播/保留默认拒，`allow_loopback`/`allowed_hosts`/`allowed_cidrs` 例外）、密钥仅 `env:`/`secret:`/`$VAR`/`${VAR}`/裸环境名引用、日志与异常脱敏。
+- **出厂配置与示例**：`config/webhooks.json`（`enabled=false`、空端点，随库入库）与 `config/webhooks.example.json`（含全量字段与 failed-only 端点示例）；`config/README.md` 文件地图登记。
+- **文档**：新增 `docs/OUTBOUND_WEBHOOK_ZH.md`（schema、签名/幂等/重试/SSRF 语义、outbox 衔接、DNS rebinding TOCTOU 等已知边界），登记 `docs/README.md` 索引；更新 `docs/WEBHOOK_REVERSE_PROXY_ZH.md` 状态块与 `docs/STATUS_ZH.md` 顶部速览/§8 口径（原「出站 webhook 未实现」改为已落地但仅 loopback 验证、真实公网端点未联调）。
+- **测试**：`tests/unit/test_outbound_webhook.py`（14 组，loopback `ThreadingHTTPServer` 真投递 + 服务端验签、防重放、幂等/确定性、退避/429、超时、3xx、SSRF/DNS 失败/allowlist、默认关与紧急开关、`config_cli` 集成、脱敏、`default_sink`+outbox 成功/5xx 可重试/401 死信/关闭零网络）；`docs/ARCHITECTURE_ZH.md` §14.1 清单与标题、`docs/TESTING-INVENTORY.md` 同步（unit 303→304、lint 517→518）。
+
+### Changed
+- **配置校验**：`apps/config_cli.py` 把 `webhooks.json` 纳入 `_JSON_CONFIGS`，`validate` 复用通道唯一实现做 fail-closed 校验（非法 URL/明文密钥/未知事件/越界数值/坏 CIDR/重名），`warnings` 独立收集 webhook 未知字段（agents.json 缺失不再短路）。
+- **真实出口接线**：`flow/delivery_dispatch.py::default_sink` 在本地副本与外部 hook 后调用 `_dispatch_webhooks`；成功时 `delivery.sent` 事件追加无密钥的 webhook 摘要，失败时把通道异常的显式 `error_category`/`status_code`/`retry_after` 透传给 `OUTBOX.try_mark_attempt`（可重试留队、不可重试进 dead），失败不写 `delivery.sent`、不假报送达。
+
+### Verification
+- 本机 macOS、系统 `python3`（纯 stdlib，未装依赖）：`PYTHONPATH=src python3 tests/unit/test_outbound_webhook.py` 14 组全通过；受影响既有回归 `test_delivery_dispatch.py`、`test_delivery_outbox.py`、`test_delivery_completeness.py`、`test_config_cli_upgrade.py`、`test_live_proof_webhook_proxy.py` 均通过。
+- 静态闸：`scripts/lint.py` 通过（518 文件）、`scripts/docscheck.py` 计数/引用一致（unit 304、lint 518、跟踪 1144）、`scripts/privacy-scan.py` 1144 文件 0 命中、`scripts/arch-map.py --check` 0 失败、`tests/test-architecture.py` 64/0、`scripts/entrypoint-check.py` 入口清单一致；`agent-stack config validate` 对出厂与示例配置 0 error/0 warning，非法 URL/明文密钥/未知事件/越界/坏 CIDR/重名等负向配置均被拒。
+- **边界**：未重跑全量 `tests/run-local.py`（耗时较长，仅跑上述相关单测与静态闸）；未做真实公网 webhook 端点联调；DNS 解析与连接间 TOCTOU（DNS rebinding）未做连接层 IP 钉扎（见新文档 §7）。
+
 ## [Unreleased] — 2026-12-30（工程收口：路径隔离闸、版本单一事实源扩面、live-proof 复杂度归零）
 
 ### Changed

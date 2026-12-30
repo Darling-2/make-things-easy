@@ -1,0 +1,54 @@
+{
+  "_note": "出站 Webhook 通道示例。复制为 config/webhooks.json 后按需启用；默认 enabled=false，关闭时不发任何网络请求。密钥只允许 env:/secret: 引用，禁止明文。",
+  "schema_version": 1,
+  "enabled": false,
+  "timeout_s": 5.0,
+  "retry": {
+    "max_attempts": 3,
+    "base_delay_s": 0.2,
+    "max_delay_s": 2.0
+  },
+  "ssrf": {
+    "deny_private": true,
+    "allow_loopback": false,
+    "allowed_hosts": [],
+    "allowed_cidrs": []
+  },
+  "endpoints": [
+    {
+      "name": "deliveries",
+      "enabled": true,
+      "url": "https://hooks.example.com/agent-stack/delivery",
+      "secret_ref": "env:AGENT_STACK_WEBHOOK_SECRET",
+      "events": [
+        "delivery.finalized",
+        "topic.succeeded",
+        "topic.partial",
+        "topic.failed",
+        "topic.cancelled"
+      ],
+      "timeout_s": 5.0,
+      "retry": {
+        "max_attempts": 3,
+        "base_delay_s": 0.2,
+        "max_delay_s": 2.0
+      },
+      "ssrf": {
+        "allow_loopback": false,
+        "allowed_hosts": [],
+        "allowed_cidrs": []
+      }
+    },
+    {
+      "name": "failed-only",
+      "enabled": false,
+      "url": "https://hooks.example.org/agent-stack/failed",
+      "secret_ref": "secret:WEBHOOK_SECRET",
+      "events": [
+        "topic.failed",
+        "topic.cancelled"
+      ],
+      "timeout_s": 3.0
+    }
+  ]
+}

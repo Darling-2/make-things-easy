@@ -54,7 +54,8 @@ _DRIVER_TYPES = _CLI_TYPES | {
 _JSON_CONFIGS = ("limits.json", "agents.json", "frozen.json",
                  "runtime.json", "life.json", "models.json",
                  "providers.json", "scheduler.json", "selfheal.json",
-                 "actions.json", "model-limits.json", "rateplan.json")
+                 "actions.json", "model-limits.json", "rateplan.json",
+                 "webhooks.json")
 
 
 def _config_dir(root: Path | None = None) -> Path:
@@ -403,6 +404,22 @@ def _validate_life(life, problems: list[str]) -> None:
     _validate_life_risk_policy(life, problems)
 
 
+def _validate_webhooks(raw, problems: list[str]) -> None:
+    """出站 webhook 配置：非法 URL/明文密钥/未知事件/越界参数 fail-closed。
+
+    校验规则的唯一实现是 gateways.external.outbound_webhook.validate_config
+    （运行时加载复用同一份），这里只做前缀补全与导入失败的显式报错。
+    """
+    try:
+        from agent_stack.gateways.external.outbound_webhook import (
+            validate_config)
+    except Exception as exc:  # noqa: BLE001  # noqa: swallow（校验器不可用本身要报，不假装通过）
+        problems.append(f"config/webhooks.json: 校验器不可用：{exc}")
+        return
+    for problem in validate_config(raw):
+        problems.append(f"config/webhooks.json: {problem}")
+
+
 def _validate_agent_refs(agents: dict, drivers: dict,
                          problems: list[str]) -> None:
     roles = agents.get("roles") or {}
@@ -633,6 +650,8 @@ def validate(root: Path | None = None) -> list[str]:
         _validate_providers(parsed["providers.json"], problems)
     if "life.json" in parsed:
         _validate_life(parsed["life.json"], problems)
+    if "webhooks.json" in parsed:
+        _validate_webhooks(parsed["webhooks.json"], problems)
     _validate_config_schema_files(cfg_dir, parsed, problems)
     _validate_secret_permissions(root, problems)
     return problems
@@ -778,16 +797,27 @@ def warnings(root: Path | None = None) -> list[str]:
     （ApiAgent 读驱动条目顶层 ``mcp``，整个条目即 opts）、cli 驱动
     挂 api 字段、api 驱动 model 留空待选、密钥环境变量历史别名。
     """
+    out: list[str] = []
+    # webhooks 未知字段警告独立于 agents.json 是否存在。
+    wh_path = _config_dir(root) / "webhooks.json"
+    if wh_path.is_file():
+        try:
+            wh_raw = json.loads(wh_path.read_text(encoding="utf-8"))
+            from agent_stack.gateways.external.outbound_webhook import (
+                config_warnings)
+            out.extend(f"config/webhooks.json: {w}"
+                       for w in config_warnings(wh_raw))
+        except (OSError, ValueError):  # noqa: swallow（坏 JSON 由 validate 点名）
+            pass
     path = _config_dir(root) / "agents.json"
     if not path.is_file():
-        return []
+        return out
     try:
         agents = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError):  # noqa: swallow（坏 JSON 由 validate 点名，警告层不重复）
-        return []
+        return out
     if not isinstance(agents, dict):
-        return []
-    out: list[str] = []
+        return out
     if "schema_version" not in agents:
         from agent_stack.agents.shell import AGENTS_SCHEMA_VERSION
         out.append(

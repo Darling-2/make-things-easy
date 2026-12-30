@@ -606,14 +606,44 @@ async function main() {
     throw new Error(`设置页控件缺少规范语义：${JSON.stringify(settingsNav)}`);
   }
   await shot('16-settings');
-  await evalJs("document.querySelector('details.sys-group > summary')?.click()");
-  await sleep(500);
-  const advancedUi = await evalJs(`(() => {
-    const first = document.querySelector('details.sys-group');
-    const row = first ? first.querySelector('.setting-row') : null;
-    return { open: Boolean(first && first.open), rowVisible: Boolean(row && row.getBoundingClientRect().height > 0) };
-  })()`);
-  if (!advancedUi.open || !advancedUi.rowVisible) throw new Error(`展开高级参数失败：${JSON.stringify(advancedUi)}`);
+  // 展开第一组高级参数：以 details.open 为权威状态并做稳定性等待。
+  // 轮询重绘可能恰好在点击瞬间重建 DOM，故允许有限次重试；不再用固定 sleep
+  // 后一次性读取几何高度（关闭的 details 内容在某些 CSS 下仍可能有几何尺寸）。
+  let advancedUi = null;
+  for (let attempt = 0; attempt < 5; attempt++) {
+    await evalJs(`(() => {
+      const d = document.querySelector('details.sys-group');
+      if (d && !d.open) d.querySelector('summary')?.click();
+      return true;
+    })()`);
+    const opened = await waitFor(
+      "(() => { const d = document.querySelector('details.sys-group'); return Boolean(d && d.open); })()",
+      2000,
+    );
+    if (opened) {
+      // 跨一次轮询周期的稳定等待：确认重绘/状态同步后展开没有被重置。
+      await sleep(450);
+      advancedUi = await evalJs(`(() => {
+        const first = document.querySelector('details.sys-group');
+        const row = first ? first.querySelector('.setting-row') : null;
+        const visible = Boolean(row && (
+          (typeof row.checkVisibility === 'function' ? row.checkVisibility() : row.offsetParent !== null)
+          && row.getBoundingClientRect().height > 0
+        ));
+        return {
+          open: Boolean(first && first.open),
+          rowCount: first ? first.querySelectorAll('.setting-row').length : 0,
+          rowVisible: visible,
+          summaryText: (first && first.querySelector('summary .section-title')?.textContent || '').trim(),
+        };
+      })()`);
+      if (advancedUi.open && advancedUi.rowVisible && advancedUi.rowCount > 0) break;
+    }
+    await sleep(200);
+  }
+  if (!advancedUi || !advancedUi.open || !advancedUi.rowVisible || !advancedUi.rowCount) {
+    throw new Error(`展开高级参数失败：${JSON.stringify(advancedUi)}`);
+  }
   await shot('16b-settings-advanced');
 
   console.log('— 新建任务 / 命令面板');

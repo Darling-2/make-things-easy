@@ -4384,6 +4384,12 @@ details.sys-group > summary {
   user-select: none;
 }
 
+/* 折叠时显式隐藏内容：不依赖 UA 的 details 隐藏实现，避免任何内部元素的
+   display 规则（如 .setting-row 的 flex）让关闭分组仍占据几何高度。 */
+details.sys-group:not([open]) > :not(summary) {
+  display: none;
+}
+
 details.sys-group > summary::-webkit-details-marker {
   display: none;
 }

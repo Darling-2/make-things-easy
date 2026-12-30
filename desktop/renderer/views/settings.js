@@ -11,7 +11,8 @@ export function mount(ctx, container) {
   let error = null;
   let lastHash = '';
   let localSettings = { ...((ctx.state.info && ctx.state.info.settings) || {}) };
-  // 高级参数分组默认折叠；用户点开的分组在重绘后保持展开。
+  // 高级参数分组默认折叠；按稳定的分组名（而非会随 schema 顺序变化的下标）记录，
+  // 轮询重绘 / 配置增删导致分组顺序变化时，用户展开的分组仍能正确保持。
   const openGroups = new Set();
   let activeNav = 'sec-desktop';
   const PLATFORM_CN = { darwin: 'macOS', win32: 'Windows', linux: 'Linux' };
@@ -246,7 +247,7 @@ export function mount(ctx, container) {
       const i = idx++;
       const det = h('details', {
         class: 'section sys-group',
-        attrs: { id: `sec-sys-${i}`, ...(openGroups.has(i) ? { open: 'open' } : {}) },
+        attrs: { id: `sec-sys-${i}`, ...(openGroups.has(group) ? { open: 'open' } : {}) },
       },
         h('summary', { class: 'section-head' },
           h('span', { class: 'section-title', text: group }),
@@ -261,9 +262,17 @@ export function mount(ctx, container) {
           h('div', { class: 'setting-ctl' }, limitControl(s)),
         ))),
       );
+      // 点击 summary 时浏览器的默认切换发生在 click 派发之后、toggle 事件之前；
+      // 若此刻轮询重绘，异步 toggle 可能还没把状态写回 openGroups。这里在 click
+      // 阶段就按“点击前的相反状态”同步意图，保证任何后续重建都按用户最新选择展开。
+      det.addEventListener('click', (e) => {
+        if (!e.target.closest('summary')) return;
+        if (det.open) openGroups.delete(group);
+        else openGroups.add(group);
+      });
       det.addEventListener('toggle', () => {
-        if (det.open) openGroups.add(i);
-        else openGroups.delete(i);
+        if (det.open) openGroups.add(group);
+        else openGroups.delete(group);
       });
       out.push(det);
     }
@@ -351,7 +360,8 @@ export function mount(ctx, container) {
       if (el.tagName === 'DETAILS') {
         el.open = true;
         const idx = Number(String(id).replace('sec-sys-', ''));
-        if (Number.isFinite(idx)) openGroups.add(idx);
+        const name = Number.isFinite(idx) ? groups[idx] : '';
+        if (name) openGroups.add(name);
       }
       el.scrollIntoView({ behavior: prefersReducedMotion() ? 'auto' : 'smooth', block: 'start' });
     }

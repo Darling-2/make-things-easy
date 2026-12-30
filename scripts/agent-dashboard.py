@@ -24,6 +24,7 @@ import subprocess
 import sys
 import threading
 import time
+import traceback
 import urllib.parse
 from concurrent.futures import Future
 from datetime import datetime
@@ -1358,52 +1359,42 @@ def install_desktop_lifecycle_hooks(
         try:
             server.shutdown()
         finally:
-            close_server = getattr(server, "server_close", None)
-            if callable(close_server):
-                try:
-                    close_server()
-                except OSError:  # noqa: swallow（退出时套接字关闭失败无需重试）
-                    pass
+            try:
+                server.server_close()
+            except OSError: pass  # noqa: swallow（退出时套接字关闭失败无需重试）
             os._exit(0)
-
     def request_shutdown(reason: str) -> None:
         if stop_event.is_set():
             return
         stop_event.set()
-        hard_exit = threading.Timer(2.0, os._exit, args=(0,))
-        hard_exit.daemon = True
-        hard_exit.start()
-        try:
-            print(f"agent-dashboard: lifecycle shutdown ({reason})",
-                  file=sys.stderr, flush=True)
-        except OSError:  # noqa: swallow（stderr 已关闭时退出优先）
-            pass
+        hard_exit = threading.Timer(1.5, os._exit, args=(0,)); hard_exit.daemon = True; hard_exit.start()
+        try:  # 直接写 fd，避免退出阶段争抢 stderr BufferedWriter 锁
+            os.write(2, f"agent-dashboard: lifecycle shutdown ({reason})\n".encode())
+        except OSError: pass  # noqa: swallow（stderr 已关闭时退出优先）
         threading.Thread(target=exit_now, daemon=True).start()
-
     def watch_stdin_eof() -> None:
         if not watch_stdin:
             return
         try:
-            buffer = getattr(sys.stdin, "buffer", None)
-            if buffer is not None:
-                while buffer.read(1):
-                    pass
-        except OSError:  # noqa: swallow（管道错误等同 EOF）
+            while os.read(sys.stdin.fileno(), 1):
+                pass
+        except (AttributeError, OSError, ValueError):  # noqa: swallow（无 fd/管道错误均按 EOF）
             pass
         request_shutdown("stdin-eof")
-
     def watch_parent_pid() -> None:
-        if parent_pid <= 0:
-            return
-        while not stop_event.wait(0.5):
+        while parent_pid > 0 and not stop_event.wait(0.5):
             if _parent_gone(parent_pid):
                 request_shutdown("parent-exited")
                 return
-
     if watch_stdin:
         threading.Thread(target=watch_stdin_eof, daemon=True).start()
     if parent_pid > 0:
         threading.Thread(target=watch_parent_pid, daemon=True).start()
+    if os.name != "nt" and hasattr(signal, "pthread_sigmask"):
+        try:  # 继承的阻塞掩码会让 SIGTERM 处理器永不执行
+            signal.pthread_sigmask(signal.SIG_UNBLOCK, (signal.SIGTERM, signal.SIGINT))
+        except (ValueError, OSError):  # noqa: swallow（无法改掩码时仍注册处理器）
+            pass
 
     def handle_signal(signum: int, _frame) -> None:
         request_shutdown(f"signal-{signum}")
@@ -1411,8 +1402,7 @@ def install_desktop_lifecycle_hooks(
     for sig in (signal.SIGTERM, signal.SIGINT):
         try:
             signal.signal(sig, handle_signal)
-        except (ValueError, OSError):  # noqa: swallow（非主线程时保留默认行为）
-            pass
+        except (ValueError, OSError): pass  # noqa: swallow（非主线程时保留默认行为）
     return stop_event
 
 
@@ -1479,20 +1469,29 @@ def main() -> int:
     lifecycle_enabled = args.parent_pid > 0 or args.watch_stdin
     if lifecycle_enabled:
         install_desktop_lifecycle_hooks(
-            srv,
-            parent_pid=args.parent_pid,
-            watch_stdin=args.watch_stdin,
+            srv, parent_pid=args.parent_pid, watch_stdin=args.watch_stdin
         )
 
+    exit_code = 0
     try:
         srv.serve_forever()
     except KeyboardInterrupt:  # noqa: swallow（Ctrl-C 收尾：HTTP 服务正常退出，不该甩 traceback）
         pass
+    except Exception:  # noqa: BLE001（启用看门狗时也不能让 finalization 与读线程抢锁）
+        exit_code = 1
+        traceback.print_exc()
     finally:
-        close_server = getattr(srv, "server_close", None)
-        if callable(close_server):
-            close_server()
-    return 0
+        try:
+            (getattr(srv, "server_close", None) or (lambda: None))()
+        except OSError: pass  # noqa: swallow（退出时套接字关闭失败无需重试）
+        if lifecycle_enabled:
+            for stream in (sys.stdout, sys.stderr):
+                try:
+                    stream.flush()
+                except (OSError, ValueError): pass  # noqa: swallow（管道关闭时退出优先）
+            os._exit(exit_code)
+
+    return exit_code
 
 
 if __name__ == "__main__":

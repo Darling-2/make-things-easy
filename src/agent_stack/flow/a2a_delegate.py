@@ -291,7 +291,24 @@ def build_prompt(unit, *, role: str = "") -> str:
         value = redact(str(spec.get(key) or "").strip())
         if value:
             lines.append(f"## {title}\n{value[:2000]}")
+    # 验收命令/rubric/写集必须给远端：此前只带 deliverable/
+    # acceptance/interface，远端不知道验收命令与接口细节，回来被
+    # checker 按完整合同判，信息不对称。
+    for key, title in (("verify_commands", "验收命令（控制面会真实执行）"),
+                       ("rubric", "证据核验清单 rubric"),
+                       ("write_set", "写集（软分工）")):
+        value = spec.get(key)
+        if value:
+            lines.append(
+                f"## {title}\n"
+                + redact(json.dumps(value, ensure_ascii=False,
+                                    default=str))[:2000])
     inherit = getattr(unit, "inherit_context", None) or {}
+    child_contract = inherit.get("child_contract") if isinstance(
+        inherit, dict) else None
+    if child_contract:
+        lines.append("## 父树契约 child_contract\n" + redact(json.dumps(
+            child_contract, ensure_ascii=False, default=str))[:2000])
     if isinstance(inherit, dict) and inherit:
         # 外发前脱敏：敏感键整值打码、密钥形状 redact（与账本
         # 同口径），此前原样截 3000 字外发与模块头承诺不符。

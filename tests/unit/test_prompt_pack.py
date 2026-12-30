@@ -512,7 +512,7 @@ class FeedbackRenderTest(unittest.TestCase):
                        "blocker/correctness", "python -m pytest",
                        "补一个空输入单测", "并发路径未覆盖",
                        "待补证缺陷", "感觉不够好", "route_to",
-                       "不自动换人"):
+                       "先遣侦察"):
             self.assertIn(needle, text)
         ids = [d["defect_id"] for d in defects]
         self.assertEqual(len(ids), len(set(ids)))
@@ -750,6 +750,238 @@ class MaterialContractTest(unittest.TestCase):
         for marker in ("ACCEPT-MARKER", "NONGOAL-MARKER",
                        "ASSUME-MARKER", "DOD-MARKER"):
             self.assertIn(marker, text)
+
+
+
+class ConvergenceFingerprintTest(unittest.TestCase):
+    """批A：指纹去轮次 / objective 反馈合并 / verify 摘录 / 锚点降级。"""
+
+    def test_same_defect_across_rounds_same_fingerprint(self):
+        from agent_stack.flow import feedback_render as FR
+        v1 = {"reasons": ["不行"], "issues": [
+            {"where": "src/a.py:10", "what": "空指针", "fix": "加判空",
+             "severity": "blocker", "category": "correctness"}]}
+        v2 = {"reasons": ["还是不行"], "issues": [
+            {"where": "src/a.py:10", "what": "空指针", "fix": "加判空",
+             "severity": "major", "category": "correctness"}]}
+        d1 = FR.annotate_defects(v1, gate="E1", round_no=1)
+        d2 = FR.annotate_defects(v2, gate="E1", round_no=2)
+        self.assertNotEqual(d1[0]["defect_id"], d2[0]["defect_id"])
+        self.assertEqual(FR.feedback_fingerprint(v1, d1),
+                         FR.feedback_fingerprint(v2, d2))
+
+    def test_different_defect_different_fingerprint(self):
+        from agent_stack.flow import feedback_render as FR
+        a = [{"where": "a.py", "what": "x", "fix": "y", "category": "c"}]
+        b = [{"where": "b.py", "what": "x", "fix": "y", "category": "c"}]
+        self.assertNotEqual(FR.feedback_fingerprint({}, a),
+                            FR.feedback_fingerprint({}, b))
+
+    def test_anchor_unverified_defect_is_vague_not_must(self):
+        from agent_stack.flow import feedback_render as FR
+        verdict = {"issues": [
+            {"where": "src/ghost.py:99", "what": "编造", "fix": "改它",
+             "anchor_unverified": True}]}
+        defects = FR.annotate_defects(verdict, gate="E1", round_no=1)
+        must, vague = FR.split_defects(defects)
+        self.assertEqual(must, [])
+        self.assertEqual(len(vague), 1)
+        text = FR.render_feedback(verdict, defects=defects)
+        self.assertIn("待补证", text)
+        self.assertIn("疑似编造位置", text)
+
+    def test_verification_feedback_merges_not_overwrites(self):
+        from agent_stack.flow.quad_runner_waves import (
+            _write_verification_feedback)
+        with tempfile.TemporaryDirectory() as td:
+            node = Path(td)
+            fb = node / "task_feedback"
+            fb.mkdir(parents=True)
+            (fb / "executor-t1.json").write_text(json.dumps({
+                "kind": "checker_rework", "feedback": "必修缺陷 X",
+                "attempt_level": 2, "fresh_session": True,
+                "defect_ids": ["E1-r1-1-abcdef01"]}), encoding="utf-8")
+            _write_verification_feedback(
+                node, "executor",
+                [{"task_id": "t1", "status": "needs_review"}],
+                {"t1": {"verify": "✗ pytest rc=1 AssertionError"}})
+            data = json.loads((fb / "executor-t1.json").read_text(
+                encoding="utf-8"))
+            self.assertEqual(data["attempt_level"], 2)
+            self.assertTrue(data["fresh_session"])
+            self.assertEqual(data["defect_ids"], ["E1-r1-1-abcdef01"])
+            self.assertIn("必修缺陷 X", data["feedback"])
+            self.assertIn("客观验收失败证据", data["feedback"])
+            self.assertIn("AssertionError", data["feedback"])
+
+    def test_decision_gate_default_on_and_question_roundtrip(self):
+        from agent_stack.flow import decision_gate as DG
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("AGENT_STACK_DECISION_GATE", None)
+            self.assertTrue(DG.wiring_enabled())
+        with mock.patch.dict(os.environ,
+                             {"AGENT_STACK_DECISION_GATE": "off"}):
+            self.assertFalse(DG.wiring_enabled())
+        with tempfile.TemporaryDirectory() as td:
+            life = Path(td)
+            created = DG.gate_from_question(
+                "用哪个数据库？", topic="t", unit_id="root",
+                task_id="t1", asked_by="executor", life=life)
+            gate = created["gate"]
+            self.assertEqual(gate["kind"], "question")
+            again = DG.gate_from_question(
+                "用哪个数据库？", topic="t", unit_id="root",
+                task_id="t1", asked_by="executor", life=life)
+            self.assertEqual(again["result"], "already")
+            ok, gates = DG.can_advance(topic="t", unit_id="root",
+                                       life=life)
+            self.assertFalse(ok)
+            DG.resolve_gate(gate["gate_id"], "provided", by="human",
+                            note="用 SQLite", life=life)
+            answers = DG.resolved_answers(topic="t", unit_id="root",
+                                          life=life)
+            self.assertEqual(len(answers), 1)
+            self.assertEqual(answers[0]["note"], "用 SQLite")
+            self.assertEqual(answers[0]["option"], "provided")
+
+    def test_route_to_note_promises_scout(self):
+        from agent_stack.flow import feedback_render as FR
+        route, valid, note = FR.route_note({"route_to": "explorer"})
+        self.assertTrue(valid)
+        self.assertIn("先遣侦察", note)
+
+    def test_child_context_drops_layer_local_keys(self):
+        from agent_stack.store.quad_children import (
+            _LAYER_LOCAL_CONTEXT_KEYS)
+        for key in ("sibling_contracts", "export_promises",
+                    "child_deliverables", "partial_delivery",
+                    "parent_brief", "child_contract"):
+            self.assertIn(key, _LAYER_LOCAL_CONTEXT_KEYS)
+        self.assertNotIn("root_goal", _LAYER_LOCAL_CONTEXT_KEYS)
+        self.assertNotIn("human_directives", _LAYER_LOCAL_CONTEXT_KEYS)
+
+    def test_dependency_contract_carries_provider_semantics(self):
+        from agent_stack.flow.quad_contracts import build_bundle
+        children = [
+            {"name": "api", "goal": "做接口", "deliverable": "api.py",
+             "interface": "GET /x", "acceptance": "200",
+             "write_set": ["api.py"]},
+            {"name": "ui", "goal": "做页面", "depends_on": ["api"],
+             "consume_exports": [{"from": "api", "key": "api-spec",
+                                  "expected_port_sha256": "abc123"}]},
+        ]
+        bundle = build_bundle({}, children, [])
+        dep = [c for c in bundle["contracts"]
+               if c.get("kind") == "dependency"]
+        self.assertEqual(len(dep), 1)
+        self.assertEqual(dep[0]["provider_deliverable"], "api.py")
+        self.assertEqual(dep[0]["provider_interface"], "GET /x")
+        consume = bundle["consume_by_child"]["ui"][0]
+        self.assertEqual(consume["expected_port_sha256"], "abc123")
+
+    def test_minor_defect_not_must_and_rulings_rendered(self):
+        from agent_stack.flow import feedback_render as FR
+        verdict = {"issues": [
+            {"where": "a.py:1", "what": "命名", "fix": "改名",
+             "severity": "minor"}],
+            "rebuttal_rulings": [
+                {"defect_id": "E1-r1-1-aaaa1111", "ruling": "upheld",
+                 "reason": "证据不成立"}]}
+        defects = FR.annotate_defects(verdict, gate="E1", round_no=1)
+        must, vague = FR.split_defects(defects)
+        self.assertEqual(must, [])
+        text = FR.render_feedback(verdict, defects=defects)
+        self.assertIn("申辩裁决", text)
+        self.assertIn("证据不成立", text)
+        self.assertIn("不要重复申辩", text)
+
+    def test_convergence_metrics_counts(self):
+        from agent_stack.flow.quad_runner_check import (
+            _convergence_metrics)
+        prior = [{"where": "a.py", "what": "x", "fix": "y"},
+                 {"where": "b.py", "what": "x", "fix": "y"}]
+        verdict = {"issues": [
+            {"where": "a.py", "what": "x", "fix": "y"},
+            {"where": "c.py", "what": "x", "fix": "y"}]}
+        m = _convergence_metrics(prior, verdict)
+        self.assertEqual(m, {"prior": 2, "fixed": 1,
+                             "persistent": 1, "new": 1})
+
+    def test_compact_context_structured_shrink_keeps_risks(self):
+        unit = _unit(inherit_context={
+            "parent_brief": {
+                "summary": "长" * 3000,
+                "risks": ["风险一"],
+                "open_questions": ["未决一"],
+                "decisions": ["决策一"],
+                "files": [{"path": f"f{i}.py"} for i in range(50)],
+            },
+            "human_directives": "必须保留",
+        })
+        text = PP.compact_context(unit, field_limit=1200,
+                                  total_limit=4000)
+        data = json.loads(text)  # 必须是合法 JSON，不是截断字符串
+        brief = data["parent_brief"]
+        self.assertIsInstance(brief, dict)
+        self.assertEqual(brief["risks"], ["风险一"])
+        self.assertEqual(brief["open_questions"], ["未决一"])
+        self.assertEqual(data["human_directives"], "必须保留")
+        # 优先级顺序：human_directives 在 parent_brief 之后按表序，
+        # 且输出不被字母序打乱（root/parent 优先键在前）
+        self.assertLess(text.index("parent_brief"),
+                        text.index("human_directives"))
+
+    def test_compact_context_skips_oversized_keeps_small(self):
+        unit = _unit(inherit_context={
+            "parent_brief": {"summary": "长" * 5000},
+            "decision_answers": [{"gate_id": "g1", "note": "答案"}],
+        })
+        text = PP.compact_context(unit, field_limit=6000,
+                                  total_limit=900)
+        data = json.loads(text)
+        self.assertIn("decision_answers", data)
+
+    def test_manager_finding_passthrough_fields(self):
+        from agent_stack.agents.manager import FLOW_SCHEMA, to_findings
+        self.assertIn("alternatives", FLOW_SCHEMA)
+        self.assertIn("touched_paths", FLOW_SCHEMA)
+        report = {"proposals": [{
+            "problem": "p", "evidence": ["e"], "proposal": "做",
+            "expected_benefit": "好", "risks": ["r"],
+            "alternatives": ["备选"], "touched_paths": ["a.py"],
+            "effort": "large", "new_dimensions": ["新维度"]}]}
+        findings = to_findings(report, author="manager")
+        self.assertEqual(findings[0].alternatives, ["备选"])
+        self.assertEqual(findings[0].touched_paths, ["a.py"])
+        self.assertEqual(findings[0].effort, "large")
+        self.assertEqual(findings[0].new_dimensions, ["新维度"])
+
+    def test_dead_proposal_contracts_removed(self):
+        import agent_stack.contracts as C
+        self.assertFalse(hasattr(C, "Proposal"))
+        self.assertFalse(hasattr(C, "Integration"))
+        self.assertTrue(hasattr(C, "Finding"))
+
+    def test_shrink_list_fair_share_keeps_all_children(self):
+        unit = _unit(inherit_context={"child_deliverables": [
+            {"goal": "frontend", "summary": "长" * 2000},
+            {"goal": "backend", "summary": "长" * 2000},
+        ]})
+        text = PP.compact_context(unit, field_limit=1200,
+                                  total_limit=4000)
+        data = json.loads(text)
+        goals = [c.get("goal") for c in data["child_deliverables"]
+                 if isinstance(c, dict)]
+        self.assertEqual(goals, ["frontend", "backend"])
+
+    def test_verify_excerpt_keeps_head_and_tail(self):
+        from agent_stack.flow.workspace import _verify_excerpt
+        body = "HEAD-MARKER\n" + ("x" * 5000) + "\nTAIL file.py:42 Error"
+        out = _verify_excerpt(body, limit=2000)
+        self.assertIn("HEAD-MARKER", out)
+        self.assertIn("TAIL file.py:42", out)
+        self.assertIn("中间省略", out)
+        self.assertLessEqual(len(out), 2100)
 
 
 if __name__ == "__main__":

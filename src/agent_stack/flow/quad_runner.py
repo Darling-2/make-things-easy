@@ -124,7 +124,9 @@ from agent_stack.flow.quad_runner_check import (  # noqa: F401  再导出：既�
     _primary_producer, _available_model_families, _dispatch_checker,
     _attempt_fenced, _check_policy, _merge_check_record,
     _record_check_calibration, _record_check_feedback, _check_with_rebuttal,
-    _check_apply_rebuttals, _check_normalize, _check_defect_fp, _check_report,
+    _check_apply_rebuttals, _anchor_check_defects, _check_normalize,
+    _prior_defects_section, _convergence_metrics,
+    _check_defect_fp, _check_report,
     _check, _reject, _refund_vague_round, _record_forced_reject,
     _record_verdict_no_round, _bump_round, _review_targets,
     _merge_task_result, _expand_rework_targets, _task_rework_note,
@@ -280,6 +282,49 @@ def _handle_commit_failure(ctx: QuadContext, u: QuadUnit, task: dict,
     raise QuadInfra(f"{task['id']} 提交失败：{detail[:200]}")
 
 
+def _route_scout(ctx: QuadContext, u: QuadUnit, role: str, task: dict,
+                 feedback_text: str, wt: Path) -> str:
+    """route_to 先遣侦察：checker 指名 explorer/planner 时真消费。
+
+    此前 route_to 只记账 consumed=False，缺陷根因是缺调研时 executor
+    仍硬改空转。现在返工会话前先派指名工种做只读侦察（不改产物），
+    结论注入返工反馈上下文；原生产者仍交付、仍过同一闸门复判，
+    生产/判断分离与预算结算不变（侦察会话走 _run_session 计量）。
+    侦察失败不阻断返工，留痕后按原反馈继续。
+    """
+    try:
+        data = json.loads(feedback_text) if feedback_text.strip() else {}
+    except ValueError:
+        return feedback_text
+    route = str((data or {}).get("route_to_next") or "")
+    if route not in ("explorer", "planner") or route == role:
+        return feedback_text
+    feedback = str(data.get("feedback") or feedback_text)
+    scout_prompt = (
+        f"你是 {route} 先遣侦察。检查者判定返工根因是缺{route}工种，"
+        "请只做调研/重规划，不要修改任何产物文件。\n"
+        f"Unit 目标：{u.goal}\nTask 目标：{task.get('goal', '')}\n"
+        f"交付物：{task.get('deliverable', '')}\n\n"
+        f"检查者反馈：\n{feedback[:6000]}\n\n"
+        "输出：根因假设、已核实的事实（带文件:行号/证据）、"
+        "建议的修复路线与风险。控制面会把你的结论交给原生产者返工。")
+    try:
+        out, _model = _run_session(ctx, ctx.store.load(u.unit_id), route,
+                                   scout_prompt, wt, "", task=task,
+                                   fresh=True)
+    except Exception as exc:  # noqa: BLE001  # noqa: swallow（侦察失败不阻断返工，留痕继续）
+        ctx.store.append_event(u.unit_id, {
+            "event": "unit.rework.route_to_scout_failed",
+            "route_to": route, "task_id": task.get("id"),
+            "why": f"{type(exc).__name__}: {exc}"[:240]})
+        return feedback_text
+    ctx.store.append_event(u.unit_id, {
+        "event": "unit.rework.route_to_consumed", "route_to": route,
+        "task_id": task.get("id"), "consumed": True})
+    return (feedback_text + "\n\n【route_to 先遣侦察结论（"
+            + route + "）】\n" + str(out or "")[:4000] + "\n")
+
+
 def _run_shared_task(ctx: QuadContext, u: QuadUnit, role: str, task: dict,
                      base_ref: str, feedback_root: Path, wt: Path,
                      verify_timeout_s: int = 120, *, isolated: bool = False,
@@ -296,6 +341,7 @@ def _run_shared_task(ctx: QuadContext, u: QuadUnit, role: str, task: dict,
     feedback_file = feedback_root / f"{role}-{task['id']}.json"
     feedback_text = (feedback_file.read_text(encoding="utf-8", errors="replace")
                      if feedback_file.is_file() else "")
+    feedback_text = _route_scout(ctx, u, role, task, feedback_text, wt)
     current = ctx.store.load(u.unit_id)
     prompt = _task_prompt(ctx, current, role, task, feedback_text)
     from agent_stack.flow import prompt_pack as PP
@@ -914,15 +960,48 @@ def _tree_fingerprint(ctx: QuadContext) -> tuple:
 
 
 
+def _inject_decision_answers(ctx: QuadContext, u: QuadUnit) -> None:
+    """裁决答案回注：resolved gate 的 question/option/note 进上下文。
+
+    按 gate_id 去重，只在有新答案时写 unit（CAS 冲突静默跳过，
+    下一拍再注入）；prompt_pack 优先级表含 decision_answers，
+    派发 prompt 真正带上人的裁决，而不是只放行不传话。
+    """
+    from agent_stack.flow import decision_gate as DG
+    try:
+        answers = DG.resolved_answers(topic=ctx.topic, unit_id=u.unit_id)
+    except Exception:  # noqa: swallow（答案读不到不阻断派发，阻塞判定已 fail-closed）
+        return
+    if not answers:
+        return
+    fresh = ctx.store.load(u.unit_id)
+    merged = dict(fresh.inherit_context or {})
+    existing = [a for a in (merged.get("decision_answers") or [])
+                if isinstance(a, dict)]
+    known = {str(a.get("gate_id") or "") for a in existing}
+    new = [a for a in answers if a["gate_id"] not in known]
+    if not new:
+        return
+    merged["decision_answers"] = (existing + new)[-12:]
+    try:
+        ctx.store.update(u.unit_id, expected_rev=fresh.rev,
+                         inherit_context=merged)
+    except RuntimeError:  # noqa: swallow（CAS 冲突下一拍再注入）
+        return
+    ctx.store.append_event(u.unit_id, {
+        "event": "unit.decision_gate.answers_injected",
+        "gate_ids": [a["gate_id"] for a in new]})
+
+
 def _filter_decision_gated(ctx: QuadContext,
                            ready: list[QuadUnit]) -> tuple[list, list]:
-    """推进安全点咨询 decision gate（AGENT_STACK_DECISION_GATE 开时）。
+    """推进安全点咨询 decision gate（默认开，显式 off 才关）。
 
     pending gate 挡对应 unit 派发：不判失败、不起会话不烧预算，
     只留痕事件（同组 gate 重复咨询不重复写事件防刷账）；裁决后
-    谓词自动放行，下一拍恢复推进，无需额外唤醒。开关关时原样
-    返回 ready，行为与接线前逐字节一致。gate 账本读失败时
-    fail-closed 挡全部 ready 并留痕——裁决面坏了不能假装没人挡。
+    谓词自动放行且裁决答案回注 inherit_context.decision_answers，
+    下一拍 prompt 带上。gate 账本读失败时 fail-closed 挡全部
+    ready 并留痕——裁决面坏了不能假装没人挡。
     返回 (可派发, [(unit, gates), ...])。
     """
     from agent_stack.agents import tool_approval as TA
@@ -948,6 +1027,7 @@ def _filter_decision_gated(ctx: QuadContext,
             ok, gates = False, [{"gate_id": "", "question":
                                  f"gate 账本读取失败：{exc}"}]
         if ok:
+            _inject_decision_answers(ctx, u)
             allowed.append(u)
             continue
         blocked.append((u, gates))

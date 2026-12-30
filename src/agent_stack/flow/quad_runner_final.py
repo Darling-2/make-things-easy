@@ -175,7 +175,11 @@ def _normalize_panel_issues(v) -> list:
             issues.append({
                 "where": str(getattr(d, "where", "") or ""),
                 "what": str(getattr(d, "what", "") or ""),
-                "fix": str(getattr(d, "fix", "") or "")})
+                "fix": str(getattr(d, "fix", "") or ""),
+                "severity": str(getattr(d, "severity", "") or "blocker"),
+                "category": str(getattr(d, "category", "") or ""),
+                "repro": dict(getattr(d, "repro", None) or {}),
+                "target_task": str(getattr(d, "target_task", "") or "")})
     return issues
 
 
@@ -207,6 +211,10 @@ def _panel_verdict(result, reason: str, crash: str) -> tuple[dict, bool, bool]:
         "infra": infra,
         "reasons": _panel_reasons(v, result),
         "issues": _normalize_panel_issues(v),
+        "suggestions": list(getattr(v, "suggestions", None) or []),
+        "uncertainties": list(getattr(v, "uncertainties", None) or []),
+        "route_to": str(getattr(v, "route_to", "") or ""),
+        "evidence_coverage": getattr(v, "evidence_coverage", None),
         "confidence": getattr(v, "confidence", None),
         "auditor_model": str(getattr(v, "auditor_model", "") or ""),
         "cross_family": bool(getattr(v, "cross_family", False)),

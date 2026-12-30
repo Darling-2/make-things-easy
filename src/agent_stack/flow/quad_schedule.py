@@ -191,6 +191,35 @@ def _blockers_for_unit(ctx: QuadContext, u: QuadUnit,
     return blockers
 
 
+def _inject_ready_exports(ctx: QuadContext, u: QuadUnit) -> None:
+    """READY 导出载荷注入消费者 inherit_context.ready_exports。
+
+    只在载荷集合变化时写（去重比对），避免每拍刷新都写 unit。
+    """
+    if not (u.inherit_context or {}).get("export_deps"):
+        return
+    try:
+        from agent_stack.flow import quad_contracts as QC
+        payloads = QC.ready_export_payloads(ctx.store, u)
+    except Exception:  # noqa: swallow（载荷读不到不阻断调度，等待判定已 fail-closed）
+        return
+    if not payloads:
+        return
+    fresh = ctx.store.load(u.unit_id)
+    merged = dict(fresh.inherit_context or {})
+    if merged.get("ready_exports") == payloads:
+        return
+    merged["ready_exports"] = payloads
+    try:
+        ctx.store.update(u.unit_id, expected_rev=fresh.rev,
+                         inherit_context=merged)
+    except RuntimeError:  # noqa: swallow（CAS 冲突下一拍再注入）
+        return
+    ctx.store.append_event(u.unit_id, {
+        "event": "unit.export.ready_injected",
+        "keys": [p["key"] for p in payloads]})
+
+
 def _refresh_schedule(ctx: QuadContext) -> None:
     units = ctx.store.list()
     by_id = {u.unit_id: u for u in units}
@@ -202,6 +231,9 @@ def _refresh_schedule(ctx: QuadContext) -> None:
         if blockers is None:
             continue
         state = ScheduleState.BLOCKED.value if blockers else ScheduleState.READY.value
+        if not blockers:
+            _inject_ready_exports(ctx, u)
+            u = ctx.store.load(u.unit_id)
         if u.schedule_state != state or u.blocked_by != blockers:
             was_blocked = u.schedule_state == ScheduleState.BLOCKED.value
             u = ctx.store.update(u.unit_id, expected_rev=u.rev,

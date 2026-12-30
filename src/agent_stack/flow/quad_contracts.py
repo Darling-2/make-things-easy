@@ -108,6 +108,10 @@ def _bundle_exports(specs: list[dict], name_to_id: dict[str, str]
                                or item.get("version") or "")
                 if expected:
                     dep["expected_version"] = expected
+                expected_port = str(
+                    item.get("expected_port_sha256") or "")
+                if expected_port:
+                    dep["expected_port_sha256"] = expected_port
                 consume_by_child.setdefault(uid, []).append(dep)
     return exports, consume_by_child
 
@@ -136,7 +140,13 @@ def _wire_export_consumers(exports: list[dict],
 
 def _add_dependency_contracts(specs: list[dict], name_to_id: dict[str, str],
                               contracts: list[dict]) -> None:
-    """兄弟依赖默认生成一条接口契约（仅接口可见）。"""
+    """兄弟依赖默认生成一条接口契约，带 provider 接口语义。
+
+    此前只有 dep 桩（provider/consumer/interface_name），消费者看不到
+    上游到底交什么；现在从 provider spec 复制 deliverable/interface/
+    acceptance/write_set 摘要，消费者能按接口提前开工。
+    """
+    by_uid = {_child_uid(spec, name_to_id): spec for spec in specs}
     for spec in specs:
         name = _name(spec)
         uid = _child_uid(spec, name_to_id)
@@ -147,11 +157,20 @@ def _add_dependency_contracts(specs: list[dict], name_to_id: dict[str, str],
             if any(c.get("provider_id") == provider and c.get("consumer_id") == uid
                    for c in contracts):
                 continue
+            provider_spec = by_uid.get(provider) or {}
             contracts.append({
                 "provider_id": provider, "consumer_id": uid,
                 "interface_name": f"dep:{name or uid}", "version": "1",
                 "kind": "dependency", "key": AGC.contract_key(
                     provider, uid, f"dep:{name or uid}"),
+                "provider_deliverable": str(
+                    provider_spec.get("deliverable") or "")[:500],
+                "provider_interface": str(
+                    provider_spec.get("interface") or "")[:500],
+                "provider_acceptance": str(
+                    provider_spec.get("acceptance") or "")[:500],
+                "provider_write_set": list(
+                    provider_spec.get("write_set") or [])[:16],
             })
 
 
@@ -198,11 +217,39 @@ def _finalize_child_context(qs: QuadStore, parent_id: str, uid: str,
 
 
 def finalize_contracts(qs: QuadStore, parent_id: str, decision: dict,
-                       children: list[dict], made: list) -> dict:
-    """写父级 contracts/ 并把兄弟接口/导出承诺挂到各子 Unit inherit_context。"""
+                       children: list[dict], made: list, *,
+                       merge: bool = False) -> dict:
+    """写父级 contracts/ 并把兄弟接口/导出承诺挂到各子 Unit inherit_context。
+
+    merge=True（动态委派波次）：与既有 bundle 合并而非覆盖——Macro
+    兄弟契约不能被执行期新波次冲掉。契约按三元组、exports 按
+    (provider,key) 去重合并，版本沿用既有 bundle。
+    """
     bundle = build_bundle(decision, children, made)
-    saved = qs.write_contract_bundle(
-        parent_id, bundle["contracts"], version=1, exports=bundle["exports"])
+    if merge:
+        existing = qs.read_contract_bundle(parent_id) or {}
+        old_contracts = [c for c in (existing.get("contracts") or [])
+                         if isinstance(c, dict)]
+        triples = {_contract_triple(c) for c in old_contracts}
+        contracts = old_contracts + [
+            c for c in bundle["contracts"]
+            if _contract_triple(c) not in triples]
+        old_exports = [e for e in (existing.get("exports") or [])
+                       if isinstance(e, dict)]
+        export_keys = {(str(e.get("provider_id") or ""),
+                        str(e.get("key") or "")) for e in old_exports}
+        exports = old_exports + [
+            e for e in bundle["exports"]
+            if (str(e.get("provider_id") or ""),
+                str(e.get("key") or "")) not in export_keys]
+        version = int(existing.get("version") or 1)
+        saved = qs.write_contract_bundle(
+            parent_id, contracts, version=version, exports=exports)
+        bundle = {**bundle, "contracts": contracts, "exports": exports}
+    else:
+        saved = qs.write_contract_bundle(
+            parent_id, bundle["contracts"], version=1,
+            exports=bundle["exports"])
     name_to_id = bundle["name_to_id"]
     made_by_id = {u.unit_id: u for u in made}
     for spec in children:
@@ -686,6 +733,35 @@ def _one_dep_satisfied(qs: QuadStore, unit, dep_id: str, dep: dict) -> bool:
     return record is not None and _dep_record_version_ok(dep, record)
 
 
+def ready_export_payloads(qs: QuadStore, unit) -> list[dict]:
+    """已 READY 且版本/指纹匹配的导出载荷（artifact/sha256/port）。
+
+    此前调度只用 READY 解除等待，不把产物路径与指纹给消费者——
+    消费者只知道"可以开工了"，不知道产物在哪。现在推进安全点把
+    本清单注入 inherit_context.ready_exports，prompt 直接可见。
+    """
+    out = []
+    for dep in ((unit.inherit_context or {}).get("export_deps") or []):
+        if not isinstance(dep, dict):
+            continue
+        dep_id = str(dep.get("from") or "")
+        record = qs.export_ready(dep_id, str(dep.get("key") or ""),
+                                 unit.unit_id)
+        if record is None or not _dep_record_version_ok(dep, record):
+            continue
+        payload = dict(record.get("payload") or {})
+        out.append({
+            "from": dep_id, "key": str(dep.get("key") or ""),
+            "artifact": str(payload.get("artifact") or ""),
+            "sha256": str(payload.get("sha256") or ""),
+            "bytes": payload.get("bytes"),
+            "version": str(payload.get("version") or ""),
+            "port_sha256": str(payload.get("port_sha256") or ""),
+            "producer_task": str(payload.get("producer_task") or ""),
+        })
+    return out
+
+
 def export_dep_satisfied(qs: QuadStore, unit, dep_id: str) -> bool:
     """早发布消费：unit 对 dep_id 的承诺接口全部 READY 即可提前解除等待。"""
     deps = [x for x in ((unit.inherit_context or {}).get("export_deps") or [])
@@ -696,7 +772,8 @@ def export_dep_satisfied(qs: QuadStore, unit, dep_id: str) -> bool:
 
 
 __all__ = [
-    "MAX_CR_ROUNDS", "build_bundle", "finalize_contracts", "submit_contract_cr",
+    "MAX_CR_ROUNDS", "build_bundle", "finalize_contracts",
+    "ready_export_payloads", "submit_contract_cr",
     "resolve_contract_cr", "process_contract_crs", "pending_cr_text",
     "publish_unit_exports", "export_dep_satisfied", "cr_id_for",
 ]

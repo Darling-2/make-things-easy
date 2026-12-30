@@ -146,7 +146,8 @@ def _commit_staged_if_pending(ctx: QuadContext, u: QuadUnit, agg: Path,
 def _build_assembler_prompt(agg: Path, u: QuadUnit, *, human: str,
                             brief_block: str, feedback_text: str,
                             fact_boundary: str, pending_note: str,
-                            has_pending: bool):
+                            has_pending: bool,
+                            evidence_text: str = ""):
     from agent_stack.flow import prompt_pack as PP
     assembler_full = (
         pending_note +
@@ -181,7 +182,15 @@ def _build_assembler_prompt(agg: Path, u: QuadUnit, *, human: str,
                                  "冲突时以事实为准并写明）：\n" + QR._cap(human, 1500))
         assembly_mode = "files"
     else:
+        # inline 通道读不了文件：evidence 必须内联，否则 api/http
+        # assembler 只能凭目标编汇总（此前正是如此）。紧凑版与文件
+        # 模式 evidence.json 同源，截断留痕由 compact_evidence_text。
         assembler_prompt = assembler_full
+        if evidence_text:
+            assembler_prompt += (
+                "\n\n证据（evidence.json 紧凑版，控制面事实，"
+                "不得改写）：\n" + PP.compact_evidence_text(
+                    evidence_text, limit=8000))
         assembly_mode = "inline"
     return assembler_prompt, assembly_mode
 

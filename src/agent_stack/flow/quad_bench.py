@@ -48,6 +48,7 @@ import tempfile
 import time
 from pathlib import Path
 
+from agent_stack.contracts.values import is_real_number as _is_number
 from agent_stack.flow.benchmark_contracts import (
     copy_clean_score_workspace,
     find_integrity_files,
@@ -70,10 +71,6 @@ DIFFICULTY_BUDGETS = {"easy": 200000, "medium": 300000, "hard": 500000}
 MIN_TASKS_FOR_CLAIM = 10
 _BOOTSTRAP_N = 10000
 _BOOTSTRAP_SEED = 20271117
-
-
-def _is_number(value) -> bool:
-    return isinstance(value, (int, float)) and not isinstance(value, bool)
 
 
 class ReportRefusedError(ValueError):

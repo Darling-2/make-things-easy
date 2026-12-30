@@ -20,13 +20,16 @@ import re
 from pathlib import Path
 from urllib.parse import urlparse
 
+from agent_stack.apps.config_table_checks import validate_table_summary
+from agent_stack.ops import model_provenance as MP
 from agent_stack.runtime.paths import home, life_dir, stack_root
 
 __all__ = ["validate", "warnings", "show", "explain", "profile", "main"]
 
 #: agents.json 已知顶层键（其余大概率拼错或放错层级）。
 _AGENTS_TOP_KEYS = {"schema_version", "default", "roles", "drivers",
-                    "fallbacks", "mcp_servers", "note", "_note"}
+                    "fallbacks", "mcp_servers", "supply_pool", "note",
+                    "_note"}
 #: 驱动条目已知字段（drivers/__init__、shell、api_agent、http、
 #: mailbox、registry 实际读取的并集；新增读取方时同步扩这里）。
 #: 末尾 5 项是 agents/manifests.py::manifest_for 读取的 CLI manifest
@@ -88,7 +91,8 @@ def _url_problem(value) -> str:
         return f"scheme 只许 http/https（实际 {u.scheme or '无'}）"
     if not u.netloc or not u.hostname:
         return "URL 缺 host"
-    if u.username or u.password:
+    if (u.username or u.password) and not (
+            "${" in (u.username or "") or "${" in (u.password or "")):
         return "URL 内嵌凭据（明文密钥不进配置，改走 secrets.env）"
     return ""
 
@@ -101,12 +105,25 @@ def _is_reference(value: str) -> bool:
             or bool(re.fullmatch(r"\$[A-Z_][A-Z0-9_]*", v)))
 
 
+_ENV_REF_RE = re.compile(
+    r"\$(?:\{[A-Z_][A-Z0-9_]*\}|[A-Z_][A-Z0-9_]*)"
+    r"|env:[A-Z_][A-Z0-9_]*")
+
+
+def _has_env_reference(value: str) -> bool:
+    return bool(_ENV_REF_RE.search(value))
+
+
 def _secret_literal_problem(where: str, key: str, value) -> str:
     if not isinstance(value, str):
         return ""
-    if _SECRET_LITERAL.search(value):
+    # 先遮蔽环境引用，避免“真实密钥后拼 $VAR”在提前豁免时漏检；
+    # 纯引用模板（如 Bearer ${TOKEN}）遮蔽后也不会命中字面密钥形状。
+    masked = _ENV_REF_RE.sub("", value)
+    if _SECRET_LITERAL.search(masked):
         return f"{where}: {key} 含明文密钥形状（改走 secrets.env / *_env 引用）"
-    if _SENSITIVE_NAME.search(key) and not _is_reference(value):
+    if _SENSITIVE_NAME.search(key) and not (
+            _is_reference(value) or _has_env_reference(value)):
         return f"{where}: {key} 是明文密钥（改走 secrets.env / *_env 引用）"
     return ""
 
@@ -525,13 +542,66 @@ def _validate_agents(agents, problems: list[str]) -> None:
         _validate_driver_options(name, raw, drivers, problems)
     _validate_mcp_servers(agents, problems)
 
+def _canonical_config_name(name: str) -> str:
+    if name.endswith(".example.json"):
+        return name[:-len(".example.json")] + ".json"
+    return name
+
+
+def _walk_config_leaves(value: object, path: tuple[str, ...] = ()):
+    if isinstance(value, dict):
+        for key, child in value.items():
+            key_text = str(key)
+            # 下划线键是文档/注释面（_说明、_comment、_default 等），
+            # 不参与结构、密钥与引用扫描。
+            if key_text.startswith("_"):
+                continue
+            yield from _walk_config_leaves(child, path + (key_text,))
+    elif isinstance(value, list):
+        for index, child in enumerate(value):
+            yield from _walk_config_leaves(child, path + (str(index),))
+    else:
+        yield path, value
+
+
+def _validate_generic_config_leaves(name: str, data: object,
+                                   problems: list[str]) -> None:
+    for path, value in _walk_config_leaves(data):
+        if not isinstance(value, str):
+            continue
+        key = path[-1] if path else ""
+        where = f"config/{name}: {'.'.join(path) or '<root>'}"
+        stripped = value.strip()
+        if key.endswith("_env") or key in {
+                "secret_env", "token_env", "api_key_env", "key_env"}:
+            if stripped and not _ENV_NAME.match(stripped):
+                problems.append(
+                    f"{where}: 环境变量名非法（实际 {stripped!r}）")
+            continue
+        is_url_field = (
+            key.lower() == "url"
+            or key.lower().endswith("_url")
+            or key.lower() == "endpoint")
+        if is_url_field and stripped:
+            url_problem = _url_problem(stripped)
+            if url_problem:
+                problems.append(f"{where}: {url_problem}")
+        if _SENSITIVE_NAME.search(key):
+            secret_problem = _secret_literal_problem(where, key, value)
+            if secret_problem:
+                problems.append(secret_problem)
+
+
+def _validate_model_provenance(cfg_dir: Path,
+                               problems: list[str]) -> None:
+    problems.extend(MP.check_manifest(cfg_dir))
+
+
 def _load_json_configs(cfg_dir: Path,
                        problems: list[str]) -> dict[str, object]:
     parsed: dict[str, object] = {}
-    for name in _JSON_CONFIGS:
-        path = cfg_dir / name
-        if not path.is_file():
-            continue
+    for path in sorted(cfg_dir.glob("*.json")):
+        name = path.name
         try:
             parsed[name] = json.loads(path.read_text(encoding="utf-8"))
         except (OSError, ValueError) as exc:
@@ -620,19 +690,30 @@ def validate(root: Path | None = None) -> list[str]:
     cfg_dir = _config_dir(root)
     parsed = _load_json_configs(cfg_dir, problems)
     _validate_json_object_shapes(parsed, problems)
-    if "limits.json" in parsed:
-        _validate_limits(parsed["limits.json"], problems)
-    if "agents.json" in parsed:
-        _validate_agents(parsed["agents.json"], problems)
-        _validate_agents_schema_version(parsed["agents.json"], problems)
-    if "frozen.json" in parsed:
-        _validate_frozen(parsed["frozen.json"], problems)
-    if "runtime.json" in parsed:
-        _validate_runtime(parsed["runtime.json"], problems)
-    if "providers.json" in parsed:
-        _validate_providers(parsed["providers.json"], problems)
-    if "life.json" in parsed:
-        _validate_life(parsed["life.json"], problems)
+    for name, data in parsed.items():
+        _validate_generic_config_leaves(name, data, problems)
+        validate_table_summary(name, data, problems)
+
+    for name, data in parsed.items():
+        canonical = _canonical_config_name(name)
+        if canonical == "limits.json":
+            _validate_limits(data, problems)
+        elif canonical == "agents.json":
+            _validate_agents(data, problems)
+            _validate_agents_schema_version(data, problems)
+        elif canonical == "frozen.json":
+            _validate_frozen(data, problems)
+        elif canonical == "runtime.json":
+            _validate_runtime(data, problems)
+        elif canonical == "providers.json":
+            _validate_providers(data, problems)
+        elif canonical == "life.json":
+            _validate_life(data, problems)
+
+    manifest_exists = (cfg_dir / MP.MANIFEST_NAME).is_file()
+    generated_exists = any((cfg_dir / name).is_file() for name in MP.FILES)
+    if manifest_exists or generated_exists:
+        _validate_model_provenance(cfg_dir, problems)
     _validate_config_schema_files(cfg_dir, parsed, problems)
     _validate_secret_permissions(root, problems)
     return problems
@@ -690,7 +771,8 @@ def _driver_cli_warnings(name: str, raw: dict) -> list[str]:
     return out
 
 
-def _driver_type_warnings(name: str, raw: dict, typ: str) -> list[str]:
+def _driver_type_warnings(name: str, raw: dict, typ: str,
+                         *, guidance: bool = True) -> list[str]:
     out: list[str] = []
     if typ not in _DRIVER_TYPES:
         out.append(f"config/agents.json: drivers.{name} "
@@ -698,17 +780,18 @@ def _driver_type_warnings(name: str, raw: dict, typ: str) -> list[str]:
                    f"{sorted(_DRIVER_TYPES)}；运行时 fail-closed）")
     if typ in _CLI_TYPES:
         out.extend(_driver_cli_warnings(name, raw))
-    if typ == "api":
-        if not str(raw.get("model") or "").strip():
+    if guidance:
+        if typ == "api":
+            if not str(raw.get("model") or "").strip():
+                out.append(f"config/agents.json: drivers.{name} "
+                           "model 为空（待选：从网关 /models "
+                           "清单选一个填入）")
+            if not str(raw.get("endpoint") or "").strip():
+                out.append(f"config/agents.json: drivers.{name} "
+                           "endpoint 为空，api 驱动无处可发")
+        if typ == "http" and not str(raw.get("endpoint") or "").strip():
             out.append(f"config/agents.json: drivers.{name} "
-                       "model 为空（待选：从网关 /models "
-                       "清单选一个填入）")
-        if not str(raw.get("endpoint") or "").strip():
-            out.append(f"config/agents.json: drivers.{name} "
-                       "endpoint 为空，api 驱动无处可发")
-    if typ == "http" and not str(raw.get("endpoint") or "").strip():
-        out.append(f"config/agents.json: drivers.{name} "
-                   "endpoint 为空，http 驱动无处可发")
+                       "endpoint 为空，http 驱动无处可发")
     if typ == "acp":
         mode = str(raw.get("permission_mode") or "ask").strip().lower()
         if mode not in ("ask", "allow", "deny"):
@@ -743,7 +826,8 @@ def _driver_key_warnings(name: str, key_env: str,
     return out
 
 
-def _driver_warnings(name: str, raw, presets: dict, aliases: dict) -> list[str]:
+def _driver_warnings(name: str, raw, presets: dict, aliases: dict,
+                    *, guidance: bool = True) -> list[str]:
     if isinstance(raw, str):
         return []  # 字符串简写 = {"type": raw}，合法形状
     if not isinstance(raw, dict):
@@ -751,7 +835,7 @@ def _driver_warnings(name: str, raw, presets: dict, aliases: dict) -> list[str]:
                 "必须是对象或类型字符串"]
     out = _driver_opts_warnings(name, raw)
     typ = str(raw.get("type") or name).strip().lower()
-    out.extend(_driver_type_warnings(name, raw, typ))
+    out.extend(_driver_type_warnings(name, raw, typ, guidance=guidance))
     key_env = str(raw.get("api_key_env") or "")
     out.extend(_driver_key_warnings(name, key_env, presets, aliases))
     return out
@@ -771,16 +855,9 @@ def _role_warnings(roles: dict) -> list[str]:
     return out
 
 
-def warnings(root: Path | None = None) -> list[str]:
-    """agents.json 形状警告（空 = 无警告）。不进 validate 退出语义。
-
-    抓的是"写了但没人读"的静默失效：未知字段、嵌套 ``opts.mcp``
-    （ApiAgent 读驱动条目顶层 ``mcp``，整个条目即 opts）、cli 驱动
-    挂 api 字段、api 驱动 model 留空待选、密钥环境变量历史别名。
-    """
-    path = _config_dir(root) / "agents.json"
-    if not path.is_file():
-        return []
+def _agent_file_warnings(path: Path, where: str, presets: dict,
+                        aliases: dict, *, include_schema: bool) -> list[str]:
+    """Return soft shape warnings for one active or example agents file."""
     try:
         agents = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError):  # noqa: swallow（坏 JSON 由 validate 点名，警告层不重复）
@@ -788,29 +865,54 @@ def warnings(root: Path | None = None) -> list[str]:
     if not isinstance(agents, dict):
         return []
     out: list[str] = []
-    if "schema_version" not in agents:
+    if include_schema and "schema_version" not in agents:
         from agent_stack.agents.shell import AGENTS_SCHEMA_VERSION
         out.append(
-            "config/agents.json: 无 schema_version（旧格式，按 "
+            f"{where}: 无 schema_version（旧格式，按 "
             f"{AGENTS_SCHEMA_VERSION} 兼容读取）；跑 "
             "scripts/bootstrap.py --upgrade 迁移到当前格式")
     for key in sorted(set(agents) - _AGENTS_TOP_KEYS):
-        out.append(f"config/agents.json: 未知顶层字段 {key!r}"
+        out.append(f"{where}: 未知顶层字段 {key!r}"
                    "（没人读，大概率拼错或放错层级）")
+    drivers = agents.get("drivers")
+    if isinstance(drivers, dict):
+        for name in sorted(drivers):
+            out.extend(_driver_warnings(
+                name, drivers[name], presets, aliases,
+                guidance=include_schema))
+    roles = agents.get("roles")
+    if isinstance(roles, dict):
+        out.extend(_role_warnings(roles))
+    return [message.replace("config/agents.json", where) for message in out]
+
+
+def warnings(root: Path | None = None) -> list[str]:
+    """Soft agent-config shape warnings (empty = no warnings).
+
+    The active ``agents.json`` is checked with migration guidance; the tracked
+    ``agents.example.json`` template is checked for driver/role shape but not
+    asked to carry the active schema migration.  Hard JSON, secret, reference
+    and provenance failures remain in :func:`validate`.
+    """
+    cfg_dir = _config_dir(root)
     try:
         from agent_stack.gateways.model import external_gateway
         presets, aliases = external_gateway.PRESETS, \
             external_gateway.KEY_ENV_ALIASES
     except Exception:  # noqa: swallow（预设表不可用时跳过密钥名口径检查）
         presets, aliases = {}, {}
-    drivers = agents.get("drivers")
-    if isinstance(drivers, dict):
-        for name in sorted(drivers):
-            out.extend(_driver_warnings(
-                name, drivers[name], presets, aliases))
-    roles = agents.get("roles")
-    if isinstance(roles, dict):
-        out.extend(_role_warnings(roles))
+
+    out: list[str] = []
+    active = cfg_dir / "agents.json"
+    if active.is_file():
+        out.extend(_agent_file_warnings(
+            active, "config/agents.json", presets, aliases,
+            include_schema=True))
+    example = cfg_dir / "agents.example.json"
+    if example.is_file():
+        out.extend(_agent_file_warnings(
+            example, "config/agents.example.json", presets, aliases,
+            include_schema=False))
     return out
 
 def _flatten(obj: dict, prefix: str = ""):
@@ -1035,6 +1137,10 @@ def main(argv: list[str] | None = None) -> int:
             return 1
         print("✓ 配置校验通过" + ("（strict）" if strict else ""))
         return 0
+    if cmd == "warnings":
+        for warning in warnings():
+            print(f"⚠ {warning}")
+        return 0
     if cmd == "show":
         print(show())
         return 0
@@ -1049,7 +1155,8 @@ def main(argv: list[str] | None = None) -> int:
             return 2
         print(out)
         return 0
-    print("用法: agent-stack config validate[--strict]|show|explain [旋钮]|profile [预设]")
+    print("用法: agent-stack config validate[--strict]|warnings|show|"
+          "explain [旋钮]|profile [预设]")
     return 2
 
 

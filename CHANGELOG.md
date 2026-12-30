@@ -6,6 +6,24 @@
 
 格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)。
 
+## [Unreleased] — 2026-12-30（配置校验深化、工程卫生与英文入门指南）
+
+### Added
+- **配置全量校验**：`agent_stack.apps.config_cli.validate` 从 12 个硬编码 JSON 扩到 `config/` 全部 21 个顶层 JSON（另校验 `config/schemas/runtime.schema.json`），覆盖示例配置、大表摘要、环境变量名、URL/内嵌凭据、敏感键明文形状、引用一致性和模型表哈希清单；大表错误按条目摘要并截断展开数量。
+- **provenance 共享核心**：新增 `agent_stack.ops.model_provenance`，统一 manifest 解析、SHA-256/字节校验、缺失/坏条目/未知表/哈希与字节漂移判定；`scripts/model-provenance.py` 保留为兼容薄壳。
+- **warnings 覆盖示例**：`config warnings` 同时检查 active `agents.json` 与 `agents.example.json` 的驱动/角色形状；模板占位的 model/endpoint 空值不作为活跃配置迁移警告。
+- **共享值 helper**：`contracts.values` 新增/统一 `as_float`、`is_real_number`、`config_entry`、`goal_sha256`、`parse_naive_second_datetime`、`parse_second_timestamp`、`sha256_hex`；`runtime.paths.life_json_state` 收敛 life 状态构造。
+- **英文入门指南**：新增 `docs/BEGINNER_GUIDE_EN.md` 并登记 `docs/README.md`。
+
+### Changed
+- 收敛 hygiene 原始 10 组 small_dups 中的 6 组：数字转换、时间解析、agent 配置入口、goal 摘要、数值判断和 life JsonState 构造；剩余 4 组（不同运行时类构造器、脚本深度兜底、动态模块代理、脚本日志）保留并在 STATUS §7.1 说明原因。
+- `ARCHITECTURE-MAP.md`、`PROJECT-MAP.md` 核对基线更新到 6.87.0；`GETTING_STARTED_EN.md` 修正非 Linux 沙箱已禁用的过期表述；`EXTERNAL-HERMES-GUIDE.md` 增加当前代码/AGENTS/STATUS 权威边界说明；`GOOD_FIRST_ISSUES.md` 增加时间快照 triage 说明。
+- `docs/STATUS_ZH.md`、`docs/TESTING-INVENTORY.md`、`docs/PUBLICATION_MANIFEST.md` 同步本轮文件数、lint 文件数、配置覆盖、stale docs 处置与“生成模型数据暂不出 git”的评估。
+
+### Verification
+- 定向通过：`PYTHONPATH=src python3 -m agent_stack.apps.config_cli validate`、`config warnings`、`python3 scripts/model-provenance.py --check`、`tests.unit.test_config_cli_upgrade`（17 项）及 config/decision/human/intake/verify/doctor 相关单测（合计 130 项通过）。
+- 静态闸实测：`scripts/lint.py`（520 个 Python 文件）、`scripts/docscheck.py`、`scripts/privacy-scan.py`（1143 个 Git 跟踪文件 0 命中）、`scripts/arch-map.py --check`、`tests/test-architecture.py`（64/0）、`scripts/entrypoint-check.py` 均通过。完整 `tests/run-local.py` 未在本工作树重跑，不宣称全量回归。
+
 ## [Unreleased] — 2026-12-30（工程收口：路径隔离闸、版本单一事实源扩面、live-proof 复杂度归零）
 
 ### Changed

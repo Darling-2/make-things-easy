@@ -19,11 +19,13 @@
 - **交付与观测**：任务书 `BRIEF.md`、转录与脱敏捕获、attempt 账本与策略阶梯、交付评分卡/RESULT.md、交付 outbox 幂等回执、控制台 `/console`（13 页签含 delivery-outbox 回执页）与任务驾驶舱 `/cockpit`（提交/介入/验收/决策全通）；2026-12-30 产品四批：驾驶舱闭环、上手一条龙（setup --init 接 bootstrap 发现）、决策写者结构化迁移、console 总览与驾驶舱同源收敛（hero/待办卡/标签表单一事实源）。默认入口仍 `/console`，是否升驾驶舱待用户决定。
 
 - **工程收口（2026-12-30 续）**：src 裸 `Path.home()` 全量分类并由 `test_v682_closure.py` [I] 白名单闸锁定，修掉 `agents/context.py` CodeBuddy 遥测跨隔离读宿主 `~/.codebuddy`；`docscheck.version_drift` 扩面到 README 中英/AGENTS/desktop 包清单与说明（ACP `clientInfo.version` 改走 `__version__`）；`scripts/live-proof.py::cmd_magpie` 拆为参数/探活/请求/证据/结局 helpers（并补编排单测）后 hygiene 复杂度热点（≥40）归零。
+- **配置校验深化与工程卫生（2026-12-30，`feat/config-hygiene` 工作树，未合并）**：`config validate` 从 12 个硬编码 JSON 扩到 `config/` 全部 21 个顶层 JSON（另含 `schemas/runtime.schema.json`，共 22 个跟踪配置文件），新增通用叶子/环境变量/URL/密钥形状检查、按文件类型的大表摘要校验与错误截断；model-provenance 哈希/字节/坏 manifest/缺失生成表统一由 `ops/model_provenance.py` 判定，`scripts/model-provenance.py` 保留旧入口薄壳；`config warnings` 同时覆盖 active 与 example agents 形状，模板占位指引不污染警告输出。原 hygiene 10 组 small_dups 中安全收敛 6 组（`as_float`、`parse_naive_second_datetime`、`config_entry`、`goal_sha256`、`is_real_number`、`life_json_state`），剩余 4 组因动态代理/独立脚本兜底/不同类构造器等语义保留并在 §7 逐条说明。生成模型数据移出 git 的评估结论为**本轮不做**：见 §8.4。
 
 **验证口径**：
 - 测试清单：`tests/unit/` **303** 个 `test_*.py` + `tests/` **75** 个顶层 `test*.py`（2026-12-30 实测，与 [TESTING-INVENTORY.md](TESTING-INVENTORY.md) 及 docscheck 计数闸一致）。
 - 最新深度合并基线（2026-12-30：origin/main #13..#30 + 三平台原生能力 `feat/cross-platform` + 本地桌面工作台/子智能体式简报/实时会话线）本地 macOS 全量回归：**378 通过 / 0 失败 / 4 跳过**；PR/CI 以 GitHub Actions 实际结果为准。
-- 本轮（2026-12-30）复跑静态闸：`lint` 517 文件、`docscheck`、`privacy-scan` 1139 文件 0 命中、`arch-map.py --check` 0 失败、`entrypoint-check`、`test-architecture` 64/0 全绿、`hygiene --summary`（死代码 0 / 复杂度热点 0 / 上帝模块 0）全绿（证据见 §7）。
+- 深度合并基线（2026-12-30，`feat/config-hygiene` 之前）复跑静态闸：`lint` 517 文件、`docscheck`、`privacy-scan` 1139 文件 0 命中、`arch-map.py --check` 0 失败、`entrypoint-check`、`test-architecture` 64/0 全绿、`hygiene --summary`（死代码 0 / 复杂度热点 0 / 上帝模块 0）全绿（证据见 §7）。本分支的新增计数与复验见下一条和 §7.1。
+- `feat/config-hygiene` 工作树定向复验（2026-12-30）：`config validate` 与 `config warnings` 对真实 `config/` 退出 0；`scripts/model-provenance.py --check` 通过；`test_config_cli_upgrade.py` 17 项、相关 config/decision/human/intake/verify/doctor 定向测试合计 130 项通过；改动后 `lint` 520 文件、`scripts/docscheck.py` 通过、`privacy-scan.py` 1143 个跟踪文件 0 命中、`arch-map.py --check` 0 失败、`tests/test-architecture.py` 64/0、`entrypoint-check.py` 通过。完整 `tests/run-local.py` 未在本工作树重跑，不宣称全量回归。
 
 **未做项（摘要，详见 §8 / §9）**：
 - 真实 equal-budget 单 agent 对照 pilot 尚未运行（Quad 优于单 agent **未证明**；目前只有 fake executor harness 证据）。live 一键路径接线阻塞已修（见 §8.1），但真实 pilot 仍未跑。
@@ -517,6 +519,51 @@ driver/extras，缺失明确失败不伪造、不静默回退）。逐项：
 - 更早的逐日复验记录（2026-12-25 至 2026-12-29 各批次）已归档到
   [docs/archive/STATUS_BATCH_LOG_ZH.md](archive/STATUS_BATCH_LOG_ZH.md)。
 
+### 7.1 配置校验深化、重复 helper 与 stale docs 处置（feat/config-hygiene）
+
+**配置覆盖**：`config_cli.validate` 现在扫描 `config/*.json` 全部 21 个顶层文件（另校验 `config/schemas/runtime.schema.json`，跟踪 JSON 共 22 个）。通用层跳过下划线注释键，检查环境变量名、URL scheme/host/内嵌凭据、敏感键明文形状（先遮蔽 `${VAR}`/`env:VAR`，因此“真实密钥后拼接环境引用”不会被提前豁免）；大表只做摘要级结构校验并限制展开错误数，避免几千条重复字段刷屏。领域校验继续覆盖 limits/agents/frozen/runtime/providers/life，并让 canonical 校验同时作用于 `*.example.json`。
+
+**provenance 单一实现**：`src/agent_stack/ops/model_provenance.py` 提供 manifest 解析、SHA-256/字节校验与写入；`scripts/model-provenance.py` 改为薄壳并保留 `_root`/`_sha256`/`_current`/`_check`/`_write`/`main` 旧入口。manifest 缺失、JSON 坏、schema/条目坏、未知生成表、哈希或字节漂移、已登记表缺失均为 validate 失败；只有生成表或 manifest 存在时才要求 manifest，避免最小临时夹具被无关缺失清单阻塞。
+
+**warnings 边界**：`warnings()` 对 active `agents.json` 保留 schema 迁移、未知字段、驱动/角色形状与密钥别名建议；对 `agents.example.json` 只检查结构与可执行形状，不把模板里待填的 `model`/`endpoint` 当活跃配置缺口。坏 JSON 仍由 validate 点名，warning 层不重复打印。
+
+**small_dups 处置**：hygiene 的 `small_dups` 按节点数列出 Top 10；本轮收敛原始 10 组中的 6 组：
+
+| 原重复组 | 收敛位置 | 行为保留点 |
+|---|---|---|
+| `doctor_trend._trend_number` / `verify_tier._num` | `contracts.values.as_float` | bool/非数字仍返回 `None`，不把布尔当 1 |
+| `views_common._parse_ts` / `decision_gate._parse` | `contracts.values.parse_naive_second_datetime` | 只解析 `YYYY-MM-DD HH:MM:SS`，截断到秒；未改成 ISO epoch 解析 |
+| `drivers/__init__._entry` / `shell._opts` | `contracts.values.config_entry` | 字符串简写为 `{"type": raw}`，非 dict 返回 `{}` |
+| `intake._goal_sha` / `external_requests.goal_digest` | `contracts.values.goal_sha256` | 仍先 `strip()` 后取 SHA-256 |
+| `views_contract._is_number` / `quad_bench._is_number` | `contracts.values.is_real_number` | 排除 bool/NaN/inf |
+| `decision_gate._state` / `human_actions._state` | `runtime.paths.life_json_state` | 显式 life 路径优先，缺省走 `life_dir()`；`runtime -> ports.state` 方向合规 |
+
+保留的 4 组及原因：
+
+1. `eval_paper_runtime.py` 两个 `__init__`：属于不同运行时类，初始化字段和副作用不同；强抽基类会扩大本批行为面，需单独的类层级重构与测试补全。
+2. `room.py` / `tell.py` 的 `_current_depth`：是 `delegation` 导入失败时的 CLI 兜底；两个入口的降级口径并不完全相同（room 还提供 `max_depth` 环境变量兜底）。为脚本独立启动额外抽共享模块的收益小于启动顺序/路径耦合风险。
+3. `config.py` / `limits.py` 的 `__getattr__`、`__dir__`：是模块级动态属性代理与历史兼容表面，合法键、惰性加载和枚举口径不同；通用代理会把两个领域的隐式导入/内省行为耦合。
+4. `scripts/autonomy.py` / `scripts/flow_loop.py` 的 `_log`：当前只是带时间戳的打印；两个常驻入口后续日志策略可能分化，且脚本层不宜为一行输出引入新的共享导入。
+
+收敛后 hygiene 仍显示 `small_dups 10`，是因为榜单按 Top 10 展示，原 10 组被移出后，排名靠后的候选（如 `_atomic_json`、`_clean`、时间戳/目录 helper）进入榜单；这不是原 6 组未处理。
+
+**stale docs 处置**：hygiene 的 stale 判定基于“文档引用代码的最后提交晚于文档提交”，是时间启发式，不是链接失效或内容错误证明。本轮逐条核对，不把历史快照强行重写：
+
+| 文档 | 本轮结论 |
+|---|---|
+| `ARCHITECTURE-MAP.md` | 现役结构文档；更新核对基线到 6.87.0，并说明新增三个文件均在既有层内；arch-map/test-architecture 通过。全文语义复核仍可另开文档批。 |
+| `AUDIT_FINDINGS_ZH.md` | 6.62 时期历史审计，已有“历史快照、以 STATUS 为准”横幅；保留原位和入链，不移动、不覆盖历史结论。 |
+| `CAPABILITY_CEILING_ZH.md` | 能力上限设计/计量记录；“系统优于单 agent 仍未证明”的结论仍被 STATUS §8 引用，保留；不把历史实验数据改成当前结果。 |
+| `EXTERNAL-HERMES-GUIDE.md` | 现役外部接入指南；补维护说明，明确 v6.85 是叙述基线，工具 schema/鉴权/回执以当前代码、AGENTS 和测试为准。 |
+| `GETTING_STARTED_EN.md` | 现役英文上手文档；修正已过期的非 Linux 沙箱表述（当前 macOS Seatbelt / Windows AppContainer+Job Object，缺后端 fail-closed）。未在本工作树手工跑完整 demo，不宣称真机端到端。 |
+| `GOOD_FIRST_ISSUES.md` | 2026-12-28 的时间敏感 backlog 快照；补 triage 说明，不自动关闭无关 GF 项，当前可做项以 hygiene/STATUS 为准。 |
+| `HEALTH_AUDIT_2026-12-28.md` | 带采集时间的历史体检报告；保留，不把当时 CI/规模数字当作当前状态。 |
+| `LIVE_PROOF_RUNBOOK_ZH.md` | 现役 runbook；已有“四件未在真机/真账号证明”的状态横幅，本轮未改 live-proof 行为，结论不变。 |
+| `PR2_SUMMARY_ZH.md` | PR #2 合并历史材料，已有历史横幅；保留原位和入链。 |
+| `PROJECT-MAP.md` | 现役仓库地图；版本基线更新到 6.87.0；目录职责仍以实际源码和 arch-map 为准。 |
+
+**英文指南**：新增 `docs/BEGINNER_GUIDE_EN.md`，并登记到 `docs/README.md`；翻译以中文原文为底，同时把已被当前 STATUS/代码确认的口径写成现在时（legacy 已删除、F1 为唯一终审、跨家族盲审未强制等）。
+
 ## 8. 诚实限制与未证明项
 
 1. **价值未证明**：Q1 同预算基准只有 fake executor 数据，真实 agent
@@ -553,8 +600,9 @@ driver/extras，缺失明确失败不伪造、不静默回退）。逐项：
    但 CLI agent 会话用量仍靠会话账事后归集，真实模型/checker
    usage 字段形状与估算精度未实机证明，被杀进程预留靠 TTL 回收。
 4. **产品面半成品**：bash CLI 未换 Python；dashboard 大文件
-   未收敛；配置仍 22 个跟踪 JSON 文件；生成模型数据（model-rank 等）
+   未收敛；`config/` 顶层仍有 21 个 JSON（加 `config/schemas/runtime.schema.json` 共 22 个跟踪配置 JSON）；生成模型数据（`model-rank.json` 595,293B、`model-rank-kind.json` 64,688B、`model-limits.json` 25,096B，合计约 685KB，另有 574B provenance manifest）
    仍在 git 内（按需手动工具已登记在 `scripts/README.md` §4.2，不接调度）。
+   2026-12-30 评估：**本轮不做“生成模型数据出 git”**。当前 manifest 哈希/字节闸、`config validate`、`scripts/model-provenance.py --check`、离线测试与文档都依赖这些表；仓库也没有完整、确定性的离线再生成链路、外部产物发布/对象存储或下载校验 bootstrap。若未来移出，应先补齐：生成源与可复现命令、release artifact/LFS/对象存储策略、新克隆的 manifest 下载与校验、测试夹具/离线回归替代、文档与发布清单迁移、旧克隆的兼容/升级路径；在这些就绪前，保留跟踪文件和哈希清单的风险低于缺少 bootstrap 的产物外移。
    已修：`entrypoint-check.py` 现扫 `systemd/` 并按裸路径交叉校验；
    `session_history.py` / `trigger_pump.py` 已收编到 `runtime.paths`；
    20 个直接 `python3 scripts/*.py` 调用的入口脚本已补齐 `src` 路径引导
@@ -642,7 +690,8 @@ driver/extras，缺失明确失败不伪造、不静默回退）。逐项：
    引入覆盖率报告并设只增不减棘轮；Linux/Pi 真机全量回归按平台条件补。
    （src 裸 `Path.home()` 隔离收口已完成，见 §8.4。）
 4. **产品面收敛**：Python CLI 替代 bash、dashboard 大文件收敛、
-   配置合并/校验深化、生成模型数据出 git。
+   配置合并/校验深化（本轮已扩全 JSON、provenance 与 warning 覆盖）、
+   生成模型数据出 git（需先完成确定性生成/外部产物/bootstrap/测试夹具迁移；当前评估为暂不移动）。
 5. **真实运行数据积累后**：复核校准阈值、探索者/管理者提议质量与
    拒绝趋势等观测阈值标定。
 6. **文档维护**：深度文档仍以中文为主，补齐英文文档；新变更同步

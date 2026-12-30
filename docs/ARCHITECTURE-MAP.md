@@ -1,6 +1,6 @@
 # 架构地图（Architecture Map）
 
-> 核对基线：agent-stack v6.85.0（2026-12-26）；模块登记与当前 `src/agent_stack/` 文件对齐。
+> 核对基线：agent-stack v6.87.0（2026-12-30 复核）；模块登记与当前 `src/agent_stack/` 文件由 `scripts/arch-map.py --check` 与 `tests/test-architecture.py` 校验。本轮新增 `contracts/values.py`、`ops/model_provenance.py`、`apps/config_table_checks.py`，均落在既有层内，未新增顶层模块或反向依赖。
 
 > 这是**企业级结构说明**：哪个域负责什么、依赖往哪走、新代码放哪里。
 > 运行细节看 [ARCHITECTURE_ZH.md](ARCHITECTURE_ZH.md)；操作看

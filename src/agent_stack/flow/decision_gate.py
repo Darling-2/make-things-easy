@@ -75,11 +75,12 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from pathlib import Path
 
+from agent_stack.contracts.values import (
+    parse_naive_second_datetime as _parse)
 from agent_stack.flow.human_ledger import (
     AUDIT_FILE, NEEDS_HUMAN_FILE, append_audit_row, close_mirrored_row)
 from agent_stack.gateways.external import ledger_rotation as ROT
-from agent_stack.ports import state as PSTATE
-from agent_stack.runtime.paths import life_dir
+from agent_stack.runtime.paths import life_json_state as _state
 
 from .decision_gate_approval import (
     _TOOL_APPROVAL_TIMEOUT_ENV,
@@ -140,17 +141,6 @@ _PERMISSION_OPTIONS = ({"id": "allow", "label": "允许"},
 
 class DecisionGateError(RuntimeError):
     """gate 形状/状态非法：调用方必须报错，不许猜测放行。"""
-
-
-def _state(life: Path | None) -> PSTATE.JsonState:
-    return PSTATE.JsonState(Path(life) if life else life_dir())
-
-
-def _parse(text: str) -> datetime | None:
-    try:
-        return datetime.strptime(str(text)[:19], "%Y-%m-%d %H:%M:%S")
-    except (ValueError, TypeError):  # noqa: swallow（坏时间戳当无期限，不猜）
-        return None
 
 
 def _str_field(row: dict, key: str, default: str = "") -> str:

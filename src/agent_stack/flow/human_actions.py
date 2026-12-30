@@ -67,8 +67,7 @@ from agent_stack.contracts import TopicPhase
 from agent_stack.flow.engine_const import engine_of
 from agent_stack.gateways.external import ledger_rotation as ROT
 from agent_stack.ports import audit as PAUDIT
-from agent_stack.ports import state as PSTATE
-from agent_stack.runtime.paths import life_dir
+from agent_stack.runtime.paths import life_json_state as _state
 from agent_stack.store.topic import TopicStore
 from agent_stack.flow.human_ledger import (
     AUDIT_CHAIN_FILE, AUDIT_FILE, NEEDS_HUMAN_FILE, _audit, _begin,
@@ -108,10 +107,6 @@ def quarantine_id(topic: str, ordinal: int) -> str:
 
 
 # ── 读账 ─────────────────────────────────────────────────────────────
-
-def _state(life: Path | None) -> PSTATE.JsonState:
-    return PSTATE.JsonState(Path(life) if life else life_dir())
-
 
 def _rows(life: Path | None) -> list[dict]:
     return [r for r in _state(life).read_lines(NEEDS_HUMAN_FILE)

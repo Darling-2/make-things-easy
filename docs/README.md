@@ -6,6 +6,7 @@
 
 - [English Getting Started：demo → 真模型 → 首次交付](GETTING_STARTED_EN.md)
 - [新手指南：一条消息如何变成最终交付](BEGINNER_GUIDE_ZH.md)
+- [Beginner's Guide: How a Message Becomes a Final Delivery](BEGINNER_GUIDE_EN.md)
 - [开发入口：给冷启动 AI agent 的单一入口](../AGENTS.md)
 - [运行与验收手册（当前实现）](系统运行手册-当前实现与验收状态.md)
 

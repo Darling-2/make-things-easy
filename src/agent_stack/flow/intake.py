@@ -30,6 +30,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from agent_stack.contracts import PausedBy, Topic, TopicPhase
+from agent_stack.contracts.values import goal_sha256 as _goal_sha
 from agent_stack.limits import intake_admission, unit_budget
 from agent_stack.ports import clock as CLOCK
 from agent_stack.ports import filelock as FILELOCK
@@ -82,10 +83,6 @@ def _candidate_lock(store: TopicStore, candidate: str):
     """
     safe = store.dir(candidate).name
     return _file_lock(store.root / ".intake-locks" / f"{safe}.lock")
-
-
-def _goal_sha(goal: str) -> str:
-    return hashlib.sha256(str(goal or "").strip().encode("utf-8")).hexdigest()
 
 
 def _payload_sha(goal: str, *, origin: str, submitted_by: str,

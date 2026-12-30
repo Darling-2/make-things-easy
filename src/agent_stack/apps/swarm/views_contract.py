@@ -7,6 +7,8 @@ from __future__ import annotations
 
 import json
 
+from agent_stack.contracts.values import is_real_number as _is_number
+
 
 _FACE_KEYS = ("gates", "tool_approvals", "panel", "triggers", "a2a",
               "a2a_push", "guardrails", "audit", "session",
@@ -26,13 +28,6 @@ _LEGACY_CORE_FACES = ("gates", "panel", "triggers", "orca",
 # 破坏，校验当场报。_OPTIONAL_FACES 是同版本后来加的面：
 # 旧 overview 缺席仍过校验，在场则查类型/meta 行。
 _META_MODES = ("serial", "parallel")
-
-
-def _is_number(value) -> bool:
-    # bool 是 int 子类，耗时/计数不认 bool；NaN 的 >= 比较恒
-    # False，顺带被非负检查挡下。
-    return isinstance(value, (int, float)) \
-        and not isinstance(value, bool)
 
 
 def _validate_meta_scalars(meta: dict, errors: list) -> None:

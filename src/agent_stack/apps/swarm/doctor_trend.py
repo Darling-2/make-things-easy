@@ -21,6 +21,7 @@ from agent_stack.apps.swarm.doctor_snapshot import (
     _PERF_FACES, _SNAPSHOT_LEVELS, schema_compatibility,
     validate_snapshot,
 )
+from agent_stack.contracts.values import as_float as _trend_number
 
 TREND_SCHEMA_VERSION = 1
 TREND_DEFAULT_LIMIT = 100
@@ -50,13 +51,6 @@ def _history_stamp(name: str) -> str | None:
         return None
     y, mo, d, h, mi, sec, micro = m.groups()
     return f"{y}-{mo}-{d}T{h}:{mi}:{sec}.{micro}Z"
-
-
-def _trend_number(value) -> float | None:
-    if isinstance(value, bool) \
-            or not isinstance(value, (int, float)):
-        return None
-    return float(value)
 
 
 def _trend_median(values: list[float]) -> float | None:

@@ -50,6 +50,7 @@ BUILTIN: dict[str, dict] = {
                            "argv": ["--model", "{model}"]}],
         "capabilities": ["code", "write", "search", "tools"],
         "family": "claude", "resume": True,
+        "acp_command": "acp-extension-claude", "acp_args": [],
     },
     "codex": {
         "commands": ["codex"],
@@ -58,6 +59,7 @@ BUILTIN: dict[str, dict] = {
                            "argv": ["-m", "{model}"]}],
         "capabilities": ["code", "write", "search", "tools"],
         "family": "gpt", "resume": True,
+        "acp_command": "codex-acp", "acp_args": [],
     },
     "gemini": {
         "commands": ["gemini"],
@@ -66,6 +68,7 @@ BUILTIN: dict[str, dict] = {
                            "argv": ["-m", "{model}"]}],
         "capabilities": ["code", "write", "search", "tools"],
         "family": "gemini", "resume": False,
+        "acp_command": "gemini", "acp_args": ["--experimental-acp"],
     },
     "opencode": {
         "commands": ["opencode"],
@@ -74,6 +77,7 @@ BUILTIN: dict[str, dict] = {
                            "argv": ["-m", "{model}"]}],
         "capabilities": ["code", "write", "tools"],
         "family": "", "resume": True,
+        "acp_command": "opencode", "acp_args": ["acp"],
     },
     "aider": {
         "commands": ["aider"],
@@ -89,6 +93,7 @@ BUILTIN: dict[str, dict] = {
         "argv_template": ["goose", "run", "-t", "{prompt}"],
         "capabilities": ["code", "write", "tools"],
         "family": "", "resume": False,
+        "acp_command": "goose", "acp_args": ["acp"],
     },
     "crush": {
         "commands": ["crush"],
@@ -103,12 +108,14 @@ BUILTIN: dict[str, dict] = {
                            "argv": ["-m", "{model}"]}],
         "capabilities": ["code", "write", "tools"],
         "family": "qwen", "resume": False,
+        "acp_command": "qwen", "acp_args": ["--acp"],
     },
     "kimi": {
         "commands": ["kimi"],
         "argv_template": ["kimi", "--print", "-p", "{prompt}"],
         "capabilities": ["code", "write", "tools"],
         "family": "kimi", "resume": False,
+        "acp_command": "kimi", "acp_args": ["acp"],
     },
     # MiniMax Code 的官方终端 CLI（npm 包 @minimax-ai/code，二进制 mcode）。
     # 无头形态是 `mcode exec --output-format json -- <prompt>`：stdout 是单条
@@ -166,6 +173,7 @@ BUILTIN: dict[str, dict] = {
                            "argv": ["--resume", "{resume}"]}],
         "capabilities": ["code", "write", "search", "tools"],
         "family": "copilot", "resume": True,
+        "acp_command": "copilot", "acp_args": ["--acp", "--stdio"],
         "json_output": {
             "text": "data.content",
             "event_type": "type",
@@ -191,6 +199,15 @@ BUILTIN: dict[str, dict] = {
             "text": "result.content",
             "session_id": "session_id",
         },
+    },
+    # Antigravity CLI（agy）：ACP 入口 `agy acp`（Alma 预设表同口径）；
+    # 无头 argv 模板未真机验证，只登记 ACP 形状与身份。
+    "agy": {
+        "commands": ["agy"],
+        "argv_template": ["agy", "-p", "{prompt}"],
+        "capabilities": ["code", "write", "search", "tools"],
+        "family": "gemini", "resume": True,
+        "acp_command": "agy", "acp_args": ["acp"],
     },
     # hermes 是原生路径（模型层/租约/profile 语义齐全），manifest 只
     # 登记身份与能力，不给 argv_template：会话层见 native=True 走
@@ -223,6 +240,13 @@ def _validate(name: str, m: dict) -> dict:
     env = m.get("env") or {}
     if not isinstance(env, dict):
         raise ManifestError(f"agent {name!r} 的 env 必须是对象")
+    acp_command = m.get("acp_command") or ""
+    if not isinstance(acp_command, str):
+        raise ManifestError(f"agent {name!r} 的 acp_command 必须是字符串")
+    acp_args = m.get("acp_args") or []
+    if not isinstance(acp_args, list) or not all(
+            isinstance(a, str) for a in acp_args):
+        raise ManifestError(f"agent {name!r} 的 acp_args 必须是字符串数组")
     return m
 
 
@@ -273,7 +297,7 @@ def manifest_for(name: str, opts: dict | None = None,
     declared = {k: opts[k] for k in
                 ("argv_template", "env", "capabilities", "family",
                  "resume", "session_id_regex", "version_cmd", "native",
-                 "json_output")
+                 "json_output", "acp_command", "acp_args")
                 if k in opts}
     if opts.get("command"):
         declared["commands"] = [str(opts["command"])]
@@ -293,6 +317,8 @@ def manifest_for(name: str, opts: dict | None = None,
     merged.setdefault("argv_template", [])
     merged.setdefault("capabilities", [])
     merged.setdefault("env", {})
+    merged.setdefault("acp_command", "")
+    merged.setdefault("acp_args", [])
     merged["name"] = key
     merged["schema"] = MANIFEST_SCHEMA
     merged["template_source"] = source or "configured"

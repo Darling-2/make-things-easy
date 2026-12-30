@@ -365,7 +365,7 @@ def _ao_kind_catalog(agents) -> list[dict]:
     catalog_kinds = {spec["kind"] for spec in DRIVER_KINDS}
     kinds: list[dict] = []
     for spec in DRIVER_KINDS:
-        item = dict(spec)
+        item = {k: v for k, v in spec.items() if k != "probe_opts"}
         item["used_by"] = used_by.get(spec["kind"], [])
         kinds.append(item)
     for k in sorted(set(used_by) - catalog_kinds):
@@ -374,8 +374,8 @@ def _ao_kind_catalog(agents) -> list[dict]:
             "label": f"未知类型 {k}", "label_en": f"Unknown kind {k}",
             "desc": "配置里写了当前代码不认识的驱动类型：起会话会 fail-closed 点名，不会静默换人执行。",
             "desc_en": "A driver kind this code does not recognise: starting a session fails closed by name instead of silently switching executors.",
-            "needs": "改成 cli / http / api / mailbox / orca / scripted / openai_agents / shell 之一",
-            "needs_en": "use one of cli / http / api / mailbox / orca / scripted / openai_agents / shell",
+            "needs": "改成 cli / acp / http / api / mailbox / orca / scripted / desktop / openai_agents / shell 之一",
+            "needs_en": "use one of cli / acp / http / api / mailbox / orca / scripted / desktop / openai_agents / shell",
             "used_by": used_by[k],
         })
     return kinds

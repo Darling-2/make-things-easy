@@ -84,10 +84,15 @@ def discover(which=shutil.which, *, probe: bool = False,
         for cmd in m.get("commands") or [name]:
             path = which(cmd)
             if path:
+                protocols = ["cli"]
+                acp_cmd = str(m.get("acp_command") or "")
+                if acp_cmd and which(acp_cmd):
+                    protocols.append("acp")
                 d = descriptor(
                     name, command=path, available=True,
                     capabilities=m.get("capabilities") or [],
-                    protocols=["cli"],
+                    protocols=protocols,
+                    discovery_state="installed",
                     family=str(m.get("family") or ""),
                     native=bool(m.get("native")),
                     template_source=str(m.get("template_source") or ""),
@@ -139,7 +144,27 @@ def _scripted_available(opts: dict) -> tuple[bool, str]:
     return False, "scripted 驱动缺 script / script_file"
 
 
-def _configured_available(kind: str, opts: dict, which) -> tuple[bool, str]:
+def _acp_available(name: str, opts: dict, which) -> tuple[bool, str]:
+    """ACP 可用性：启动 argv 的可执行文件在不在（不证明登录态）。"""
+    try:
+        from agent_stack.agents.drivers.acp import resolve_argv
+        argv = resolve_argv(name, opts)
+    except Exception as exc:  # noqa: BLE001  # noqa: swallow（解析失败=不可用并点名）
+        return False, f"acp 命令解析失败：{exc}"
+    exe = str(argv[0] if argv else "")
+    if not exe:
+        return False, "acp 驱动没有可执行命令"
+    if "/" in exe:
+        import os
+        from pathlib import Path
+        ok = os.access(Path(exe).expanduser(), os.X_OK)
+    else:
+        ok = bool(which(exe))
+    return ok, "" if ok else f"ACP agent 命令不在 PATH：{exe}（装 adapter 或设 command）"
+
+
+def _configured_available(kind: str, opts: dict, which,
+                          name: str = "") -> tuple[bool, str]:
     """配置驱动的可用性廉价判定：声明了不等于可用。
 
     cli 看二进制在不在；api/http 看 endpoint；mailbox 看 root。
@@ -154,6 +179,8 @@ def _configured_available(kind: str, opts: dict, which) -> tuple[bool, str]:
         return bool(opts.get("root")), "外部 worker 是否在监听未验证"
     if kind == "orca":
         return _orca_available(opts, which)
+    if kind == "acp":
+        return _acp_available(name, opts, which)
     if kind == "scripted":
         return _scripted_available(opts)
     if kind in ("openai_agents", "agents_sdk"):
@@ -177,20 +204,29 @@ def merge_configured(discovered: list[dict], drivers_cfg: dict,
     for name, raw in (drivers_cfg or {}).items():
         opts = raw if isinstance(raw, dict) else {"type": raw}
         kind = str(opts.get("type") or "cli").lower()
-        available, why = _configured_available(kind, opts, which)
+        available, why = _configured_available(
+            kind, opts, which, name=str(name))
         prev = by_name.get(str(name)) or {}
         manifest = None
-        if kind in ("cli", "hermes", "command"):
+        if kind in ("cli", "hermes", "command", "acp"):
             try:
-                manifest = MANIFESTS.manifest_for(str(name), opts)
+                mopts = dict(opts)
+                if isinstance(mopts.get("command"), list):
+                    mopts.pop("command")  # ACP argv 数组不是 manifest 命令名
+                manifest = MANIFESTS.manifest_for(str(name), mopts)
             except MANIFESTS.ManifestError as exc:
                 available, why = False, str(exc)
+        cmd = opts.get("command")
+        cmd_text = " ".join(cmd) if isinstance(cmd, list) else str(
+            cmd or prev.get("command") or "")
         by_name[str(name)] = descriptor(
             str(name), kind=kind, available=available,
-            command=str(opts.get("command") or prev.get("command") or ""),
+            command=cmd_text,
             capabilities=opts.get("capabilities")
             or prev.get("capabilities") or [],
             protocols=[kind], configured=True,
+            discovery_state=("installed" if available
+                             else "not_installed"),
             family=str(opts.get("family") or prev.get("family") or ""),
             unavailable_why=why,
             manifest=manifest or prev.get("manifest"))

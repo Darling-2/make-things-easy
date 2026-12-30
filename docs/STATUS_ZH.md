@@ -24,6 +24,7 @@
 - **OTel logs 导出面（2026-12-30）**：`apps/otel_logs.py` 纯 stdlib OTLP/HTTP JSON `/v1/logs`，从 attempts/topic 事件/转录/可选 calls 派生，真实时间戳缺失不补造、trace/span 关联不可证明时留空、失败与 partialSuccess 不写成功 marker；默认关闭，支持 env/CLI/`--dry-run`，接入 flow/dashboard/doctor 开关与控制台详情。
 - **配置校验深化与工程卫生（2026-12-30）**：`config validate` 覆盖全部 21 个顶层 JSON + runtime schema（通用叶子/env 名/URL/密钥形状/大表摘要），model-provenance 哈希与坏 manifest 纳入硬校验，`config warnings` 覆盖 active 与 example agents + webhook 未知字段；收敛 6 组 small_dups，新增英文入门指南 `docs/BEGINNER_GUIDE_EN.md`；生成模型数据出 git 评估结论为暂不移动（见 §8.4）。
 - **五批整合（2026-12-30）**：五条并行 worktree 分支已按序合入 main，并修复整合缺陷：`views_common.py` 恢复 `datetime` re-export（修复 swarm 视图导入链）、`config/webhooks.json(+example)` 登记进 `discovery.REQUIRED_RESOURCES`/pyproject data-files、`config_cli` 接受 `secret:` 与 `_ref` 裸环境名引用、`tasks` 复杂度拆分、`test_v678_reuse` 入口断言改指 `stack_cli`。
+- **验收强度透出 + Python 3.13+ 兼容（2026-12-31）**：Quad 唯一引擎链路恢复弱验收端到端披露（checker 合同材料 `### ⚠ 验收强度` 块、C1 `unit.acceptance.strength` 事件、交付 manifest/README/控制台、F1 评分卡 verification detail；只披露不硬拒；`flow/unit_acceptance.py::plan_acceptance/node_plan_acceptance`）；修复 `runtime/sandbox_windows.py::normalize_windows_path` 在 Python 3.13+ 把单反斜杠 root-relative 路径当相对路径、导致 POSIX 宿主 `HOME` 下 `build_spec` 抛错（macOS Python 3.14 全量回归原 1 失败→0 失败；383 通过 / 0 失败 / 4 跳过）。
 
 **验证口径**：
 - 测试清单：`tests/unit/` **307** 个 `test_*.py` + `tests/` **75** 个顶层 `test*.py`（2026-12-30 五批整合后实测，与 [TESTING-INVENTORY.md](TESTING-INVENTORY.md) 及 docscheck 计数闸一致）。

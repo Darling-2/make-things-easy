@@ -56,6 +56,28 @@ def _context_text(u: QuadUnit) -> str:
     return PP.compact_context(u, field_limit=2400, total_limit=8000)
 
 
+def _weak_acceptance_block(tasks: list[dict] | None) -> str:
+    """弱验收提示（控制面确定性分级）：存在性/混合/无命令 → ⚠ 披露给检查者。
+
+    只披露不硬拒（弱模型可能写不出更强判据，拒收只会空转返工），把
+    「文件在」不等于「能用」的事实交给检查者按合同裁定。
+    """
+    from agent_stack.flow.unit_acceptance import plan_acceptance
+    summary = plan_acceptance({"tasks": list(tasks or [])})
+    weak = summary.get("weak") or []
+    if not weak:
+        return ""
+    lines = [
+        "### ⚠ 验收强度（控制面确定性分级）",
+        "以下 task 的验收命令是弱判据（仅 test/ls/stat 证明存在、混合，或缺失）："
+        "不能证明交付可用/正确；代码/工程类不得据此判为已验证，"
+        "需按合同核对实际行为并如实披露。",
+    ]
+    for row in weak[:12]:
+        lines.append(f"- task {row['task']}：{row['strength']}")
+    return _cap("\n".join(lines), 900)
+
+
 def _checker_contract_text(ctx: QuadContext, u: QuadUnit,
                            tasks: list[dict] | None = None, *,
                            surface: str = "execute") -> str:
@@ -79,6 +101,9 @@ def _checker_contract_text(ctx: QuadContext, u: QuadUnit,
         parts.append("### Task Specs\n```json\n" + _cap(
             json.dumps(rows, ensure_ascii=False, sort_keys=True), 3600)
             + "\n```")
+    weak = _weak_acceptance_block(tasks)
+    if weak:
+        parts.append(weak)
     child = inherit.get("child_contract")
     if child:
         parts.append("### child_contract\n" + _cap(

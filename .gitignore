@@ -51,6 +51,9 @@ dist/
 .screenshots/
 .trae-html-share-packages/
 
+# 本地设计/画布工具产物（含截图与个人路径），不入版本库
+*.miora
+
 .mypy_cache/
 .ruff_cache/
 .DS_Store

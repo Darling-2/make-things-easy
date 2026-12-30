@@ -256,7 +256,36 @@ def _has_verify_success(verify_text: str, run_rows: list[dict]) -> bool:
         r.get("verify_ok") is True for r in run_rows)
 
 
-def _verification_check(evidence) -> dict:
+def _tree_acceptance(store, topic: str) -> dict:
+    """全树活跃 Unit 的验收强度（只读 phase1_plan.json；不调模型）。"""
+    from agent_stack.flow.unit_acceptance import node_plan_acceptance
+    nodes = store.dir(topic) / "nodes"
+    if not nodes.is_dir():
+        return {}
+    active: set[str] | None = None
+    try:
+        from agent_stack.store.quad import QuadStore
+        active = {u.unit_id for u in QuadStore(store, topic).list()
+                  if u.control_state != "retired"
+                  and not str(u.superseded_by or "").strip()}
+    except Exception:  # noqa: BLE001  # noqa: swallow（Unit 账读不到：退化为扫描全部节点目录）
+        active = None
+    out: dict[str, str] = {}
+    try:
+        entries = sorted(nodes.iterdir())
+    except OSError:  # noqa: swallow（nodes 目录不可读：无验收强度可披露）
+        return out
+    for node in entries:
+        if not node.is_dir() or (active is not None
+                                 and node.name not in active):
+            continue
+        strength = node_plan_acceptance(node)
+        if strength:
+            out[node.name] = strength
+    return out
+
+
+def _verification_check(evidence, acceptance: dict | None = None) -> dict:
     phase2 = str(evidence.get("phase2") or "") if isinstance(evidence, dict) else ""
     verify_text = _phase2_verify_text(phase2)
     run_rows = _evidence_run_rows(evidence)
@@ -273,6 +302,14 @@ def _verification_check(evidence) -> dict:
         + f"task_runs {len(run_rows)} 条")
     if failed_rows:
         detail += f"；{len(failed_rows)} 个已完成任务验收未通过"
+    if isinstance(acceptance, dict) and acceptance:
+        weak = sorted(f"{k}={v}" for k, v in acceptance.items()
+                      if v in ("existence", "none", "mixed"))
+        if weak:
+            detail += ("；验收强度弱（存在性/混合/无命令，不证明可用，"
+                       "交终审裁定）：" + "、".join(weak[:8]))
+        else:
+            detail += f"；验收强度：{len(acceptance)} 个 Unit 均 behavioral"
     return _check("verification", "存在可复现的验收信号（运行级）",
                   verify_ok, detail)
 
@@ -286,7 +323,7 @@ def _evaluate_checks(store, topic: str, root_id: str) -> list[dict]:
     checks.extend(_report_checks(agg))
     checks.append(_evidence_check(evidence))
     checks.append(_artifact_check(agg, evidence))
-    checks.append(_verification_check(evidence))
+    checks.append(_verification_check(evidence, _tree_acceptance(store, topic)))
     checks.append(_final_verify_check(store, topic, root_id, brief))
     tree_ok, tree_detail, tree_degraded = _tree_check(store, topic, root_id)
     tree_row = _check("tree", "Unit 树无失败/未完成成员", tree_ok, tree_detail)

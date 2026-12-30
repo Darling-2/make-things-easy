@@ -6,6 +6,26 @@
 
 格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)。
 
+## [Unreleased] — 2026-12-31（Quad 验收强度透出 + Python 3.13+ Windows 路径归一化修复）
+
+### Changed
+- **验收强度在 Quad（唯一现役引擎）链路恢复端到端透出**（`flow/unit_acceptance.py`、`flow/quad_checker_material.py`、`flow/quad_runner_micro.py`、`flow/deliverables.py`、`flow/delivery_standard.py`，纯确定性、不调模型）：legacy 引擎删除后，`acceptance_strength` 只在已退役 workstream 行上被消费，Quad 主题的检查者材料、C1 事件、交付 manifest/README、F1 评分卡都不再披露 `test -f` 类存在性弱验收（`tests/unit/test_acceptance_strength.py` 文档声明的 `[B]` 也从未有实现/执行）。
+  - 新增 `plan_acceptance` / `node_plan_acceptance` / `task_acceptance_strength`：explorer 不参与分级；executor 跨 task 汇总（任一 task 无判据 → `none`，强弱混杂 → `mixed`，全同档 → 该档）；弱项逐 task 列出。
+  - `_checker_contract_text` 对弱验收 task 追加 `### ⚠ 验收强度（控制面确定性分级）` 块（存在性/混合/无命令；只披露不硬拒，由检查者按合同裁定）；C1 通过后弱验收落 `unit.acceptance.strength` 事件（强验收不发，事件只挑信号）。
+  - Quad 交付 `manifest.verify.acceptance` / `quad_units[].acceptance` 写入各 Unit 计划强度，README `⚠ 验收强度（弱）` 行与控制台 weak_acceptance 在 Quad 交付恢复可见；评分卡 `verification` 行 detail 与 F1 评分卡文本披露 `验收强度弱（...交终审裁定）`，硬拒语义不变（status 仍 ready）。
+
+### Fixed
+- **Python 3.13+ 下 Windows 沙箱路径归一化不再因 POSIX 宿主 HOME 崩溃**（`runtime/sandbox_windows.py::normalize_windows_path`）：Python 3.13 起 `ntpath.isabs` 对单反斜杠 root-relative 路径（`\Users\x`，也包含 POSIX 路径 `/Users/x` 替换分隔符后的结果）返回 False，使 `validate_named_path` 把宿主 `HOME` 当相对路径并抛 `相对路径缺少 wd`，macOS + Python 3.13/3.14 上 `build_spec` 8 个用例报错。恢复 3.10–3.12 与 Windows root-relative 语义：单反斜杠开头不要求 `wd`；真正相对路径仍必须给 `wd`。
+
+### Tests
+- `tests/unit/test_acceptance_strength.py` 扩到 21 检查：新增 `[B]` plan 汇总与检查者材料弱验收块（existence/mixed/none 有块、behavioral 无块、explorer 忽略）、`[C]` Quad manifest/README/quad_units 强度、`[D]` C1 事件（弱发强不发）；`tests/unit/test_task_brief_delivery.py` 增弱/强验收评分卡披露与不硬拒断言；`tests/unit/test_sandbox_windows.py` 增 root-relative/POSIX HOME 回归（30 tests）。
+- 全部复用既有测试文件，不新增/删除文件，测试与 lint 计数口径不变（unit 308 / lint 525）。
+
+### Verification
+- 本机 macOS、Python 3.14.10：`tests/run-local.py` **383 通过 / 0 失败 / 4 跳过（EXIT=0）**（本轮修复前同环境为 382 通过 / 1 失败 / 4 跳过，失败即 `test_sandbox_windows.py`）；`scripts/demo.py` 5 步 / scorecard 100 / 0 API key / 0 网络。
+- 静态闸：`scripts/lint.py`（525 文件）、`scripts/docscheck.py`、`scripts/arch-map.py --check`（0 失败）、`scripts/entrypoint-check.py`、`tests/test-architecture.py`（64/0）、`tests/test-layering.py`（15/0）、`scripts/privacy-scan.py`（1156 跟踪文件 0 命中）、`scripts/hygiene.py --summary`（死代码 0 / 复杂度热点 0 / 上帝模块 0）、`scripts/model-provenance.py --check`、`python3 -m agent_stack.apps.config_cli validate` 均通过。
+- 诚实边界：弱验收披露只把「文件在 ≠ 能用」交给检查者/终审，不改变确定性硬拒语义（rubric-only 仍合法、不因弱验收单独拒收）；修复只覆盖 Python 3.13+ 的 `ntpath.isabs` 语义回归，Windows AppContainer 真机负向仍由 Windows CI 覆盖。
+
 ## [Unreleased] — 2026-12-30（出站 webhook 连接层 IP 钉扎：关闭 DNS rebinding TOCTOU）
 
 ### Changed

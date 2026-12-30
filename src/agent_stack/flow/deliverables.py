@@ -35,7 +35,8 @@ from agent_stack.runtime.paths import home as _home
 from agent_stack.store.jsonio import atomic_text, read_json, read_json_object
 from agent_stack.store.topic import TopicStore
 from agent_stack.flow.delivery_manifest import MANIFEST, delivery_dir, load_manifest, root
-from agent_stack.flow.unit_acceptance import acceptance_strength
+from agent_stack.flow.unit_acceptance import (acceptance_strength,
+                                              node_plan_acceptance)
 
 #: 除 write_set 外必收的报告类文件
 REPORT_FILES = ("ASSEMBLY-REPORT.md",)
@@ -440,14 +441,19 @@ class _DeliveryCollector:
             for unit in q.list():
                 if unit.control_state == "retired" or str(unit.superseded_by or "").strip():
                     continue
-                self.quad_units.append({
+                entry = {
                     "unit_id": unit.unit_id, "goal": str(unit.goal or "")[:240],
                     "phase": unit.phase,
                     "outcome": ("succeeded" if unit.phase == "COMPLETED"
                                 else "failed" if unit.phase == "FAILED" else ""),
                     "children": list(unit.children_ids or []),
                     "depends_on": list(unit.depends_on or []),
-                })
+                }
+                strength = node_plan_acceptance(
+                    self.tdir / "nodes" / unit.unit_id)
+                if strength:
+                    entry["acceptance"] = strength
+                self.quad_units.append(entry)
                 agg = self.tdir / "nodes" / unit.unit_id / "phase3_aggregated"
                 self._collect_unit_manifest(unit, agg)
         except Exception as exc:  # noqa: BLE001  # noqa: swallow（Quad 收集失败：交付照收，缺项如实记）
@@ -701,6 +707,13 @@ class _DeliveryCollector:
             gates = self._quad_gates()
         acc_map = {str(w.id or w.part or ""):
                    acceptance_strength(w.verify_commands) for w in self.wss}
+        # Quad（唯一现役引擎）没有 workstream 行：强度从各 Unit 的 plan 读，
+        # 否则 manifest/README/控制台的弱验收披露在 Quad 交付里恒为空。
+        for row in self.quad_units:
+            uid = str(row.get("unit_id") or "")
+            strength = str(row.get("acceptance") or "")
+            if uid and strength:
+                acc_map.setdefault(uid, strength)
         if gates or acc_map:
             self.verify = {"gates": gates, "acceptance": acc_map}
 

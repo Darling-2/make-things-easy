@@ -644,6 +644,11 @@ def _micro_planning(ctx: QuadContext, u: QuadUnit) -> tuple[str, str]:
         return _QR._reject(ctx, u, "C1", "MICRO_PLANNING", verdict,
                        extra=_QR._plan_advisories(tasks))
     _QR._settle_human(ctx, _human_scopes_for_surface("plan"))
+    try:
+        from agent_stack.flow.unit_acceptance import record_strength
+        record_strength(ctx.store, u.unit_id, tasks)
+    except Exception:  # noqa: BLE001  # noqa: swallow（验收强度事件失败不阻断 C1 推进）
+        pass
     execution_mode = _QR._resolve_execution_mode(plan, tasks)
     u = _QR._micro_apply_mode(ctx, u, execution_mode)
     from agent_stack.flow.unit_tasks import plan_parallelism

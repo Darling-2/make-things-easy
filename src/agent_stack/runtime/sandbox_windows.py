@@ -185,7 +185,10 @@ def normalize_windows_path(raw: str | os.PathLike[str], wd: str | None = None) -
     if not text:
         raise ValueError("空路径")
     text = text.replace("/", "\\")
-    if ntpath.isabs(text):
+    # Python 3.13+ 的 ntpath.isabs 不再把单反斜杠开头（root-relative，如
+    # `\Users\x`，或 POSIX 路径转换结果 `\var\folders`）视为绝对路径；
+    # 旧语义（3.10–3.12）不要求这类路径带 wd，这里保持同一口径。
+    if ntpath.isabs(text) or text.startswith("\\"):
         normalized = ntpath.normpath(text)
     else:
         if not wd:

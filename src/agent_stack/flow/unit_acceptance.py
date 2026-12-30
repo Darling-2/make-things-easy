@@ -65,6 +65,95 @@ def acceptance_strength(commands) -> str:
     return "mixed"
 
 
+WEAK_STRENGTHS = ("existence", "none", "mixed")
+
+
+def task_acceptance_strength(task: dict) -> str:
+    """单个 task 的验收强度；explorer 不交付可执行产物，返回空串（不参与分级）。"""
+    if not isinstance(task, dict):
+        return ""
+    kind = str(task.get("kind") or "executor").strip().lower()
+    if kind in {"explore", "research", "explorer"}:
+        return ""
+    raw = task.get("verify_commands")
+    if isinstance(raw, str):
+        commands = [raw]
+    elif isinstance(raw, (list, tuple)):
+        commands = list(raw)
+    else:
+        commands = []
+    return acceptance_strength(commands)
+
+
+def _overall_strength(values: set[str]) -> str:
+    """跨 task 汇总：任一缺失判据即 none；强度混杂即 mixed；单一强度原样。"""
+    if not values:
+        return ""
+    if "none" in values:
+        return "none"
+    if len(values) == 1:
+        return next(iter(values))
+    return "mixed"
+
+
+def plan_acceptance(plan: dict) -> dict:
+    """Unit 计划 → 验收强度摘要（控制面确定性分级，不调模型）。
+
+    overall 取跨 task 汇总：任一 executor 没有可执行判据 → none；强弱混杂 →
+    mixed；全同一档 → 该档。只有 explorer 任务（无 executor）时 overall 为空串
+    （本阶段无可执行验收）。weak 逐项列出弱判据 task（existence/none/mixed）。
+    """
+    if not isinstance(plan, dict):
+        plan = {}
+    tasks = plan.get("tasks")
+    if not isinstance(tasks, list):
+        tasks = plan.get("units")
+    if not isinstance(tasks, list):
+        tasks = plan.get("parts")
+    rows: dict[str, str] = {}
+    for i, task in enumerate(tasks if isinstance(tasks, list) else [], 1):
+        if not isinstance(task, dict):
+            continue
+        tid = str(task.get("id") or task.get("name")
+                  or task.get("part") or f"t{i}")
+        strength = task_acceptance_strength(task)
+        if strength:
+            rows[tid] = strength
+    overall = _overall_strength(set(rows.values()))
+    weak = [{"task": tid, "strength": s} for tid, s in rows.items()
+            if s in WEAK_STRENGTHS]
+    return {"overall": overall, "tasks": rows, "weak": weak}
+
+
+def node_plan_acceptance(node_dir: Path) -> str:
+    """读 <unit>/phase1_plan.json 计算 Unit 验收强度；无计划/坏计划返回空串（不评级）。"""
+    try:
+        plan = json.loads((Path(node_dir) / "phase1_plan.json").read_text(
+            encoding="utf-8"))
+    except (OSError, ValueError):  # noqa: swallow（无计划/坏计划=没有可评级的验收合同，不冒充已验证）
+        return ""
+    if not isinstance(plan, dict):
+        return ""
+    try:
+        from agent_stack.flow import unit_tasks as UT
+        tasks = UT.normalize_plan(plan)
+    except Exception:  # noqa: BLE001  # noqa: swallow（归一化失败回退原 tasks 列表，仍做分级披露）
+        raw = plan.get("tasks") or plan.get("units") or plan.get("parts") or []
+        tasks = raw if isinstance(raw, list) else []
+    return plan_acceptance({"tasks": tasks})["overall"]
+
+
+def record_strength(store, unit_id: str, tasks: list[dict]) -> dict:
+    """C1 通过后落一条 `unit.acceptance.strength` 事件（只有弱项才发，事件只挑信号）。"""
+    summary = plan_acceptance({"tasks": list(tasks or [])})
+    if summary["weak"]:
+        store.append_event(unit_id, {
+            "event": "unit.acceptance.strength",
+            "overall": summary["overall"],
+            "weak": summary["weak"][:8]})
+    return summary
+
+
 def delivery_round(envelope: dict) -> int:
     generations = [n["rework_round"] for n in envelope.get("notes") or []
                    if isinstance(n, dict) and "rework_round" in n]

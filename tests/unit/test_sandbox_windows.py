@@ -160,6 +160,19 @@ class SpecPureTests(unittest.TestCase):
         with self.assertRaises(SW.WindowsSandboxError):
             SW.decode_spec("not-base64-json")
 
+    def test_root_relative_paths_and_posix_home_do_not_require_wd(self):
+        # Python 3.13+ 的 ntpath.isabs 对单反斜杠 root-relative 返回 False；
+        # 旧语义/Windows 语义都不需要 wd。宿主 HOME 是 POSIX 路径时
+        # validate_named_path 也不能因此把 build_spec 打崩。
+        self.assertEqual(SW.normalize_windows_path(r"\rooted\path"),
+                         r"\rooted\path")
+        with mock.patch.dict(os.environ, {"USERPROFILE": "",
+                                          "HOME": "/tmp/posix-home"}):
+            spec = SW.build_spec(kind="argv", wd=r"C:\workspace")
+        self.assertTrue(spec.get("session_id"))
+        with self.assertRaises(ValueError):
+            SW.normalize_windows_path("relative/path")
+
     def test_env_whitelist_does_not_copy_host_secrets(self):
         old = {
             "DASH_TOKEN": os.environ.get("DASH_TOKEN"),

@@ -205,6 +205,40 @@ class DeliveryStandardTests(unittest.TestCase):
         self.assertLess(card["score"], 100)
         self.assertTrue(agg.is_dir())
 
+    def test_scorecard_discloses_weak_acceptance_without_hard_reject(self) -> None:
+        _topic(self.store, "weak-acc", "写一个工具")
+        TB.ensure_brief(self.store, "weak-acc")
+        _write_aggregation(self.store, "weak-acc")
+        node = self.store.dir("weak-acc") / "nodes" / "root"
+        (node / "phase1_plan.json").write_text(json.dumps({
+            "mode": "executing", "tasks": [
+                {"id": "build", "kind": "executor", "purpose": "build",
+                 "goal": "g", "deliverable": "a.txt",
+                 "write_set": ["a.txt"],
+                 "verify_commands": ["test -f a.txt"]}]}), encoding="utf-8")
+        card = DS.evaluate(self.store, "weak-acc")
+        # 弱验收只披露不硬拒：评分卡仍 ready，但 F1 文本必须看到弱项。
+        self.assertEqual(card["status"], "ready", card)
+        row = next(c for c in card["checks"] if c["id"] == "verification")
+        self.assertIn("验收强度弱", row["detail"])
+        self.assertIn("root=existence", row["detail"])
+        self.assertIn("验收强度弱", DS.scorecard_prompt_text(card))
+
+        _topic(self.store, "strong-acc", "写一个工具")
+        TB.ensure_brief(self.store, "strong-acc")
+        _write_aggregation(self.store, "strong-acc")
+        node = self.store.dir("strong-acc") / "nodes" / "root"
+        (node / "phase1_plan.json").write_text(json.dumps({
+            "mode": "executing", "tasks": [
+                {"id": "build", "kind": "executor", "purpose": "build",
+                 "goal": "g", "deliverable": "a.txt",
+                 "write_set": ["a.txt"],
+                 "verify_commands": ["python3 -m pytest -q"]}]}),
+            encoding="utf-8")
+        strong = DS.evaluate(self.store, "strong-acc")
+        row = next(c for c in strong["checks"] if c["id"] == "verification")
+        self.assertIn("均 behavioral", row["detail"])
+
     def test_missing_section_and_no_evidence(self) -> None:
         _topic(self.store, "bad-report", "写一个工具")
         TB.ensure_brief(self.store, "bad-report")

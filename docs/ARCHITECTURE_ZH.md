@@ -477,7 +477,7 @@ preload 窄 IPC 代理调用同一组 `/api/console/*` 只读数据层与既有�
 
 ## 附：独立测试与拼接
 
-### 14.1 单测清单（303 个，[A14] 会核对这张表）
+### 14.1 单测清单（304 个，[A14] 会核对这张表）
 
 | 文件 | 钉住什么 |
 |---|---|
@@ -692,6 +692,7 @@ preload 窄 IPC 代理调用同一组 `/api/console/*` 只读数据层与既有�
 | `test_swarm_dashboard_views.py` | dashboard swarm 九面渲染 |
 | `test_swarm_trigger_signatures.py` | triggers 平台签名变体 |
 | `test_swarm_otel_metrics.py` | OTel metrics 面 |
+| `test_otel_logs.py` | OTel logs OTLP JSON/账本派生/trace 关联/认证重试/失败不谎报/关闭 marker |
 | `test_swarm_trigger_payloads.py` | 平台 payload 归一化 |
 | `test_swarm_metrics_production.py` | metrics span 生产面 |
 | `test_swarm_slack_config.py` | Slack 受理配置开关 |

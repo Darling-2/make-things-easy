@@ -1322,7 +1322,13 @@ def _register_otel_export_hook() -> bool:
     dashboard 关单时导出。注册失败只警告，不挡看板启动。"""
     if not os.environ.get("AGENT_STACK_OTEL_ENDPOINT", "").strip() \
             and not os.environ.get(
-                "AGENT_STACK_OTEL_METRICS_ENDPOINT", "").strip():
+                "AGENT_STACK_OTEL_METRICS_ENDPOINT", "").strip() \
+            and not os.environ.get(
+                "AGENT_STACK_OTEL_LOGS_ENDPOINT", "").strip() \
+            and not os.environ.get(
+                "OTEL_EXPORTER_OTLP_LOGS_ENDPOINT", "").strip() \
+            and not os.environ.get(
+                "OTEL_EXPORTER_OTLP_ENDPOINT", "").strip():
         return False
     try:
         from agent_stack.apps import otel_pipeline as _OTEL

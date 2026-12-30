@@ -406,6 +406,15 @@ def _switch_observability(e: dict, out: list) -> None:
         "set" if _raw(e, "AGENT_STACK_OTEL_METRICS_ENDPOINT") else "",
         bool(_raw(e, "AGENT_STACK_OTEL_METRICS_ENDPOINT")),
         False, "metrics 面独立开关；不配不上报；值不回显"))
+    logs_raw = _raw(e, "AGENT_STACK_OTEL_LOGS_ENDPOINT") or _raw(
+        e, "OTEL_EXPORTER_OTLP_LOGS_ENDPOINT") or _raw(
+        e, "OTEL_EXPORTER_OTLP_ENDPOINT")
+    out.append(_switch(
+        "otel_logs_endpoint",
+        "AGENT_STACK_OTEL_LOGS_ENDPOINT/OTEL_EXPORTER_OTLP_LOGS_ENDPOINT",
+        "set" if logs_raw else "",
+        bool(logs_raw), False,
+        "logs 面独立开关；纯 stdlib OTLP/HTTP，不配不上报；值不回显"))
     raw = _raw(e, "AGENT_STACK_A2A_CLIENT").lower()
     out.append(_switch("a2a_client", "AGENT_STACK_A2A_CLIENT", raw,
                        raw != "off", True,

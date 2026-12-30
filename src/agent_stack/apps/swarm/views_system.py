@@ -202,6 +202,8 @@ def _dep_otel_item(deps: dict, switches: dict,
         (switches.get("otel_endpoint") or {}).get("effective"))
     metrics_configured = bool(
         (switches.get("otel_metrics_endpoint") or {}).get("effective"))
+    logs_configured = bool(
+        (switches.get("otel_logs_endpoint") or {}).get("effective"))
     status, ready = _otel_shape_status(shape)
     trace_bad, metrics_bad = _otel_pipeline_flags(
         dep, trace_configured, metrics_configured)
@@ -225,6 +227,7 @@ def _dep_otel_item(deps: dict, switches: dict,
             "shape_status": shape,
             "trace_endpoint_configured": trace_configured,
             "metrics_endpoint_configured": metrics_configured,
+            "logs_endpoint_configured": logs_configured,
             "trace_ready": dep.get("trace_ready"),
             "metrics_ready": dep.get("metrics_ready"),
             "distributions": _otel_distributions(dep),

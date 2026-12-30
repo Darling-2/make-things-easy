@@ -71,7 +71,7 @@
 | MCP client | 手写 stdio，协议停在 2024-11-05 | 官方 MCP SDK | 可选依赖隔离或跟进协议版本 | 其他线在做，不重复 |
 | 记忆与上下文 | 三层摄入+FTS5，无向量、无 tokenizer | Agents SDK Session 四方法 | store/session_items.py 四方法+sha256 完整性（第二批）；drivers/session_history.py 包装（opts 启用，第四批）；resume 回放 opt-in+额度裁剪联动 context_budget+预筛留痕（第八批） | 上限保护（第四十二批评估不接文件轮转：SQLite 多 session 共库改名归档会搬走其他 session/连接写旧 inode，sha256 与文件位置无关非障碍；改条数 500/字节 8MiB/session 数 1000 三上限裁剪+LRU 淘汰留痕，包装层默认不再传 None 绕过） | 已销账（回放默认关；tokenizer 仍开放，字符口径） |
 | 状态持久化 | 文件 JSON+CAS/epoch/outbox | LangGraph checkpoint+serde 白名单 | 审计：src 无 pickle/marshal/yaml.load/eval/exec，动态 import 均固定表；contracts/serde.py 类型白名单信封 + jsonio typed 读（第三批）；store 逐面 typed 迁移：topic/workstream/quad_unit（第八批）+ outbox/external_requests/handoff/feature-list/transcripts（第九批），带内 _record_type 标记、旧格式兼容读过校验、坏账 fail-closed 不覆盖 | 已销账（第十二批旧形状样本模拟验证：无 phase/executing/ws done·failed/rounds 双形/各面无标记均兼容读，坏账批量隔离不砖全表；真生产账本仍未拿来验） |
-| 可观测 | 手写 OTel 形状翻译，无真管线 | Agents SDK span 树；OTel SDK | apps/otel_pipeline.py：可选 extras `otel` 真管线（BatchSpanProcessor+OTLP/HTTP，惰性 import），endpoint 显式配置才发、缺 SDK 降级 JSONL 不变、失败有界重试不阻塞；span 类型 agent/generation/function/guardrail/handoff 映射账本/护栏/交接事件，账本仍是事实源；apps/otel_metrics.py metrics 面（unit 终态计数/耗时直方图/guardrail 命中/checker 面板+分歧率，MeterProvider+PeriodicExportingMetricReader，属性低基数） | 第五批落地、第六批接交付关闭导出 hook、第二十七批 metrics 面（`AGENT_STACK_OTEL_METRICS_ENDPOINT` 独立显式开关，trace 不派生；随关闭 hook 派生发送、marker 分面去重）、第二十八批 span 生产面补齐（spans_from_topic 修 nodes/ 事件目录、topic panel 事件成 checker span 带 disagreement_rate、unit 记录终态补产按 (unit,outcome) 去重，metrics 派生真覆盖）；真 collector 未联调 |
+| 可观测 | 手写 OTel 形状翻译，无真管线 | Agents SDK span 树；OTel SDK | apps/otel_pipeline.py：可选 extras `otel` 真管线（BatchSpanProcessor+OTLP/HTTP，惰性 import），endpoint 显式配置才发、缺 SDK 降级 JSONL 不变、失败有界重试不阻塞；span 类型 agent/generation/function/guardrail/handoff 映射账本/护栏/交接事件，账本仍是事实源；apps/otel_metrics.py metrics 面（unit 终态计数/耗时直方图/guardrail 命中/checker 面板+分歧率，MeterProvider+PeriodicExportingMetricReader，属性低基数）；apps/otel_logs.py logs 面（纯 stdlib OTLP/HTTP JSON，把 llm calls、attempt/事件与 transcripts 审计派生为 resourceLogs/scopeLogs/logRecords，复用认证头/超时/有界重试/ack 失败语义） | 第五批落地、第六批接交付关闭导出 hook、第二十七批 metrics 面（`AGENT_STACK_OTEL_METRICS_ENDPOINT` 独立显式开关，trace 不派生；随关闭 hook 派生发送、marker 分面去重）、第二十八批 span 生产面补齐（spans_from_topic 修 nodes/ 事件目录、topic panel 事件成 checker span 带 disagreement_rate、unit 记录终态补产按 (unit,outcome) 去重，metrics 派生真覆盖）、2026-12-30 logs 面增量（`AGENT_STACK_OTEL_LOGS_ENDPOINT`/标准 logs endpoint 独立开关，`logs_status` marker 分面去重，本地 fake collector 覆盖形状/关联/重试/失败）；真 collector 未联调 |
 | 沙箱执行 | bwrap default-deny 本体 | smolagents AST 执行器；E2B | runtime/ast_executor.py vendoring（第二批）+ runtime/ast_fallback.py 双键 opt-in 降级层（AGENT_STACK_AST_FALLBACK=1 且 ACK=not-a-sandbox，required/strict 永不降级，第九批）；未接 sandbox.py 本体 | 已销账（降级层默认关；非安全边界） |
 | 模型供应 | 自研 policy/rateplan + external_gateway 只探测 | LiteLLM/magpie 聚合 | 外部进程接入，接通而非再写路由 | 其他线在做 |
 | A2A / agent card | 原缺失 | A2A 协议 | gateways/external/agent_card.py 投影不编造（第二批）+ GET /.well-known/agent-card.json 路由（同鉴权，缺 AGENT_STACK_CARD_DESCRIPTION/URL 回 503，第四批）+ gateways/external/a2a_client.py client 侧（第十三批）：fetch_card 形状从严校验、按 card skill 发 message/send（未声明 skill 联网前拒）、tasks/get、结果归一化进 NormalizedRequest 走 api.submit；显式调用才联网、AGENT_STACK_A2A_CLIENT=off 硬拉闸、超时/HTTP/RPC error 明确报错不伪造；flow/a2a_delegate.py 编排接线（第十四批）：config/a2a-delegates.json 声明 card URL+skill+匹配条件、AGENT_STACK_A2A_DELEGATE 开关默认关、远端结果进 phase2 材料过既有 C2/E1 checker 不直信、失败 fallback_local/fail 策略留痕、有界轮询 | 已销账（真远端 A2A agent 未联调，本地假服务器钉形状；message/stream SSE 流式第十六批落地：未声明 streaming 联网前拒、增量回调、断流/超时带已收事件数；push notification 第十八批落地：send_task 带 pushNotificationConfig（url+token_env，card 未声明 pushNotifications 联网前拒）、gateway POST /v1/a2a/push 回调接收同鉴权归一化进账本（重放幂等、文本脱敏）；OAuth2 client-credentials 第二十一批落地：card securitySchemes 声明 oauth2 时按 tokenUrl 取 token（凭据只读环境变量、缓存到过期前、401 刷新一次重试、未声明不走 OAuth、失败明确报错不降级匿名、authorizationCode-only 报 unsupported），delegate 配置可点名 oauth 凭据环境变量；agent card 服务端 securitySchemes 声明第二十二批落地：`AGENT_STACK_CARD_SECURITY=bearer/oauth2` 声明才发射、未声明形状逐字节不变，声明与 gateway 鉴权不一致拒绝发射回 503 留痕，前置层终止鉴权须 `AGENT_STACK_CARD_SECURITY_EXTERNAL=1` 显式断言，gateway 本体不验 OAuth JWT） |
@@ -197,6 +197,10 @@ ast_executor vendoring 占 +1876）。
   202 note 明说）；checker/unit 终态 span 生产面补齐（修 nodes/
   事件目录、topic panel 成 checker span、unit 记录终态补产去重，
   metrics 派生真覆盖）。
+- **OTel logs 增量（2026-12-30）**：`apps/otel_logs.py` 增加纯 stdlib
+  `/v1/logs` 导出面；llm calls、attempt/topic 事件与 transcripts 审计
+  按真实时间和可验证 ID 派生 `logRecords`，复用认证、超时、重试、
+  ack/partialSuccess 与关闭 marker 语义，新增 `test_otel_logs.py`。
 - **二十九批**：Linear Comment/Project 与 GitHub workflow_run 归一化
   （`linear_events`/`github_events` 开关、新增类型默认过滤、
   workflow_run 只受理 completed+失败结论、Comment 只受理 create）；
@@ -682,7 +686,11 @@ config/a2a-delegates.json（由 example 复制） 或 `AGENT_STACK_A2A_DELEGATES
 账本给轮询互斥提示；账本路径 `AGENT_STACK_A2A_PUSH_LEDGER` 可指定）、
 `AGENT_STACK_HANDOFF_FILTER`（+`_BUDGET`）、`AGENT_STACK_OTEL_ENDPOINT`
 （+`_SERVICE`，不配不上报）、`AGENT_STACK_OTEL_METRICS_ENDPOINT`
-（metrics 面独立开关，不配不上报）、`AGENT_STACK_AST_FALLBACK=1` 且
+（metrics 面独立开关，不配不上报）、`AGENT_STACK_OTEL_LOGS_ENDPOINT`
+（logs 面独立开关；也认 `OTEL_EXPORTER_OTLP_LOGS_ENDPOINT` 与标准
+generic `OTEL_EXPORTER_OTLP_ENDPOINT`，认证头可由 logs 专用/通用
+`OTEL_EXPORTER_OTLP_HEADERS` 与 `AGENT_STACK_OTEL_HEADERS` 提供，
+不配不上报）、`AGENT_STACK_AST_FALLBACK=1` 且
 `AGENT_STACK_AST_FALLBACK_ACK=not-a-sandbox`（双键）、
 session opts `session_items`/`session_replay`（回放额度
 `AGENT_STACK_SESSION_REPLAY_MAX_CHARS`）、triggers 需自备 config 目录下
@@ -823,7 +831,8 @@ doctor snapshot 与控制台 overview 均带顶层 `schema_version=1`
   形状假服务器钉住）、真 GitHub/Slack/Linear webhook（签名头形状、
   时间窗、payload 形状按公开文档假 payload 钉住；Linear 重投
   webhookTimestamp 是否刷新未实测，60 秒窗可能拒重投）均未联调
-  （本环境无）；契约由假 CLI/假模块/本地假服务器/真 HMAC 测试钉
+  （本环境无）；OTel logs 增量同样只经本地 fake HTTP 与账本夹具
+  验证，未接真实 collector；契约由假 CLI/假模块/本地假服务器/真 HMAC 测试钉
   形状，不等于真后端跑通。Orca 编排层实验性、命令面快速变动，
   升级前先跑契约测试并 pin 版本（第四十七批 pin/漂移警告已落地，
   真 `--version` 输出形状未联调、探不到报 unknown 不误判 match；

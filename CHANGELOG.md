@@ -6,6 +6,17 @@
 
 格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)。
 
+## [Unreleased] — 2026-12-30（OTel logs 导出面）
+
+### Added
+- **OTLP logs 导出**：新增 `apps/otel_logs.py`，纯 stdlib HTTP/JSON 向 `/v1/logs` 发送 `resourceLogs/scopeLogs/logRecords`；把 llm calls、topic attempt/事件、`transcripts/*.jsonl` 审计派生为日志，保留真实事件时间、severity、低基数属性与可验证 trace/span 关联。llm calls/审计无法匹配现有 span 时只写可确定的 trace 或留空，不伪造 span；错误原文、自由文本 reason/detail 与绝对路径不进属性。
+- **配置/CLI/关闭 hook**：支持 `AGENT_STACK_OTEL_LOGS_ENDPOINT`、`OTEL_EXPORTER_OTLP_LOGS_ENDPOINT`、标准 generic endpoint 与 logs/通用认证头；`python -m agent_stack.apps.otel_logs` 支持 topic/calls/audit 文件、`--dry-run` 与显式 endpoint。`export_topic_on_close` 新增独立 `logs_status`/`logs_records` marker 面，flow/dashboard 注册条件与 doctor/控制台依赖视图同步显示 logs 配置状态；默认关闭、空队列不发请求。
+- **失败语义与测试**：复用超时、认证头、有界重试、2xx 与 OTLP `partialSuccess` ack；collector 宕机、非 2xx、partialSuccess 拒绝均判 failed，不写成功 marker，恢复后下次收口重试。新增 `tests/unit/test_otel_logs.py` 10 项本地 `http.server` 测试，覆盖 payload 形状、trace 关联、severity/时间戳、认证头、重试恢复、连接失败、未启用不发送、非法配置 hook 可见、CLI dry-run 与 marker 去重。
+
+### Verification
+- 增量测试全绿：`test_otel_logs.py` 10/10，以及 `test_swarm_otel_pipeline`、`test_swarm_otel_metrics`、`test_swarm_otel_topology`、`test_swarm_otel_console`、`test_swarm_console_deps`、`test_swarm_doctor`、`test_swarm_doctor_deps`。
+- `python3 scripts/lint.py`：518 文件通过；`arch-map.py --check`、`tests/test-architecture.py`、docscheck、privacy-scan、entrypoint-check 均通过。完整 `tests/run-local.py` 已跑一次：379 个测试文件中 377 通过、2 失败、4 跳过；两个失败位于未修改的 `test_sandbox_windows.py`（macOS 临时 POSIX 路径被 Windows 路径归一化拒绝）与 `test_demo.py`（unittest 输出文案断言），与本增量无文件交集，需在干净基线/对应平台复核。logs 尚未接真实 otelcol/外部 collector 联调。
+
 ## [Unreleased] — 2026-12-30（工程收口：路径隔离闸、版本单一事实源扩面、live-proof 复杂度归零）
 
 ### Changed

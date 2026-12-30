@@ -20,7 +20,7 @@
 
 - **工程收口（2026-12-30 续）**：src 裸 `Path.home()` 全量分类并由 `test_v682_closure.py` [I] 白名单闸锁定，修掉 `agents/context.py` CodeBuddy 遥测跨隔离读宿主 `~/.codebuddy`；`docscheck.version_drift` 扩面到 README 中英/AGENTS/desktop 包清单与说明（ACP `clientInfo.version` 改走 `__version__`）；`scripts/live-proof.py::cmd_magpie` 拆为参数/探活/请求/证据/结局 helpers（并补编排单测）后 hygiene 复杂度热点（≥40）归零。
 - **Python CLI 收敛第一批（2026-12-30）**：新增 `src/agent_stack/apps/stack_cli.py`，把 `version/tasks/keys/unit/tools/inbox/agents/task` 的 POSIX bash 内联实现改为共享 Python 模块；`bin/agent-stack` 仅保留 `-m` 薄壳，Windows `bin/agent-stack.py` 复用同一模块。`unit` 直接执行仍保持原 bash 退出码 0，doctor 聚合通过 `AGENT_STACK_UNIT_PROBE=1` 获得非零失败信号；`--help` 明确剩余命令仍在 bash/scripts/平台服务后端。新增 `tests/unit/test_stack_cli_parity.py`，用隔离 `AGENT_STACK_HOME/AGENT_STACK_ROOT` 做双路径 parity、密钥不泄漏、空格/Windows 路径安全与不一致负向检测。`tasks` 拆为 `_quad_row`/`_legacy_row`/`_read_json_dict` helpers 后复杂度热点归零。
-- **出站 Webhook 通道（2026-12-30）**：`gateways/external/outbound_webhook.py` 默认关闭，支持 HMAC-SHA256 时间戳签名（±300s 防重放）、稳定幂等键、有限指数退避与 429 `Retry-After`、禁重定向/禁环境代理、SSRF DNS 分类与 allowlist、密钥仅 env:/secret: 引用、日志脱敏，并接入 `flow/delivery_dispatch.py` 交付终态与 outbox 重试/死信分类；`config/webhooks.json` 出厂默认关闭，`config_cli validate/warnings` 复用同一通道唯一实现。已知边界：仅 loopback 验证，尚未联调真实公网端点，DNS rebinding TOCTOU 未做连接层 IP 钉扎。
+- **出站 Webhook 通道（2026-12-30）**：`gateways/external/outbound_webhook.py` 默认关闭，支持 HMAC-SHA256 时间戳签名（±300s 防重放）、稳定幂等键、有限指数退避与 429 `Retry-After`、禁重定向/禁环境代理、SSRF DNS 分类与 allowlist、密钥仅 env:/secret: 引用、日志脱敏，并接入 `flow/delivery_dispatch.py` 交付终态与 outbox 重试/死信分类；`config/webhooks.json` 出厂默认关闭，`config_cli validate/warnings` 复用同一通道唯一实现；连接层 IP 钉扎已补齐（每端点整轮仅一次 DNS 解析，TCP 直连校验过的 IP，Host/SNI 仍用原域名，多地址按序故障转移）。已知边界：仅 loopback 与离线假解析/假连接验证，尚未联调真实公网端点；解析当下权威 DNS 可信性、证书钉扎/DoH 等仍未覆盖（见 [OUTBOUND_WEBHOOK_ZH.md](OUTBOUND_WEBHOOK_ZH.md) §7）。
 - **OTel logs 导出面（2026-12-30）**：`apps/otel_logs.py` 纯 stdlib OTLP/HTTP JSON `/v1/logs`，从 attempts/topic 事件/转录/可选 calls 派生，真实时间戳缺失不补造、trace/span 关联不可证明时留空、失败与 partialSuccess 不写成功 marker；默认关闭，支持 env/CLI/`--dry-run`，接入 flow/dashboard/doctor 开关与控制台详情。
 - **配置校验深化与工程卫生（2026-12-30）**：`config validate` 覆盖全部 21 个顶层 JSON + runtime schema（通用叶子/env 名/URL/密钥形状/大表摘要），model-provenance 哈希与坏 manifest 纳入硬校验，`config warnings` 覆盖 active 与 example agents + webhook 未知字段；收敛 6 组 small_dups，新增英文入门指南 `docs/BEGINNER_GUIDE_EN.md`；生成模型数据出 git 评估结论为暂不移动（见 §8.4）。
 - **五批整合（2026-12-30）**：五条并行 worktree 分支已按序合入 main，并修复整合缺陷：`views_common.py` 恢复 `datetime` re-export（修复 swarm 视图导入链）、`config/webhooks.json(+example)` 登记进 `discovery.REQUIRED_RESOURCES`/pyproject data-files、`config_cli` 接受 `secret:` 与 `_ref` 裸环境名引用、`tasks` 复杂度拆分、`test_v678_reuse` 入口断言改指 `stack_cli`。
@@ -32,7 +32,7 @@
 
 **未做项（摘要，详见 §8 / §9）**：
 - 真实 equal-budget 单 agent 对照 pilot 尚未运行（Quad 优于单 agent **未证明**；目前只有 fake executor harness 证据）。live 一键路径接线阻塞已修（见 §8.1），但真实 pilot 仍未跑。
-- 真网关 HTTP（真账号供给）/ 真 Orca 桌面端 / 公网真远端 A2A / 真 OAuth IdP / 真 GitHub/Slack/Linear webhook 公网联调未完成（反代形态样例+威胁模型+本地真 HTTP 模拟已落地，见 [WEBHOOK_REVERSE_PROXY_ZH.md](WEBHOOK_REVERSE_PROXY_ZH.md)；出站 webhook 通道已落地但默认关闭、仅 loopback 验证、真实公网端点未联调，见 [OUTBOUND_WEBHOOK_ZH.md](OUTBOUND_WEBHOOK_ZH.md)）；需用户设备/密钥的四件（pilot k=1 smoke/Orca 真派/magpie 429 消化/overlay bwrap≥0.10）一键脚本 `scripts/live-proof.py` 与判读标准 [LIVE_PROOF_RUNBOOK_ZH.md](LIVE_PROOF_RUNBOOK_ZH.md) 已落地，四件本身待真机真账号跑；MCP 真包、官方 A2A SDK 本地服务、真 OTel collector 已联调（§8.2/§8.8）。
+- 真网关 HTTP（真账号供给）/ 真 Orca 桌面端 / 公网真远端 A2A / 真 OAuth IdP / 真 GitHub/Slack/Linear webhook 公网联调未完成（反代形态样例+威胁模型+本地真 HTTP 模拟已落地，见 [WEBHOOK_REVERSE_PROXY_ZH.md](WEBHOOK_REVERSE_PROXY_ZH.md)；出站 webhook 通道已落地但默认关闭、仅 loopback/离线假连接验证、真实公网端点未联调（连接层 IP 钉扎已补齐），见 [OUTBOUND_WEBHOOK_ZH.md](OUTBOUND_WEBHOOK_ZH.md)）；需用户设备/密钥的四件（pilot k=1 smoke/Orca 真派/magpie 429 消化/overlay bwrap≥0.10）一键脚本 `scripts/live-proof.py` 与判读标准 [LIVE_PROOF_RUNBOOK_ZH.md](LIVE_PROOF_RUNBOOK_ZH.md) 已落地，四件本身待真机真账号跑；MCP 真包、官方 A2A SDK 本地服务、真 OTel collector 已联调（§8.2/§8.8）。
 - Linux / Pi 真机全量验收本轮不做；三平台 CI 绿证据以 Actions 为准。
 - **覆盖率棘轮已落地（2026-12-30）**：`scripts/coverage-gate.py`（核心 `src/agent_stack/apps/coverage_gate.py`，纯 stdlib、执行走 ExecPort）为 `tests/run-local.py` 子进程链采集 `src/agent_stack` 行覆盖（`coverage` 仅 CI 测试工具，运行期零依赖不变），CI 单条 ubuntu `coverage-ratchet` job 报告+拦截；基线 `tests/coverage-baseline.json`（本机 macOS Python 3.12 实测 80.42% → 保守基线 80.0%），低于基线退出 1、`--update-baseline` 显式更新且默认拒绝下调。产品面收敛仍在进行：Python CLI 第一批已落地，其余命令与 dashboard 体量收敛、生成模型数据出 git 未完成。
 - 真实运行数据积累前，委派/调度/校准阈值未经实证校准；探索者/管理者提议质量未实证。
@@ -499,6 +499,7 @@ driver/extras，缺失明确失败不伪造、不静默回退）。逐项：
 
 - 测试清单：`tests/unit/` **307** 个 `test_*.py` + `tests/` **75** 个顶层 `test*.py`
   （2026-12-30 五批整合后实测，与 [TESTING-INVENTORY.md](TESTING-INVENTORY.md) 及 docscheck 计数闸一致）。
+- 2026-12-30 出站 webhook 连接层 IP 钉扎（branch `feat/webhook-ip-pinning`，基线 `935289c`）：`outbound_webhook.py` 把「解析时刻校验」升级为「解析一次 + 连接层钉扎」——每端点整轮投递仅一次 DNS 解析，对全部结果地址套用既有 SSRF 策略，随后经自定义 `http.client` 连接（HTTP/HTTPS handler + 钉扎建连工厂）直连本次校验过的具体 IP，`Host` 头与 HTTPS 的 SNI/证书主机名校验仍用原始 hostname，多已校验地址按解析顺序尝试、传输失败可故障转移；`ports/httpguard.no_redirect_opener` 增加可选 `extra_handlers`（禁重定向/禁环境代理语义不变）；`test_outbound_webhook.py` 由 14 组扩到 20 组，新增单次解析、TCP 目标为已校验 IP、解析后 DNS 变化不改变钉扎、被拒/DNS 失败零连接、Host/SNI 用原域名、地址故障转移、IPv6 字面量与 `allowed_hosts` 共存等离线确定性断言。定向测试 `test_outbound_webhook.py`、`test_delivery_dispatch/outbox/completeness`、`test_config_cli_upgrade`、`test_live_proof_webhook_proxy` 全绿；`lint`（525 文件）、`docscheck`、`arch-map --check`、`entrypoint-check`、`test-architecture`（64/0）、`test-layering`（15/0）、`privacy-scan`（1156 文件 0 命中）、`hygiene --summary`（复杂度热点 0）通过。未新增/删除跟踪文件，计数不变（unit 307、lint 525、跟踪 1156）。诚实边界：未做真实公网端点/TLS 联调；钉扎不防御解析当下权威 DNS 返回被策略允许的地址，也未做证书钉扎/DoH（见 [OUTBOUND_WEBHOOK_ZH.md](OUTBOUND_WEBHOOK_ZH.md) §7）。
 - 2026-12-30 五批整合（coverage-ratchet / outbound-webhook / otel-logs / py-cli-batch / config-hygiene）验证：主工作区 conda Python 3.12.16 `tests/run-local.py` **382 通过 / 0 失败 / 4 跳过（EXIT=0）**；`lint` 525 文件、`docscheck`、`privacy-scan` 1156 跟踪文件 0 命中、`arch-map.py --check` 0 失败、`entrypoint-check`、`test-architecture` 64/0、`test-layering` 15/0、`hygiene --summary` 热点 0、桌面冒烟通过。
 - 2026-12-30 OTel logs 增量验证：新增 `tests/unit/test_otel_logs.py`
   10 项本地 fake HTTP/账本/marker 测试全绿；相关 `test_swarm_otel_pipeline`、
@@ -707,10 +708,12 @@ driver/extras，缺失明确失败不伪造、不静默回退）。逐项：
    联调。出站 webhook 通道本身已落地：默认关闭、纯 stdlib、
    HMAC-SHA256 时间戳签名+幂等键+有限退避重试+禁重定向+SSRF
    默认拒绝+密钥仅 env/secret 引用，挂在交付 outbox 终态出口，
-   失败按分类重试/死信且不假报 sent，loopback 14 组断言见
-   `tests/unit/test_outbound_webhook.py` 与
-   [OUTBOUND_WEBHOOK_ZH.md](OUTBOUND_WEBHOOK_ZH.md)；真实公网
-   端点联调与连接层 IP 钉扎（DNS rebinding TOCTOU）仍未做）；
+   失败按分类重试/死信且不假报 sent，loopback 与离线假解析/假连接
+   共 20 组断言见 `tests/unit/test_outbound_webhook.py` 与
+   [OUTBOUND_WEBHOOK_ZH.md](OUTBOUND_WEBHOOK_ZH.md)；连接层 IP
+   钉扎已补齐（每端点整轮仅一次解析、TCP 直连本次校验过的 IP、
+   Host 头与 HTTPS SNI/证书校验保留原 hostname、多地址按序故障转移），
+   真实公网端点联调仍未做）；
    真 OTel SDK+collector 已联调
    （2026-12-30 otelcol-contrib 0.142.0：traces/metrics
    真到达、账本 trace/span/parent id 与 start/end 保真、

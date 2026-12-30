@@ -16,10 +16,16 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
         return None
 
 
-def no_redirect_opener() -> urllib.request.OpenerDirector:
-    """禁重定向 + 禁环境代理的 opener（每次新建，线程安全）。"""
+def no_redirect_opener(*extra_handlers) -> urllib.request.OpenerDirector:
+    """禁重定向 + 禁环境代理的 opener（每次新建，线程安全）。
+
+    可选传入额外 handler 实例（例如连接层 IP 钉扎用的
+    ``HTTPHandler``/``HTTPSHandler`` 子类）。``build_opener`` 会按
+    ``isinstance`` 去重：传入的自定义 handler 会顶替默认的
+    ``HTTPHandler``/``HTTPSHandler``，而重定向与代理守卫保持不变。
+    """
     return urllib.request.build_opener(
-        _NoRedirect, urllib.request.ProxyHandler({}))
+        _NoRedirect, urllib.request.ProxyHandler({}), *extra_handlers)
 
 
 def urlopen_no_redirect(req, timeout: float):

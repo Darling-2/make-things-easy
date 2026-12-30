@@ -19,9 +19,13 @@
   SSRF 策略拒绝、配置/密钥错误为不可重试，交由 delivery-outbox 死信。
 * **禁重定向、禁环境代理**：复用 :mod:`agent_stack.ports.httpguard`，
   3xx 不跟随，原样作为失败返回（urllib 默认会跟随且可能带走签名头）。
-* **SSRF 防护**：仅 http/https；字面 IP 在配置校验期分类，运行时
-  解析 DNS 后对回环/私网/链路本地/保留/组播地址拒绝，除非显式
-  ``allow_loopback`` / ``allowed_hosts`` / ``allowed_cidrs`` 例外。
+* **SSRF 防护 + 连接层 IP 钉扎**：仅 http/https；字面 IP 在配置校验期
+  分类，运行时对每次投递只解析一次 DNS，并对全部结果地址按
+  回环/私网/链路本地/保留/组播策略分类（除非显式
+  ``allow_loopback`` / ``allowed_hosts`` / ``allowed_cidrs`` 例外）；
+  随后 TCP 直连本次校验过的具体 IP，底层不再按 hostname 二次解析，
+  而 ``Host`` 头与 HTTPS 的 SNI/证书主机名校验仍使用原始 hostname，
+  从而关闭「解析时刻校验、连接时刻重解析」的 DNS rebinding TOCTOU 窗口。
 * **脱敏**：异常文本与审计证据经 ``ports.obslog.redact`` 清洗，
   不回显密钥、签名、Authorization 头或 URL query 凭据。
 
@@ -33,6 +37,7 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+import http.client
 import ipaddress
 import json
 import os
@@ -43,7 +48,7 @@ import time
 import urllib.error
 import urllib.request
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple
 
 from agent_stack.ports import httpguard
 from agent_stack.ports.obslog import redact
@@ -632,52 +637,88 @@ def verify_signature(secret: str, body: bytes | str, timestamp: str | int,
     return hmac.compare_digest(expected, candidate)
 
 
-def check_url_allowed(url: str, ssrf: dict, *,
-                      resolve: bool = True) -> None:
-    """运行时 SSRF 守卫：scheme/host 形状 + DNS 解析后地址分类。
+def _url_host_port(url: str):
+    """解析 URL，返回 ``(urlparse 结果, 小写 hostname, 端口)``。
 
-    解析到的任一地址命中回环/私网/链路本地/保留/组播即拒绝，除非
-    host 命中 ``allowed_hosts`` 或地址命中 ``allowed_cidrs``，或
-    ``allow_loopback=true`` 且全部为回环地址。
-
-    注意：DNS 解析与实际连接之间存在 TOCTOU 窗口（DNS rebinding），
-    本函数只做"解析时刻"防护；严格的连接 IP 钉扎（连接已校验 IP、
-    TLS SNI/Host 仍用域名）需要自定义 http.client 连接层，留作后续
-    硬化项。显式 allowlist 是运维确认过的例外，不与默认拒绝混用。
+    端口缺失时按 scheme 补默认值（https=443、其余=80），供 DNS 解析与
+    日志使用；连接层实际端口仍由原始 URL/``req.host`` 决定。
     """
     from urllib.parse import urlparse
     u = urlparse(url)
     host = (u.hostname or "").lower()
-    if not host:
-        raise WebhookSSRFBlocked(f"webhook url 缺 host：{url}")
-    if _host_allowed(host, ssrf):
-        return
+    port = u.port or (443 if u.scheme == "https" else 80)
+    return u, host, port
+
+
+def _dns_resolve(host: str, port: int, scheme: str) -> list:
+    """默认解析器：``getaddrinfo`` 后仅保留可解析为 IP 的结果。
+
+    DNS 失败/无可用地址是可重试的网络问题（不是策略拒绝），抛
+    :class:`WebhookDeliveryError`（``retryable``）。
+    """
+    try:
+        infos = socket.getaddrinfo(
+            host, port, type=socket.SOCK_STREAM)
+    except socket.gaierror as exc:
+        raise WebhookDeliveryError(
+            f"webhook DNS 解析失败 {host}: {exc}",
+            error_category="retryable") from exc
+    ips: list = []
+    for info in infos:
+        try:
+            ips.append(ipaddress.ip_address(info[4][0]))
+        except ValueError:  # noqa: BLE001  # noqa: swallow（单个异常地址族跳过）
+            continue
+    if not ips:
+        raise WebhookDeliveryError(
+            f"webhook DNS 未返回可用地址：{host}",
+            error_category="retryable")
+    return ips
+
+
+def _resolve_ips(host: str, port: int, scheme: str, *,
+                 resolver=None) -> list:
+    """字面 IP 直接归一；域名经注入解析器（默认 :func:`_dns_resolve`）
+    解析一次。返回去重保序的 :class:`ipaddress` 地址列表。
+
+    ``resolver(host, port, scheme)`` 可返回 IP 对象或可转成 IP 的字符串
+    可迭代对象，供离线测试注入；生产默认路径走真实 DNS。
+    """
     literal = _literal_ip(host)
     if literal is not None:
-        ips = [literal]
-    elif resolve:
+        return [literal]
+    resolve_fn = resolver or _dns_resolve
+    try:
+        raw = resolve_fn(host, port, scheme)
+    except WebhookDeliveryError:
+        raise
+    except socket.gaierror as exc:
+        raise WebhookDeliveryError(
+            f"webhook DNS 解析失败 {host}: {exc}",
+            error_category="retryable") from exc
+    ips: list = []
+    for item in raw or []:
         try:
-            infos = socket.getaddrinfo(
-                host, u.port or (443 if u.scheme == "https" else 80),
-                type=socket.SOCK_STREAM)
-        except socket.gaierror as exc:
-            # DNS 解析失败是可重试的网络问题，不是策略拒绝。
-            raise WebhookDeliveryError(
-                f"webhook DNS 解析失败 {host}: {exc}",
-                error_category="retryable") from exc
-        ips = []
-        for info in infos:
-            try:
-                ips.append(ipaddress.ip_address(info[4][0]))
-            except ValueError:  # noqa: BLE001  # noqa: swallow（单个异常地址族跳过）
-                continue
-        if not ips:
-            raise WebhookDeliveryError(
-                f"webhook DNS 未返回可用地址：{host}",
-                error_category="retryable")
-    else:
-        return  # 不解析时只做字面 IP 检查（配置校验路径）
+            if isinstance(item, (ipaddress.IPv4Address,
+                                ipaddress.IPv6Address)):
+                ips.append(item)
+            else:
+                ips.append(ipaddress.ip_address(str(item)))
+        except (ValueError, TypeError):  # noqa: BLE001  # noqa: swallow（单个无法转成 IP 的解析条目被跳过；若所有条目都非法，循环后按“无可用地址”报可重试 DNS 错误，不会误连）
+            continue
+    if not ips:
+        raise WebhookDeliveryError(
+            f"webhook DNS 未返回可用地址：{host}",
+            error_category="retryable")
+    return ips
 
+
+def _classify_ips(host: str, ips: list, ssrf: dict) -> None:
+    """对本次解析出的全部地址应用 SSRF 策略（与历史口径一致）。
+
+    ``allow_loopback`` 且**全部**为回环时整体放行；否则逐地址先看
+    ``allowed_cidrs``，再按回环/私网/链路本地/组播/保留/未指定拒绝。
+    """
     if ssrf.get("allow_loopback") and all(ip.is_loopback for ip in ips):
         return
     for ip in ips:
@@ -689,6 +730,62 @@ def check_url_allowed(url: str, ssrf: dict, *,
                 "回环/私网/链路本地/保留）；如确需访问，请在该端点 "
                 "ssrf.allowed_hosts/allowed_cidrs 显式放行或设置 "
                 "allow_loopback=true")
+
+
+def check_url_allowed(url: str, ssrf: dict, *,
+                      resolve: bool = True) -> None:
+    """运行时 SSRF 守卫：scheme/host 形状 + DNS 解析后地址分类。
+
+    解析到的任一地址命中回环/私网/链路本地/保留/组播即拒绝，除非
+    host 命中 ``allowed_hosts`` 或地址命中 ``allowed_cidrs``，或
+    ``allow_loopback=true`` 且全部为回环地址。
+
+    本函数保留为"解析时刻策略检查"的公共入口；真实发送路径
+    （:func:`_resolve_pinned`）在解析校验后把已校验 IP 钉到连接层，
+    不会在连接时按 hostname 重新解析，因此不存在 DNS rebinding 的
+    解析/连接 TOCTOU 窗口。显式 allowlist 是运维确认过的例外，不与
+    默认拒绝混用。
+    """
+    _u, host, port = _url_host_port(url)
+    if not host:
+        raise WebhookSSRFBlocked(f"webhook url 缺 host：{url}")
+    if _host_allowed(host, ssrf):
+        return
+    literal = _literal_ip(host)
+    if literal is not None:
+        ips = [literal]
+    elif resolve:
+        ips = _resolve_ips(host, port, _u.scheme)
+    else:
+        return  # 不解析时只做字面 IP 检查（配置校验路径）
+    _classify_ips(host, ips, ssrf)
+
+
+class _PinnedTarget(NamedTuple):
+    """一次投递唯一的解析结果：原始 hostname 与已校验可连 IP 列表。"""
+
+    scheme: str
+    host: str
+    port: int
+    ips: tuple
+
+
+def _resolve_pinned(url: str, ssrf: dict, *, resolver=None) -> _PinnedTarget:
+    """发送前唯一一次 DNS 解析 + SSRF 校验，返回连接钉扎目标。
+
+    与 :func:`check_url_allowed` 的差异：即使 host 命中 ``allowed_hosts``
+    也会解析一次（需要拿到可连接的具体 IP），但显式 host 白名单是
+    运维确认的例外，跳过地址分类；其余 host 走同一套
+    :func:`_classify_ips`。解析/校验失败在建立任何 TCP 连接之前抛出。
+    """
+    u, host, port = _url_host_port(url)
+    if not host:
+        raise WebhookSSRFBlocked(f"webhook url 缺 host：{url}")
+    ips = _resolve_ips(host, port, u.scheme, resolver=resolver)
+    if not _host_allowed(host, ssrf):
+        _classify_ips(host, ips, ssrf)
+    return _PinnedTarget(scheme=u.scheme, host=host, port=port,
+                         ips=tuple(ips))
 
 
 def _parse_retry_after(value) -> float | None:
@@ -708,9 +805,145 @@ def _backoff_delay(attempt: int, retry: dict) -> float:
     return min(cap, max(0.0, delay))
 
 
+def _pinned_connect_factory(pin_ip: str | None, socket_factory):
+    """生成替换 ``HTTPConnection._create_connection`` 的建连函数。
+
+    入参是 ``(host, port)``（host 为原始 hostname）；实际 TCP 目标被
+    替换成本次校验过的字面 IP，因此底层不再做任何 hostname 解析。
+    ``socket_factory`` 仅用于测试注入（记录目标/假 socket），生产默认
+    走 ``socket.create_connection``（对字面 IP 不产生 DNS 查询）。
+    """
+    real_factory = socket_factory or socket.create_connection
+
+    def _create_connection(address, timeout=None, source_address=None):
+        _host, port = address
+        target_host = pin_ip or _host
+        return real_factory((target_host, port), timeout, source_address)
+
+    return _create_connection
+
+
+class _PinnedConnectionMixin:
+    """钉扎建连初始化：覆盖 ``_create_connection`` 官方替换缝。
+
+    ``http.client.HTTPConnection.__init__`` 会把实例属性
+    ``_create_connection`` 设为 ``socket.create_connection``；这里在
+    super 初始化后覆盖为连已校验 IP 的工厂。Host 头由 ``putrequest``
+    依据 ``self.host`` 生成，HTTPS 的 SNI/证书校验在 ``connect`` 中
+    以 ``self.host`` 为 ``server_hostname``，故两者都保持原域名。
+    """
+
+    def __init__(self, host, port=None, *, pin_ip: str | None = None,
+                 socket_factory=None, **kwargs):
+        super().__init__(host, port, **kwargs)
+        self._create_connection = _pinned_connect_factory(
+            pin_ip, socket_factory)
+
+
+class _PinnedHTTPConnection(_PinnedConnectionMixin,
+                            http.client.HTTPConnection):
+    """HTTP 连接：TCP 连已校验 IP，``self.host`` 仍为原始 hostname。"""
+
+
+class _PinnedHTTPSConnection(_PinnedConnectionMixin,
+                             http.client.HTTPSConnection):
+    """HTTPS 连接：TCP 连已校验 IP，TLS SNI 与证书校验仍用原 hostname。
+
+    ``HTTPSConnection.connect`` 先经 ``super().connect()`` 建立钉扎 TCP，
+    再以 ``server_hostname=self.host`` 包裹 TLS，因此不会误用 IP 校验。
+    """
+
+
+class _PinnedHTTPHandler(urllib.request.HTTPHandler):
+    """从请求属性读取钉扎 IP，构造 :class:`_PinnedHTTPConnection`。"""
+
+    def __init__(self, *, socket_factory=None, **kwargs):
+        super().__init__(**kwargs)
+        self._mte_socket_factory = socket_factory
+
+    def http_open(self, req):
+        pin_ip = getattr(req, "_mte_pin_ip", None)
+        return self.do_open(
+            _PinnedHTTPConnection, req,
+            pin_ip=pin_ip, socket_factory=self._mte_socket_factory)
+
+
+class _PinnedHTTPSHandler(urllib.request.HTTPSHandler):
+    """HTTPS 版钉扎 handler，复用默认 SSL context（含证书校验）。"""
+
+    def __init__(self, *, socket_factory=None, **kwargs):
+        super().__init__(**kwargs)
+        self._mte_socket_factory = socket_factory
+
+    def https_open(self, req):
+        pin_ip = getattr(req, "_mte_pin_ip", None)
+        return self.do_open(
+            _PinnedHTTPSConnection, req,
+            context=self._context,
+            pin_ip=pin_ip, socket_factory=self._mte_socket_factory)
+
+
+def _build_pinned_opener(*, socket_factory=None):
+    """禁重定向/禁代理，并把 HTTP/HTTPS 连接替换为 IP 钉扎实现。
+
+    经 :func:`httpguard.no_redirect_opener` 注入自定义 handler；
+    ``build_opener`` 的 isinstance 去重会让它们顶替默认
+    HTTP/HTTPS handler，而重定向与代理守卫不变。
+    """
+    return httpguard.no_redirect_opener(
+        _PinnedHTTPHandler(socket_factory=socket_factory),
+        _PinnedHTTPSHandler(socket_factory=socket_factory))
+
+
+def _http_status_error(exc: urllib.error.HTTPError, url: str,
+                       endpoint_name: str) -> WebhookDeliveryError:
+    """把 HTTP 响应错误映射为既有分类（3xx/429/可重试状态/其它 4xx）。"""
+    status = int(getattr(exc, "code", 0) or 0)
+    retry_after = _parse_retry_after(
+        exc.headers.get("Retry-After") if exc.headers else None)
+    if 300 <= status < 400:
+        return WebhookDeliveryError(
+            f"webhook 拒绝跟随重定向（HTTP {status}）：{url}",
+            status_code=status, error_category="non_retryable",
+            endpoint=endpoint_name)
+    if status == 429:
+        return WebhookDeliveryError(
+            f"webhook 限流（HTTP 429）：{url}",
+            status_code=429, retry_after=retry_after,
+            error_category="delayed", endpoint=endpoint_name)
+    if status in _RETRYABLE_STATUS:
+        return WebhookDeliveryError(
+            f"webhook 临时失败（HTTP {status}）：{url}",
+            status_code=status, retry_after=retry_after,
+            error_category="retryable", endpoint=endpoint_name)
+    return WebhookDeliveryError(
+        f"webhook 被拒绝（HTTP {status}）：{url}",
+        status_code=status, error_category="non_retryable",
+        endpoint=endpoint_name)
+
+
+def _transport_error(exc: Exception, timeout: float, url: str,
+                     endpoint_name: str) -> WebhookDeliveryError:
+    """连接/超时类异常的最终分类（多 IP 均失败后使用）。"""
+    reason = getattr(exc, "reason", exc) \
+        if isinstance(exc, urllib.error.URLError) else exc
+    if isinstance(reason, (TimeoutError, socket.timeout)) or \
+            isinstance(exc, (TimeoutError, socket.timeout)):
+        return WebhookDeliveryError(
+            f"webhook 请求超时（{timeout}s）：{url}",
+            error_category="retryable", endpoint=endpoint_name)
+    if isinstance(exc, urllib.error.URLError):
+        return WebhookDeliveryError(
+            f"webhook 网络错误：{redact(str(reason))}",
+            error_category="retryable", endpoint=endpoint_name)
+    return WebhookDeliveryError(
+        f"webhook 连接错误：{redact(str(exc))}",
+        error_category="retryable", endpoint=endpoint_name)
+
+
 def _send_once(endpoint: dict, payload: dict, body: bytes, *,
                event: str, secret: str, timeout: float,
-               now: float, opener):
+               now: float, opener, pin_ips=None):
     """单次 HTTP 发送；成功返回响应状态，失败抛 WebhookDeliveryError。"""
     url = str(endpoint["url"])
     key = str(payload["idempotency_key"])
@@ -726,75 +959,53 @@ def _send_once(endpoint: dict, payload: dict, body: bytes, *,
         "X-Webhook-Signature": signature,
         "Idempotency-Key": key,
     }
-    req = urllib.request.Request(url, data=body, headers=headers,
-                                 method="POST")
-    try:
-        resp = opener.open(req, timeout=timeout)
-    except urllib.error.HTTPError as exc:
-        status = int(getattr(exc, "code", 0) or 0)
-        retry_after = _parse_retry_after(
-            exc.headers.get("Retry-After") if exc.headers else None)
-        if 300 <= status < 400:
-            raise WebhookDeliveryError(
-                f"webhook 拒绝跟随重定向（HTTP {status}）：{url}",
-                status_code=status, error_category="non_retryable",
-                endpoint=str(endpoint.get("name") or "")) from exc
-        if status == 429:
-            raise WebhookDeliveryError(
-                f"webhook 限流（HTTP 429）：{url}",
-                status_code=429, retry_after=retry_after,
-                error_category="delayed",
-                endpoint=str(endpoint.get("name") or "")) from exc
-        if status in _RETRYABLE_STATUS:
-            raise WebhookDeliveryError(
-                f"webhook 临时失败（HTTP {status}）：{url}",
-                status_code=status, retry_after=retry_after,
-                error_category="retryable",
-                endpoint=str(endpoint.get("name") or "")) from exc
-        raise WebhookDeliveryError(
-            f"webhook 被拒绝（HTTP {status}）：{url}",
-            status_code=status, error_category="non_retryable",
-            endpoint=str(endpoint.get("name") or "")) from exc
-    except (TimeoutError, socket.timeout) as exc:
-        raise WebhookDeliveryError(
-            f"webhook 请求超时（{timeout}s）：{url}",
-            error_category="retryable",
-            endpoint=str(endpoint.get("name") or "")) from exc
-    except urllib.error.URLError as exc:
-        reason = getattr(exc, "reason", exc)
-        if isinstance(reason, (TimeoutError, socket.timeout)):
-            raise WebhookDeliveryError(
-                f"webhook 请求超时（{timeout}s）：{url}",
-                error_category="retryable",
-                endpoint=str(endpoint.get("name") or "")) from exc
-        raise WebhookDeliveryError(
-            f"webhook 网络错误：{redact(str(reason))}",
-            error_category="retryable",
-            endpoint=str(endpoint.get("name") or "")) from exc
-    except OSError as exc:
-        raise WebhookDeliveryError(
-            f"webhook 连接错误：{redact(str(exc))}",
-            error_category="retryable",
-            endpoint=str(endpoint.get("name") or "")) from exc
+    endpoint_name = str(endpoint.get("name") or "")
+    # 已校验地址按解析顺序尝试；pin_ips 为 None（直接单测/旧替身）时
+    # 退化为单个原始 URL 请求，行为与历史一致。
+    candidates = list(pin_ips) if pin_ips else [None]
+    last_transport: Exception | None = None
+    for pin_ip in candidates:
+        req = urllib.request.Request(url, data=body, headers=headers,
+                                     method="POST")
+        if pin_ip is not None:
+            # 仅传输层读取该属性；URL/Host/SNI 始终保留原始 hostname。
+            req._mte_pin_ip = pin_ip  # type: ignore[attr-defined]
+        try:
+            resp = opener.open(req, timeout=timeout)
+        except urllib.error.HTTPError as exc:
+            # 已收到 HTTP 响应（含 3xx/4xx/5xx），不做 IP 故障转移，
+            # 按状态码映射立即抛出（可能不可重试）。
+            raise _http_status_error(
+                exc, url, endpoint_name) from exc
+        except (TimeoutError, socket.timeout, OSError,
+                urllib.error.URLError) as exc:
+            # 传输层失败：若还有其它本次已校验地址，按序尝试下一个；
+            # 全部地址失败后在循环外统一分类。
+            last_transport = exc
+            continue
 
-    status = int(getattr(resp, "status", None)
-                 or resp.getcode() or 200)
-    try:
-        resp.read()
-    except OSError:  # noqa: BLE001  # noqa: swallow（读响应体失败不影响 2xx 判定）
-        pass
-    if not (200 <= status < 300):
-        raise WebhookDeliveryError(
-            f"webhook 非预期状态 HTTP {status}：{url}",
-            status_code=status,
-            error_category=("retryable" if status in _RETRYABLE_STATUS
-                             else "non_retryable"),
-            endpoint=str(endpoint.get("name") or ""))
-    return status
+        status = int(getattr(resp, "status", None)
+                     or resp.getcode() or 200)
+        try:
+            resp.read()
+        except OSError:  # noqa: BLE001  # noqa: swallow（读响应体失败不影响 2xx 判定）
+            pass
+        if not (200 <= status < 300):
+            raise WebhookDeliveryError(
+                f"webhook 非预期状态 HTTP {status}：{url}",
+                status_code=status,
+                error_category=("retryable" if status in _RETRYABLE_STATUS
+                                 else "non_retryable"),
+                endpoint=endpoint_name)
+        return status
+
+    assert last_transport is not None
+    raise _transport_error(
+        last_transport, timeout, url, endpoint_name) from last_transport
 
 
 def _send_to_endpoint(endpoint: dict, row: dict, cfg: dict, *,
-                      now, sleep, opener) -> dict:
+                      now, sleep, opener, resolver=None) -> dict:
     name = str(endpoint.get("name") or "")
     outcome = str(row.get("outcome") or "failed")
     event = select_event(endpoint.get("events") or [], outcome)
@@ -811,7 +1022,11 @@ def _send_to_endpoint(endpoint: dict, row: dict, cfg: dict, *,
             "拒绝无签名发送（请配置 env:/secret: 引用）")
 
     ssrf = endpoint.get("ssrf") or {}
-    check_url_allowed(str(endpoint["url"]), ssrf)
+    # 每个端点的整轮投递只解析一次 DNS；校验通过的地址被钉住，
+    # 后续重试/IP 故障转移都不再按 hostname 重新解析。
+    pinned = _resolve_pinned(
+        str(endpoint["url"]), ssrf, resolver=resolver)
+    pin_ips = [str(ip) for ip in pinned.ips]
 
     payload = build_payload(row, event)
     body = _canonical_body(payload)
@@ -825,7 +1040,8 @@ def _send_to_endpoint(endpoint: dict, row: dict, cfg: dict, *,
         try:
             status = _send_once(
                 endpoint, payload, body, event=event, secret=secret,
-                timeout=timeout, now=now, opener=opener)
+                timeout=timeout, now=now, opener=opener,
+                pin_ips=pin_ips)
             return {"name": name, "event": event, "status": status,
                     "attempts": attempt,
                     "idempotency_key": payload["idempotency_key"]}
@@ -849,13 +1065,21 @@ def _send_to_endpoint(endpoint: dict, row: dict, cfg: dict, *,
 
 def dispatch_for_row(row: dict, *, config: dict | None = None,
                      config_path: str | Path | None = None,
-                     now=None, sleep=None, opener=None) -> dict:
+                     now=None, sleep=None, opener=None,
+                     resolver=None, connection_factory=None) -> dict:
     """把一个 delivery-outbox 行按订阅投递给所有启用端点。
 
     返回 ``{"enabled": bool, "endpoints": [...]}`` 审计摘要（不含密钥）。
     默认关闭 / 紧急开关 / 无端点时不发任何网络请求。任一端点最终失败
     抛 :class:`WebhookDeliveryError`（带分类），由 delivery-outbox
     记录重试或死信；调用方不得把异常当成功。
+
+    ``resolver`` 与 ``connection_factory`` 仅用于离线测试注入：前者替换
+    DNS 解析（签名 ``(host, port, scheme) -> [ip]``），后者替换实际 TCP
+    建连（签名 ``(address, timeout, source_address) -> socket``）。生产
+    默认路径使用真实解析与 :func:`_build_pinned_opener` 的 IP 钉扎连接。
+    显式传入 ``opener``（测试替身）时不再套钉扎 handler，以保持既有注入
+    契约；此时仍会在发送前完成一次解析与策略校验。
     """
     if os.environ.get("AGENT_STACK_WEBHOOK_DISABLE", "").strip().lower() \
             in ("1", "true", "yes", "on"):
@@ -872,7 +1096,10 @@ def dispatch_for_row(row: dict, *, config: dict | None = None,
 
     now_fn = now or time.time
     sleep_fn = sleep if sleep is not None else time.sleep
-    opener_fn = opener or httpguard.no_redirect_opener()
+    # 默认 opener 同时具备禁重定向/禁代理与连接层 IP 钉扎；
+    # 注入的 opener（测试替身）保持原样，不被改写。
+    opener_fn = opener if opener is not None else _build_pinned_opener(
+        socket_factory=connection_factory)
 
     results: list[dict] = []
     errors: list[WebhookDeliveryError] = []
@@ -880,7 +1107,7 @@ def dispatch_for_row(row: dict, *, config: dict | None = None,
         try:
             results.append(_send_to_endpoint(
                 ep, row, cfg, now=now_fn, sleep=sleep_fn,
-                opener=opener_fn))
+                opener=opener_fn, resolver=resolver))
         except WebhookDeliveryError as exc:
             errors.append(exc)
             results.append({"name": str(ep.get("name") or ""),

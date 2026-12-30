@@ -46,7 +46,8 @@ def kinds_match_code() -> bool:
     for spec in C.DRIVER_KINDS:
         k = spec["kind"]
         try:
-            DRIVERS.build_named("probe-" + k, {"type": k})
+            DRIVERS.build_named(
+                "probe-" + k, {"type": k, **spec.get("probe_opts", {})})
         except DRIVERS.DriverConfigError as exc:
             if k != "shell" or "壳" not in str(exc):
                 return False

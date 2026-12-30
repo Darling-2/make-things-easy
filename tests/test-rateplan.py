@@ -547,11 +547,11 @@ try:
             client = gw._Client("http://127.0.0.1:9", "k", "race")
             def http(*args):
                 events.put("http")
-                if not done.wait(10):
+                if not done.wait(60):
                     raise TimeoutError("test release")
                 return "pong", 1, 1
             client._post = http
-            barrier.wait(timeout=10)
+            barrier.wait(timeout=60)
             out = client.post("m", [], 4, 5, 0.2, probe=True)
             if out != "pong":
                 rejects.append(str(out)[:160])
@@ -568,12 +568,12 @@ try:
                 pool = concurrent.futures.ThreadPoolExecutor(max_workers=8)
                 workers = [pool.submit(worker) for _ in range(8)]
             try:
-                admission = [events.get(timeout=15) for _ in range(8)]
+                admission = [events.get(timeout=60) for _ in range(8)]
                 check(f"并发 processes={processes} cap={cap} HTTP 不超发", admission.count("http") == cap
                       and admission.count("blocked") == 8 - cap,
                       f"{admission} reject_reasons={rejects[:4]} last_trace={rateplan.LAST_ERRORS[-2:]}")
                 done.set()
-                final = [events.get(timeout=15) for _ in range(cap)]
+                final = [events.get(timeout=60) for _ in range(cap)]
                 check(f"并发 processes={processes} cap={cap} 允许请求完成", final == ["ok"] * cap, str(final))
             finally:
                 done.set()

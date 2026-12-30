@@ -154,6 +154,32 @@ family，`_check` 走既有单家族降级（`family_degraded` + 阈值 0.75）�
 控制面走壳调用的有效超时取调用方值与下限的较大者，下限默认 420 秒，可用
 env `AGENT_STACK_SHELL_CLI_TIMEOUT` 覆盖（模型网关路径不受影响）。
 
+### 2.2 ACP 驱动（结构化会话，首选）
+
+支持 Agent Client Protocol 的 agent/adapter 用 `type: "acp"` 接入，
+不再走 argv 模板 + stdout 刮取：`initialize` 能力协商 →
+`session/new` / `session/load` → `session/prompt`，`session/update`
+事件（消息块、tool_call、plan、usage）结构化回收进转录 meta，
+`session/request_permission` 进 mte 工具审批（默认 `ask`，只选
+allow_once/reject_once，永不 blanket 放行；硬黑名单优先）。
+client 不提供 fs/terminal 能力，agent 用自己的工具在 sandbox 内
+工作。预设命令见 `agents/drivers/acp.py::PRESETS`
+（claude/codex/gemini/opencode/goose/qwen/kimi/copilot/agy），
+adapter 由用户安装，系统不自动下载执行 installer。配置示例：
+
+```json
+{"drivers": {
+  "claude-acp": {"type": "acp", "command": "acp-extension-claude",
+                 "permission_mode": "ask", "family": "claude"},
+  "opencode-acp": {"type": "acp", "command": "opencode",
+                   "args": ["acp"], "permission_mode": "ask"}}}
+```
+
+`session/load` 失败不静默新开（显式 `resume_fallback_new: true`
+才降级并标注）；未知 stopReason/空输出如实失败；usage 只认
+agent 明报的 input/output tokens。复用决策见
+[ALMA_REUSE_ZH.md](ALMA_REUSE_ZH.md)。
+
 ## 3. HTTP 驱动
 
 端点由配置**完整给出**，系统不拼接供应商路径、不猜协议。两种模式：

@@ -39,9 +39,17 @@ _DRIVER_KEYS = {
     "capabilities", "family", "env", "cwd", "profile", "note",
     "_note", "opts",
     "resume", "session_id_regex", "version_cmd", "native", "json_output",
+    "acp_command", "acp_args", "args", "permission_mode", "auth_method",
+    "resume_fallback_new", "mcp_servers", "env_names", "visible_paths",
+    "sandbox", "script", "script_file", "app", "settle_s", "worktree",
+    "terminal", "decision_gate", "session_items", "session_replay",
+    "tool_approval", "computer_use", "fallback_endpoints", "provider",
+    "supply_weight", "supply_max_inflight", "new_chat_keys",
 }
 _CLI_TYPES = {"cli", "hermes", "command"}
-_DRIVER_TYPES = _CLI_TYPES | {"http", "mailbox", "api", "shell"}
+_DRIVER_TYPES = _CLI_TYPES | {
+    "http", "mailbox", "api", "shell", "acp", "orca", "scripted",
+    "desktop", "gui", "computer_use", "openai_agents", "agents_sdk"}
 
 _JSON_CONFIGS = ("limits.json", "agents.json", "frozen.json",
                  "runtime.json", "life.json", "models.json",
@@ -432,8 +440,7 @@ def _validate_driver_headers(where: str, opts: dict,
 def _driver_type_endpoint_shell(where: str, typ: str, opts: dict,
                                 drivers: dict, problems: list[str]) -> None:
     """校验驱动类型、HTTP endpoint 与 shell 引用的已声明驱动。"""
-    if typ not in ("cli", "hermes", "command", "http", "mailbox",
-                   "api", "shell"):
+    if typ not in _DRIVER_TYPES:
         problems.append(f"{where}.type 未知：{typ!r}")
     if typ in ("http", "api"):
         why = _url_problem(opts.get("endpoint"))
@@ -702,6 +709,17 @@ def _driver_type_warnings(name: str, raw: dict, typ: str) -> list[str]:
     if typ == "http" and not str(raw.get("endpoint") or "").strip():
         out.append(f"config/agents.json: drivers.{name} "
                    "endpoint 为空，http 驱动无处可发")
+    if typ == "acp":
+        mode = str(raw.get("permission_mode") or "ask").strip().lower()
+        if mode not in ("ask", "allow", "deny"):
+            out.append(f"config/agents.json: drivers.{name} "
+                       f"permission_mode={mode!r} 只认 ask/allow/deny")
+        args = raw.get("args")
+        if args is not None and not (
+                isinstance(args, list) and all(
+                    isinstance(a, str) for a in args)):
+            out.append(f"config/agents.json: drivers.{name} "
+                       "args 必须是字符串数组")
     if typ == "shell" and not raw.get("agent") and not raw.get("api"):
         out.append(f"config/agents.json: drivers.{name} "
                    "是 shell 但既无 agent 也无 api，"

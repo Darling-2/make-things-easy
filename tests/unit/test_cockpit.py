@@ -179,7 +179,9 @@ class CockpitTests(unittest.TestCase):
             paused_at_phase="running", control_state="suspended")
         root = self.qs.load("root")
         self.qs.update("root", expected_rev=root.rev,
-                       schedule_state="blocked", blocked_by=["infra"])
+                       schedule_state="blocked", blocked_by=["infra"],
+                       infra_streak=5,
+                       last_infra_at="2026-12-31 00:00:00")
         self.assertEqual(self._view()["state"]["code"], "paused")
         out = CK.resume_task(self.store, "demo", who="tester")
         self.assertTrue(out["ok"])
@@ -192,6 +194,9 @@ class CockpitTests(unittest.TestCase):
         root = self.qs.load("root")
         self.assertEqual(root.schedule_state, "ready")
         self.assertEqual(list(root.blocked_by or []), [])
+        # 人工 resume 是「根因已处理」：熔断计数清零，不再让旧 streak 一触即停。
+        self.assertEqual(root.infra_streak, 0)
+        self.assertEqual(root.last_infra_at, "")
         self.assertEqual(self._view()["state"]["code"], "running")
         events = (self.home / "topics" / "demo" / "events.jsonl").read_text(
             encoding="utf-8")
@@ -235,6 +240,32 @@ class CockpitTests(unittest.TestCase):
         rendered = OB.render(report)
         self.assertIn("run --topic first-task", rendered)
         self.assertIn("cockpit", rendered)
+
+    def test_f3_sandbox_preflight_and_init_creates_minimal_profile(self):
+        # 严格沙箱前置缺失只给 warn（不把已有后端判成不可用），setup --init
+        # 负责补建最小 execution profile，避免首个真实会话 fail-closed。
+        report = OB.quick_check(
+            backend={"ok": True, "why": "cli 可用"},
+            topics_root=self.home / "topics")
+        row = next(c for c in report["checks"] if c["id"] == "sandbox")
+        self.assertIn(row["status"], {"ok", "warn"})
+        self.assertTrue(report["ready"])
+        cfg = self.home / "config"
+        cfg.mkdir()
+        with patch.dict(os.environ, {"AGENT_STACK_HOME": str(self.home)}), \
+                patch("agent_stack.core.sandbox_policy.mode",
+                      return_value="auto"):
+            out = OB.init_minimal(
+                config_dir=cfg, topics_root=self.home / "t4",
+                life_dir=self.home / "l4",
+                which=lambda n: "/usr/bin/claude" if n == "claude" else None,
+                opener=lambda req, timeout=None: (_ for _ in ()).throw(
+                    OSError("connection refused（测试注入）")))
+        db = self.home / ".hermes" / "profiles" / "worker" / "state.db"
+        self.assertTrue(db.is_file())
+        prof = [x for x in out["steps"]
+                if x["step"] == "严格沙箱 profile"][0]
+        self.assertIn(prof["result"], {"created", "exists"})
 
 
     # [G] 验收 accept/reject：收据、幂等、返工血缘

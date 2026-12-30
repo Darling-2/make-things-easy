@@ -203,8 +203,9 @@ def _secret_refused(rel: str, data: bytes) -> bool:
 
     旧版收集只查大小/哈希，agent 把 .env 或 env dump 写进
     workspace 并声明 write_set 即进交付包，控制台局域网可读、
-    outbox 回执再往外发。与 transcripts capture 同口径：
-    整份拒绝并记 missing，不打码复制（哈希对不上声明）。
+    outbox 回执再往外发。整份拒绝并记 missing，不打码复制（哈希对不上声明）。
+    内容判定用 ``secret_material_hit``（只认凭据形状，不把家目录用户名等
+    PII 或 `key=lambda` / `Basic attributes` 这类代码散文误当密钥拒收）。
     """
     parts = [p.lower() for p in str(rel).split("/")]
     name = parts[-1] if parts else ""
@@ -214,9 +215,9 @@ def _secret_refused(rel: str, data: bytes) -> bool:
             or any(a == "config" and b == "private"
                    for a, b in zip(parts, parts[1:])):
         return True
-    from agent_stack.ports.obslog import redact
+    from agent_stack.ports.obslog import secret_material_hit
     text = data.decode("utf-8", "ignore")
-    return redact(text) != text
+    return secret_material_hit(text)
 
 
 def _file_entry(dest: Path, rel: str, src: Path, workstream: str,

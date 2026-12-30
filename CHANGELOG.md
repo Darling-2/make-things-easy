@@ -6,6 +6,26 @@
 
 格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)。
 
+## [Unreleased] — 2026-12-31（真实任务试跑修复批：沙箱/恢复/证据视图/终审快照/交付密钥闸）
+
+背景：下发真实 Topic `mte-intro-video` 让系统用真实 doubao CLI 跑完整交付（过程、分解评价与 16 类问题记录见 `docs/REAL_RUN_INTRO_VIDEO_2026-12-31.md`）。过程中暴露的通用缺陷在本批修复（确定性、不调模型）：
+
+### Fixed
+- **严格沙箱预检与 profile 引导**：`runtime/sandbox_toolchain.probe_quad_profile` 只读预检（原生后端 + execution profile `state.db` 存在且非链接）；`apps/onboarding.quick_check` 在主后端可用时增加"严格沙箱"warn 项（不阻塞 ready、`render` 支持 warn 并显示修法），`init_minimal` 补建最小 execution profile `state.db`（0600 sqlite）。此前 setup 报"可以开始了"后首个真实会话立即 `SandboxUnavailable` 三连暂停。
+- **严格沙箱工具链闭包**：`sandbox_toolchain._closure_dirs` 递归解析 `#!/usr/bin/env node` 的 PATH 解释器；Node lib 探测支持 Homebrew `<prefix>/lib/libnode*.dylib/.so`（真实 doubao CLI 在 macOS Seatbelt 下曾因 `libnode.147.dylib` 被拦 dyld 崩溃）。
+- **人工 resume 清熔断计数**：`cockpit.resume_task` 自暂停分支与 `quad_intervention._build_resume_affected`（Unit 暂停分支）都清零 `infra_streak`/`last_infra_at`/`rounds.step_error`——修好环境后的第一次普通失败不再立刻再次暂停。
+- **Evidence 紧凑视图**：`flow/prompt_pack._compact_shrink` 先压 manifest（去 sha→`{path,bytes}`、记 `manifest_total`、必要时 6 条 + `manifest_omitted`），避免几十个产物（音频/帧/依赖目录）的 manifest 吃满预算把 `task_runs` 的 verify 输出整段截掉——曾致 C4 checker 误判"没有控制面 verify 输出"触发 10 分钟级返工。
+- **F1 干净快照复验**：`flow/final_verify` 快照复制保留 symlink（`symlinks=True`），新增 `_overlay_tree` 在 worktree 快照上原位替换已存在文件/symlink；修掉系统字体 `EPERM` 与 `FileExistsError` 导致的 `工作区叠加失败：Error` → 误判"工作区不存在"env_failure 三连暂停。实测 `_make_snapshot` 返回 `degraded=False`。
+- **交付密钥闸去误报**：`ports/obslog.py` 新增 `secret_material_hit(text)`（只认凭据形状：跳过家目录 PII 模式；裸 Bearer/Basic 要求 token 特征；KV 形态要求非代码值/强键名），`flow/deliverables._secret_refused` 改用它。真实任务中正常调研文档/渲染脚本/vendor PIL 共 80 个文件曾被 `redact(text)!=text` 误拒进不了交付包；重打包后 `secret_refused` 80→0。安全语义未放宽：显式 symlink/越界声明仍 fail-closed（新增 `test_declared_dir_symlink_remains_fail_closed`）。
+- **Prompt 防错**：holdout 生成提示单条命令 ≤1800 字符（超 2000 会整批降级）；macro 拆分提示 `children[].constraints` 必须是 JSON 对象（否则确定性 reject 多耗一轮）。
+
+### Tests
+- `test_sandbox_claim.py`：env-shebang 解释器 + `libnode*.dylib` 闭包用例；`test_cockpit.py`：沙箱预检 warn / `init_minimal` 补 profile 用例；`test_cockpit.py` + `test_quad_intervention.py`：人工 resume 计数清零断言；`test_prompt_pack.py`：大 manifest 不遮 `task_runs` verify；`test_delivery_completeness.py`：快照不 deref symlink、overlay 替换已存在 symlink、声明目录 symlink 仍 fail-closed；`test_trust_boundary.py`：交付密钥闸误报正反回归（敏感形状运行时拼接避免发布卫生扫描命中）。复用既有测试文件，不新增文件，测试/lint 计数口径不变。
+
+### Verification
+- 本机 macOS、Python 3.14.10：`tests/run-local.py` **383 通过 / 0 失败 / 4 跳过（EXIT=0）**；`scripts/lint.py`（525 文件）、`scripts/docscheck.py`、`scripts/arch-map.py --check`、`scripts/entrypoint-check.py`、`tests/test-architecture.py`（64/0）、`tests/test-layering.py`（15/0）、`scripts/privacy-scan.py`、`hygiene` 全部通过。
+- 真实任务：Topic `mte-intro-video` `closed/succeeded`，scorecard **100**，F1 干净快照复验 **14/14** verify 通过；交付包 617 文件（`secret_refused=0`，仅 `too_large=2` 与 `missing=6` 详见运行记录）；真实 doubao CLI 49 次调用 / 416,000 tokens（估算）/ 活跃 140.4 分钟。
+
 ## [Unreleased] — 2026-12-31（CI 三平台矩阵修复：Linux 3.10/3.11 HTTPS 替身 + Windows 7 测试）
 
 ### Fixed

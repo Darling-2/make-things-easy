@@ -107,7 +107,23 @@ def _covered_by_system_ro(path: str) -> bool:
                for sp in _SYSTEM_RO_PATHS)
 
 
-def _closure_dirs(exe: Path) -> list[tuple[Path, Path]]:
+def _node_lib_dirs(prefix: Path) -> list[Path]:
+    """Node 布局的运行时 lib 目录（Homebrew 把 libnode 共享库放 lib）。"""
+    lib = prefix / "lib"
+    try:
+        if not lib.is_dir():
+            return []
+        if (lib / "node_modules").is_dir():
+            return [lib]
+        if any(lib.glob("libnode*.dylib")) or any(lib.glob("libnode*.so*")):
+            return [lib]
+    except OSError:  # noqa: swallow（目录不可读=无法判定布局，不挂）
+        return []
+    return []
+
+
+def _closure_dirs(exe: Path,
+                  _seen: set[str] | None = None) -> list[tuple[Path, Path]]:
     """一个可执行文件的工具链闭包目录（只读挂载候选，(dst, src) 对）。
 
     - 二进制所在目录（按调用路径与符号链接目标各一份：`~/.local/bin/
@@ -115,15 +131,21 @@ def _closure_dirs(exe: Path) -> list[tuple[Path, Path]]:
     - venv 根：目标在 `<venv>/bin/` 且 `<venv>/pyvenv.cfg` 存在时挂
       整个 venv（只挂 bin 会让解释器找不到 lib）；
     - Node 布局：`<prefix>/bin/node` 旁有 `<prefix>/lib/node_modules`
-      时补挂 lib；
-    - shebang 解释器目录：脚本首行 `#!/path/to/interp`（`/usr/bin/env`
-      形式靠 PATH 里的系统路径，不额外挂）。
+      或 `libnode*.dylib/.so`（Homebrew）时补挂 lib；
+    - shebang 解释器：`#!/path/to/interp` 递归并入解释器闭包；
+      `#!/usr/bin/env node` 解析 PATH 上的解释器并递归并入（Homebrew/
+      nvm 的 node 不在系统路径，漏挂会让 CLI 在 strict 沙箱里起不来）。
     系统必需路径已覆盖的目录不重复挂；根目录、宿主 HOME 本身、
     密钥分区永不挂（agent 直接放在 ~/ 下时只挂其真身所在子目录，
     不把整个 HOME 只读放进来）。src 为 resolve 后路径，dst 保持
     调用路径形状，符号链接在沙箱内仍解析得通。
     """
     out: list[tuple[Path, Path]] = []
+    seen = _seen if _seen is not None else set()
+    key = str(exe)
+    if key in seen:
+        return out
+    seen.add(key)
 
     def _add(p: Path) -> None:
         try:
@@ -150,8 +172,8 @@ def _closure_dirs(exe: Path) -> list[tuple[Path, Path]]:
         if cand.parent.name in ("bin", "sbin"):
             if (prefix / "pyvenv.cfg").is_file():
                 _add(prefix)
-            if (prefix / "lib" / "node_modules").is_dir():
-                _add(prefix / "lib")
+            for libdir in _node_lib_dirs(prefix):
+                _add(libdir)
     try:
         with open(resolved, "rb") as fh:
             head = fh.readline(256).decode("utf-8", "replace")
@@ -159,9 +181,15 @@ def _closure_dirs(exe: Path) -> list[tuple[Path, Path]]:
         head = ""
     if head.startswith("#!"):
         interp = head[2:].strip().split()
-        if interp and interp[0].startswith("/") \
-                and Path(interp[0]).name != "env":
-            _add(Path(interp[0]).parent)
+        if interp:
+            prog = interp[0]
+            if Path(prog).name == "env":
+                names = [p for p in interp[1:] if not p.startswith("-")]
+                found = shutil.which(names[0]) if names else None
+                if found:
+                    out += _closure_dirs(Path(found), seen)
+            elif prog.startswith("/"):
+                out += _closure_dirs(Path(prog), seen)
     return out
 
 
@@ -249,5 +277,28 @@ def _toolchain_closure(argv: list[str], wd: Path,
         paths += closure
     paths += _toolchain_env_mounts(warnings)
     return _dedupe_covered_mounts(paths), warnings
+
+
+def probe_quad_profile(profile: str = "worker") -> tuple[bool, str]:
+    """只读预检：严格 Quad 会话的沙箱后端 + execution profile 是否就绪。
+
+    比 sandbox.probe() 多验证 execution profile 状态库（~/.hermes/profiles/
+    <profile>/state.db 存在且非符号链接）——wrap_quad 的准入前提；缺它时真实
+    会话第一拍就 fail-closed 被当 infra。只读，不创建任何文件。
+    """
+    from agent_stack.core import sandbox_policy as SPOLICY
+    enabled, required, why = SPOLICY.decision()
+    if not enabled and not required:
+        return True, why
+    from agent_stack.runtime import sandbox as SB
+    try:
+        SB.require_quad_sandbox()
+    except SB.SandboxUnavailable as exc:
+        return False, str(exc)
+    try:
+        _home_dir, pdir, _db = SB._quad_validate_profile(profile)
+    except SB.SandboxUnavailable as exc:
+        return False, str(exc)
+    return True, f"{SB.backend_name()} 可用；profile={pdir.name}，state.db 就绪"
 
 

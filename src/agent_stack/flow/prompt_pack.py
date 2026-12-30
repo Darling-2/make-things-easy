@@ -377,6 +377,8 @@ def compact_context(u, *, field_limit: int = 0, total_limit: int = 0,
 def _compact_manifest(out: dict, manifest) -> None:
     if isinstance(manifest, list):
         out["manifest"] = manifest[:40]
+        if len(manifest) > 40:
+            out["manifest_total"] = len(manifest)
     elif manifest is not None:
         out["manifest"] = manifest
 
@@ -424,17 +426,45 @@ def _compact_extra_fields(out: dict, data: dict, drop_handoff: bool) -> None:
 
 
 def _compact_shrink(out: dict, s: str, limit: int) -> str:
+    def _dump() -> str:
+        return json.dumps(out, ensure_ascii=False, sort_keys=True)
+
     if limit > 0 and len(s) > limit and isinstance(out.get("phase2"), str):
         overflow = len(s) - limit
         cur = out["phase2"]
         out["phase2"] = cap_text(cur, max(200, len(cur) - overflow - 40))
-        s = json.dumps(out, ensure_ascii=False, sort_keys=True)
+        s = _dump()
     if limit > 0 and len(s) > limit and isinstance(out.get("task_runs"), dict):
         for row in out["task_runs"].values():
             if isinstance(row, dict):
                 row["output"] = cap_text(row.get("output"), 120)
                 row["verify"] = cap_text(row.get("verify"), 120)
-        s = json.dumps(out, ensure_ascii=False, sort_keys=True)
+        s = _dump()
+    # manifest 可能含几十个中间文件（每行 sha256 64 字符），若不先压它，
+    # sort_keys 下标量顺序靠后的 task_runs（控制面 verify 输出）会被整体
+    # 截断——C4 曾因此看不到已通过的 verify 而误判"没有硬证据"打回返工。
+    if limit > 0 and len(s) > limit and isinstance(out.get("manifest"), list):
+        rows = out["manifest"]
+        if not isinstance(out.get("manifest_total"), int):
+            out["manifest_total"] = len(rows)
+        compact = []
+        for row in rows:
+            if isinstance(row, dict):
+                item = {"path": row.get("path")}
+                if "bytes" in row:
+                    item["bytes"] = row["bytes"]
+                compact.append(item)
+            else:
+                compact.append(row)
+        out["manifest"] = compact
+        s = _dump()
+    if (limit > 0 and len(s) > limit
+            and isinstance(out.get("manifest"), list)
+            and len(out["manifest"]) > 6):
+        rows = out["manifest"]
+        out["manifest"] = rows[:6]
+        out["manifest_omitted"] = len(rows) - 6
+        s = _dump()
     if limit > 0 and len(s) > limit:
         s = cap_text(s, limit)
     return s

@@ -750,6 +750,14 @@ def _build_resume_affected(qs: QuadStore, request: dict, rid: str,
             "schedule_state": ScheduleState.READY.value, "blocked_by": [],
             "pause_id": "", "replan_pending": False, "active_attempt_id": "",
         }
+        # 人工/治理显式恢复 = 根因已处理：清掉连续失败计数，否则旧 streak
+        # 会让修好后的第一次普通异常/故障立刻再次触发熔断暂停。
+        rounds = dict(current.rounds or {})
+        if rounds.get("step_error"):
+            rounds["step_error"] = 0
+            updates[uid]["rounds"] = rounds
+        if current.infra_streak or current.last_infra_at:
+            updates[uid].update(infra_streak=0, last_infra_at="")
         if discard:
             updates[uid].update({
                 "epoch": int(current.epoch) + 1, "children_ids": [],

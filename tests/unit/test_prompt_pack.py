@@ -314,6 +314,34 @@ class CompactEvidenceTest(unittest.TestCase):
         self.assertLessEqual(len(out), 40)
         self.assertIn("已截断", out)
 
+    def test_large_manifest_does_not_hide_task_verify_output(self):
+        # 大 manifest（几十个中间文件）不能把 task_runs 的 verify 挤出预算：
+        # 先压 manifest 保留 summary，再截断其它；JSON 必须仍可解析。
+        manifest = [
+            {"path": f"build/audio/line_{i:02d}.wav", "bytes": 500000 + i,
+             "sha256": f"{i:064x}"} for i in range(40)]
+        ev = {
+            "scope": {"task_count": 1},
+            "manifest": manifest,
+            "task_runs": {"t1": {"status": "completed", "verify_ok": True,
+                                 "verify": "✓ wav_seconds 64.91 rc=0",
+                                 "output": "done"}},
+            "phase2": "## Verify Output\n✓ rc=0 64.91s\n",
+        }
+        out = PP.compact_evidence_text(
+            json.dumps(ev), limit=3400, phase2_limit=800,
+            task_verify_limit=300, task_output_limit=300)
+        self.assertLessEqual(len(out), 3400)
+        data = json.loads(out)
+        self.assertIn("t1", data["task_runs"])
+        self.assertIn("64.91", data["task_runs"]["t1"]["verify"])
+        self.assertEqual(data.get("manifest_total"), 40)
+        self.assertLessEqual(len(data["manifest"]), 40)
+        # manifest 先退到 path/bytes 紧凑行（不丢 sha256 之外的校验事实由
+        # 控制面落盘校验负责），保证 task_runs 与 phase2 不被截断。
+        self.assertTrue(all("sha256" not in row for row in data["manifest"]))
+        self.assertNotIn("handoff", data)
+
 
 class CompactTreeTest(unittest.TestCase):
     def test_one_line_per_unit(self):

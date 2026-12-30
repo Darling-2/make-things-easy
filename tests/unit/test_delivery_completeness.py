@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import shutil
 import sys
 import tempfile
 import unittest
@@ -493,6 +494,76 @@ class DeliverySecurityTests(unittest.TestCase):
         manifest = self.collect(name)
         self.assertEqual(manifest["completeness"]["file_count"], 0)
         self.assertNotIn("empty", manifest["completeness"]["counts"])
+
+    def test_final_verify_snapshot_does_not_dereference_symlinks(self) -> None:
+        # 快照复制必须保留 symlink 形态：否则工作区里的 symlink（venv/字体等）
+        # 会被跟随复制目标内容，SIP 保护的 /System 字体触发 EPERM 让 F1 复验
+        # 直接判"工作区不存在"env_failure 并三连暂停主题。
+        from agent_stack.flow import final_verify as FV
+
+        ws = self.home / "fv-symlink-ws"
+        ws.mkdir()
+        (ws / "real.txt").write_text("ok\n", encoding="utf-8")
+        outside = self.home / "outside-target.txt"
+        outside.write_text("outside\n", encoding="utf-8")
+        try:
+            (ws / "link.txt").symlink_to(outside)
+        except OSError:
+            self.skipTest("本平台无法创建符号链接")
+        snap, degraded, detail, owned = FV._copy_snapshot(None, ws, "测试")
+        try:
+            self.assertIsNotNone(snap, detail)
+            self.assertTrue(degraded)
+            self.assertTrue((snap / "link.txt").is_symlink())
+            self.assertEqual((snap / "real.txt").read_text(encoding="utf-8"),
+                             "ok\n")
+        finally:
+            if snap is not None:
+                shutil.rmtree(snap, ignore_errors=True)
+
+    def test_final_verify_overlay_replaces_existing_symlink_without_error(self) -> None:
+        # 干净 worktree 快照已含同名 symlink 时，叠加工作区形态不能因
+        # FileExistsError 整次失败降级；应原位替换并保留 symlink 形态。
+        from agent_stack.flow import final_verify as FV
+
+        ws = self.home / "ov-src"
+        snap = self.home / "ov-dst"
+        (ws / "fonts").mkdir(parents=True)
+        (snap / "fonts").mkdir(parents=True)
+        target = self.home / "font.ttc"
+        target.write_text("font\n", encoding="utf-8")
+        try:
+            (ws / "fonts" / "a.ttc").symlink_to(target)
+            (snap / "fonts" / "a.ttc").symlink_to(target)
+        except OSError:
+            self.skipTest("本平台无法创建符号链接")
+        (ws / "new.txt").write_text("new\n", encoding="utf-8")
+        (snap / "old.txt").write_text("old\n", encoding="utf-8")
+        FV._overlay_tree(ws, snap)
+        self.assertTrue((snap / "fonts" / "a.ttc").is_symlink())
+        self.assertEqual((snap / "new.txt").read_text(encoding="utf-8"),
+                         "new\n")
+        self.assertTrue((snap / "old.txt").is_file())
+
+    def test_declared_dir_symlink_remains_fail_closed(self) -> None:
+        # 安全语义不回退：声明目录里的 symlink 仍必须 fail-closed 拒绝
+        # （静默跳过会让"已声明但未交付"不可见）；真实任务里的残留 symlink
+        # 由操作员清理后恢复，问题记录见 docs/REAL_RUN_INTRO_VIDEO_2026-12-31.md。
+        from agent_stack.flow import quad_runner as QR
+
+        ws = self.home / "symlink-ws"
+        (ws / "scripts" / "render" / "fonts").mkdir(parents=True)
+        (ws / "scripts" / "render" / "render.py").write_text(
+            "print(1)\n", encoding="utf-8")
+        target = self.home / "system-font.ttc"
+        target.write_text("font\n", encoding="utf-8")
+        link = ws / "scripts" / "render" / "fonts" / "PingFang.ttc"
+        try:
+            link.symlink_to(target)
+        except OSError:
+            self.skipTest("本平台无法创建符号链接")
+        with self.assertRaises(ValueError):
+            list(QR._declared_files(ws, "scripts/render/"))
 
 
 def main() -> int:

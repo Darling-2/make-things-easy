@@ -49,6 +49,65 @@ def _check(cid: str, label: str, status: str, detail: str,
             "detail": detail, "next_cmd": next_cmd}
 
 
+def _sandbox_check() -> dict:
+    """严格沙箱可构造性预检（只读；warn 不阻塞 ready，但明确提示）。"""
+    try:
+        from agent_stack.core import sandbox_policy as SPOLICY
+        if SPOLICY.mode() == "off":
+            return _check(
+                "sandbox", "严格沙箱", "ok",
+                "config/runtime.json 显式 sandbox=off（自担风险，会话转录留痕）")
+        from agent_stack.agents import session as SESSION
+        from agent_stack.runtime.sandbox_toolchain import probe_quad_profile
+        profile = str(SESSION._execution_profile() or "worker")
+        ok, why = probe_quad_profile(profile)
+    except Exception as exc:  # noqa: BLE001  # noqa: swallow（探测失败作为警告显示，不抛给新用户）
+        return _check(
+            "sandbox", "严格沙箱", "warn",
+            f"严格沙箱预检失败：{type(exc).__name__}: {exc}",
+            "python3 scripts/flow.py setup --init")
+    if ok:
+        return _check("sandbox", "严格沙箱", "ok", why)
+    return _check(
+        "sandbox", "严格沙箱", "warn",
+        f"{why}（不修复时首个真实会话会 fail-closed 暂停）",
+        "python3 scripts/flow.py setup --init（补建最小 execution profile）")
+
+
+def _ensure_execution_profile(steps: list[dict]) -> None:
+    """严格沙箱前置：execution profile 的 state.db 缺失时补建最小空库。"""
+    try:
+        from agent_stack.core import sandbox_policy as SPOLICY
+        if SPOLICY.mode() == "off":
+            return
+        from agent_stack.agents import session as SESSION
+        from agent_stack.runtime.paths import home as _paths_home
+        profile = str(SESSION._execution_profile() or "worker")
+        pdir = _paths_home() / ".hermes" / "profiles" / profile
+        db = pdir / "state.db"
+        if db.is_file() and not db.is_symlink():
+            steps.append({"step": "严格沙箱 profile", "result": "exists",
+                          "detail": str(db)})
+            return
+        pdir.mkdir(parents=True, exist_ok=True)
+        import sqlite3
+        con = sqlite3.connect(str(db))
+        try:
+            con.execute("PRAGMA user_version=1")
+            con.commit()
+        finally:
+            con.close()
+        try:
+            db.chmod(0o600)
+        except OSError:  # noqa: swallow（权限收紧失败不阻止最小库通过沙箱校验）
+            pass
+        steps.append({"step": "严格沙箱 profile", "result": "created",
+                      "detail": f"补建最小 execution profile：{db}"})
+    except Exception as exc:  # noqa: BLE001  # noqa: swallow（补建失败只记步骤，不抛给新用户）
+        steps.append({"step": "严格沙箱 profile", "result": "error",
+                      "detail": f"{type(exc).__name__}: {exc}"})
+
+
 def quick_check(*, backend=None, topics_root: Path | None = None,
                 python_version: tuple | None = None) -> dict:
     """阻塞项快速体检。参数可注入供测试；默认真探测。"""
@@ -104,7 +163,11 @@ def quick_check(*, backend=None, topics_root: Path | None = None,
             f"{root} 不可写（最近存在的上级 {probe} 无写权限）",
             f"换一个可写目录：AGENT_STACK_TOPICS=~/topics "
             "python3 scripts/flow.py setup"))
-
+    blocked = [c for c in checks if c["status"] == "blocked"]
+    if not blocked:
+        # 只在主阻塞项已解决时补严格沙箱预检（warn 不阻塞 ready）：后端
+        # 缺失时清单保持原三项口径（坏后端优先，不拿次级警告干扰新用户）。
+        checks.append(_sandbox_check())
     blocked = [c for c in checks if c["status"] == "blocked"]
     ready = not blocked
     if ready:
@@ -137,9 +200,12 @@ def quick_check(*, backend=None, topics_root: Path | None = None,
 
 def render(report: dict) -> str:
     lines = [f"{'✓' if report['ready'] else '✗'} {report['verdict']}"]
+    marks = {"ok": "✓", "warn": "!"}
     for c in report["checks"]:
-        mark = "✓" if c["status"] == "ok" else "✗"
+        mark = marks.get(c["status"], "✗")
         lines.append(f"  {mark} {c['label']}：{c['detail']}")
+        if c["status"] == "warn" and c.get("next_cmd"):
+            lines.append(f"      修法：{c['next_cmd']}")
     step = report.get("next_step") or {}
     if step.get("cmd"):
         lines.append(f"  下一步（{step['label']}）：{step['cmd']}")
@@ -247,6 +313,7 @@ def init_minimal(*, config_dir: Path | None = None,
         steps.append({"step": "config/agents.json", "result": "skipped",
                       "detail": "未发现 CLI agent 且无活网关：未生成配置"
                                 "（不拿不可用配置冒充成功）"})
+    _ensure_execution_profile(steps)
 
     report = quick_check(topics_root=topics_root)
     ready, verdict = report["ready"], report["verdict"]

@@ -916,8 +916,8 @@ def _declared_files(wt: Path, declared: str):
     """把一个文件/目录声明展开成工作区内的真实文件相对路径。
 
     每个目录项都过 UA._path：符号链接、junction、越界解析与 .git 分量在
-    读取前拒绝；非普通文件和多硬链接文件由 UA._read 拒绝。目录不存在时
-    与旧行为一致：没有可收集文件。
+    读取前拒绝（fail-closed，不静默跳过）；非普通文件和多硬链接文件由
+    UA._read 拒绝。目录不存在时与旧行为一致：没有可收集文件。
     """
     from agent_stack.core import workspace_paths as WP
     from agent_stack.flow import unit_aggregation as UA

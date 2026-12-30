@@ -1022,11 +1022,21 @@ def resume_task(store: TopicStore, name: str, *, steer: str = "",
                 from agent_stack.store.quad import QuadStore
                 qs = QuadStore(store, name)
                 root = qs.load(str(topic.unit_id or "root"))
+                fields: dict = {}
                 if (not root.terminal
                         and str(root.schedule_state) == "blocked"
                         and set(root.blocked_by or ()) <= {"infra", "budget"}):
-                    qs.update(root.unit_id, expected_rev=root.rev,
-                              schedule_state="ready", blocked_by=[])
+                    fields.update(schedule_state="ready", blocked_by=[])
+                # 人工显式 resume = 「根因已处理，立即再试一次」：清掉熔断计数，
+                # 否则旧 streak 残留会让修好环境后的第一次普通故障再次立刻暂停。
+                if not root.terminal and (root.infra_streak or root.last_infra_at):
+                    fields.update(infra_streak=0, last_infra_at="")
+                rounds = dict(root.rounds or {})
+                if not root.terminal and rounds.get("step_error"):
+                    rounds["step_error"] = 0
+                    fields["rounds"] = rounds
+                if fields and not root.terminal:
+                    qs.update(root.unit_id, expected_rev=root.rev, **fields)
             except Exception:  # noqa: BLE001 # noqa: swallow（清投影失败不阻恢复）
                 pass
             store.append_event(name, {

@@ -333,6 +333,40 @@ class MinimalVisibilityTests(unittest.TestCase):
         self.assertIn((str(venv), str(venv)), ro)
         self.assertNotIn("降级", note)
 
+    def test_strict_env_shebang_resolves_node_and_libnode_lib(self):
+        # `#!/usr/bin/env node` 的 CLI（Homebrew 安装的 node 包）：PATH 上的
+        # node 不在系统路径，闭包必须递归挂入解释器目录与 libnode 共享库目录，
+        # 否则 strict 沙箱里 dyld 起不来（真实 doubao CLI 实测）。
+        node_prefix = self._root / "nodepkg"
+        (node_prefix / "bin").mkdir(parents=True)
+        (node_prefix / "lib").mkdir()
+        node = node_prefix / "bin" / "node"
+        node.write_text("#!/bin/sh\n", encoding="utf-8")
+        node.chmod(0o755)
+        (node_prefix / "lib" / "libnode.999.dylib").write_text(
+            "dylib\n", encoding="utf-8")
+        cli_dir = self._root / "cli"
+        cli_dir.mkdir()
+        script = cli_dir / "run.cjs"
+        script.write_text("#!/usr/bin/env node\n", encoding="utf-8")
+        script.chmod(0o755)
+        linkbin = self._root / "clibin"
+        linkbin.mkdir()
+        link = linkbin / "mycli"
+        link.symlink_to(script)
+        with patch.object(SB, "BWRAP", "/usr/bin/bwrap"), \
+                patch.object(SB, "_USERNS_OK", True), \
+                patch.dict(os.environ, {SB.TOOLCHAIN_RO_ENV: ""}), \
+                patch("agent_stack.runtime.sandbox_toolchain.shutil.which",
+                      return_value=str(node)):
+            argv, note = SB.wrap_argv([str(link)], self.wd, strict=True)
+        ro = _mounts(argv, "--ro-bind")
+        self.assertIn((str(node_prefix / "bin"),
+                       str(node_prefix / "bin")), ro)
+        self.assertIn((str(node_prefix / "lib"),
+                       str(node_prefix / "lib")), ro)
+        self.assertNotIn("降级", note)
+
     def test_strict_unresolvable_agent_degrades_explicitly(self):
         # 负向：闭包解析不了 → note 明示降级 + obslog 事件 + 计数，
         # 且仍然最小可见（不回退全盘）。

@@ -238,6 +238,64 @@ def redact(text: str) -> str:
     return out
 
 
+# 仅 PII 的家目录路径模式（C:\Users\<名>、\\host\Users\<名>、/home|/Users/<名>）：
+# redact 要打码它们，但交付密钥闸不该因此把整份正常脚本/调研文档拒之门外。
+_PII_PATH_PATTERNS = frozenset({9, 10, 11})
+_STRONG_KEY_WORDS = (
+    "password", "passwd", "secret", "token", "credential", "api_key",
+    "apikey", "access_key", "private_key", "auth_key", "secret_key",
+    "master_key")
+
+
+def _kv_looks_secret(hit: str) -> bool:
+    """低置信 KV 命中（key=value / "api_key": "..."）是否真像凭据。"""
+    sep = re.search(r"[:=]\s*", hit)
+    if not sep:
+        return False
+    key = hit[:sep.start()].strip().strip("\"'").lower()
+    val = hit[sep.end():].strip().strip("\"'")
+    if len(val) < 8 or "(" in val or "lambda" in val:
+        return False
+    if any(word in key for word in _STRONG_KEY_WORDS):
+        return True
+    # 弱键名（裸 key/sort_key 等）只认含数字的值：否则 `key=value...` 这类
+    # 文档占位/代码字面量会被误判成凭据。
+    return any(c.isdigit() for c in val)
+
+
+def _bare_auth_looks_secret(hit: str) -> bool:
+    """裸 `Bearer/Basic <token>` 命中是否是凭据（排除 `Basic attributes`、
+    `BASIC\\n self.layout_engine` 这类大写枚举/散文误伤）。"""
+    parts = hit.split(None, 1)
+    token = parts[1] if len(parts) > 1 else ""
+    if len(token) < 8:
+        return False
+    return any(c.isdigit() or c.isupper() or c in "+/=" for c in token)
+
+
+def secret_material_hit(text: str) -> bool:
+    """文本是否含凭据形状（交付密钥闸专用；不计纯 PII 家目录路径）。
+
+    与 ``redact()`` 的口径差异：redact 为日志脱敏会连带打码家目录用户名，且
+    低置信 KV/裸 Basic 模式在代码/文档里易误伤（`key = (...)`、`key=lambda`、
+    `brand_key = "mte"`、`Basic attributes`、`/Users/<name>/...`）。若直接用
+    ``redact(text) != text`` 当密钥闸，正常脚本/调研文档会被整份拒绝进不了交付
+    包（真实任务实测 80 个文件被误拒）。交付闸只拦真实凭据形状。
+    """
+    s = str(text or "")
+    for i, (pat, _repl) in enumerate(_SECRET_PATTERNS):
+        if i in _PII_PATH_PATTERNS:
+            continue
+        for m in pat.finditer(s):
+            hit = m.group(0)
+            if i == 5 and not _bare_auth_looks_secret(hit):
+                continue
+            if i in (6, 7, 8) and not _kv_looks_secret(hit):
+                continue
+            return True
+    return False
+
+
 def is_sensitive_key(key) -> bool:
     """键名是否敏感（词界判定，input_tokens 等计数不算）。"""
     return bool(_SENSITIVE_KEY.search(str(key)))

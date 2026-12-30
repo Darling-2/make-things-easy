@@ -262,6 +262,21 @@ check("deliver env dump refused",
 check("deliver normal ok",
       not _secret_refused("report.md", b"# hello\nall good"))
 check("deliver pem refused", _secret_refused("k.pem", b"x"))
+# 交付闸误报回归：正常脚本/文档含家目录路径或代码 key= / Basic 散文不应被拒
+# （敏感形状在运行时拼接，避免本测试文件本身敏感形状命中发布卫生扫描）
+_home_demo = "/".join(["", "Users", "alice", "proj"]).encode()
+_priv_demo = (b"-" * 5 + b"BEGIN RSA PRIVATE KEY" + b"-" * 5 + b"\nMIIEabc\n")
+check("deliver home-path + python key= not refused",
+      not _secret_refused(
+          "scripts/a.py",
+          b'key = (src.split("="))\nkey=lambda x: x\nbrand_key = "mte"\n'
+          b'root = "' + _home_demo + b'"\n# Basic attributes of file\n'))
+check("deliver quoted benign key not refused",
+      not _secret_refused("doc.md", b'api_key = ""\npassword: ""\n'))
+check("deliver real bearer refused",
+      _secret_refused("log.txt", b"Authorization: Bearer abc123XYZ789"))
+check("deliver private key block refused",
+      _secret_refused("note.txt", _priv_demo))
 
 # ── I api_agent 链接父链（symlink 形状，junction 同口径）──────
 from agent_stack.agents.drivers.api_agent import _is_link  # noqa: E402

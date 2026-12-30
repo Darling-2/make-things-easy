@@ -32,6 +32,7 @@ from agent_stack.flow.holdout_digest import holdout_sha256  # noqa: F401  (兼�
 
 import hashlib
 import json
+import os
 import re
 import shutil
 import tempfile
@@ -231,13 +232,53 @@ def _copy_snapshot(topics, ws: Path, why: str) -> tuple[Path | None, bool, str, 
     snap = Path(tempfile.mkdtemp(prefix=".final-verify-",
                                   dir=str(ws.parent)))
     try:
-        shutil.copytree(ws, snap, dirs_exist_ok=True,
+        # symlinks=True：不 dereference 链接。否则工作区里的 symlink（venv/
+        # node_modules/系统字体等）会被跟随复制目标内容，既可能触发 SIP 等
+        # 读取 EPERM 让整份快照失败，也会把链接目标悄悄复制进快照。
+        shutil.copytree(ws, snap, dirs_exist_ok=True, symlinks=True,
                         ignore=shutil.ignore_patterns(
                             ".git", "__pycache__", "*.pyc"))
     except OSError as exc:
         shutil.rmtree(snap, ignore_errors=True)
         return None, True, f"{why}；复制快照失败：{type(exc).__name__}", False
     return snap, True, why + "，复制工作区快照（降级）", True
+
+
+def _overlay_tree(src: Path, dst: Path) -> None:
+    """把工作区形态叠加到已存在的快照目录（保留 symlink 形态）。
+
+    不能直接用 ``shutil.copytree(dirs_exist_ok=True, symlinks=True)``：
+    目标 worktree 已 checkout 了同名 symlink/文件时，copytree 对已存在的
+    链接执行 os.symlink 会抛 FileExistsError（shutil.Error），整次干净快照
+    叠加失败降级。这里逐项先移除目标再以 symlink/copy 写入，覆盖已存在条目。
+    """
+    dst.mkdir(parents=True, exist_ok=True)
+    with os.scandir(src) as it:
+        entries = list(it)
+    for entry in entries:
+        if entry.name in {".git", "__pycache__"}:
+            continue
+        target = dst / entry.name
+        if entry.is_symlink():
+            if target.is_symlink() or target.is_file():
+                target.unlink()
+            elif target.is_dir():
+                shutil.rmtree(target)
+            os.symlink(os.readlink(entry.path), target)
+        elif entry.is_dir(follow_symlinks=False):
+            if target.is_symlink():
+                target.unlink()
+            elif target.exists() and not target.is_dir():
+                target.unlink()
+            _overlay_tree(Path(entry.path), target)
+        elif entry.is_file(follow_symlinks=False):
+            if entry.name.endswith(".pyc"):
+                continue
+            if target.is_dir() and not target.is_symlink():
+                shutil.rmtree(target)
+            elif target.exists() or target.is_symlink():
+                target.unlink()
+            shutil.copy2(entry.path, target)
 
 
 def _make_snapshot(topics, topic: str) -> tuple[Path | None, bool, str, bool]:
@@ -271,9 +312,7 @@ def _make_snapshot(topics, topic: str) -> tuple[Path | None, bool, str, bool]:
     # 把快照口径错误误判为产物失败。快照仍隔离：verify 的写入不污染
     # 共享工作区；已删除的跟踪文件同步删除。
     try:
-        shutil.copytree(ws, snap, dirs_exist_ok=True,
-                        ignore=shutil.ignore_patterns(
-                            ".git", "__pycache__", "*.pyc"))
+        _overlay_tree(ws, snap)
         deleted = PEXEC.run(["git", "ls-files", "--deleted", "-z"],
                             cwd=str(ws), capture_output=True, text=True)
         for rel in (deleted.stdout or "").split("\0"):

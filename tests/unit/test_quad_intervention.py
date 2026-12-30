@@ -867,6 +867,9 @@ class QuadInterventionTests(unittest.TestCase):
         res = QI.resume(self.store, "qi", "root", request_id=u.pause_id,
                         expected_epoch=u.epoch)
         self.assertEqual(res["control_state"], ControlState.RUNNING.value)
+        # 显式 resume 即视为根因已处理：step_error 立即清零，不能等下一步成功。
+        self.assertEqual(int((self.qs.load("root").rounds or {})
+                             .get("step_error") or 0), 0)
         with patch.object(QR, "_micro_planning",
                           return_value=("stay", "占位，无异常")):
             QR.step("qi", topics=self.store, ctx=ctx)

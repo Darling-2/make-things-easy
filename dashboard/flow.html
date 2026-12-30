@@ -381,22 +381,42 @@ function render(){
   drawTopo(); drawCards(); drawStream();
 }
 
+// 条件请求 + 超时 + 失败显形（批4 轮询收敛）：服务端已有 ETag
+// 协商；活动流失败此前静默吞掉，拓扑新、活动旧同屏无提示。
+let _flowEtag = '', _actEtag = '', _flowOkAt = 0, _actStale = false;
+async function _getJson(url, etag) {
+  const ctl = new AbortController();
+  const timer = setTimeout(() => ctl.abort(), 10000);
+  try {
+    const r = await fetch(url, {cache:'no-store',
+      headers: etag ? {'If-None-Match': etag} : {}, signal: ctl.signal});
+    if (r.status === 304) return {notModified: true, etag};
+    if (!r.ok) throw new Error(r.status);
+    return {data: await r.json(), etag: r.headers.get('ETag') || ''};
+  } finally { clearTimeout(timer); }
+}
 async function tick(){
   if (PAUSED || document.hidden) return;
   try {
-    const r = await fetch('/api/flow', {cache:'no-store'});
-    if (!r.ok) throw new Error(r.status);
-    DATA = await r.json(); LIVE = true;
+    const got = await _getJson('/api/flow', _flowEtag);
+    if (!got.notModified) { DATA = got.data; _flowEtag = got.etag; }
+    LIVE = true; _flowOkAt = Date.now();
     try {
-      const ra = await fetch('/api/activity?limit=80&minutes=180', {cache:'no-store'});
-      if (ra.ok) ACT = await ra.json();
-    } catch (e) { /* 活动流取不到不影响拓扑页 */ }
-    $('#dot').className = 'dot on'; $('#mode').textContent = '实时';
+      const ga = await _getJson('/api/activity?limit=80&minutes=180', _actEtag);
+      if (!ga.notModified) { ACT = ga.data; _actEtag = ga.etag; }
+      _actStale = false;
+    } catch (e) { _actStale = true; }
+    $('#dot').className = 'dot on';
+    $('#mode').textContent = _actStale ? '实时（活动流已旧，刷新失败）' : '实时';
     $('#demo-note').hidden = true;
   } catch(e) {
     LIVE = false;
     if (!DATA) { DATA = DEMO; }
-    $('#dot').className = 'dot demo'; $('#mode').textContent = '演示数据（/api/flow 不可用）';
+    const age = _flowOkAt ? Math.max(0, Math.round((Date.now() - _flowOkAt) / 1000)) : null;
+    $('#dot').className = 'dot demo';
+    $('#mode').textContent = age == null
+      ? '演示数据（/api/flow 不可用）'
+      : '数据已旧 ' + age + ' 秒（/api/flow 刷新失败）';
     $('#demo-note').hidden = false;
   }
   render();

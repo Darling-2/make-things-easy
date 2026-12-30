@@ -1063,6 +1063,9 @@ rect.tband{fill:var(--fill-3);stroke:none;rx:14}
 .kc{font-size:10.5px;color:var(--faint);margin-top:8px;white-space:normal}
 .kc.warn{color:var(--warn)}
 .hero .btn{margin-top:6px}
+/* 机器警示条：与任务主结论并列，安全信号不被 verdict 盖住 */
+.hero p.hero-machine{margin-top:8px;padding:6px 10px;border-left:3px solid var(--warn);color:var(--warn);background:var(--fill-3)}
+.hero p.hero-machine.bad{border-left-color:var(--bad);color:var(--bad)}
 
 /* ── 标签、按钮、分段 ─────────────────────────────────────── */
 .btn{height:30px;padding:0 14px;border-radius:0;border:1px solid var(--line);background:none;

@@ -87,13 +87,31 @@ def record_needs_human(aid: str, proposal: dict, reason: str) -> None:
     但保留 first_seen，能看出它等了多久。
     """
     _H().NEEDS_HUMAN.parent.mkdir(parents=True, exist_ok=True)
+    from agent_stack.flow.human_decision import build_decision
+    problem = str(proposal.get("problem") or "")[:200]
+    needs = str(proposal.get("needs") or "")
     rec = {
         "at": _H().now(),
         "attempt": aid,
-        "problem": str(proposal.get("problem") or "")[:200],
+        "kind": "life-manual",
+        "problem": problem,
         "reason": reason[:300],
-        "needs": proposal.get("needs") or "",
+        "needs": needs,
         "frozen_hit": proposal.get("frozen_hit") or [],
+        # 结构化决策：系统判断不该自己做，请人拍板做/不做；
+        # needs 原文作问题（为空退回 problem），不编造细节。
+        "decision": build_decision(
+            question=(needs or problem or "这件事需要你决定")[:200],
+            options=[
+                {"id": "do_it", "label": "我来处理",
+                 "effect": "记录决定并关闭提醒；事情由你处理，"
+                           "系统不自动执行"},
+                {"id": "decline", "label": "不做",
+                 "effect": "记录不做决定并关闭提醒；"
+                           "系统不再就此事自动推进"},
+            ],
+            default_if_no_decision="事情一直挂着等你拍板，"
+                                   "系统不自动执行"),
     }
     old: list[dict] = []
     if _H().NEEDS_HUMAN.is_file():

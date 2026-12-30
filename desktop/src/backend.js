@@ -37,9 +37,16 @@ function isRepoDir(dir) {
   }
 }
 
-function pythonCandidates(settings) {
+function pythonCandidates(settings, repo = '') {
   const home = os.homedir();
   const win = process.platform === 'win32';
+  const venvPython = (venvDir) => win
+    ? path.join(venvDir, 'Scripts', 'python.exe')
+    : path.join(venvDir, 'bin', 'python');
+  const repoVenv = repo ? [
+    venvPython(path.join(repo, '.venv')),
+    venvPython(path.join(repo, 'venv')),
+  ] : [];
   const condaEnv = win
     ? path.join(home, 'miniconda3', 'envs', 'make-things-easy', 'Scripts', 'python.exe')
     : path.join(home, 'miniconda3', 'envs', 'make-things-easy', 'bin', 'python');
@@ -50,6 +57,7 @@ function pythonCandidates(settings) {
     process.env.MTE_PYTHON,
     process.env.AGENT_STACK_PYTHON,
     settings.get('pythonPath'),
+    ...repoVenv,
     condaEnv,
     condaBase,
     'python3.13',
@@ -81,8 +89,8 @@ function probePython(cmd) {
   }
 }
 
-function findPython(settings) {
-  for (const cmd of pythonCandidates(settings)) {
+function findPython(settings, repo = '') {
+  for (const cmd of pythonCandidates(settings, repo)) {
     const hit = probePython(cmd);
     if (hit) return hit;
   }
@@ -411,11 +419,12 @@ async function terminatePidTree(pid, options = {}) {
 }
 
 class Backend extends EventEmitter {
-  constructor({ settings, appDir, userData }) {
+  constructor({ settings, appDir, userData, packaged = false }) {
     super();
     this.settings = settings;
     this.appDir = appDir;
     this.userData = userData || '';
+    this.packaged = Boolean(packaged);
     this.runtimeFile = this.userData ? path.join(this.userData, RUNTIME_FILE) : '';
     this.child = null;
     this.startPromise = null;
@@ -467,17 +476,13 @@ class Backend extends EventEmitter {
   }
 
   repoCandidates() {
-    const home = os.homedir();
     const envRepo = expandHome(process.env.MTE_REPO || '');
     const saved = expandHome(this.settings.get('repoPath') || '');
-    return [
-      envRepo,
-      saved,
-      path.resolve(this.appDir, '..'),
-      path.join(home, 'orca', 'make-things-easy'),
-      path.join(home, 'agent-stack'),
-      path.join(home, 'make-things-easy'),
-    ].filter(Boolean);
+    const candidates = [envRepo, saved];
+    // 开发/smoke 态允许从 desktop/.. 自动识别源码树；打包发布态禁止任何
+    // 基于安装位置或宿主 home 的隐式仓库回退，只接受显式环境变量/设置。
+    if (!this.packaged) candidates.push(path.resolve(this.appDir, '..'));
+    return candidates.filter(Boolean);
   }
 
   resolveRepo() {
@@ -651,7 +656,7 @@ class Backend extends EventEmitter {
       return this.describe();
     }
 
-    const py = findPython(this.settings);
+    const py = findPython(this.settings, repo);
     if (!py) {
       this.emitState({
         phase: 'needs-python',

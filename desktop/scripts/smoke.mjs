@@ -245,9 +245,15 @@ async function main() {
     boilerplate: [...document.querySelectorAll('.pj-row-goal')].filter((el) => (el.textContent || '').includes('工作区当前为空')).length,
   }))()`);
   if (projUi.boilerplate) throw new Error(`项目列表目标仍带套话开场（${projUi.boilerplate} 行）`);
-  // 选一个有分支的 Quad 主题，展示多单元树与连接线
-  await evalJs("document.querySelector('[data-project=\"e2e-example\"]')?.click()");
-  await waitFor("document.querySelectorAll('.ut-node').length > 1", 15000);
+  // 动态选一个当前数据里有多单元树的项目，展示树与连接线（不依赖任何固定项目名）
+  const projectNames = await evalJs("(() => [...document.querySelectorAll('.pj-row')].map((r) => r.dataset.project || '').filter(Boolean))()");
+  let multiUnitPicked = (await evalJs("document.querySelectorAll('.ut-node').length > 1")) === true;
+  for (const name of (Array.isArray(projectNames) ? projectNames : [])) {
+    if (multiUnitPicked) break;
+    await evalJs(`document.querySelector('.pj-row[data-project=${JSON.stringify(name).replace(/\\/g, '\\\\')}]')?.click()`);
+    multiUnitPicked = await waitFor("document.querySelectorAll('.ut-node').length > 1", 1400);
+  }
+  if (!multiUnitPicked) await waitFor("document.querySelectorAll('.ut-node').length > 1", 8000);
   await sleep(900);
   await shot('02-projects-units');
   await evalJs("(document.querySelectorAll('.ut-node .ut-main')[1] || document.querySelector('.ut-node .ut-main'))?.click()");
@@ -324,7 +330,7 @@ async function main() {
   console.log('— 任务详情');
   const picked = await evalJs(`(() => {
     const rows = [...document.querySelectorAll('[data-topic]')];
-    const pick = rows.find((r) => r.dataset.topic === 'e2e-example') || rows[0];
+    const pick = rows[0];
     if (!pick) return '';
     pick.click();
     return pick.dataset.topic;

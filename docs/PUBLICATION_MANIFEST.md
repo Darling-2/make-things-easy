@@ -38,7 +38,7 @@
   - 6.81：overlay/ApiAgent 沙箱默认拒绝、控制台入口统一。
   - 6.84：七线整合（一致性/能力上限/可移植/Swarm 复用/自进化/产品 UX/可靠性安全）。
   - 6.85：Swarm 批次 13–70 全量纳入（工具审批、A2A、多触发源 intake、decision gate、guardrail 闭环、账本轮转、控制台十五面、OTel metrics 等）；核心运行期仍零第三方依赖。
-  - 当前跟踪文件总数：**1156**（2026-12-30 五条并行批整合入 main 后 `git ls-files` 实测：覆盖率棘轮 4 文件、出站 webhook 5 文件、OTel logs 2 文件、Python CLI 收敛第一批 2 文件、配置校验深化与工程卫生 4 文件；此前深度合并口径 1139，含 origin/main #13..#30、`feat/cross-platform` 三平台原生能力与本地桌面开发线；更早口径 1097 / 1082 / 1076 / 1064 / 1046 / 1035 … 见 git 历史）。
+  - 当前跟踪文件总数：**1156**（2026-12-31 新增桌面发布隐私与归档测试 `tests/unit/test_desktop_release_privacy.py`、移除含真实运行流水标识的历史归档日志；2026-12-30 五条并行批整合入 main 后 `git ls-files` 实测：覆盖率棘轮 4 文件、出站 webhook 5 文件、OTel logs 2 文件、Python CLI 收敛第一批 2 文件、配置校验深化与工程卫生 4 文件；此前深度合并口径 1139，含 origin/main #13..#30、`feat/cross-platform` 三平台原生能力与本地桌面开发线；更早口径 1097 / 1082 / 1076 / 1064 / 1046 / 1035 … 见 git 历史）。
   - 2026-12-28 整理：移除内部 `analysis/` 工作分析、v7 设计草稿 `DESIGN-SPEC.md` / `DESIGN-PREVIEW.html`、内部清理计划文档；重写运行手册并同步全部文档与测试口径（`tests/unit` 275 个、`run-local` 325 通过 / 0 失败 / 31 跳过）。
 
 ## 排除
@@ -154,8 +154,8 @@ Hermes/模型端到端联调仍以目标部署环境复跑为准。
 
 ### 2026-12-28 整理与发布复验
 
-- 公开树移除内部工作分析（`analysis/`）、未进入现役的设计草稿（`DESIGN-SPEC.md`、`DESIGN-PREVIEW.html`）与过时的内部删除计划文档；历史内容保留在 Git 历史中。
+- 公开树移除内部工作分析（`analysis/`）、未进入现役的设计草稿（`DESIGN-SPEC.md`、`DESIGN-PREVIEW.html`）、过时的内部删除计划文档与含真实运行流水的历史归档日志，并从公开 Git 历史中清理本机路径/用户名与内部工作分析。
 - `docs/系统运行手册-当前实现与验收状态.md` 更新为当前 v6.85.0 实现；`docs/README.md` 重建索引并区分当前文档与历史只读文档；`docs/adr/0006–0010` 去掉指向已移除内部评审稿的链接。
 - 公开仓库仅包含源码、离线测试、通用配置样例、服务模板与公开文档；个人模型配置（`config/agents.json`、`config/hermes-profiles.json`）、`config/private/`、运行数据、`topics/`、`deliverables/`、`.workbuddy/`、`.localtest/` 与缓存均不进入版本库（`.envrc` / `environment.yml` 是通用 conda 开发环境模板，使用 `$HOME` 变量）。
-- 发布前复验：`tests/run-local.py` 325 通过 / 0 失败 / 31 跳过；`lint`、`docscheck`、`privacy-scan`（Git 跟踪口径）、`arch-map --check`、`test-architecture`、`entrypoint-check`、`hygiene --summary` 全绿；真实 Topic `e2e-example`（10/10）与 `e2e-example`（21/21、3 子 Unit + 根整合）均 `closed/succeeded`、scorecard 100、F1 pass。
+- 发布前复验：`tests/run-local.py` 325 通过 / 0 失败 / 31 跳过；`lint`、`docscheck`、`privacy-scan`（Git 跟踪口径）、`arch-map --check`、`test-architecture`、`entrypoint-check`、`hygiene --summary` 全绿；真实本地端到端验收：多文件任务（10/10）与多子 Unit 拆分/根整合任务（21/21、3 子 Unit + 根整合）均 `closed/succeeded`、scorecard 100、F1 pass。
 

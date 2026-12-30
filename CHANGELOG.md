@@ -270,7 +270,7 @@
 ### Added
 - 文件任务包 `src/agent_stack/flow/prompt_pack.py`（能力型 CLI agent 读文件任务包、探针能力不满足时回退内联）及 `tests/unit/test_prompt_pack.py`。
 - 角色提示与任务材料改为自主判断型（`roles/*.md`、`flow/quad_runner.py`）；`flow/planner_investigation.py`、`flow/context_budget.py` 等支持文件读取交接。
-- 真实多 Unit 验收：`e2e-example`（demo 6 文件，final_verify 10/10、scorecard 100、F1 pass）与 `e2e-example`（alpha/beta/根整合 3 子 Unit + 父级反向整合，final_verify 21/21、scorecard 100 8/8、F1 pass、`closed/succeeded`）。
+- 真实多 Unit 验收：多文件任务（10/10 验收、scorecard 100、F1 pass）与多子 Unit 拆分/根整合任务（3 子 Unit + 父级反向整合，21/21 验收、scorecard 100、F1 pass、`closed/succeeded`）均通过。
 - 新增 `CheckerUnitGoalScopeTests`（`tests/unit/test_quad_unit.py`）、`VerifyInterpreterNormalizationTests`、`ShellCliPortabilityTests`（`tests/unit/test_cli_parity.py`）。
 
 ### Fixed

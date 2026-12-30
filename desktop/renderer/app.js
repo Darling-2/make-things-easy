@@ -615,7 +615,7 @@ function renderBackendState() {
   if (phase === 'needs-repo') {
     showBootCard({
       title: '选择 agent-stack 仓库目录',
-      text: '桌面端需要本机已有 agent-stack 源码树来启动只读数据层。请选择包含 scripts/agent-dashboard.py 与 config/frozen.json 的目录（例如 ~/orca/make-things-easy）。',
+      text: '桌面端需要本机源码目录来启动只读数据层。请选择包含 scripts/agent-dashboard.py 与 config/frozen.json 的本地仓库目录。',
       actions: [
         h('button', { class: 'btn primary', on: { click: () => window.mte.app.pickRepo() } }, icon('folder', 14), '选择仓库目录…'),
         h('button', { class: 'btn ghost', on: { click: () => window.mte.app.openLogs() } }, '查看日志'),

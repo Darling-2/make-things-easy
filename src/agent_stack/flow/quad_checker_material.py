@@ -31,7 +31,7 @@ def _checker_unit_goal(u: QuadUnit, root_id: str) -> str:
 
     子 Unit 只对父级委派的目标/合同负责；根任务书由多个子 Unit 与父级整合
     共同兑现。不说明边界时，C1 等闸门会拿根任务书要求子 Unit 独自交付全部
-    条目，把正确聚焦的子计划误判为遗漏（真实 e2e-example 已复现）。
+    条目，把正确聚焦的子计划误判为遗漏（真实端到端验收已复现）。
     """
     goal = str(u.goal or "").strip()
     text = f"当前 Unit 目标：{_cap(goal, 900)}"

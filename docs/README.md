@@ -37,7 +37,6 @@
 
 ## 历史归档（只读，结论以 STATUS_ZH.md 为准）
 
-- [系统现状批次流水归档（2026-12-26 至 2026-12-29）](archive/STATUS_BATCH_LOG_ZH.md)
 - [路线图历史更新记录（6.54.0–6.71.0）](archive/ROADMAP_UPDATE_LOG_ZH.md)
 - [PR #2 合并材料：v6.75–v6.80 整系统升级](PR2_SUMMARY_ZH.md)
 - [系统审计发现：能力、缺陷与限制（6.62 时期快照）](AUDIT_FINDINGS_ZH.md)

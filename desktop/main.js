@@ -23,6 +23,22 @@ const SHUTDOWN_HARD_TIMEOUT_MS = 2600;
 
 app.setName(APP_NAME);
 
+function configureIsolatedUserData() {
+  const isolatedDir = (process.env.MTE_USER_DATA_DIR || '').trim();
+  if (!isolatedDir) return;
+  const userData = path.resolve(isolatedDir);
+  app.setPath('userData', userData);
+  // Chromium session/cache 与应用日志也留在隔离目录；必须早于单实例锁和 ready。
+  for (const [name, subdir] of [['sessionData', 'session'], ['logs', 'logs']]) {
+    try {
+      app.setPath(name, path.join(userData, subdir));
+    } catch {
+      // 个别平台不支持该路径名时，userData 仍已隔离；应用自有日志会兜底建目录。
+    }
+  }
+}
+configureIsolatedUserData();
+
 protocol.registerSchemesAsPrivileged([
   {
     scheme: 'mte',
@@ -879,6 +895,7 @@ if (!gotLock) {
       settings,
       appDir: __dirname,
       userData: app.getPath('userData'),
+      packaged: app.isPackaged,
     });
     backend.on('state', (state) => {
       broadcast('backend:state', state);

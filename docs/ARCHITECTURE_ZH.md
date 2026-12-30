@@ -477,7 +477,7 @@ preload 窄 IPC 代理调用同一组 `/api/console/*` 只读数据层与既有�
 
 ## 附：独立测试与拼接
 
-### 14.1 单测清单（307 个，[A14] 会核对这张表）
+### 14.1 单测清单（308 个，[A14] 会核对这张表）
 
 | 文件 | 钉住什么 |
 |---|---|
@@ -575,6 +575,7 @@ preload 窄 IPC 代理调用同一组 `/api/console/*` 只读数据层与既有�
 | `test_orca_real.py` | 真 Orca 联调（默认跳过，`AGENT_STACK_TEST_REAL_ORCA=1`）：隔离 headless serve + 项目/worktree/coordinator 终端，多行 pretty JSON/runtime.reachable/run+task 建单与查询/未派发 null/缺 agent fail-fast |
 | `test_api_anthropic.py` | api 壳 Anthropic Messages 协议（x-api-key/端点改写/system 提顶层/工具 tool_use↔tool_result/usage/TRUNCATED/EMPTY/HTTP 错误）+ 厂商壳预设可选真机冒烟（MiniMax Flash / Doubao Ark，env 门控默认跳过） |
 | `test_desktop_driver.py` | desktop 桌面 GUI 能力：固定流程驱动（假后端回复/文件 diff/失败/空回复/command 桥/权限 fail-closed/注册表）+ `computer_use` 工具面（apps/ui/ref 点击/输入/按键/读文本/快照 diff/权限错误回传）+ ApiAgent 模型循环真正调用 desktop 工具（tool_calls→role=tool 回填→最终 DONE） |
+| `test_desktop_release_privacy.py` | 桌面发布白名单与隐私：运行期源码/资源无硬个人信息与密钥、开发仓库路径不得进入路径探测代码、packager 使用显式 staging/`ditto` DMG 拷贝与 electronVersion、精简 package.json 不含 devDependencies/scripts；解析 ASAR/Info.plist/bundle/符号链接/zip 清单，有 macOS DMG 时真实挂载并执行 strict codesign，无产物时 skip |
 | `test_orca_bridge.py` | Orca 编排桥：能力绑定/不可信拒绝、幂等派发与映射冲突、事件归一化与游标幂等、worker_done 只作证据、question/escalation 建 gate 不自动批准、alive/exited/unknown 存活语义、divergence 对账、查询失败如实返回 |
 | `test_magpie_supply.py` | Magpie 供给适配：绑定解析/探活回退、明确模型与会话头、串模型检测、伪模型拒绝、429 不写本地冷却、rests/route 证据、外部模式 _dead、会话层全员忙不换家族 |
 | `test_model_failure.py` | 模型失败证据分类（429/超时/鉴权/额度/无响应措辞与 Retry-After 解析） |

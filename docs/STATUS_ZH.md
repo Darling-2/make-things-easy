@@ -1,9 +1,9 @@
 # 系统现状（STATUS）
 
 > 更新：2026-12-30 · 当前版本 **6.87.0**（`pyproject.toml` / `src/agent_stack/__init__.py` / `CHANGELOG.md` 三处一致）。
-> 本文件是**当前口径**；带日期的批次流水已归档到 [docs/archive/STATUS_BATCH_LOG_ZH.md](archive/STATUS_BATCH_LOG_ZH.md)，不代表当前状态。版本历史见 [CHANGELOG.md](../CHANGELOG.md)。
+> 本文件是**当前口径**；版本历史见 [CHANGELOG.md](../CHANGELOG.md)。
 > 验收范围：Linux / macOS / Windows 三平台均用原生机制实现（bwrap / Seatbelt / AppContainer+Job Object、systemd / launchd / Task Scheduler、flock / LockFileEx、libproc / GetProcessTimes）；macOS 本机跑全量回归与静态闸门，Linux/Windows 由 GitHub Actions 三平台矩阵 + `cross-platform-smoke` 真机验证（CI run 以 Actions 实际结果为准）。
-> 测试阶段路由：`config/agents.json` 当前将各角色统一路由到 `doubao`；同模型独立上下文检查沿用单家族降级机制（阈值 0.75），跨家族检查能力保留在配置/代码中。
+> 测试阶段路由：本机忽略配置可将角色路由到单一模型；同模型独立上下文检查沿用单家族降级机制（阈值 0.75），跨家族检查能力保留在配置/代码中。
 
 ## 当前状态速览（2026-12-30）
 
@@ -441,8 +441,7 @@ driver/extras，缺失明确失败不伪造、不静默回退）。逐项：
 | 6.86 | agent 间交互质量 | 反馈与交接保真、工具审批/A2A 安全闭环、checker 材料契约、legacy 6 模块物理删除（2461 行）、分层事实源与 docscheck 计数闸、hygiene 上帝文件增长闸（2026-12-29） |
 
 细节见 [CHANGELOG.md](../CHANGELOG.md) 与
-[PR2_SUMMARY_ZH.md](PR2_SUMMARY_ZH.md)；6.54–6.85 的历史更新流水见
-[docs/archive/STATUS_BATCH_LOG_ZH.md](archive/STATUS_BATCH_LOG_ZH.md)。
+[PR2_SUMMARY_ZH.md](PR2_SUMMARY_ZH.md)。
 
 ## 6. 已删除清单（删不修）
 
@@ -580,8 +579,7 @@ driver/extras，缺失明确失败不伪造、不静默回退）。逐项：
   `test-architecture` 64/0、`test-layering` 15/0、`privacy-scan`
   1156 跟踪文件 0 命中、`hygiene --summary` 全绿。仅 loopback 假 IdP
   验证，真实 OAuth IdP/Keycloak 未联调；未跑全量 `run-local.py`。
-- 更早的逐日复验记录（2026-12-25 至 2026-12-29 各批次）已归档到
-  [docs/archive/STATUS_BATCH_LOG_ZH.md](archive/STATUS_BATCH_LOG_ZH.md)。
+- 更早的逐日复验记录含本机真实运行流水标识，不再随公开仓库分发。
 
 ### 7.1 配置校验深化、重复 helper 与 stale docs 处置（feat/config-hygiene）
 

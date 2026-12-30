@@ -29,6 +29,7 @@ npm start                   # 启动桌面端（自动拉起本机控制面 side
 npm run dev                 # 同上，附 --remote-debugging-port=9333
 npm run smoke               # 逐视图截图 + 渲染错误检查（输出到 desktop/.smoke/）
 npm run pack                # 打包、本地 ad-hoc 签名并校验（输出到 desktop/dist/）
+npm run pack:release        # 打包 + 隐私扫描 + 生成干净的 zip/dmg（desktop/dist/release/）
 npm run pack:install        # 打包并原子安装到 /Applications/Make Things Easy.app
 npm run pack:verify         # 校验已安装应用；未安装时校验最新 dist
 npm run pack:uninstall      # 把已安装 .app 移到废纸篓（保留用户数据）
@@ -39,9 +40,13 @@ npm run pack:uninstall      # 把已安装 .app 移到废纸篓（保留用户�
   设置里的 `pythonPath` / `~/miniconda3/envs/make-things-easy/bin/python` /
   `~/miniconda3/bin/python` / `python3.13`…`python3`。本机 conda 环境
   `make-things-easy` 会被优先命中。
-- **仓库根**：自动探测 `MTE_REPO` / 设置里保存的路径 / 桌面端所在仓库
-  （开发模式下就是 `desktop/..`）/ `~/orca/make-things-easy` / `~/agent-stack`。
-  都不命中时界面会给出「选择仓库目录」引导，不会静默失败。
+- **仓库根**：只接受显式来源：`MTE_REPO` / 设置里保存的 `repoPath`；开发态
+  （未打包）额外自动识别 `desktop/..`。打包态不会探测宿主 home 或安装位置上级，
+  也不读取任何本机已有 config/topics 历史；都不命中时界面会给出「选择仓库目录」
+  引导，不会静默失败。
+- **隔离数据目录**：设置 `MTE_USER_DATA_DIR` 可把 Electron `userData`、会话缓存与
+  日志指到隔离目录（单实例锁也随之隔离），用于验收与多环境测试；配合隔离 `HOME`
+  可让 Python 侧 `~/topics`、`~/life`、`~/deliverables` 等也完全落入临时目录。
 - 网络受限时下载 Electron 二进制可用镜像：
 
   ```bash
@@ -53,8 +58,12 @@ npm run pack:uninstall      # 把已安装 .app 移到废纸篓（保留用户�
 ## macOS 打包、签名、安装与卸载
 
 `npm run pack` 输出 `desktop/dist/Make Things Easy-darwin-arm64/Make Things Easy.app`。
-@electron/packager 20 默认把应用代码打进 `Contents/Resources/app.asar`；仓库的
-`scripts/`、`README.md`、`node_modules/`、`dist/`、`.smoke/` 等不会进入包内。
+打包不是“整个 `desktop/` 加 ignore 正则”，而是**显式 staging 白名单**：只把
+`main.js`、`preload.js`、精简运行期 `package.json`、`src/**`、`renderer/**` 与
+`assets/` 里的图标打进 `Contents/Resources/app.asar`（当前 27 个条目）；`scripts/`、
+`tests/`、`docs/`、`README`、`package-lock.json`、`node_modules/`、`.smoke/`、
+`dist/`、`.env`、`.miora`、`.workbuddy`、`.localtest`、config 与任何数据/源码映射
+都不会进入 staging 或包内。
 打包后脚本会自动执行本地 ad-hoc 重签与严格校验：
 
 ```bash
@@ -69,6 +78,24 @@ plutil -lint "<App>.app/Contents/Info.plist"
 `NSHighResolutionCapable=true`、`LSUIElement=false`、应用分类和版权信息。
 自定义图标会复制为 `Contents/Resources/icon.icns`，不再沿用 Electron 的
 `electron.icns` 文件名。
+
+### 发布隐私扫描与 zip/dmg 归档
+
+`build` / `verify` / `install` / `archive` 都会对最终 `.app` 执行强制的隐私与白名单
+扫描（命中即非零退出，不安装、不产出归档）：校验 bundle 与 asar 条目白名单；扫描
+运行期源码、Info.plist、asar 文本与二进制中的本机用户名/路径、个人项目/历史标记、
+配置文件、私钥与常见 token 形态。Electron Framework 等上游二进制不要求通用
+`/Users/` 为 0，但只允许强个人标识命中数为 0。
+
+```bash
+npm run pack:release
+# 输出到 desktop/dist/release/：
+#   Make-Things-Easy-6.87.0-macOS-arm64.zip
+#   Make-Things-Easy-6.87.0-macOS-arm64.dmg
+```
+
+归档后会回读 zip/挂载 dmg 重新扫描，并打印文件大小与 SHA-256；zip 不包含
+`__MACOSX` 或 `._*` 资源叉条目。构建产物只用于 Release 资产，不提交进 Git。
 
 ### 安装到 /Applications
 
@@ -99,10 +126,12 @@ node scripts/pack.mjs --install
 - 如需使用本机 Developer ID 证书，可设置 `MTE_CODESIGN_IDENTITY` 或传
   `--identity "Developer ID Application: ..."`；当前离线环境未验证公证流程。
 
-安装后的应用不依赖 `/private/tmp` 下的开发 worktree。仓库根仍按
-`MTE_REPO` → 设置中的 `repoPath` → 打包目录上级（打包后通常不是有效仓库）→
-`~/orca/make-things-easy` → `~/agent-stack` → `~/make-things-easy` 探测；
-本机已有 `~/orca/make-things-easy` 时会命中。
+安装后的应用不依赖 `/private/tmp` 下的开发 worktree，也不会自动绑定宿主上的
+开发仓库或读取本机已有配置/历史。打包态仓库根只按 `MTE_REPO` → 设置中显式保存的
+`repoPath` 解析；首次启动以干净空状态停在「选择仓库目录」（`needs-repo`），不会拉起
+Python sidecar，直到用户显式选择有效仓库或设置 `MTE_REPO`。设置、日志与缓存都在
+标准用户数据目录 `~/Library/Application Support/Make Things Easy/`（或
+`MTE_USER_DATA_DIR` 指定的隔离目录）。
 
 ### 退出、自启动与卸载
 
@@ -220,6 +249,7 @@ macOS 菜单栏托盘数字与「需要你决定」列表、新的待决定事�
 |---|---|
 | `MTE_REPO` | 显式指定 agent-stack 仓库根（覆盖自动探测） |
 | `MTE_PYTHON` / `AGENT_STACK_PYTHON` | 显式指定 Python 解释器 |
+| `MTE_USER_DATA_DIR` | 隔离 Electron `userData`/session/日志（单实例锁随之隔离） |
 | `MTE_DASHBOARD_URL` | 不自己斜杠 sidecar，改连外部控制面（如 `http://127.0.0.1:9200`） |
 | `MTE_DASHBOARD_TOKEN` | 配合上一项的可选令牌（`?t=`） |
 | `AGENT_STACK_HOME` / `AGENT_STACK_ROOT` | 沿用系统既有口径（数据根/仓库根） |
@@ -228,6 +258,8 @@ macOS 菜单栏托盘数字与「需要你决定」列表、新的待决定事�
 桌面端自身偏好写在 Electron `userData` 下的 `settings.json`：主题、通知开关、
 轮询间隔、仓库路径、窗口位置尺寸、侧栏折叠、上次视图/主题。日志在
 `userData/logs/{desktop,backend}.log`（菜单「帮助 → 打开桌面端日志」）。
+`MTE_USER_DATA_DIR` 只隔离 Electron 数据；Python 侧的 `~/topics`、`~/life`、
+`~/deliverables` 等仍由 `HOME` / `AGENT_STACK_HOME` 决定，完全隔离时两者都要指定。
 
 ## 目录
 
@@ -254,7 +286,7 @@ desktop/
 ├── scripts/
 │   ├── make-icons.mjs   纯 Node 生成应用图标与托盘模板（SDF + PNG 编码）
 │   ├── smoke.mjs        CDP 驱动逐视图截图 + 渲染错误检查（可测打包产物）
-│   └── pack.mjs         @electron/packager 打包本机平台
+│   └── pack.mjs         白名单打包/签名/隐私扫描/zip+dmg 归档/原子安装
 ├── assets/              应用图标 icon.png、托盘模板图标（icon.icns 由 make-icons 按需生成，不入库）
 └── package.json / package-lock.json
 ```
@@ -267,6 +299,7 @@ cd desktop && node scripts/smoke.mjs
 
 # 打包产物（macOS 例）
 npm run pack
+npm run pack:release        # 生成 zip/dmg 并回读扫描
 npm run pack:verify
 SMOKE_APP_BIN="$PWD/dist/Make Things Easy-darwin-arm64/Make Things Easy.app/Contents/MacOS/Make Things Easy" \
   node scripts/smoke.mjs
@@ -296,10 +329,12 @@ SMOKE_APP_BIN="$PWD/dist/Make Things Easy-darwin-arm64/Make Things Easy.app/Cont
   引导/错误与最近一帧（重启期间保留上一帧并显示顶部提示条）。
 - **截图类能力**：只内联 `png/jpg/jpeg/gif/webp`；其余二进制只提供「在 Finder 显示」。
 - **打包分发**：macOS 本机构建会自动做 ad-hoc 深签并通过 `codesign --verify --deep --strict`，
-  支持原子安装到 `/Applications` 与移到废纸篓的卸载；但尚未配置 Developer ID 签名、
-  公证、自动更新或正式分发渠道。Electron 二进制从 `devDependencies` 获取，离线环境
-  需要预先有缓存或镜像。图标源在 `scripts/make-icons.mjs`（纯 Node + macOS
-  `sips`/`iconutil`）；`assets/icon.icns` 属于生成物不入库，macOS 打包时会自动补生成。
+  支持原子安装到 `/Applications`、移到废纸篓的卸载与干净的 zip/dmg 归档；发布资产
+  通过 GitHub Release 分发，构建产物不入库。仍未配置 Developer ID 签名、公证或
+  自动更新；首次打开 ad-hoc 包可能需要在 Finder 中右键“打开”。Electron 二进制从
+  `devDependencies` 获取，离线环境需要预先有缓存或镜像。图标源在
+  `scripts/make-icons.mjs`（纯 Node + macOS `sips`/`iconutil`）；`assets/icon.icns`
+  属于生成物不入库，macOS 打包时会自动补生成。
 - **关窗与退出**：当前实现为 macOS 关闭最后一个窗口即退出，并清理 sidecar/flow
   子进程；最终安装验证仍需确认真实关窗、`Cmd+Q`、异常退出和残留 Python 进程。
 - **与网页控制台的关系**：网页控制台（`dashboard/`，:9200）保持原样，仍是运维

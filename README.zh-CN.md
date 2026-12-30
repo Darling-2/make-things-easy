@@ -185,6 +185,8 @@ chmod 600 config/private/secrets.env
 
 见 [config/README.md](config/README.md)。可选角色后端 `config/agents.example.json` → `config/agents.json`（默认 CLI；支持 HTTP agent、文件 mailbox、内置 OpenAI 兼容 API agent）；自治策略 `config/life.example.json` → `config/life.json`（自动整合默认关）。
 
+**数据与代码分离。** 运行状态不放在仓库里：桌面端设置/日志/缓存位于系统应用数据目录（或 `MTE_USER_DATA_DIR`），项目/转录/交付物位于 `$AGENT_STACK_HOME`（未设置时为 `$HOME`）下的 `topics/`、`life/`、`deliverables/`、`agent-stack-mailbox/`、`epics/`。仓库只提交通用 `*.example.*` 模板；本机 `config/agents.json`、`config/hermes-profiles.json`、`config/private/` 与运行数据均被 Git 忽略，也不会进入桌面安装包。干净 clone 或 Release 包启动时使用空用户数据，不内置任何个人路径或历史。
+
 ### 平台支持
 
 | 平台 | 能力 |

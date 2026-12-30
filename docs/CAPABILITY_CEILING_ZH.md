@@ -405,7 +405,7 @@ test_quad_sandbox 5 项与 test_unit_aggregation 1 项在 origin/main
 
 ## 第二十一批（生成式 holdout 提交前复核与 strict 沙箱提示修正，2026-12-28）
 
-- 真实缺陷：`e2e-example` 中生成式 holdout 把 `longest_word("alpha beta gamma")`
+- 真实缺陷：一次本地端到端验收中生成式 holdout 把 `longest_word("alpha beta gamma")`
   的等长并列期望写成 `"gamma"`（任务书为等长取最先出现，应为 `"alpha"`），导致
   正确实现被 F1 干净快照复验误杀并连续返工升级。生成 prompt 现要求断言前按
   任务书逐字核对边界规则（并列/等长/先后/大小写/空白/排序/空输入/异常）、
@@ -426,6 +426,6 @@ test_quad_sandbox 5 项与 test_unit_aggregation 1 项在 origin/main
   Tier 3 全树可寻址，改为说明 strict 沙箱只挂载工作区与任务包、不可达时直接用已有材料。
 - `roles/planner.md` 收短为与 executor/explorer 一致的任务型角色说明，去掉与 Quad
   任务会话不一致的旧 v2 JSON 任务图模板；控制面 C1/C4 结构化规划仍走独立 JSON 通道。
-- `_review_generated_holdout` 对本地 CLI 瞬时失败重试一次后再判 unavailable；真实 e2e
-  `e2e-example` closed/succeeded（scorecard 100，F1 pass，holdout 5 条），
+- `_review_generated_holdout` 对本地 CLI 瞬时失败重试一次后再判 unavailable；一次真实端到端
+  验收 closed/succeeded（scorecard 100，F1 pass，holdout 5 条），
   运行轮次复核瞬时 unavailable 后独立真实模型复跑返回全 keep；单测覆盖重试成功路径。

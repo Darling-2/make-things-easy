@@ -185,6 +185,8 @@ chmod 600 config/private/secrets.env
 
 See [config/README.md](config/README.md). Optional role backends: `config/agents.example.json` → `config/agents.json` (CLI default; HTTP agent, file mailbox and built-in OpenAI-compatible API agent are supported). Autonomy policy: `config/life.example.json` → `config/life.json` (auto-integration off by default).
 
+**Data stays separate from code.** Runtime state lives outside the repository: desktop settings/logs/cache in the OS application-data directory (or `MTE_USER_DATA_DIR`), and projects/transcripts/deliverables under `$AGENT_STACK_HOME` when set or `$HOME` by default (`topics/`, `life/`, `deliverables/`, `agent-stack-mailbox/`, `epics/`). Only generic `*.example.*` templates are tracked; local `config/agents.json`, `config/hermes-profiles.json`, `config/private/` and runtime data are gitignored and excluded from desktop packages. A clean clone or Release package starts with empty user data and never embeds personal paths or history.
+
 ### Platform support
 
 | Platform | What works |

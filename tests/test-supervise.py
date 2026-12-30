@@ -77,8 +77,8 @@ rc, out = PL.supervise(_sleep_cmd(30), CWD, {}, timeout=2)
 cost = time.time() - t0
 check("返回 124", rc == 124, f"rc={rc}")
 check("理由写超时", "超时" in out, out[:80])
-# Windows 的 taskkill 对控制台进程先温和终止、最多等 3s 再 /F
-# （liveness._kill_group 的宽限窗口），墙钟上界要覆盖这段平台开销；
+# Windows 的 taskkill 对控制台进程先温和终止（短执行超时 + 短宽限）再 /F
+# （liveness._kill_group 的有界收尾），墙钟上界要覆盖这段平台开销；
 # POSIX 收到 SIGTERM 立即退出，保持原来的 6s 上界。下界不变：必须在
 # 超时点附近结束，而不是真的等满 30s。
 upper = 10 if sys.platform == "win32" else 6

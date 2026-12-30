@@ -10,6 +10,7 @@ from __future__ import annotations
 import json
 import os
 import socket
+import ssl
 import sys
 import tempfile
 import threading
@@ -86,9 +87,24 @@ class _Handler(BaseHTTPRequestHandler):
         self.wfile.write(b'{"ok":true}')
 
 
+class _QuietHTTPServer(ThreadingHTTPServer):
+    """对端超时/主动断开后服务器写响应失败属于预期噪声。
+
+    仅吞掉连接级“对端已关闭”异常；处理器中的其它真实错误仍走
+    socketserver 默认打印，不掩盖测试自身的失败。
+    """
+
+    def handle_error(self, request, client_address):  # noqa: D401
+        exc = sys.exc_info()[1]
+        if isinstance(exc, (BrokenPipeError, ConnectionResetError,
+                             ConnectionAbortedError)):
+            return
+        super().handle_error(request, client_address)
+
+
 def start_server() -> tuple[ThreadingHTTPServer, _State, str]:
     state = _State()
-    srv = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+    srv = _QuietHTTPServer(("127.0.0.1", 0), _Handler)
     srv.state = state  # type: ignore[attr-defined]
     thread = threading.Thread(target=srv.serve_forever, daemon=True)
     thread.start()
@@ -849,6 +865,12 @@ def main() -> int:
                 pass
 
         class _FakeContext:
+            # 3.10/3.11 的 HTTPSConnection.__init__ 会无条件读取
+            # verify_mode/check_hostname；本替身只记录 SNI、不做真实握手，
+            # 取默认安全上下文一致的值，不削弱任何 TLS 断言。
+            verify_mode = ssl.CERT_REQUIRED
+            check_hostname = True
+
             def __init__(self):
                 self.server_hostname = None
 

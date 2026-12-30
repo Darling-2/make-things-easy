@@ -244,8 +244,17 @@ class StackCliParityTests(unittest.TestCase):
 
         def normalize_home(text: str, *homes: Path) -> str:
             for home in homes:
-                for candidate in (str(home), str(home.resolve())):
-                    text = text.replace(candidate, "<HOME>")
+                for value in (str(home), str(home.resolve())):
+                    # 原始路径、POSIX 斜杠形式，以及 JSON 编码后的反斜杠形式
+                    # 都要归一化；Windows 上 stdout 是 JSON 文本，路径分隔符会
+                    # 变成 \\，只替换 str(Path) 会漏掉隔离 HOME 前缀。
+                    candidates = [value, value.replace("\\", "/")]
+                    candidates.extend(
+                        json.dumps(value, ensure_ascii=ascii_only)[1:-1]
+                        for ascii_only in (False, True)
+                    )
+                    for candidate in candidates:
+                        text = text.replace(candidate, "<HOME>")
             return _normalize(text)
 
         bash_out = normalize_home(bash_out, home_a)

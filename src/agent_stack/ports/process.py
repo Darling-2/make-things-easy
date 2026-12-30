@@ -305,8 +305,14 @@ def identity(pid: int) -> str | None:
 
 
 def terminate(pid: int, *, force: bool = False,
-              expect_identity: str | None = None) -> bool:
+              expect_identity: str | None = None,
+              timeout: float | None = None) -> bool:
     """要求进程退出。返回 True = 信号/终止请求已送达；False = 进程已不在。
+
+    `timeout` 仅约束 Windows 上 taskkill 子进程本身的最长执行时间（秒）；
+    不给则用默认 15s。调用方做两段式清理时，温和请求应传短超时，避免
+    taskkill 阻塞住"立即收尸"的判定循环（超时后 exec 端口只杀 taskkill
+    自身，不影响目标进程，调用方随后的强杀仍会兜底）。
 
     `expect_identity`：记录 pid 时用 `identity(pid)` 取得的指纹。
     给了就必须在发信号前复核：指纹不符 = pid 已被复用成别的进程，
@@ -344,7 +350,7 @@ def terminate(pid: int, *, force: bool = False,
         argv = ["taskkill", "/PID", str(pid), "/T"]
         if force:
             argv.append("/F")
-        result = _PEXEC.run(argv, timeout=15)
+        result = _PEXEC.run(argv, timeout=15 if timeout is None else timeout)
         if result.ok:
             return True
         if not alive(pid):

@@ -6,6 +6,26 @@
 
 格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)。
 
+## [Unreleased] — 2026-12-31（CI 三平台矩阵修复：Linux 3.10/3.11 HTTPS 替身 + Windows 7 测试）
+
+### Fixed
+- **Ubuntu 3.10/3.11 `test_outbound_webhook.py` 失败 1**（`tests/unit/test_outbound_webhook.py`）：根因不是 IP 钉扎的 `_create_connection` 缝缺失（3.10/3.11 均有该缝，HTTP 钉扎用例全过），而是测试里的 `_FakeContext` 缺少 `verify_mode` / `check_hostname`，3.10/3.11 的 `HTTPSConnection.__init__` 无条件读取这两个属性直接抛 `AttributeError`；3.12 初始化路径不同故仅在旧版复现。补上默认安全上下文同值属性；测试 HTTP 服务器新增 `_QuietHTTPServer.handle_error` 仅吞掉对端超时断开产生的 `BrokenPipeError/ConnectionResetError/ConnectionAbortedError` 噪声（其它处理器异常仍打印），不改任何 TLS/SSRF/钉扎/重定向断言。
+- **Windows 3.12 liveness「ended → 立即清理残余进程组」超过 5s 预算**（`runtime/liveness.py`、`ports/process.py`）：控制台子进程在 `CREATE_NEW_PROCESS_GROUP` 下收不到 CTRL_C、无可收 WM_CLOSE 的窗口，温和 `taskkill /T` 基本不杀进程，旧实现固定等满 3s 宽限且 taskkill 执行超时 15s；高负载 CI 下叠加冷启动拖过时限。Windows 温和请求改用有界执行超时 2s + 宽限 0.5s，到点 `taskkill /T /F` 收整棵树；`terminate()` 增加可选 `timeout` 参数（默认仍 15s，POSIX 与既有调用方不变）；新增确定性跨平台回归 `test_windows_console_close_does_not_block_force_escalation`。
+- **Windows `test_coverage_gate.py` coveragerc 断言**（`tests/unit/test_coverage_gate.py`）：实现统一写 POSIX 风格绝对路径（`.as_posix()`，coverage 在 Windows 也认），测试却用 Windows 反斜杠 `str(work)` 做子串断言。改为解析 `source`/`data_file` 实际值与 `resolve()` 后绝对路径精确比较（强度更高）；缺 coverage 时的 rc=2 是预期缺包路径，不变。
+- **Windows `test_trust_boundary.py` FAIL 2**（`tests/unit/test_trust_boundary.py`）：Windows 环境块键名为 `Path`，原断言 `"PATH" in runner` 大小写敏感，sandbox 两档各误判一次；改为大小写不敏感断言 PATH 被保留且非空，另保留原始键名保留身份用例。
+- **Windows CLI parity ModuleNotFoundError**（`bin/agent-stack`）：MSYS/Git Bash 对 `PYTHONPATH` 转换不稳定，原仅 heredoc 路径显式插入 `src`；给 `-m` 入口同样注入 `AGENT_STACK_PYSRC` 后 `runpy.run_module(..., alter_sys=True)`，不依赖跨壳环境变量。
+- **Windows `test_stack_cli_parity.py` HOME 归一化**（`tests/unit/test_stack_cli_parity.py`）：JSON 输出把反斜杠编码为 `\\`，原归一化只替换原始路径/`resolve()`，漏掉隔离 HOME 前缀；补齐 POSIX 与 JSON 转义形式，除 HOME 前缀外输出比较强度不变。
+- **Windows `test_session_live.py` fake codebuddy 无法执行**（`tests/unit/test_session_live.py`）：无扩展名 `#!/usr/bin/env python3` 脚本在 Windows 原生进程不按 shebang 执行；Windows 分支改写 `.py` 并经 `sys.executable` + 显式 `argv_template` 启动，POSIX 仍用可执行 shebang 脚本，`--settings` 注入/hooks/会话账本断言不变。
+- **Windows `test_v676_portable.py` 路径混杂斜杠**（`agents/registry.py::augmented_which`）：字符串替换 `~` 后拼出 `C:\...\tmp/.local/bin/...`；改用 `Path` 拼接归一化平台分隔符。
+
+### Tests
+- 全部复用既有测试文件，未新增/删除跟踪文件，文档计数口径不变（`tests/unit` 308 / lint 525 / Git 跟踪 1156）。
+
+### Verification
+- 本机 macOS、conda 环境 `make-things-easy` Python 3.12.16：`tests/run-local.py` **383 通过 / 0 失败 / 4 跳过（EXIT=0）**；`scripts/lint.py`（525 文件）、`scripts/docscheck.py`、`scripts/arch-map.py --check`（0 失败）、`scripts/entrypoint-check.py`、`tests/test-architecture.py`（64/0）、`tests/test-layering.py`（15/0）、`scripts/privacy-scan.py`（1156 跟踪文件 0 命中）、`scripts/hygiene.py --summary`（复杂度热点 0 / 上帝模块 0）通过。
+- 云主机 Ubuntu 用系统 Python 3.10.12 / 3.11.13 对基线 `f289554` 与补丁后复跑 `test_outbound_webhook.py`：修复前同报 `verify_mode` AttributeError、修复后 rc=0 且无 BrokenPipe；CI 3.10.22/3.11.18 的 `http.client` 相关实现已核对一致。
+- 诚实边界：Windows 侧修复经代码路径与模拟（PATH 大小写、Path 归一化、Windows 分支单测）验证，真实 Windows 行为仍以推送后的 GitHub Actions Windows 3.12 矩阵复跑为准；本次未改动 `config/frozen.json`、未装依赖、未移动 `v6.87.0` tag。
+
 ## [Unreleased] — 2026-12-31（Quad 验收强度透出 + Python 3.13+ Windows 路径归一化修复）
 
 ### Changed

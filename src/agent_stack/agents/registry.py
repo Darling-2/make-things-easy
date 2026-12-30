@@ -23,6 +23,7 @@ import os
 import shutil
 import subprocess
 import sys
+from pathlib import Path
 
 from agent_stack.agents import manifests as MANIFESTS
 
@@ -98,12 +99,17 @@ def augmented_which(cmd: str, *, home: str | None = None,
         exts += [e for e in env.get("PATHEXT", ".EXE;.CMD;.BAT")
                  .split(";") if e]
     for raw in _AUGMENT_DIRS:
-        base = raw.replace("~", home, 1) if home and raw.startswith("~") \
-            else os.path.expanduser(raw)
+        if home and raw.startswith("~"):
+            # Path 拼接会按当前平台归一化分隔符；不能只做字符串 replace，
+            # 否则 Windows 下注入的 HOME 与后续 "/" 会混成
+            # C:\...\.local/bin 形式（os.path.join 也不会规范化它）。
+            base = Path(home) / raw[1:].lstrip("/\\")
+        else:
+            base = Path(raw).expanduser()
         for ext in exts:
-            cand = os.path.join(base, cmd + ext)
-            if os.path.isfile(cand) and os.access(cand, os.X_OK):
-                return cand
+            cand = base / f"{cmd}{ext}"
+            if cand.is_file() and os.access(cand, os.X_OK):
+                return str(cand)
     return None
 
 

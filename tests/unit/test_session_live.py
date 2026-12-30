@@ -514,21 +514,32 @@ try:
     from agent_stack.runtime import shutdown as SHUTDOWN
 
     log = Path(_BASE) / "fake_cb_argv.jsonl"
-    fake = Path(_BASE) / "fake_codebuddy"
+    fake = Path(_BASE) / ("fake_codebuddy.py" if os.name == "nt"
+                          else "fake_codebuddy")
     fake.write_text(
-        "#!/usr/bin/env python3\n"
-        "import json, sys\n"
+        ("" if os.name == "nt" else "#!/usr/bin/env python3\n")
+        + "import json, sys\n"
         f"open({str(log)!r}, 'a', encoding='utf-8').write("
         "json.dumps(sys.argv[1:]) + '\\n')\n"
         "print(json.dumps([{'type':'result','subtype':'success',"
         "'is_error':False,'result':'DONE live','session_id':'cb_live_sid'}],"
         " ensure_ascii=False))\n", encoding="utf-8")
-    fake.chmod(0o755)
+    if os.name != "nt":
+        fake.chmod(0o755)
+    fake_command = sys.executable if os.name == "nt" else str(fake)
+    fake_argv_template = ([
+        sys.executable, str(fake), "-p", "{prompt}",
+        "--output-format", "json", "-y",
+        {"when": "resume", "argv": ["--resume", "{resume}"]},
+    ] if os.name == "nt" else None)
+    cb_driver = {"type": "cli", "command": fake_command,
+                 "family": "codebuddy", "resume": True}
+    if fake_argv_template is not None:
+        cb_driver["argv_template"] = fake_argv_template
     cfg = Path(_BASE) / "agents-live.json"
     cfg.write_text(json.dumps({
         "schema_version": 1, "default": "codebuddy", "roles": {},
-        "drivers": {"codebuddy": {"type": "cli", "command": str(fake),
-                                  "family": "codebuddy", "resume": True}},
+        "drivers": {"codebuddy": cb_driver},
     }, ensure_ascii=False), encoding="utf-8")
     old_cfg = DRIVERS._config_path, DRIVERS._CACHE
     DRIVERS._config_path = lambda: cfg

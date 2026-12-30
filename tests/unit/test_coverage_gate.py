@@ -252,11 +252,29 @@ def instrumentation_checks(tmp: Path) -> None:
     inst = CG.build_instrumentation(work, root=ROOT)
     rc_text = inst["rcfile"].read_text(encoding="utf-8")
     boot_text = (inst["boot_dir"] / "sitecustomize.py").read_text(encoding="utf-8")
+
+    def _rc_value(key: str) -> str:
+        for _line in rc_text.splitlines():
+            _s = _line.strip()
+            if _s.startswith(key + " ="):
+                return _s.split("=", 1)[1].strip()
+        return ""
+
+    # 实现统一写 POSIX 风格绝对路径（coverage 配置在 Windows 也认正斜杠），
+    # 因此这里按 Path 语义比较，而不是拿 Windows 反斜杠的 str(work) 做子串：
+    # 否则 Windows CI 上 data_file = C:/... 与 str(work)=C:\... 永不相等。
+    _source_val = _rc_value("source")
+    _data_val = _rc_value("data_file")
     check("coveragerc：行覆盖 + 并行 + 绝对 source/data_file",
           "branch = False" in rc_text and "parallel = True" in rc_text
           and "source = " in rc_text and "src/agent_stack" in rc_text
           and "data_file = " in rc_text
-          and str(work) in rc_text, rc_text)
+          and Path(_source_val).resolve()
+          == (ROOT / "src" / "agent_stack").resolve()
+          and Path(_data_val).resolve()
+          == (work / ".coverage").resolve()
+          and Path(_data_val).is_absolute(),
+          rc_text)
     check("sitecustomize 仅在 coverage 可导入时 process_startup",
           "import coverage" in boot_text
           and "coverage.process_startup()" in boot_text

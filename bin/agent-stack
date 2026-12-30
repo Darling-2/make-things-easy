@@ -62,13 +62,16 @@ if [ -z "$AGENT_STACK_PY" ]; then
   printf '%s\n' "  可用 AGENT_STACK_PYTHON=/path/to/python 指定，或在 PATH 中启用 conda 的 Python）。" >&2
   exit 127
 fi
-# heredoc 模式（`python3 - ... <<'PY'`）不依赖 PYTHONPATH 的跨壳转换：
-# MSYS/Git Bash 对 PYTHONPATH 的转换在不同环境不稳定（Windows 上实测
-# Agent 无法 import agent_stack），改为显式把源码根插入 sys.path 再执行 stdin。
+# heredoc / -m 模式不依赖 PYTHONPATH 的跨壳转换：MSYS/Git Bash 对
+# PYTHONPATH 的转换在不同环境不稳定（Windows 上实测 python3 -m 找不到
+# agent_stack），改为显式把源码根插入 sys.path 再执行。直接运行的
+# scripts/*.py 自身会插入 src，因此这里不额外改写脚本入口。
 export AGENT_STACK_PYSRC="$STACK_NATIVE/src"
 _agent_stack_py() {
   if [ "${1:-}" = "-" ]; then
     command "$AGENT_STACK_PY" -c 'import os, sys; sys.path.insert(0, os.environ["AGENT_STACK_PYSRC"]); sys.argv = ["-"] + sys.argv[2:]; exec(compile(sys.stdin.buffer.read().decode("utf-8", "replace"), "<stdin>", "exec"), {"__name__": "__main__", "__file__": "<stdin>"})' "$@"
+  elif [ "${1:-}" = "-m" ] && [ "$#" -ge 2 ]; then
+    command "$AGENT_STACK_PY" -c 'import os, runpy, sys; sys.path.insert(0, os.environ["AGENT_STACK_PYSRC"]); module = sys.argv[2]; sys.argv = [module] + sys.argv[3:]; runpy.run_module(module, run_name="__main__", alter_sys=True)' "$@"
   else
     command "$AGENT_STACK_PY" "$@"
   fi

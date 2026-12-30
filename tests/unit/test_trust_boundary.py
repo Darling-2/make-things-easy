@@ -99,7 +99,13 @@ for _sb in (False, True):
     check(f"runner env no dash token sb={_sb}", "DASH_TOKEN" not in _runner)
     check(f"runner env no aws key sb={_sb}",
           "AWS_SECRET_ACCESS_KEY" not in _runner)
-    check(f"runner env keeps PATH sb={_sb}", "PATH" in _runner)
+    # Windows 环境块键名是 `Path`（保留原大小写），精确匹配 "PATH" 会把
+    # 白名单放行的 PATH 误判成缺失。按大小写不敏感断言"PATH 被保留且非空"；
+    # 原始键名的保留由下方 "Path variant" 用例单独钉住。
+    _path_keys = [k for k in _runner if k.upper() == "PATH"]
+    check(f"runner env keeps PATH sb={_sb}",
+          bool(_path_keys) and bool(str(_runner[_path_keys[0]]).strip()),
+          f"keys={[k for k in _runner if 'path' in k.lower()]}")
 _env, _runner = _build_session_env(
     role="executor", topic_k="t", skey="s", session=None,
     manifest_local=True,

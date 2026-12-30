@@ -41,7 +41,6 @@ CLI 侧同样：status/topics 回的是给外部 agent 的 JSON，中途控制
 
 from __future__ import annotations
 
-import json
 from datetime import datetime
 from pathlib import Path
 
@@ -104,6 +103,87 @@ UNIT_PHASE_LABEL = {
     "FAILED": "已失败",
 }
 
+#: 短标签（徽章/步进条/表格用）：与上面的句子版同住本模块、
+#: 同为唯一事实源。2026-12-30 批4 前 console.js 自带一份
+#: PHASE_CN/PHASE_EN/WS_CN/WS_EN，措辞与后端漂移（tagged 后端
+#: 「已分级」前端「已标记」）；现由 labels() 随投影下发，
+#: 前端只渲染、缺失回退英文原词不编造。
+PHASE_LABEL = {
+    "received": "收到", "tagged": "已分级", "discovering": "探索",
+    "planning": "规划", "dispatched": "已派发", "running": "执行",
+    "assembling": "汇总", "merging": "合并", "final_review": "终审",
+    "closed": "结束", "paused": "暂停", "failed": "失败",
+    "legacy": "旧版遗留", "quarantined": "隔离",
+    "executing": "推进中", "planned": "已计划", "landed": "已落地",
+    "released": "已发布", "active": "进行中", "pending": "等待",
+    "blocked": "阻塞", "stalled": "停滞", "cancelled": "取消",
+    "skeleton_planning": "骨架规划", "expanding": "递归展开",
+    "research_dispatching": "探索派发",
+    "interface_refining": "接口精炼",
+    "execution_dispatching": "执行派发",
+    "merged_verify": "合并复验", "tail_planning": "收尾规划",
+    "INIT": "初始化", "MICRO_PLANNING": "微规划",
+    "EXPLORING": "探索", "EXECUTING": "执行",
+    "AGGREGATING": "汇总", "MACRO_PLANNING": "宏规划",
+    "WAITING_CHILDREN": "等待子单元",
+    "COMPLETED": "完成", "FAILED": "失败",
+    # workstream 状态（与 phase 同表下发，前端不再分两份查）
+    "succeeded": "成功", "verifying": "验收中",
+    "reviewing": "审查中", "revising": "返工中",
+    "exploring": "探索中", "explorer_check": "回执待检",
+}
+PHASE_LABEL_EN = {
+    "received": "Received", "tagged": "Tagged",
+    "discovering": "Discovery", "planning": "Planning",
+    "dispatched": "Dispatched", "running": "Execution",
+    "assembling": "Assembly", "merging": "Merge",
+    "final_review": "Final review", "closed": "Closed",
+    "paused": "Paused", "failed": "Failed", "legacy": "legacy",
+    "quarantined": "Quarantined", "executing": "Running",
+    "planned": "Planned", "landed": "Landed",
+    "released": "Released", "active": "Active",
+    "pending": "Pending", "blocked": "Blocked",
+    "stalled": "Stalled", "cancelled": "Cancelled",
+    "skeleton_planning": "Skeleton planning",
+    "expanding": "Expanding",
+    "research_dispatching": "Research dispatch",
+    "interface_refining": "Interface refining",
+    "execution_dispatching": "Execution dispatch",
+    "merged_verify": "Merged verify",
+    "tail_planning": "Tail planning",
+    "INIT": "Init", "MICRO_PLANNING": "Micro planning",
+    "EXPLORING": "Exploring", "EXECUTING": "Executing",
+    "AGGREGATING": "Aggregating",
+    "MACRO_PLANNING": "Macro planning",
+    "WAITING_CHILDREN": "Waiting children",
+    "COMPLETED": "Completed", "FAILED": "Failed",
+    "succeeded": "Succeeded", "verifying": "Verifying",
+    "reviewing": "Reviewing", "revising": "Reworking",
+    "exploring": "Exploring", "explorer_check": "Awaiting check",
+}
+
+
+def labels() -> dict:
+    """随投影下发的标签表（单一事实源，批4 同源收敛）。
+
+    console 总览/心跳与驾驶舱 snapshot 都带这一份；前端删掉
+    自有 PHASE_CN 等表后只读这里，读不到回退英文原词。
+    decision_options 让 console 待办卡与驾驶舱共用同一套
+    动作人话与后果（含 resolve 不唤醒明说）。
+    """
+    return {
+        "phase": dict(PHASE_LABEL),
+        "phase_en": dict(PHASE_LABEL_EN),
+        "topic_phase": dict(TOPIC_PHASE_LABEL),
+        "unit_phase": dict(UNIT_PHASE_LABEL),
+        "state": dict(STATE_LABEL),
+        "decision_options": {
+            action: {"label": label, "effect": effect}
+            for action, (label, effect) in DECISION_OPTIONS.items()
+        },
+    }
+
+
 _RUNNING_PHASES = frozenset({
     "discovering", "planning", "dispatched", "running", "assembling",
     "merging", "final_review", "skeleton_planning", "expanding",
@@ -111,19 +191,43 @@ _RUNNING_PHASES = frozenset({
     "execution_dispatching", "merged_verify", "tail_planning"})
 _QUEUED_PHASES = frozenset({"received", "tagged"})
 
+#: 驾驶舱 snooze 按钮的固定挂起时长。卡片文案、cmd 与服务端
+#: （agent-dashboard _cockpit_action）必须同口径——此前服务端写死
+#: 168h 而卡片只说「一段时间」，人点「稍后再说」等于挂一周却不知情。
+SNOOZE_DURATION = "168h"
+SNOOZE_LABEL = "7 天"
+
 #: needs-human 动作的人话语义与后果。resolve/snooze 不唤醒工作，
 #: 必须明说——旧 UI 只给按钮名，人以为点了任务就会继续。
+#: allow/deny 是 gate 镜像行的真裁决（直达 decision_gate），
+#: 与 resolve 的「只关提醒」完全不同，必须分开讲清。
 DECISION_OPTIONS = {
     "resolve": ("标记已处理",
                 "只打收据关闭这条提醒，不会唤醒任何任务；"
                 "适合你已在系统外处理完的情况"),
     "snooze": ("稍后再说",
-               "挂起一段时间后自动重新提醒；任务保持现状，不推进"),
+               f"挂起 {SNOOZE_LABEL}后自动重新提醒；"
+               "任务保持现状，不推进，被挡住的动作仍被挡住"),
     "retry": ("恢复推进",
               "把隔离中的任务放回队列继续推进，并关闭这条提醒"),
     "recover": ("一键恢复",
                 "把隔离中的任务恢复到隔离前阶段继续推进"),
+    "allow": ("允许",
+              "裁决放行：被这条 gate 挡住的动作（工具调用/外部委派等）"
+              "将真正执行，任务继续推进"),
+    "deny": ("拒绝",
+             "裁决拒绝：被挡住的动作不会执行，执行者收到拒绝后"
+             "换一条路继续，任务不因此终止"),
+    "provided": ("已提供所需信息",
+                 "裁决为已提供信息：执行者按裁决备注里的信息继续"),
+    "proceed_without": ("无此信息继续",
+                        "裁决为无此信息继续：执行者换一条路推进"),
 }
+
+#: attention 队列上限（防账本异常时整页爆炸）；超出部分计数明说。
+ATTENTION_LIMIT = 50
+#: 「最近完成」分区默认条数（验收入口，够回看近期交付即可）。
+RECENT_DONE_LIMIT = 10
 
 
 def _clip(text: object, limit: int = 90) -> str:
@@ -185,23 +289,78 @@ def _spend(topic, units: list) -> dict:
     }
 
 
-def _decision(item: dict) -> dict:
+def _decision_cmd(action: str, item_id: str) -> str:
+    """决策卡选项的等价 CLI 命令，必须真实可执行。
+
+    allow/deny 不是 needs-human 子命令，而是 resolve 的裁决选项
+    （human_actions CLI 形状：resolve <编号> [allow|deny]）；
+    snooze 必须带时长。此前统一拼 ``needs-human {action} {id}``
+    生成的是不存在的命令。
+    """
+    if action not in ("resolve", "snooze", "retry", "recover"):
+        # gate 裁决选项（allow/deny/自定义）统一走 resolve 带选项。
+        return f"agent-stack needs-human resolve {item_id} {action}"
+    if action == "snooze":
+        return (f"agent-stack needs-human snooze {item_id} "
+                f"{SNOOZE_DURATION}")
+    return f"agent-stack needs-human {action} {item_id}".strip()
+
+
+def _waiting(item: dict, now: datetime | None) -> dict:
+    """待决等待时长：first_seen/at 有据才算，读不到写 null 不编。"""
+    first = str(item.get("first_seen") or item.get("at") or "")
+    waiting_s = None
+    label = ""
+    if first and now is not None:
+        seen = parse_ts(first)
+        if seen is not None:
+            waiting_s = max(0, round(
+                (now - seen.replace(tzinfo=None)).total_seconds()))
+            if waiting_s >= 86400:
+                label = f"已等 {waiting_s // 86400} 天"
+            elif waiting_s >= 3600:
+                label = f"已等 {waiting_s // 3600} 小时"
+            elif waiting_s >= 60:
+                label = f"已等 {waiting_s // 60} 分钟"
+            else:
+                label = "刚刚出现"
+    return {"first_seen": first or None, "waiting_s": waiting_s,
+            "waiting_label": label}
+
+
+def _decision(item: dict, now: datetime | None = None) -> dict:
     """把一条 needs-human 自由文本条目翻译成决策卡。
 
     条目本身没有结构化选项/后果/截止（写入方只写 problem/needs），
     这里按可执行动作生成选项与后果，并明说不决定的默认结果——
     人至少知道「不点会怎样、点了每个按钮会怎样」。
     """
+    raw_choices = {}
+    raw_decision = item.get("decision")
+    if isinstance(raw_decision, dict):
+        for i, o in enumerate(raw_decision.get("options") or []):
+            if isinstance(o, dict):
+                raw_choices[str(o.get("id") or "").strip()
+                            or f"opt{i + 1}"] = o
     options = []
     for action in item.get("actions") or []:
-        label, effect = DECISION_OPTIONS.get(
-            action, (action, "执行该动作（语义见系统文档）"))
+        if action in raw_choices and item.get("gate_id"):
+            # gate 自定义裁决选项：文案以 gate 写者为准。
+            label = _clip(raw_choices[action].get("label")
+                          or action, 80)
+            effect = _clip(raw_choices[action].get("effect")
+                           or "按此裁决继续", 160)
+        else:
+            label, effect = DECISION_OPTIONS.get(
+                action, (action, "执行该动作（语义见系统文档）"))
         options.append({"action": action, "label": label,
                         "effect": effect,
-                        "cmd": f"agent-stack needs-human {action} "
-                               f"{item.get('id', '')}".strip()})
+                        "cmd": _decision_cmd(
+                            action, str(item.get("id", "")))})
     card = {
         "id": item.get("id", ""),
+        "kind": str(item.get("kind") or ""),
+        "gate_id": str(item.get("gate_id") or ""),
         "question": _clip(item.get("needs") or item.get("problem")
                           or "需要你处理", 160),
         "problem": _clip(item.get("problem"), 200),
@@ -211,12 +370,13 @@ def _decision(item: dict) -> dict:
         "deadline": None,
         "deadline_unknown_reason": "条目未记录截止时间",
         "structured": False,
+        **_waiting(item, now),
     }
     # 结构化决策行（apps.decision schema）优先：问题/选项后果/
     # 默认结果/截止以写者为准，动作按钮仍按可执行动作生成。
     raw = item.get("decision")
     if isinstance(raw, dict):
-        from agent_stack.apps.decision import validate_decision
+        from agent_stack.flow.human_decision import validate_decision
         if not validate_decision(raw):
             card["question"] = _clip(raw["question"], 200)
             card["default_if_no_decision"] = _clip(
@@ -225,10 +385,27 @@ def _decision(item: dict) -> dict:
             card["deadline_unknown_reason"] = (
                 "" if raw.get("deadline") else "写者未设截止时间")
             card["choices"] = [
-                {"label": _clip(o["label"], 80),
+                {"id": str(o.get("id") or "").strip()
+                       or f"opt{i + 1}",
+                 "label": _clip(o["label"], 80),
                  "effect": _clip(o["effect"], 160)}
-                for o in raw["options"]]
+                for i, o in enumerate(raw["options"])]
             card["structured"] = True
+    if not card.get("choices") \
+            and card["kind"] == "personal-proposal":
+        # 旧行（批3 前自由文本）同样给推进/不做可点选项：
+        # 此前 Web resolve 不收 note，点了等于把提案埋掉。
+        # choice id 与 human_actions._KIND_CHOICE_IDS 同口径。
+        card["question"] = _clip(
+            item.get("problem") or card["question"], 200)
+        card["choices"] = [
+            {"id": "approve", "label": "推进",
+             "effect": "按提案目标自主立项交付（已过检查者评审）"},
+            {"id": "reject", "label": "不做",
+             "effect": "归档该提案，不立项"},
+        ]
+        card["default_if_no_decision"] = (
+            "提案一直挂着等你拍板，系统不立项")
     return card
 
 
@@ -257,6 +434,11 @@ def _next_actions(state: str, name: str, *, has_decision: bool) -> list[dict]:
         return acts
     add("watch", "盯着它推进", f"python3 scripts/flow.py watch {name}")
     if state in ("running", "queued", "blocked"):
+        # submit 只受理不推进：没常驻推进器时 queued 任务不会自己动，
+        # run 必须出现在下一步里（与 onboarding/submit 同一口径）。
+        # 常驻在跑时 run 会被租约明确拒绝，不会双跑。
+        add("run", "没人推进时手动推进一轮",
+            f"python3 scripts/flow.py run --topic {name}")
         add("pause", "暂停（可带新要求重规划）",
             f"python3 scripts/flow.py pause {name}")
         add("steer", "中途补一句要求",
@@ -347,13 +529,16 @@ def _task_blocker(topic, *, decisions: list[dict], quarantined,
     return None
 
 
-def _task_decision(decisions: list[dict], quarantined):
+def _task_decision(decisions: list[dict], quarantined,
+                   now: datetime | None = None):
     if decisions:
-        return _decision(decisions[0])
+        return _decision(decisions[0], now)
     if not quarantined:
         return None
     return {
         "id": quarantined.get("id", ""),
+        "kind": "quarantine",
+        "gate_id": "",
         "question": "任务被隔离了，要恢复推进吗？",
         "problem": _clip(quarantined.get("reason"), 200),
         "options": ([{"action": "recover", "label": "一键恢复",
@@ -364,7 +549,9 @@ def _task_decision(decisions: list[dict], quarantined):
         "default_if_no_decision": "保持隔离：不会自行恢复",
         "deadline": None,
         "deadline_unknown_reason": "隔离无截止时间",
+        "structured": False,
         "why_not_recoverable": quarantined.get("why_not", ""),
+        **_waiting({"first_seen": quarantined.get("updated_at")}, now),
     }
 
 
@@ -419,7 +606,7 @@ def task_view(store: TopicStore, topic, *, decisions: list[dict],
                             live=live)
     remaining = [_clip(u.goal, 80) for u in live if not u.terminal][:8]
     age_s = _topic_age_s(topic, now)
-    decision = _task_decision(decisions, quarantined)
+    decision = _task_decision(decisions, quarantined, now)
     headline = f"{STATE_LABEL[state]} · {now_sentence}"
     return {
         "id": name,
@@ -441,6 +628,9 @@ def task_view(store: TopicStore, topic, *, decisions: list[dict],
         },
         "spend": _spend(topic, live),
         "decision": decision,
+        # 该任务全部待决条数：decision 只放第一条（卡片主问题），
+        # attention 队列含全部；条数让任务卡能明说「另有 N 件」。
+        "decision_count": len(decisions),
         "next_actions": _next_actions(
             state, name, has_decision=bool(decision)),
         "freshness": _freshness_block(topic, age_s, state),
@@ -463,27 +653,6 @@ def _amendment_summary(store: TopicStore, name: str) -> dict:
             "latest": {"kind": last.get("kind", ""),
                        "text": _clip(str(last.get("text") or ""), 120),
                        "at": last.get("at", "")}}
-
-
-def _merge_structured_decisions(life: Path | None, pending: dict) -> None:
-    """按 sig 从 needs-human 账本合并结构化 decision；失败静默走翻译兜底。"""
-    try:
-        from agent_stack.runtime.paths import life_dir as _life_dir
-        _ledger = (Path(life) if life else _life_dir()) \
-            / "needs-human.jsonl"
-        _by_sig = {}
-        for _ln in _ledger.read_text(
-                encoding="utf-8").splitlines():
-            if _ln.strip():
-                _row = json.loads(_ln)
-                if isinstance(_row, dict) and _row.get("decision"):
-                    _by_sig[str(_row.get("sig") or "")] = \
-                        _row["decision"]
-        for _item in pending.get("items") or []:
-            if str(_item.get("sig") or "") in _by_sig:
-                _item["decision"] = _by_sig[str(_item["sig"])]
-    except Exception:  # noqa: swallow（结构化合并失败时走自由文本翻译兜底）
-        pass
 
 
 def _group_pending_items(store: TopicStore, items: list):
@@ -509,9 +678,8 @@ def _load_pending_decisions(store: TopicStore, life: Path | None):
     quarantined: dict = {}
     try:
         from agent_stack.flow import human_actions as HA
+        # list_pending 已透传结构化 decision，不再回账本二次合并。
         pending = HA.list_pending(life=life, store=store)
-        # list_pending 不透传 decision 字段；按 sig 从账本合并结构化决策
-        _merge_structured_decisions(life, pending)
         decisions_by_topic, orphan_decisions = _group_pending_items(
             store, pending.get("items") or [])
         quarantined = {q["topic"]: q for q in
@@ -542,14 +710,51 @@ def _build_task_views(store: TopicStore, decisions_by_topic: dict,
 
 
 def _build_attention(tasks: list[dict],
-                     orphan_decisions: list[dict]) -> list[dict]:
+                     decisions_by_topic: dict[str, list[dict]],
+                     orphan_decisions: list[dict],
+                     now: datetime) -> list[dict]:
+    """待决定队列：一个任务的全部待决都进队列，不只第一条。
+
+    此前只取 task.decision（第一条），同一任务挂 3 条待决时其余
+    2 条在驾驶舱不存在——人处理完第一条以为清零，其实还有。
+    隔离卡（无 needs-human 条目时的 task.decision）仍进队列。
+    """
     attention = []
     for t in tasks:
-        if t["decision"]:
+        items = decisions_by_topic.get(t["id"]) or []
+        if items:
+            for item in items:
+                attention.append({"task": t["id"],
+                                  **_decision(item, now)})
+        elif t["decision"]:
             attention.append({"task": t["id"], **t["decision"]})
     for item in orphan_decisions:
-        attention.append({"task": None, **_decision(item)})
+        attention.append({"task": None, **_decision(item, now)})
     return attention
+
+
+def _recent_done(store: TopicStore,
+                 decisions_by_topic: dict[str, list[dict]],
+                 quarantined: dict, now: datetime,
+                 limit: int) -> list[dict]:
+    """最近完成分区：closed 任务按更新时间倒序限量。
+
+    验收（accept/reject）只在 done 状态可执行；此前 snapshot 默认
+    把 closed 全部过滤，驾驶舱的验收按钮永远等不到数据——交付
+    闭环在 UI 上是断的。主 tasks 列表仍不含 done（进行中视图
+    不被历史淹没），完成区单独成段。
+    """
+    if limit <= 0:
+        return []
+    closed = [t for t in store.list() if t.phase == "closed"]
+    # 同一秒内关闭多条时 updated_at 分不出先后，名作确定性 tie-break，
+    # 不让分区顺序随 store.list() 的内部次序漂移。
+    closed.sort(key=lambda t: (str(t.updated_at or ""), t.name),
+                reverse=True)
+    return [task_view(store, t,
+                      decisions=decisions_by_topic.get(t.name, []),
+                      quarantined=quarantined.get(t.name), now=now)
+            for t in closed[:limit]]
 
 
 def _count_states(tasks: list[dict]) -> dict[str, int]:
@@ -559,9 +764,13 @@ def _count_states(tasks: list[dict]) -> dict[str, int]:
     return counts
 
 
-def _verdict(counts: dict[str, int], tasks: list[dict]) -> str:
-    if counts.get("needs_you"):
-        return f"{counts['needs_you']} 个任务需要你决定"
+def _verdict(counts: dict[str, int], tasks: list[dict],
+             attention_count: int) -> str:
+    """一句话结论。待决按「件」计（含无任务归属的 orphan 条目）——
+    此前只数 needs_you 任务，只有 orphan 待决时第一句话是
+    「没有正在推进的任务」，而下方挂着待决定卡，自相矛盾。"""
+    if attention_count:
+        return f"{attention_count} 件需要你决定"
     if counts.get("blocked"):
         return f"{counts['blocked']} 个任务卡住了"
     if counts.get("running"):
@@ -574,8 +783,14 @@ def _verdict(counts: dict[str, int], tasks: list[dict]) -> str:
 def snapshot(store: TopicStore | None = None, *,
              life: Path | None = None,
              now: datetime | None = None,
-             include_done: bool = False) -> dict:
-    """全部任务的驾驶舱投影。只读，不写账本。"""
+             include_done: bool = False,
+             recent_done_limit: int = RECENT_DONE_LIMIT) -> dict:
+    """全部任务的驾驶舱投影。只读，不写账本。
+
+    tasks = 进行中任务（include_done 时含 closed，单任务查询用）；
+    recent_done = 最近完成分区（验收入口，默认 10 条，0 关闭）；
+    attention = 全部待决（上限 ATTENTION_LIMIT，超出计数明说）。
+    """
     store = store or TopicStore()
     now = now or datetime.now()
 
@@ -584,18 +799,59 @@ def snapshot(store: TopicStore | None = None, *,
 
     tasks = _build_task_views(
         store, decisions_by_topic, quarantined, now, include_done)
+    recent_done = _recent_done(
+        store, decisions_by_topic, quarantined, now, recent_done_limit)
 
-    attention = _build_attention(tasks, orphan_decisions)
+    attention_all = _build_attention(
+        tasks, decisions_by_topic, orphan_decisions, now)
+    attention = attention_all[:ATTENTION_LIMIT]
 
     counts = _count_states(tasks)
-    verdict = _verdict(counts, tasks)
+    counts["attention"] = len(attention_all)
+    counts["recent_done"] = len(recent_done)
+    verdict = _verdict(counts, tasks, len(attention_all))
     return {
         "contract": CONTRACT,
         "generated_at": now.strftime("%Y-%m-%d %H:%M:%S"),
         "verdict": verdict,
         "counts": counts,
         "attention": attention,
+        "attention_truncated": max(
+            0, len(attention_all) - ATTENTION_LIMIT),
         "tasks": tasks,
+        "recent_done": recent_done,
+        "labels": labels(),
+    }
+
+
+#: console 总览内嵌摘要的 attention 显示条数（总数另计，
+#: 超出部分前端明说「还有 N 件，去驾驶舱」）。
+SUMMARY_ATTENTION_LIMIT = 4
+
+
+def summary(store: TopicStore | None = None, *,
+            life: Path | None = None,
+            now: datetime | None = None) -> dict:
+    """给 console 总览内嵌的驾驶舱摘要（批4 同源收敛）。
+
+    此前 console hero 结论是前端现算的优先级链、ov-human 卡
+    自己拼按钮，与驾驶舱 verdict/attention 两套口径，同一时刻
+    两页答案不同。现总览直接内嵌同一份 snapshot 的摘要：
+    verdict/counts/attention（前 N + 总数）/generated_at，
+    前端只渲染。读不到时由调用方写 null + 原因，不编造。
+    """
+    snap = snapshot(store, life=life, now=now, recent_done_limit=0)
+    attention = snap["attention"]
+    return {
+        "contract": CONTRACT,
+        "generated_at": snap["generated_at"],
+        "verdict": snap["verdict"],
+        "counts": snap["counts"],
+        "attention": attention[:SUMMARY_ATTENTION_LIMIT],
+        "attention_total": snap["counts"].get(
+            "attention", len(attention)),
+        "attention_truncated": snap["attention_truncated"],
+        "labels": snap["labels"],
     }
 
 
@@ -646,11 +902,18 @@ def render_task(t: dict) -> str:
         lines.append("  ⚠ 超过 1 小时没有状态更新，可能停滞")
     d = t.get("decision")
     if d:
-        lines.append(f"  需要你决定：{d['question']}")
+        extra = (f"（另有 {t['decision_count'] - 1} 件待决，见待决定队列）"
+                 if t.get("decision_count", 0) > 1 else "")
+        wait = f"（{d['waiting_label']}）" if d.get("waiting_label") else ""
+        lines.append(f"  需要你决定：{d['question']}{wait}{extra}")
+        for choice in d.get("choices") or []:
+            lines.append(f"    选项 · {choice['label']}：{choice['effect']}")
         for opt in d["options"]:
             lines.append(f"    · {opt['label']}：{opt['effect']}")
             lines.append(f"      {opt['cmd']}")
         lines.append(f"    不决定：{d['default_if_no_decision']}")
+        if d.get("deadline"):
+            lines.append(f"    截止：{d['deadline']}")
     if t["next_actions"]:
         lines.append("  你可以：" + "；".join(
             f"{a['label']}（{a['cmd']}）" for a in t["next_actions"][:3]))
@@ -659,12 +922,28 @@ def render_task(t: dict) -> str:
 
 def render(snap: dict) -> str:
     lines = [f"任务驾驶舱 · {snap['verdict']}（{snap['generated_at']}）"]
-    if not snap["tasks"]:
+    if not snap["tasks"] and not snap.get("recent_done"):
+        if snap.get("attention"):
+            for card in snap["attention"]:
+                wait = (f"（{card['waiting_label']}）"
+                        if card.get("waiting_label") else "")
+                lines.append(f"  需要你决定：{card['question']}{wait}")
+                for opt in card["options"]:
+                    lines.append(f"    · {opt['label']}：{opt['effect']}")
+                    lines.append(f"      {opt['cmd']}")
+            return "\n".join(lines)
         lines.append("  还没有任务。提交第一个："
                      'python3 scripts/flow.py submit "<目标>"')
         return "\n".join(lines)
     for t in snap["tasks"]:
         lines.append(render_task(t))
+    if snap.get("recent_done"):
+        lines.append(f"最近完成（{len(snap['recent_done'])}，可验收）：")
+        for t in snap["recent_done"]:
+            lines.append(render_task(t))
+    if snap.get("attention_truncated"):
+        lines.append(f"  ⚠ 待决定队列另有 {snap['attention_truncated']} "
+                     "件未显示：agent-stack needs-human list")
     return "\n".join(lines)
 
 

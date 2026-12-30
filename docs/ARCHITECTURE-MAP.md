@@ -78,6 +78,7 @@ contracts → ports → runtime → gateways → agents → flow → apps
 | `flow/blackboard.py` | 根 Topic 黑板、WAL、取消队列 |
 | `flow/quad_escalation.py` | 失败升级、重开、缺陷路由 |
 | `flow/quad_intervention.py` / `flow/intervention.py` / `flow/human_actions.py` | 人工暂停/打回/急停/待办动作 |
+| `flow/human_decision.py` | needs-human 结构化决策形状单一事实源（question/options[{id,label,effect}]/default/deadline；flow 写者与 apps/decision 共用，choice 落 resolved.choice） |
 | `flow/quad_rework.py` | 严格逐层打回直接子节点与定向返工 |
 | `flow/quad_artifacts.py` | 工件登记、SQLite FTS 检索、带审计的 inspect 逃生舱 |
 | `flow/context_budget.py` | 三层递进上下文预算（按模型窗口动态比例，Tier1 常驻 2048 字符） |

@@ -98,7 +98,8 @@ def materialize_resources(base: Path, *, check: bool = False) -> list[dict]:
                        "（只补缺失，不覆盖）"}]
 
 
-def build_agents_config(matrix: dict) -> dict:
+def build_agents_config(matrix: dict, *,
+                        generated_by: str = "scripts/bootstrap.py") -> dict:
     """能力矩阵 → agents.json 内容（纯函数，可测）。
 
     default 选第一个发现的 CLI agent；没有 CLI 但有活网关时选
@@ -139,7 +140,7 @@ def build_agents_config(matrix: dict) -> dict:
                 " magpie/LiteLLM/Ollama 后重跑 bootstrap")
     config = {
         "schema_version": AGENTS_SCHEMA_VERSION,
-        "_note": "由 scripts/bootstrap.py 生成；可手改，重跑 bootstrap "
+        "_note": f"由 {generated_by} 生成；可手改，重跑 bootstrap "
                  "不会覆盖（--force 先备份）。" + (f" {note}" if note else ""),
         "default": default,
         "roles": {},

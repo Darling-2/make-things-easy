@@ -64,10 +64,13 @@ remedy 纪律推广为机制。人读与 JSON 双渲染同源；traceback 不进
 `agent-stack setup`（等价 `flow.py setup`，`doctor --quick` 亦通）
 只查阻塞项（Python、agent 后端、数据目录），
 结论先行、只给一条下一步、红项必带修法；ready 时直接给示例
-任务命令。默认只读探测；`setup --init` 是最小配置向导：
-建数据目录、从样例生成 agents.json（已存在绝不覆盖）、
-探测 PATH 上 agent CLI 并如实报告，不碰密钥。深度体检仍走
-`agent-stack doctor` / diagnostics。
+任务命令。默认只读探测；`setup --init` 接 bootstrap 发现逻辑
+（2026-12-30 批2）：探测 PATH 上 agent CLI 与活网关，生成
+default 指向可用后端的 agents.json（已存在绝不覆盖、不碰
+密钥）；探测不到任何后端不生成假配置、如实报阻塞给安装
+指引。此前复制样例生成 hermes 配置的假向导已退役。深度
+体检仍走 `agent-stack doctor` / diagnostics，四者分工见
+docs/README.md §5。
 
 ## 验收（apps/acceptance.py）
 
@@ -84,24 +87,57 @@ remedy 纪律推广为机制。人读与 JSON 双渲染同源；traceback 不进
   有效目标可回放；已交付拒绝修订，指向 reject。
 - 驾驶舱投影含 amendment 版本与最近一条修订。
 
-## 结构化决策（apps/decision.py）
+## 结构化决策（flow/human_decision.py + apps/decision.py）
 
 - needs-human 行可带 `decision` schema：question / options
-  （label+effect）/ default_if_no_decision / deadline（未知 null）。
+  （id+label+effect）/ default_if_no_decision / deadline
+  （未知 null）。形状单一事实源在 flow 层
+  `flow/human_decision.py`（flow 写者不能 import apps，
+  形状下沉后两边共用）；写者缺字段构造即抛。
+- 系统写者已迁移（2026-12-30 批3）：discovery 个人提案
+  （approve/reject）、quad_governance 治理停机、decision_gate
+  镜像（含 Orca gate，options/deadline/timeout 策略派生）、
+  security-audit、patch-selfheal、life_archive。outbox 写者在
+  store 冻结区，未迁移。
+- 人点选业务选项落 `resolved.choice`，消费端优先读 choice
+  （个人提案 approve→立项/reject→归档），note 关键词仅作
+  旧行兜底；gate 裁决走 option，与 choice 不混用。
 - `flow.py ask <任务> --question ... --option "选项:后果"
-  --default "..."` 是结构化写入入口，同问题幂等；写者缺字段
-  构造即抛。驾驶舱优先结构化字段，旧自由文本行翻译兜底。
-- 存量写者（autonomy/discovery/governance）迁移到 decision_row
-  是后续批次，schema 已就绪。
+  --default "..."` 是人工结构化写入入口，同问题幂等、加锁
+  落账、topic 校验存在。驾驶舱优先结构化字段，旧自由文本
+  行翻译兜底。
+
+## 同源收敛（2026-12-30 批4）
+
+- console 总览 hero 主结论与待办卡改渲染 overview 内嵌的
+  cockpit 摘要（verdict/attention，与 `/cockpit` 同一份投影）；
+  机器健康（急停/服务失败/诊断）降为并列警示条，安全信号
+  不被任务结论盖住。console 动作白名单补 gate_option/choice，
+  与驾驶舱同 handler 形状。
+- phase/state 标签单一事实源在后端 `apps/cockpit.labels()`，
+  随 overview/pulse/cockpit 投影下发；console.js 已删自有
+  译名表，读不到回退英文原词。obs 的 STAGE_CN 是限额阶段域，
+  不是 phase 表。
+- 轮询短期收敛：cockpit/flow 条件请求（ETag）+ 超时 +
+  失败保留旧数据并标注已旧秒数；obs 限额轮询失败显形。
+  SSE 事件流未做。
+- docscheck 补刀：根 README 双语版纳入扫描、裸
+  `agent-stack <cmd>` 与 `flow.py <cmd>` 核对、核心命令
+  help 反向完整性（收窄清单，八动词核 flow.py --help）。
 
 ## 未完成（诚实标注）
 
-- 驾驶舱页面已落地为独立 `/cockpit`（待我决定队列 + 任务卡 +
-  决策按钮/暂停/恢复/验收，与 CLI 同源动作白名单）；2026-12-26
-  已从控制台导航与总览「待你处理」卡提供直达入口（不再隐形），
-  默认入口仍为 `/console`；是否升默认入口或折进总览后删除，待
-  后续产品决定。flow/obs 降为下钻、删重复轮询随该决策推进。
-- brief 版本化 amendment（改目标使受影响计划失效的显式账本）
-  尚未落地；pause --instruction 是当前等价路径。
-- doctor --full 仍是 bash 内部清单；quick 已收敛，full 待迁移
-  到 diagnostics 结构。
+- 默认入口仍为 `/console`；驾驶舱已补齐八动词 UI 形态与
+  验收闭环、console 总览已同源，是否升 `/cockpit` 为默认
+  入口或折进总览后删除，待用户决定（完整度对比：驾驶舱
+  下任务/看进度/介入/验收/决策全通，缺运维下钻与设置；
+  console 13 页签全能力，任务面已同源但信息密度高）。
+- doctor 仍是 bash 内部清单（`--full` 开关不存在，参数被
+  吞）；quick 已收敛，深度体检待迁移到 diagnostics 结构
+  并给 CLI 入口。bin/agent-stack 八动词缺席与 resume 撞名
+  （系统恢复 vs 任务恢复）待用户拍板改名方案。
+- 待决通知催办未做：gate/治理/个人提案仍静默落账等
+  dashboard；outbox 写者在 store 冻结区未迁移，驾驶舱
+  outbox 批准/拒绝 affordance 未做（console 回执页是入口）。
+- brief 版本化 amendment 已落地（apps/amendment.py，
+  见上「修订」段），不再是未完成项。

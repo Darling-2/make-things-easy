@@ -565,7 +565,7 @@ def report(*, which=None, opener=None, gateways=("magpie", "litellm"),
     smoke 分区如实标 skipped。"""
     from agent_stack.agents import registry
     from agent_stack.gateways.model import external_gateway
-    which_fn = which or shutil.which
+    which_fn = which or registry.augmented_which
     base, mode = resolve_root(root, environ)
     agents = registry.discover(which=which_fn)
     if probe:

@@ -662,6 +662,20 @@ def _set_dacl_no_propagate(path: str, acl: c_void_p) -> int:
     return ctypes.get_last_error()
 
 
+_PUBLIC_PACKAGES_SID = c_void_p()
+
+
+def _public_packages_sid() -> c_void_p:
+    """ALL APPLICATION PACKAGES 只读授权用 SID（一次转换，进程内缓存）。"""
+    if not _PUBLIC_PACKAGES_SID.value:
+        _, advapi32, _kernel32 = _api()
+        sid = c_void_p()
+        if not advapi32.ConvertStringSidToSidW("S-1-15-2-1", ctypes.byref(sid)):
+            _raise_win32(ctypes.get_last_error(), "ConvertStringSidToSidW(public)")
+        _PUBLIC_PACKAGES_SID.value = sid.value
+    return _PUBLIC_PACKAGES_SID
+
+
 def apply_acl(
     sid: c_void_p,
     entries: list[dict[str, Any]],
@@ -735,8 +749,15 @@ def apply_acl(
             if is_dir and entry.get("inherit", True)
             else 0
         )
+        public_read = bool(entry.get("public_read"))
         with _acl_path_lock(path):
-            access = _explicit_access(sid, mask, GRANT_ACCESS, inheritance)
+            if public_read and _dacl_grants_appcontainer_read(path):
+                _debug(f"acl skip existing public appcontainer read {path}")
+                continue
+            grant_sid = _public_packages_sid() if public_read else sid
+            access = _explicit_access(
+                grant_sid, mask, GRANT_ACCESS, inheritance
+            )
             _debug(f"acl start grant {path}")
             old_acl, sd = _get_dacl(path)
             new_acl = c_void_p()
@@ -773,7 +794,10 @@ def apply_acl(
                     _debug(f"跳过无权修改 ACL 的只读路径：{path}")
                     continue
                 _raise_win32(rc, f"SetNamedSecurityInfoW({path})")
-            applied.append(path)
+            # public_read ACE 是持久的（ALL APPLICATION PACKAGES），不按会话
+            # SID 清理；写入 applied 会让 cleanup 对整棵大目录再传播一次。
+            if not public_read:
+                applied.append(path)
             if no_propagate and rc == 0:
                 no_propagate_paths.append(path)
     return applied
@@ -862,6 +886,7 @@ def revoke_sid_aces(
                 kernel32.LocalFree(sd)
             return
 
+        removed = 0
         for index in range(int(info.AceCount) - 1, -1, -1):
             ace_ptr = c_void_p()
             if not advapi32.GetAce(old_acl, index, ctypes.byref(ace_ptr)):
@@ -876,8 +901,13 @@ def revoke_sid_aces(
             ).contents
             sid_start = ctypes.addressof(ace) + 8
             if advapi32.EqualSid(sid, ctypes.c_void_p(sid_start)):
-                advapi32.DeleteAce(old_acl, index)
+                if advapi32.DeleteAce(old_acl, index):
+                    removed += 1
 
+        if removed == 0:
+            if sd.value:
+                kernel32.LocalFree(sd)
+            return
         if no_propagate:
             rc = _set_dacl_no_propagate(path, old_acl)
         else:

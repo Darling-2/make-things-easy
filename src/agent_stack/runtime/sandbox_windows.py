@@ -311,7 +311,7 @@ def default_system_read_paths() -> list[str]:
 def _add_grant(grants: dict[str, dict[str, Any]], path: str, mask: int,
                *, inherit: bool, expected_kind: str = "auto",
                required: bool = False, no_propagate: bool = False,
-               explicit_read: bool = False) -> None:
+               explicit_read: bool = False, public_read: bool = False) -> None:
     key = path_key(path)
     entry = grants.get(key)
     if entry is None:
@@ -329,6 +329,8 @@ def _add_grant(grants: dict[str, dict[str, Any]], path: str, mask: int,
         entry["no_propagate"] = True
     if explicit_read:
         entry["explicit_read"] = True
+    if public_read:
+        entry["public_read"] = True
     # 目录继承标记一旦需要就不能被文件条目覆盖成 False。
     entry["inherit"] = entry["inherit"] or inherit
     if expected_kind == "dir" or entry.get("expected_kind") == "dir":
@@ -418,7 +420,8 @@ def build_path_plan(
     protected_roots = _protected_system_roots()
 
     def add_read(raw: str, what: str, *, is_file: bool = False,
-                 required: bool = False, explicit_read: bool = False) -> None:
+                 required: bool = False, explicit_read: bool = False,
+                 public_read: bool = False) -> None:
         path = validate_named_path(raw, wd, what)
         # 显式 read_only_paths 即使位于受保护系统根下（例如 CI 的
         # C:\Windows\Temp 临时脚本目录）也必须落精确 ACE；只有默认
@@ -433,6 +436,7 @@ def build_path_plan(
                 READ_GRANT_MASK,
                 inherit=False, expected_kind="file",
                 required=required, explicit_read=explicit_read,
+                public_read=public_read,
             )
         else:
             _add_grant(
@@ -440,6 +444,7 @@ def build_path_plan(
                 READ_GRANT_MASK,
                 inherit=True, expected_kind="dir",
                 required=required, explicit_read=explicit_read,
+                public_read=public_read,
             )
 
     def add_write(raw: str, what: str, *, is_file: bool = False) -> None:
@@ -460,11 +465,14 @@ def build_path_plan(
 
     # 系统/Python/PATH/工具链只读。
     for root in default_system_read_paths():
+        # 系统根/解释器前缀对所有 AppContainer 公开只读：ACE 只落一次
+        # （ALL APPLICATION PACKAGES RX），后续启动复用现有 ACE，避免每次
+        # 会话对 Python 等数万文件做 NTFS 继承传播（一次 10-30s，CI 直接超时）。
         _add_grant(
             grants, root,
             READ_GRANT_MASK,
             inherit=True, expected_kind="dir",
-            required=True,
+            required=True, public_read=True,
         )
     # PATH dirs are best-effort: huge trees (npm/prefix/node_modules, etc.)
     # would trigger very slow NTFS inheritance propagation; launcher skips

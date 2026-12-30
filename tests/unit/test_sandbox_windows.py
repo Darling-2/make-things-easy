@@ -209,6 +209,10 @@ class SpecPureTests(unittest.TestCase):
         entry = by_path[r"c:\windows\temp\mcp-test-abc"]
         self.assertTrue(entry.get("explicit_read"))
         self.assertTrue(entry.get("required"))
+        # 默认系统根走一次性的 ALL APPLICATION PACKAGES 公开只读 ACE；
+        # 显式用户路径必须按会话 SID 精确授权并清理。
+        self.assertTrue(by_path[r"c:\windows"].get("public_read"))
+        self.assertFalse(entry.get("public_read", False))
 
     def test_path_plan_is_precise_and_has_no_wide_trustee(self):
         plan = SW.build_path_plan(

@@ -27,9 +27,16 @@ STACK_CLI = ROOT / "src" / "agent_stack" / "apps" / "stack_cli.py"
 
 _TIME_RE = re.compile(r"\d{4}-\d{2}-\d{2} \d{2}:\d{2}")
 _BASH_LINE_PREFIX_RE = re.compile(r"^.*?: line \d+(?::\d+)?: ", re.M)
+# 外部网关探测失败时 OS/时序不同会给出 genuinely 不同的底层错误
+# （Windows 本机偶发静默端口超时 vs 立即 WinError 10061 拒绝连接），
+# 但两入口的结构化输出（网关名/URL/未配置密钥）必须一致；这里只归一化
+# "未响应"行末尾的异常括号，其它所有行仍逐字比较。
+_GATEWAY_PROBE_ERR_RE = re.compile(
+    r"^(\s+\S+\s+未响应\s+https?://\S+.*?) \(.*\)$", re.M)
 
 
 def _normalize(text: str) -> str:
+    text = _GATEWAY_PROBE_ERR_RE.sub(r"\1 (<NET-UNAVAILABLE>)", text)
     return _TIME_RE.sub("<TIME>", text)
 
 

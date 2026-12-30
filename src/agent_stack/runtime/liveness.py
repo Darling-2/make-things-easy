@@ -139,14 +139,13 @@ _NSpid_RE = re.compile(r"^NSpid:\s*(.+)$", re.M)
 #: 见循环里的节流注释：这不是"轮询间隔"，是**事件驱动的刹车**。
 STATE_POLL_MIN_S = 0.5
 
-#: Windows 两段式清理的有界时长。控制台子进程（python -c、agent CLI）在
-#: CREATE_NEW_PROCESS_GROUP 下收不到 CTRL_C，也没有可收 WM_CLOSE 的顶层窗口，
-#: 不带 /F 的 `taskkill /T` 通常立刻失败或只发关闭消息、进程并不退出。
-#: 因此温和请求的 taskkill 执行超时与退出等待都必须短：否则高负载 CI 上
-#: 一次"ended 立即清理"会被固定 3s 宽限 + taskkill 阻塞拖过调用方时限。
-#: GUI 进程仍有这一小段窗口响应 WM_CLOSE；到点强杀 /T /F 收整棵树。
-_WIN_CLOSE_EXEC_S = 2.0
-_WIN_CLOSE_GRACE_S = 0.5
+#: Windows ended/orphaned 清理残余进程树的 taskkill /T /F 执行超时上界。
+#: 控制台子进程在 CREATE_NEW_PROCESS_GROUP 下收不到 CTRL_C，也没有可收
+#: WM_CLOSE 的顶层窗口，不带 /F 的 `taskkill /T` 通常立刻失败或只发关闭消息；
+#: 两段式里的温和等待+短超时还会触发 exec 端口超时后的进程树清理，反而把
+#: "ended 立即清理"拖过 5s 时限。ended/orphaned 残留进程树直接强杀收整棵，
+#: GUI 进程的温和关闭仍由其他调用方通过 ports.process.terminate(force=False) 使用。
+_WIN_FORCE_EXEC_S = 3.0
 
 
 class Inotify:
@@ -581,18 +580,11 @@ def _kill_group(pid: int, why: str) -> str:
     if os.name == "nt":
         from agent_stack.ports import process as PPROC
         try:
-            PPROC.terminate(pid, force=False,
-                           timeout=_WIN_CLOSE_EXEC_S)
-        except OSError:  # noqa: swallow（进程已退出/taskkill 超时或无权发信号：判活靠随后的 pid_alive 检查与强杀兜底）
-            pass
-        deadline = time.time() + _WIN_CLOSE_GRACE_S
-        while time.time() < deadline:
-            if not pid_alive(pid):
-                return f"{why}；已退出"
-            time.sleep(0.05)
-        try:
-            PPROC.terminate(pid, force=True)
-            return f"{why}；已强杀（taskkill /T /F）"
+            done = PPROC.terminate(pid, force=True, timeout=_WIN_FORCE_EXEC_S)
+            if done:
+                return f"{why}；已强杀（taskkill /T /F）"
+            return (f"{why}；进程已不在" if not pid_alive(pid)
+                    else f"{why}；强杀失败（进程仍在）")
         except OSError:
             return (f"{why}；进程已不在" if not pid_alive(pid)
                     else f"{why}；强杀失败（进程仍在）")

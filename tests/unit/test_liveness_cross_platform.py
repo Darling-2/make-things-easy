@@ -115,12 +115,13 @@ class KillGroupTreeTests(unittest.TestCase):
                     pass
 
     def test_windows_console_close_does_not_block_force_escalation(self):
-        """Windows 控制台进程收不到温和 taskkill：短宽限后必须 /F 收树。
+        """Windows ended 清理直接强杀残余进程树，不再先等无用的温和 taskkill。
 
-        回归：旧实现温和 taskkill 后固定等 3s，且 taskkill 执行本身最长可
-        阻塞 15s；高负载 Windows CI 上 wait_session 的 "ended 立即清理"
-        5s 断言被拖红（orphaned/超时用例无耗时断言故未暴露）。这里在 POSIX
-        真机上把 os.name 临时换成 nt，确定性验证升级路径与有界耗时。
+        回归：旧实现温和 taskkill 后固定等 3s，且执行超时 15s（超时路径还会
+        再触发 kill_tree）；随后改成温和超时+宽限仍会在高负载 Windows CI 上
+        偶发越过 wait_session "ended 立即清理" 的 5s 断言。控制台子进程收不到
+        温和 taskkill，因此 liveness 清理直接用有界 timeout 的 /T /F 收整棵。
+        这里在 POSIX 真机上把 os.name 临时换成 nt，确定性验证调用与有界耗时。
         """
         calls: list[tuple[bool, float | None]] = []
 
@@ -137,11 +138,11 @@ class KillGroupTreeTests(unittest.TestCase):
             msg = LIVE._kill_group(4242, "ended（测试）")
             elapsed = time.monotonic() - t0
 
-        # 先温和（带短执行超时），宽限内不死则强杀；总耗时远小于 5s 预算。
-        self.assertEqual([c[0] for c in calls], [False, True], msg)
+        # 只发一次强制 /T /F，且 exec 超时有界；总耗时远小于 5s 预算。
+        self.assertEqual([c[0] for c in calls], [True], msg)
         self.assertIsNotNone(calls[0][1])
-        self.assertLessEqual(calls[0][1], LIVE._WIN_CLOSE_EXEC_S)
-        self.assertLess(elapsed, 3.0, f"Windows 清理升级过慢: {elapsed:.2f}s")
+        self.assertLessEqual(calls[0][1], LIVE._WIN_FORCE_EXEC_S)
+        self.assertLess(elapsed, 3.0, f"Windows 清理过慢: {elapsed:.2f}s")
         self.assertIn("强杀", msg)
 
 

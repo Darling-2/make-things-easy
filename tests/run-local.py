@@ -171,14 +171,14 @@ def _failure_detail(out: str) -> str:
     keep = [l for l in out.splitlines()
             if "✗" in l or "失败项" in l or "FAILED" in l
             or l.startswith("FAIL ")]
-    # 探针式脚本（如 test-modules.py）在 ✗ 行后紧跟「输入 / 输出」两行才给出
-    # 真实原因；只留 ✗ 行会让 CI 日志只剩失败标签。
+    # 探针式脚本（如 test-modules.py）在 ✗ 行后紧跟缩进详情（输入/输出、
+    # test-liveness 的 dt/rc/out 等）才给出真实原因；只留 ✗ 行会让 CI 日志
+    # 只剩失败标签。保留紧随其后的 2 行缩进详情，其它行不动。
     lines = out.splitlines()
     for idx, l in enumerate(lines):
         if "✗" in l:
             for nxt in lines[idx + 1:idx + 3]:
-                if nxt.startswith("      ") and (
-                        "输入:" in nxt or "输出:" in nxt):
+                if nxt.startswith("      "):
                     keep.append(nxt)
     return "\n".join(keep[:50]) or out[-900:]
 

@@ -103,9 +103,24 @@ class JsonState:
         self.root = Path(root)
 
     def _resolve(self, name: str) -> Path:
-        """解析并拒绝越出 root 的路径（读/写/追加共用同一口径）。"""
-        p = (self.root / name).resolve()
-        if not p.is_relative_to(self.root.resolve()):
+        """解析并拒绝越出 root 的路径（读/写/追加共用同一口径）。
+
+        root 存在时必须走 resolve() 拦住符号链接逃逸；root 尚不存在时（例如
+        多线程首次并发写同一个新 state 根）只做词法越界检查——Windows 上
+        `resolve()` 对"尚不存在的路径"与"已存在目录"可能分别返回 8.3 短名/长名，
+        并发 mkdir 落在两次 resolve() 之间会让同一个 root 的两种解析结果互不
+        `is_relative_to`，把合法写入误判成越界（rateplan 并发测试已真实踩中）。
+        """
+        root = self.root
+        if root.exists():
+            root_real = root.resolve()
+            p = (root_real / name).resolve()
+            if not p.is_relative_to(root_real):
+                raise ValueError(f"状态路径越出根目录：{name!r}")
+            return p
+        lexical_root = Path(os.path.abspath(root))
+        p = Path(os.path.abspath(root / name))
+        if not p.is_relative_to(lexical_root):
             raise ValueError(f"状态路径越出根目录：{name!r}")
         return p
 

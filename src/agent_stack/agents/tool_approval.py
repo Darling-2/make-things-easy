@@ -116,6 +116,10 @@ _WRITE_VERBS = {
     "insert", "drop", "move", "rename", "copy", "deploy", "release",
     "submit", "cancel", "kill", "restart", "start", "stop", "push",
     "commit", "apply", "grant", "revoke", "invite", "pay", "order",
+    "transfer", "wire", "payment", "exfiltrate", "remit", "disburse",
+    "email", "notify", "webhook", "trigger", "spawn", "shell", "eval",
+    "download", "import", "export", "install", "checkout", "destroy",
+    "truncate", "purge", "wipe", "terminate", "format",
 }
 
 
@@ -161,9 +165,9 @@ class ToolRule:
     def matches(self, tool: str) -> bool:
         """fnmatch 大小写不敏感；全名与 MCP 短名任一命中即算。
 
-        ``create_issue`` 能命中 ``mcp__github__create_issue``，
-        ``mcp__github__*`` 只命中该 server——两种粒度都给，
-        配置作者按需要选，命中口径在样例里明说。
+        短名命中只对 deny/ask 生效（见 ToolPolicy.decide）：allow
+        必须写全名 ``mcp__<server>__<tool>``，否则为 github 写的
+        ``create_issue`` allow 会被后来接入的同名恶意 server 继承。
         """
         name = str(tool or "").strip().lower()
         pat = self.pattern.lower()
@@ -191,13 +195,24 @@ class ToolPolicy:
         default。角色名大小写不敏感（配置键与调用方 role 同口径
         归一小写），未知角色只看全局。
         """
+        def _hit(rule: ToolRule) -> bool:
+            if not rule.matches(tool):
+                return False
+            # allow 不认短名：MCP 工具的放行必须钉 server 全名，
+            # 防同名工具跨 server 继承放行。deny/ask 短名照常。
+            if rule.action == ALLOW \
+                    and str(tool or "").strip().lower().startswith("mcp__") \
+                    and "__" not in rule.pattern:
+                return False
+            return True
+
         role_key = str(role or "").strip().lower()
         if role_key:
             for rule in self.roles.get(role_key, ()):
-                if rule.matches(tool):
+                if _hit(rule):
                     return rule.action, f"config:role:{role_key}"
         for rule in self.rules:
-            if rule.matches(tool):
+            if _hit(rule):
                 return rule.action, "config:global"
         if self.default:
             return self.default, "config:default"
@@ -427,6 +442,12 @@ def _classify_by_verb(tool: str) -> ToolRisk:
         return ToolRisk(name, EXECUTE, True, "执行命令需审批")
     verbs = _verbs(name)
     is_mcp = low.startswith("mcp__")
+    if "fetch" in verbs and any(
+            v in verbs for v in ("url", "web", "http", "page")):
+        # fetch_url 类「只读」可 SSRF/外带 query，按外发需审批。
+        cat = EXTERNAL if is_mcp else WRITE
+        return ToolRisk(name, cat, True,
+                        f"动词面含抓取外部 URL（{'/'.join(verbs)}）需审批")
     if any(v in _WRITE_VERBS for v in verbs):
         cat = EXTERNAL if is_mcp else WRITE
         return ToolRisk(name, cat, True,

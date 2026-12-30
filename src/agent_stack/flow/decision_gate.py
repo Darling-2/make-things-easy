@@ -272,6 +272,14 @@ def _validate_new(gate: DecisionGate) -> None:
         raise DecisionGateError(
             "default_option 策略必须声明合法的 default_option 选项，"
             f"现有选项 {gate.option_ids}")
+    if gate.kind == "permission" \
+            and gate.timeout_policy == "default_option" \
+            and gate.default_option == "allow":
+        # 创建者（可能是模型驱动的代码）声明「超时自动批准」即绕过
+        # 人审：permission 类超时只能 hold/escalate/自动 deny。
+        raise DecisionGateError(
+            "permission 类 gate 禁止 default_option=allow"
+            "（超时自动批准绕过人审）；改 hold/escalate 或自动 deny")
     if not (gate.topic or gate.unit_id or gate.task_id):
         raise DecisionGateError(
             "gate 必须绑定被阻塞的 topic/unit/task 至少一个，"
@@ -639,13 +647,18 @@ def _persist_gate_creation(life: Path | None, gate: DecisionGate,
         rotation["_expired_mirrored_sigs"] = [
             t["mirrored_sig"] for t in tombstones
             if t.get("mirrored_sig")]
+        rotation["expired_sigs"] = rotation["_expired_mirrored_sigs"]
         _delete_excess_segments(excess, rotation)
     return {"result": "ok", "gate": gate}, None
 
 
 def _audit_rotated_expirations(life: Path | None, rotation: dict,
                                now: datetime) -> None:
-    """为本次轮转清理掉的 pending gate 写过期审计行。"""
+    """为本次轮转清理掉的 pending gate 写过期审计行并关镜像行。"""
+    for sig in rotation.get("expired_sigs") or []:
+        close_mirrored_row(
+            life, sig, note="decision gate 轮转过期，阻塞解除",
+            who="system", now=now)
     for gid in rotation["expired"]:
         _audit(life, who="system", action="gate_expire_rotation",
                target=gid, result="expired",
@@ -1480,7 +1493,7 @@ def cancel_gate(gate_id: str, *, by: str = "human", reason: str = "",
             # gate 的僵尸卡。
             close_mirrored_row(
                 life, row["mirrored_sig"],
-                note=f"decision gate 已取消：{reason}",
+                note=f"decision gate 已取消：{reason}"[:200],
                 who=by, now=now)
     return _finish(life, out, who=by, action="gate_cancel",
                    target=gate_id, now=now)

@@ -147,6 +147,26 @@ _SENSITIVE_NAMES = {".env", "id_rsa", "id_ed25519", "credentials",
 _SENSITIVE_SUFFIXES = {".pem", ".key", ".p12", ".pfx", ".keystore"}
 
 
+def _is_link(path: Path) -> bool:
+    """symlink 或 Windows junction/reparse point。
+
+    旧版只查 is_symlink：Windows junction 指向 cwd 外时父链检查
+    全过，且无 O_NOFOLLOW 兜底，读写可被引出工作区。
+    """
+    try:
+        if path.is_symlink():
+            return True
+    except OSError:
+        return True
+    is_junction = getattr(path, "is_junction", None)
+    if callable(is_junction):
+        try:
+            return bool(is_junction())
+        except OSError:
+            return True
+    return False
+
+
 def _sensitive_reason(rel: Path) -> str:
     parts = [part.lower() for part in rel.parts]
     if any(part in _SENSITIVE_PARTS for part in parts):
@@ -809,8 +829,8 @@ class ApiAgent:
         cur = cwd
         for part in rel.parts[:-1]:
             cur = cur / part
-            if cur.is_symlink():
-                raise ValueError(f"父目录是符号链接，拒绝写入：{cur}")
+            if _is_link(cur):
+                raise ValueError(f"父目录是链接（symlink/junction），拒绝：{cur}")
 
     def _get_cu(self):
         if self._cu is None:
@@ -867,6 +887,11 @@ class ApiAgent:
 
     def _tool_read_file(self, req: RunRequest, args: dict) -> str:
         path = self._resolve(req, str(args.get("path") or ""))
+        cwd = Path(req.cwd).resolve()
+        block = self._write_block_reason(
+            cwd, path, Path(str(args.get("path") or "")), args.get("path"))
+        if block:
+            return block
         if not path.is_file():
             return f"ERROR: 不是文件：{args.get('path')}"
         flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
@@ -886,15 +911,15 @@ class ApiAgent:
                             arg_path, ) -> str | None:
         """写文件前的 symlink 检查：目标或任一父目录是链接都拒绝。"""
         candidate = raw_path if raw_path.is_absolute() else cwd / raw_path
-        if candidate.is_symlink():
-            return f"ERROR: 目标是符号链接，拒绝写入：{arg_path}"
+        if _is_link(candidate):
+            return f"ERROR: 目标是链接（symlink/junction），拒绝：{arg_path}"
         cur = cwd
         for part in raw_path.parts[:-1]:
             if part in ("..", ".", "/", "\\"):
                 continue
             cur = cur / part
-            if cur.is_symlink():
-                return f"ERROR: 父目录是符号链接，拒绝写入：{arg_path}"
+            if _is_link(cur):
+                return f"ERROR: 父目录是链接（symlink/junction），拒绝：{arg_path}"
         return None
 
     def _tool_write_file(self, req: RunRequest, args: dict) -> str:
@@ -916,8 +941,8 @@ class ApiAgent:
         self._check_parent_chain(cwd, path)
         path.parent.mkdir(parents=True, exist_ok=True)
         self._check_parent_chain(cwd, path)
-        if path.is_symlink():
-            return f"ERROR: 目标是符号链接，拒绝写入：{args.get('path')}"
+        if _is_link(path):
+            return f"ERROR: 目标是链接（symlink/junction），拒绝：{args.get('path')}"
         flags = (os.O_WRONLY | os.O_CREAT | os.O_TRUNC
                  | getattr(os, "O_NOFOLLOW", 0))
         fd = os.open(path, flags, 0o644)
@@ -932,6 +957,11 @@ class ApiAgent:
 
     def _tool_list_dir(self, req: RunRequest, args: dict) -> str:
         path = self._resolve(req, str(args.get("path") or "."))
+        cwd = Path(req.cwd).resolve()
+        block = self._write_block_reason(
+            cwd, path, Path(str(args.get("path") or ".")), args.get("path"))
+        if block:
+            return block
         if not path.is_dir():
             return f"ERROR: 不是目录：{args.get('path')}"
         names = []

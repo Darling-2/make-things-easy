@@ -39,13 +39,21 @@ def _safe_topic_id(topic_id: str) -> bool:
     return not any(ch in value for ch in ("/", "\\", "\x00"))
 
 
-def submit(goal: str, message_id: str, context_id: str = "") -> dict:
-    """messageId 作幂等 request_id 提交外部任务，返回 SubmitResult dict。"""
+def submit(goal: str, message_id: str, context_id: str = "",
+           principal: str = "") -> dict:
+    """messageId 作幂等 request_id 提交外部任务，返回 SubmitResult dict。
+
+    幂等键与任务归属都绑 principal（gateway 由 token 指纹派生，
+    不可伪造）：旧版 messageId 全局键可被预占/跨主体重放读结果，
+    submitted_by 写死 "a2a" 使任一 operate 可读/取消全部 Topic。
+    """
     from agent_stack.flow import delivery_dispatch as DD
     note = f"a2a contextId={context_id[:200]}" if context_id else ""
+    owner = principal or "a2a"
+    request_id = f"{owner}:{message_id}" if principal else message_id
     try:
         result = DD.submit_external(
-            goal, submitted_by="a2a", request_id=message_id, note=note)
+            goal, submitted_by=owner, request_id=request_id, note=note)
         return result.to_dict()
     except Exception as exc:  # noqa: BLE001  # noqa: swallow（提交异常转成回调失败结果，由协议层回 JSON-RPC 错误，不让网关线程抛裸栈）
         return {"ok": False, "topic": "",
@@ -79,18 +87,37 @@ def _topic_view(topic, store) -> dict:
             "message": "; ".join(parts), "artifacts": artifacts}
 
 
-def task_view(topic_id: str) -> dict | None:
-    """按 task id（= topic 名）读任务视图；不存在返回 None。"""
+def _owned(topic, principal: str, admin: bool) -> bool:
+    if admin:
+        return True
+    owner = str(getattr(getattr(topic, "tag", None), "submitted_by", "")
+                or "")
+    return owner == (principal or "a2a")
+
+
+def task_view(topic_id: str, principal: str = "",
+              admin: bool = False) -> dict | None:
+    """按 task id 读任务视图；不存在或非本人任务都返回 None（同形）。"""
     if not _safe_topic_id(topic_id):
         return None
     store = TopicStore()
     if not store.exists(topic_id):
         return None
-    return _topic_view(store.load(topic_id), store)
+    topic = store.load(topic_id)
+    if not _owned(topic, principal, admin):
+        return None
+    return _topic_view(topic, store)
 
 
-def cancel(topic_id: str) -> dict:
-    """CancelTask → 复用控制台 close 动作（outcome=cancelled + 收口）。"""
+def cancel(topic_id: str, principal: str = "",
+           admin: bool = False) -> dict:
+    """CancelTask → 复用控制台 close 动作（outcome=cancelled + 收口）。
+
+    非本人任务与不存在同形拒绝，不泄漏存在性。
+    """
+    if task_view(topic_id, principal, admin) is None:
+        return {"ok": False, "not_cancelable": False,
+                "error": "task not found"}
     from agent_stack.apps import console as CONSOLE
     try:
         result = CONSOLE.action(
@@ -106,11 +133,14 @@ def cancel(topic_id: str) -> dict:
 
 
 def list_tasks(*, context_id: str = "", state: str = "",
-               limit: int = 50, offset: int = 0) -> dict:
-    """ListTasks 后端：按更新时间倒序列出 Topic（contextId=task id）。"""
+               limit: int = 50, offset: int = 0,
+               principal: str = "", admin: bool = False) -> dict:
+    """ListTasks 后端：只列本人提交的 A2A 任务（admin 全列）。"""
     store = TopicStore()
     rows = []
     for topic in store.list():
+        if not _owned(topic, principal, admin):
+            continue
         if context_id and topic.name != context_id:
             continue
         canonical = A2AS.state_for_topic(topic.phase, topic.terminal_outcome)
@@ -124,12 +154,17 @@ def list_tasks(*, context_id: str = "", state: str = "",
             "total": total}
 
 
-def jsonrpc_response(payload: Any,
-                     version_header: str = "") -> tuple[dict, list[tuple[str, str]]]:
+def jsonrpc_response(payload: Any, version_header: str = "",
+                     principal: str = "",
+                     admin: bool = False) -> tuple[dict, list[tuple[str, str]]]:
     """gateway POST /v1/a2a 入口：返回 (JSON-RPC 响应对象, 响应头列表)。"""
     response = A2AS.handle_jsonrpc(
-        payload, submit=submit, load_task=task_view, cancel=cancel,
-        list_tasks=list_tasks)
+        payload,
+        submit=lambda g, m, c="": submit(g, m, c, principal),
+        load_task=lambda t: task_view(t, principal, admin),
+        cancel=lambda t: cancel(t, principal, admin),
+        list_tasks=lambda **kw: list_tasks(
+            principal=principal, admin=admin, **kw))
     method = str(payload.get("method") or "") if isinstance(payload, dict) else ""
     header_version = str(version_header or "").strip()
     v1 = A2AS.is_v1_method(method) or header_version.startswith("1.")

@@ -161,7 +161,8 @@ def post_json(endpoint: str, payload: dict, *, headers: dict | None = None,
     stall_s = _resolve_stall_s(stall_s)
     started = time.monotonic()
     try:
-        with urllib.request.urlopen(request, timeout=timeout) as resp:
+        from agent_stack.ports.httpguard import urlopen_no_redirect
+        with urlopen_no_redirect(request, timeout=timeout) as resp:
             status = int(getattr(resp, "status", 0) or 0)
             ctype = ""
             try:

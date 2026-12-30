@@ -343,7 +343,12 @@ def append_ledger_line(path: Path | str, line: str, *,
         info.update(_rotate(target, cfg))
         info["config_error"] = cfg["error"]
         info["rotation_enabled"] = cfg["enabled"]
-    with open(target, "a", encoding="utf-8") as f:
+    from agent_stack.ports.obslog import open_secure_append
+    # 现役段是运维符号链接（指向大盘）时跟随到目标再安全追加；
+    # 轮转本身对符号链接仍拒绝（见 _rotate）。植入链接的风险由
+    # 目录权限承担，与旧版 append 语义一致。
+    _dest = target.resolve() if target.is_symlink() else target
+    with open_secure_append(_dest) as f:
         f.write(line if line.endswith("\n") else line + "\n")
         if fsync:
             f.flush()

@@ -466,7 +466,13 @@ class SubprocessExec:
         tmo = self._resolve_timeout(timeout)
         argv, popen_argv = _exec_argv(cmd, shell)
         t0 = time.time()
-        full_env = {**os.environ, **(env or {})}
+        # exact_env=True：env 即完整环境，不合并宿主（模型产出的
+        # verify 命令走这条，宿主密钥不进子进程）。默认合并保持
+        # 控制面自用调用（git 等）行为不变。
+        if _compat.pop("exact_env", False):
+            full_env = dict(env or {})
+        else:
+            full_env = {**os.environ, **(env or {})}
         plan, limit_warnings = _limit_context()
         p, err_result = self._popen(
             argv, popen_argv, shell=shell, cwd=cwd, env=full_env,

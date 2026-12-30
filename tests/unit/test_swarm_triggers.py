@@ -82,7 +82,7 @@ check("触发源重名当场炸", isinstance(_raises(lambda: TR.load_triggers(du
                                      TR.TriggerError))
 good = TMP / "triggers.json"
 good.write_text(json.dumps({"triggers": [
-    {"name": "ci", "kind": "webhook"},
+    {"name": "ci", "kind": "webhook", "allow_unsigned": True},
     {"name": "off-one", "kind": "webhook", "enabled": False}]}),
     encoding="utf-8")
 loaded = TR.load_triggers(good)
@@ -95,7 +95,7 @@ check("定时缺模板当场炸", isinstance(
     TR.TriggerError))
 
 print("\n[B] 四类归一化")
-wh = TR.TriggerConfig(name="ci", kind="webhook")
+wh = TR.TriggerConfig(name="ci", kind="webhook", allow_unsigned=True)
 req = TR.normalize_webhook(wh, {"id": "evt-1", "title": "CI 红了",
                                 "body": "修复 test_x 的失败", "sender": "ci-bot"})
 check("webhook 归一化字段", req.goal.startswith("CI 红了")
@@ -117,7 +117,7 @@ check("间隔到期判定", TR.is_due(sch, last_run=None, now=now)
       and TR.is_due(sch, last_run=now - timedelta(days=2), now=now))
 
 gh = TR.TriggerConfig(name="repo-issues", kind="github_issue",
-                      labels=("agent-stack",))
+                      labels=("agent-stack",), allow_unsigned=True)
 payload = {"action": "opened", "delivery_id": "d-1",
            "issue": {"number": 7, "title": "导出按钮没反应",
                      "body": "点击后无响应，需要修复并补测试",

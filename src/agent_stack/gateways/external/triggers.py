@@ -275,6 +275,11 @@ def _validate_trigger_kind_signature(cfg: "TriggerConfig") -> None:
             f"触发源 {cfg.name!r} signature_scheme 未知："
             f"{cfg.signature_scheme!r}"
             f"（可选 {' / '.join(SIGNATURE_SCHEMES)}，空=通用）")
+    if cfg.kind in (WEBHOOK, GITHUB_ISSUE) and cfg.enabled \
+            and not cfg.secret_env and not cfg.allow_unsigned:
+        raise TriggerError(
+            f"触发源 {cfg.name!r} kind={cfg.kind} 未配 secret_env，"
+            "拒绝无签名受理（确为可信内网请显式 allow_unsigned=true）")
     if cfg.signature_scheme and not cfg.secret_env:
         raise TriggerError(
             f"触发源 {cfg.name!r} 声明了 signature_scheme="
@@ -342,6 +347,10 @@ class TriggerConfig:
     #: webhook HMAC 密钥所在环境变量名；空 = 不验签（仅限内网自用，
     #: 配置里写明才生效，缺省不自动开）。
     secret_env: str = ""
+    #: 显式允许无签名 webhook（仅限可信内网自用）。默认 False：
+    #: webhook/github_issue 无 secret_env 配置期拒绝——旧版无
+    #: secret 默认不验签，未鉴权即可建 topic 驱动 agent 烧配额。
+    allow_unsigned: bool = False
     #: 签名变体 github/slack/linear；空 = 通用 HMAC。声明 scheme
     #: 必须同时配 secret_env，且只对 webhook/github_issue 有意义。
     signature_scheme: str = ""
@@ -476,6 +485,7 @@ def _build_trigger_config(row: dict) -> TriggerConfig:
         enabled=bool(row.get("enabled", True)),
         goal_template=_text(row.get("goal_template")),
         secret_env=_text(row.get("secret_env")),
+        allow_unsigned=row.get("allow_unsigned") is True,
         signature_scheme=_text(row.get("signature_scheme")),
         slack_events=_parse_event_switch(
             row, "slack_events", SLACK_EVENT_TYPES,
@@ -1080,7 +1090,7 @@ def verify_webhook_signature(cfg: TriggerConfig, body: bytes,
                              now: float | None = None) -> bool:
     """HMAC-SHA256 验签，按 cfg.signature_scheme 分变体。
 
-    未配 secret_env 且未声明 scheme → True（配置显式选择不验）；
+    未配 secret_env → 仅 allow_unsigned 显式声明时 True；
     其余一切缺失/形状不符/时间窗外 → False（fail-closed），
     密钥只从环境变量读。`timestamp` 是 Slack 的
     X-Slack-Request-Timestamp 原始头值；`now` 为 epoch 秒
@@ -1090,7 +1100,7 @@ def verify_webhook_signature(cfg: TriggerConfig, body: bytes,
     不跨变体兜底认。
     """
     if not cfg.secret_env and not cfg.signature_scheme:
-        return True
+        return bool(cfg.allow_unsigned)
     secret = os.environ.get(cfg.secret_env, "") if cfg.secret_env else ""
     sig = _clean(signature)
     raw = body or b""
@@ -1276,8 +1286,7 @@ def dispatch_event(cfg: TriggerConfig, payload: dict | None = None, *,
     异常 error 后原样抛出。账本写失败抛 OSError（受理已建
     topic 时对面重试靠幂等键落回，不重复建账）。
     """
-    if cfg.kind in (WEBHOOK, GITHUB_ISSUE) and \
-            (cfg.secret_env or cfg.signature_scheme):
+    if cfg.kind in (WEBHOOK, GITHUB_ISSUE):
         raw = body or json.dumps(payload or {}, ensure_ascii=False,
                                  sort_keys=True).encode("utf-8")
         if not verify_webhook_signature(cfg, raw, signature,

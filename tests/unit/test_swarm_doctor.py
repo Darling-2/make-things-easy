@@ -47,7 +47,8 @@ def main() -> int:
           sw["guardrails"]["effective"] == "output,input")
     check("面板默认 off", sw["checker_panel"]["effective"] == "off"
           and sw["f1_panel"]["effective"] == "off")
-    check("truthy 类默认关", sw["decision_gate"]["effective"] is False
+    check("decision_gate 默认开、其余 truthy 类默认关",
+          sw["decision_gate"]["effective"] is True
           and sw["tool_approval"]["effective"] is False
           and sw["a2a_delegate"]["effective"] is False)
     check("comm_flows 未声明不启用",
@@ -103,7 +104,7 @@ def main() -> int:
                   and c["level"] == "ok" for c in cfg.values()))
         # ── 配置存在真校验计数 ──
         (cfg_dir / "triggers.json").write_text(json.dumps(
-            {"triggers": [{"name": "ci", "kind": "webhook"}]}),
+            {"triggers": [{"name": "ci", "kind": "webhook", "allow_unsigned": True}]}),
             encoding="utf-8")
         (cfg_dir / "a2a-delegates.json").write_text(json.dumps(
             {"delegates": [{"name": "r",

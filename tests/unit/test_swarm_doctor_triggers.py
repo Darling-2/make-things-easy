@@ -141,7 +141,7 @@ def main() -> int:
 
         # ── 未验签 HTTP 源 + 非 HTTP 声明 secret + schedule 无时隙 ──
         _write_triggers(cfg_dir, [
-            {"name": "open-hook", "kind": "webhook"},
+            {"name": "open-hook", "kind": "webhook", "allow_unsigned": True},
             {"name": "nightly", "kind": "schedule",
              "goal_template": "夜间审计跑全量回归",
              "secret_env": "MY_UNUSED_SECRET"},

@@ -61,6 +61,10 @@ _DIFF_SENSITIVE_KEY = re.compile(
     r"secret|token|password|passwd|credential|api[_-]?key"
     r"|authorization|private[_-]?key", re.IGNORECASE)
 _DIFF_PATH = re.compile(r"(?:~|/[\w.\-]+)(?:/[\w.\-]+)+/?")
+# Windows/UNC 绝对路径（旧版只认 POSIX 形，C:\Users\<名>\… 原样进 diff）。
+_DIFF_WIN_PATH = re.compile(
+    r"[A-Za-z]:(?:\\[\w.\-\[\]]+)+\\?"
+    r"|\\\\[\w.\-]+(?:\\[\w.\-]+)+\\?")
 _LEVEL_RANK = {"ok": 0, "warn": 1, "error": 2}
 
 
@@ -68,6 +72,9 @@ def _diff_text(value: str) -> str:
     """diff 自由文本脱敏：密钥打码 + 绝对路径只留末段 + 截断。"""
     from agent_stack.ports.obslog import redact
     out = redact(str(value))
+    out = _DIFF_WIN_PATH.sub(
+        lambda m: "…\\" + m.group(0).rstrip("\\").rsplit("\\", 1)[-1],
+        out)
     out = _DIFF_PATH.sub(
         lambda m: "…/" + m.group(0).rstrip("/").rsplit("/", 1)[-1],
         out)
@@ -82,8 +89,15 @@ def _diff_value(key: str, value):
             or isinstance(value, (int, float)):
         return value
     if isinstance(value, str):
-        if _DIFF_SENSITIVE_KEY.search(key) and not key.endswith(
-                ("_env", "_name")):
+        if _DIFF_SENSITIVE_KEY.search(key):
+            # *_env/*_name 豁免只认「值确实是变量名/标识符」：值若是
+            # 密钥本身（长随机串/带符号）仍脱敏，不按后缀无条件放行。
+            if key.endswith("_env") and re.fullmatch(
+                    r"[A-Z][A-Z0-9_]{0,63}", value):
+                return _diff_text(value)
+            if key.endswith("_name") and re.fullmatch(
+                    r"[\w.\-]{1,64}", value):
+                return _diff_text(value)
             return "[已脱敏]"
         return _diff_text(value)
     if isinstance(value, dict):

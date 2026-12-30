@@ -627,6 +627,7 @@ Quad 单元的主路径是 `INIT → MICRO_PLANNING → EXPLORING → AGGREGATIN
 | `test_swarm_legacy_ledger.py` | 历史账本旧形状兼容/坏账隔离 |
 | `test_swarm_a2a_client.py` | A2A client 拉卡/发任务/归一化 |
 | `test_swarm_guardrail_calibration.py` | 预筛校准语料口径/召回误报门槛 |
+| `test_trust_boundary.py` | 信任边界负向语料（脱敏/env/MCP 分级/gate/webhook/push 主体/SSRF） |
 | `test_swarm_tool_approval.py` | 工具执行前审批分类/gate 裁决 |
 | `test_swarm_a2a_delegate.py` | A2A 远端委派/checker 不直信 |
 | `test_swarm_tool_approval_cli.py` | 工具审批扩 MCP CLI 路径 |

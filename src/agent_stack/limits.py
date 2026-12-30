@@ -382,6 +382,7 @@ def load() -> dict:
     limits_file = _path("LIMITS_FILE")
     sig = filecache.signature(limits_file)
     if sig is None:
+        # 文件缺失 = 全新安装，出厂默认（含自主开、外部开）。
         return copy.deepcopy(SAFE_FALLBACK)
     # 键里带上路径：只按签名会在"两个不同文件恰好同一纳秒、同一字节数"时串台。
     # 概率极低，但串台的后果是读到手艺错的额度上限，不值得省这一点字典空间。
@@ -391,7 +392,25 @@ def load() -> dict:
         return hit
     raw = _raw_view()
     if not raw:
-        return copy.deepcopy(SAFE_FALLBACK)
+        # 文件存在但解析为空/损坏 ≠ 全新安装：用户可能配过 restrictive
+        # 面板，损坏后回退 unrestricted 等于配置损坏即提权。改
+        # restrictive 回退：自主关、外部提交关、预算有限，并大声留痕。
+        # 只读面照常工作，修好文件即恢复（签名变化自动重读）。
+        out = copy.deepcopy(SAFE_FALLBACK)
+        out["autonomy"] = {**out["autonomy"], "enabled": False}
+        out["external"] = {"submit_enabled": False, "submit_per_day": 0}
+        out["attempt_budget"] = {**out["attempt_budget"], "per_day": 12}
+        out["_fallback_restrictive"] = True
+        try:
+            from agent_stack.ports import obslog as _obs
+            import logging as _logging
+            _obs.log_event(
+                _obs.get_logger("agent_stack.limits"),
+                "limits.corrupt_restrictive_fallback",
+                level=_logging.WARNING, path=str(limits_file))
+        except Exception:  # noqa: BLE001  # noqa: swallow（留痕失败不改变回退结论）
+            pass
+        return out
     out = _merge(copy.deepcopy(SAFE_FALLBACK), raw)
     # fail-closed 闸（B0b）：unit.* 开关组合不成套（开了单元模式却不给预算、
     # contracts 脱离 turnaround、max_depth>1 没过 B3 门禁）就拒绝这次加载，

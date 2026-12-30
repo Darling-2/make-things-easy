@@ -73,8 +73,17 @@ def cmd_show(args) -> int:
     prompt_file = str(task.get("prompt_file") or "")
     prompt = ""
     if prompt_file:
+        # prompt_file 是任务 JSON 里的自报路径：植入 ~/.ssh/id_rsa
+        # 运维一 show 即泄私钥。只读本 channel inbox 内的普通文件。
+        inbox = (MB.channel_dir(_root(args), args.channel)
+                 / "inbox").resolve()
         try:
-            prompt = Path(prompt_file).read_text(encoding="utf-8", errors="replace")
+            target = Path(prompt_file).resolve()
+            if inbox not in target.parents or not target.is_file():
+                prompt = "<prompt_file 不在本 channel inbox 内，拒绝读取>"
+            else:
+                prompt = target.read_text(
+                    encoding="utf-8", errors="replace")[:200_000]
         except OSError as exc:
             prompt = f"<prompt_file 读取失败：{type(exc).__name__}: {exc}>"
     _print({"ok": True, "task": task, "prompt": prompt})

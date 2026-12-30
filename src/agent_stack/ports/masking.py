@@ -49,32 +49,37 @@ def default_key() -> bytes:
 
 
 # ── 高置信模式 ────────────────────────────────────────────────
+# 键名/厂商前缀形状与 obslog.redact 单一来源（曾各维护一份、env 名形
+# 两边同漏 OPENAI_API_KEY/DASH_TOKEN/GATEWAY_KEY）。
+from agent_stack.ports.obslog import SECRET_KEY_PATTERN, VENDOR_TOKEN_PATTERN
+
 _PEM_RE = re.compile(
-    r"-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z ]*PRIVATE KEY-----")
+    r"-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?"
+    r"(?:-----END [A-Z ]*PRIVATE KEY-----|(?=\n[ \t]*\n)|$)")
 _AUTH_RE = re.compile(
     r"(?i)(\bauthorization\s*[:=]\s*[\"']?(?:bearer|basic|token)\s+)([^\s\"',;]+)")
+_BEARER_RE = re.compile(
+    r"(?i)(\b(?:bearer|basic)\s+)([A-Za-z0-9._~+/=-]{8,})")
 _COOKIE_RE = re.compile(
     r"(?im)^([ \t]*[\"']?(?:set-)?cookie[\"']?\s*[:=]\s*)([^\r\n]+)")
-_SECRET_KEY = (
-    r"api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|"
-    r"id[_-]?token|client[_-]?secret|private[_-]?key|password|passwd|"
-    r"secret|token|x-api-key|x-auth-token")
-_KV_QUOTED_RE = re.compile(
-    r"(?i)([\"']?(?:" + _SECRET_KEY + r")[\"']?\s*[:=]\s*[\"'])"
-    r"([^\"']*)([\"'])")
+_KV_QUOTED_RES = (
+    re.compile(
+        r"(?i)([\"'](?:" + SECRET_KEY_PATTERN + r")[\"']\s*[:=]\s*[\"'])"
+        r"([^\"']*)([\"'])"),
+    re.compile(
+        r"(?i)(?<![A-Za-z0-9_-])((?:" + SECRET_KEY_PATTERN
+        + r")\s*[:=]\s*[\"'])([^\"']*)([\"'])"),
+)
 _KV_BARE_RE = re.compile(
-    r"(?i)\b((?:" + _SECRET_KEY + r")\s*[:=]\s*)([^\s\"',;}\]&]+)")
+    r"(?i)(?<![A-Za-z0-9_-])((?:" + SECRET_KEY_PATTERN
+    + r")\s*[:=]\s*)([^\s\"',;}\]&]+)")
 _QUERY_RE = re.compile(
     r"(?i)([?&](?:api[_-]?key|access[_-]?token|auth[_-]?token|token|key|"
     r"secret|password|auth|signature|sig)=)([^&#\s\"']+)")
 _DSN_RE = re.compile(r"(?i)\b([a-z][a-z0-9+.-]*://[^/\s:@\"']+:)([^@\s/\"']+)(@)")
 _JWT_RE = re.compile(
     r"\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b")
-_VENDOR_RE = re.compile(
-    r"\b(?:sk-[A-Za-z0-9_-]{8,}|ghp_[A-Za-z0-9]{8,}|"
-    r"github_pat_[A-Za-z0-9_]{8,}|AKIA[0-9A-Z]{12,}|"
-    r"xox[baprs]-[A-Za-z0-9-]{10,}|AIza[0-9A-Za-z_-]{20,}|"
-    r"glpat-[A-Za-z0-9_-]{16,}|npm_[A-Za-z0-9]{20,})\b")
+_VENDOR_RE = re.compile(r"\b" + VENDOR_TOKEN_PATTERN + r"\b")
 _EMAIL_RE = re.compile(
     r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,}\b")
 _CARD_RE = re.compile(r"(?<!\d)(?:\d[ -]?){12,18}\d(?!\d)")
@@ -165,6 +170,7 @@ class Masker:
             return m.group(1) + self._sub_value("COOKIE", val)
 
         out = _AUTH_RE.sub(_auth, out)
+        out = _BEARER_RE.sub(_auth, out)
         out = _COOKIE_RE.sub(_cookie, out)
 
         def _kv_quoted(m):
@@ -191,7 +197,8 @@ class Masker:
                 return m.group(0)
             return m.group(1) + self._sub_value("PASSWORD", val) + m.group(3)
 
-        out = _KV_QUOTED_RE.sub(_kv_quoted, out)
+        for _pat in _KV_QUOTED_RES:
+            out = _pat.sub(_kv_quoted, out)
         out = _KV_BARE_RE.sub(_kv_bare, out)
         out = _QUERY_RE.sub(_query, out)
         out = _DSN_RE.sub(_dsn, out)

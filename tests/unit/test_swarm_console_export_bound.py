@@ -81,7 +81,10 @@ def make_junk(directory: Path, name: str, mtime: float) -> Path:
     return path
 
 
-views_text = VIEWS.read_text(encoding="utf-8")
+# 实现已拆至 views_doctor/views_overview/views_contract，接线锚点读四文件拼接
+views_text = "".join((VIEWS.parent / _n).read_text(encoding="utf-8")
+                 for _n in ("views.py", "views_doctor.py",
+                            "views_overview.py", "views_contract.py"))
 html_text = HTML.read_text(encoding="utf-8")
 print("[A] 接线：有界窗口 + dashboard truncated 渲染")
 check("视图有扫描上限常量与 truncated 口径",

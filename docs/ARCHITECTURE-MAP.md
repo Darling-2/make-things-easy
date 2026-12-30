@@ -102,7 +102,7 @@ contracts → ports → runtime → gateways → agents → flow → apps
 | `runtime/capacity.py` / `admission.py` | 并发/内存准入 |
 | `runtime/capability_host.py` | 外部能力绑定宿主（Magpie/Orca 等）：三模式解析、探活与缓存、降级原因、不可信任务拒绝；只负责“谁提供能力”，不替业务执行 |
 | `flow/unit_aggregation.py` / `unit_acceptance.py` | 单元聚合、验收剧本 |
-| `flow/merged_verify.py` / `final_verify.py` | 合并后复验、最终验收 |
+| `flow/final_verify.py` | 最终验收（合并后复验在 quad_runner 家族内） |
 
 ### 交付面
 

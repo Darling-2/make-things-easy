@@ -161,10 +161,6 @@ def _unknown_memory(source: str, reason: str) -> MemoryReading:
     return MemoryReading(None, None, source, reason)
 
 
-def _unknown_cpu(source: str, reason: str) -> CpuReading:
-    return CpuReading(None, source, reason)
-
-
 def linux_memory_from_text(text: str) -> MemoryReading:
     info: dict[str, int] = {}
     try:

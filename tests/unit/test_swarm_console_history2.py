@@ -91,7 +91,10 @@ def legacy(level: str, warnings: list) -> dict:
             "warnings": warnings}
 
 
-views_text = VIEWS.read_text(encoding="utf-8")
+# 实现已拆至 views_doctor/views_overview/views_contract，接线锚点读四文件拼接
+views_text = "".join((VIEWS.parent / _n).read_text(encoding="utf-8")
+                 for _n in ("views.py", "views_doctor.py",
+                            "views_overview.py", "views_contract.py"))
 print("[A] 接线：单一事实源，无第二套读法")
 check("doctor_history_view 调 history_trend 窗口读法",
       "root, limit=_DOCTOR_HISTORY_WINDOW" in views_text)

@@ -128,6 +128,8 @@ class _Connection:
         self._lines: queue.Queue = queue.Queue()
         self._stderr: list[str] = []
         self.events: list[dict] = []
+        self.output_chunks: list[dict] = []
+        self.events_dropped = 0
         self.rejected_methods: list[str] = []
         self._reader = threading.Thread(
             target=self._read_stdout, daemon=True)
@@ -237,10 +239,19 @@ class _Connection:
                 self._handle_server_request(msg)
                 continue
             if msg.get("method") == "session/update":
-                if collect and len(self.events) < _MAX_EVENTS:
+                if collect:
                     update = (msg.get("params") or {}).get("update") or {}
                     if isinstance(update, dict):
-                        self.events.append(update)
+                        # 输出 chunk 是交付物本身，永不因诊断事件上限被丢；
+                        # 上限只约束诊断事件表（tool/plan/usage 等）。
+                        if update.get("sessionUpdate") in (
+                                "agent_message_chunk",
+                                "agent_thought_chunk"):
+                            self.output_chunks.append(update)
+                        elif len(self.events) < _MAX_EVENTS:
+                            self.events.append(update)
+                        else:
+                            self.events_dropped += 1
                 continue
             if msg.get("id") == req_id:
                 if isinstance(msg.get("error"), dict):
@@ -450,12 +461,30 @@ class AcpDriver:
                     raise AcpError("session/new 未返回 sessionId")
                 meta["session_models"] = created.get("models") or {}
                 meta["session_modes"] = created.get("modes") or {}
+                meta["session_config_options"] = \
+                    created.get("configOptions") or []
             meta["resumed"] = resumed
             model = req.model or self.default_model
             if model:
+                # Alma 实证：新 agent 只认 session/set_config_option 的
+                # category=model 选项，session/set_model 是 legacy 不稳定面。
+                # 优先已声明的 config option，其次 legacy set_model。
+                config_id = ""
+                for opt in meta.get("session_config_options") or []:
+                    if isinstance(opt, dict) and \
+                            opt.get("category") == "model" and opt.get("id"):
+                        config_id = str(opt["id"])
+                        break
                 try:
-                    conn.request("session/set_model", {
-                        "sessionId": session_id, "modelId": model})
+                    if config_id:
+                        conn.request("session/set_config_option", {
+                            "sessionId": session_id,
+                            "configId": config_id, "value": model})
+                        meta["model_set_via"] = "config_option"
+                    else:
+                        conn.request("session/set_model", {
+                            "sessionId": session_id, "modelId": model})
+                        meta["model_set_via"] = "set_model"
                     meta["model_set"] = model
                 except AcpError as exc:
                     # 模型没设上必须显形，不能假装用了指定模型。
@@ -491,7 +520,7 @@ class AcpDriver:
         chunks, thoughts, tool_calls, files = [], [], [], []
         plan = None
         context_used = None
-        for update in conn.events:
+        for update in conn.output_chunks + conn.events:
             kind = str(update.get("sessionUpdate") or "")
             if kind == "agent_message_chunk":
                 chunks.append(_text_of(update.get("content")))
@@ -524,7 +553,8 @@ class AcpDriver:
             "rejected_client_methods": list(conn.rejected_methods),
             "context_used": context_used,
             "usage_known": bool(tin or tout),
-            "thought_chars": sum(len(t) for t in thoughts)})
+            "thought_chars": sum(len(t) for t in thoughts),
+            "diagnostic_events_dropped": conn.events_dropped})
         if plan is not None:
             meta["plan"] = plan
         elapsed = round(time.time() - started, 1)

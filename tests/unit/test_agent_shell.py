@@ -376,43 +376,52 @@ def test_api_agent_run_command_sandboxed(tmp: Path) -> None:
                    or "Windows 安全策略拒绝" in tool_text
                    or "被硬黑名单拒绝" in tool_text)
         if refused:
-            # 无 bwrap / Windows 安全策略拒绝时 fail-closed：命令不跑、
+            # 原生沙箱不可用或 Windows 安全策略拒绝时 fail-closed：命令不跑、
             # workspace 无产物、secret 更不可见——拒绝本身就是正确结果。
             check("网络未隔离或安全策略拒绝时无产物",
                   not (ws / "made.txt").exists(), tool_text[:200])
+            if not SB.available():
+                check("无原生沙箱时明确拒绝执行",
+                      "沙箱降级" in tool_text or "命令未执行" in tool_text,
+                      tool_text[:200])
         else:
             check("命令真跑了", "marker" in tool_text, tool_text[:200])
             check("workspace 内可写", (ws / "made.txt").exists())
-        if SB.BWRAP:
-            check("宿主 secret 路径不可见",
-                  "HOSTSECRET" not in tool_text, tool_text[:200])
-        else:
-            # 无 bwrap 且未显式 opt-in：默认 fail-closed 拒绝执行（"命令未执行"），
-            # 不再走"降级标注后照跑"；Windows 额外有命令白名单拒绝分支。
-            check("无 bwrap 时明确标注降级或拒绝执行",
-                  "沙箱降级" in tool_text or "命令未执行" in tool_text
-                  or "Windows 安全策略拒绝" in tool_text, tool_text[:200])
+            if SB.available():
+                check("宿主 secret 路径不可见",
+                      "HOSTSECRET" not in tool_text, tool_text[:200])
+            else:
+                check("无原生沙箱时明确标注降级",
+                      "沙箱降级" in tool_text, tool_text[:200])
 
-        # 负向：没装 bwrap → 降级事件 + 结果标注，不假装已隔离
+        # 负向：原生沙箱后端不可用（平台无关模拟）→ 拒绝执行 + 降级事件
         before = obslog.counters().get(
             "agent_stack_sandbox_api_agent_degraded_total", 0)
-        with patch.object(SB, "BWRAP", None):
+        with patch.object(SB, "wrap",
+                          side_effect=SB.SandboxUnavailable("测试模拟无原生沙箱")):
             out = agent._tool(RunRequest(role="executor", prompt="x",
                                          cwd=ws),
                               "run_command", {"command": "echo hi"})
-        check("无沙箱默认拒绝执行", "命令未执行" in out, out)
+        check("无原生沙箱默认拒绝执行", "命令未执行" in out, out)
         after = obslog.counters().get(
             "agent_stack_sandbox_api_agent_degraded_total", 0)
         check("降级事件计数 +1", after == before + 1, f"{before}->{after}")
 
-        # 负向：workspace 为根目录 → 沙箱拒绝，命令不执行
-        with patch.object(SB, "BWRAP", "/usr/bin/bwrap"), \
-                patch.dict(os.environ, {SB.SANDBOXED_ENV: ""}):
-            os.environ.pop(SB.SANDBOXED_ENV, None)
+        # 负向：workspace 为盘根/根目录 → 沙箱拒绝，命令不执行（三平台同口径）。
+        # POSIX 上 wrap 抛 SandboxUnavailable，api_agent 转成 ERROR 字符串；
+        # Windows 盘根在 build_spec 阶段抛 WindowsSandboxError，而 api_agent
+        # 当前只捕获 SandboxUnavailable（src 待统一成 ERROR 工具结果）。
+        # 两种形态都必须证明“命令未执行、拒绝被上报”，不允许静默成功。
+        try:
             out = agent._tool(RunRequest(role="executor", prompt="x",
                                          cwd=Path("/")),
                               "run_command", {"command": "echo hi"})
-        check("沙箱拒绝时不执行", out.startswith("ERROR: 沙箱不可用"), out)
+            refused = isinstance(out, str) and out.startswith("ERROR")
+        except Exception as exc:  # noqa: BLE001  # Windows 抛沙箱拒绝异常
+            out = f"{type(exc).__name__}: {exc}"
+            refused = ("Sandbox" in type(exc).__name__
+                       or "盘根" in str(exc) or "根目录" in str(exc))
+        check("沙箱拒绝时不执行", refused, str(out))
     finally:
         server.shutdown()
         server.server_close()
@@ -456,6 +465,10 @@ def test_windows_command_guard() -> None:
 def test_exec_nproc_limit() -> None:
     """exec 子进程 NPROC 上限：默认不能低于现代桌面已有线程数（否则 fork 即 EAGAIN）。"""
     import os
+    if os.name == "nt":
+        print("  – NPROC rlimit 是 POSIX 能力：Windows 无 resource.RLIMIT_NPROC"
+              "（Job Object 并发上限在 sandbox_windows 的单测覆盖）")
+        return
     import resource
     from unittest.mock import patch
     from agent_stack.ports import exec as PEXEC

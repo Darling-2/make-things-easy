@@ -27,7 +27,9 @@ topic。而"别让两个同时跑"原先只写在 `systemd/agent-flow.service` �
      退化成 current**——2026-11-04 那次切换就是被一个跑着旧代码的看门狗在
      1 秒内撤销的，而当时 `git diff` 干净、md5 一致、全量测试全绿。
 
-需要 `fcntl`，只能在 Linux 上跑真判定；非 Linux 打印原因后以 0 退出。
+租约使用 POSIX `fcntl.flock`，因此在 Linux 与 macOS 上都可真实运行；
+Windows 仍由文件锁端口的平台实现决定。systemd 命令全部通过注入的假
+runner 验证，不依赖本机用户总线。
 """
 
 from __future__ import annotations
@@ -41,11 +43,6 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent.parent
 sys.path.insert(0, str(ROOT / "src"))
-
-if not sys.platform.startswith("linux"):
-    print("跳过 test_engine：租约用 fcntl.flock，Windows/mac 上只能验一半。"
-          "真判定在设备上跑。")
-    sys.exit(0)
 
 from agent_stack.ops import engine as EN                                # noqa: E402
 
@@ -320,6 +317,12 @@ WD = EN.WATCHDOG_UNIT
 proc = Path(tempfile.mkdtemp(prefix="engine-proc-"))
 scr = Path(tempfile.mkdtemp(prefix="engine-scr-")) / "supervisor.py"
 scr.write_text("# 单元 ExecStart 指着的脚本\n", encoding="utf-8")
+# 合成 /proc 替身是纯文件（fake_proc 按 HZ 写 tick），在 Windows 上也能读；
+# 唯一的 POSIX 依赖是 os.sysconf 取时钟滴答。Windows 没有该调用，这里补一个
+# 与 fake_proc 写入口径一致的只读常量桩（不改变被测的 mtime↔年龄判定）。
+# 真实 Windows 进程年龄在 src 里没有 /proc/ps 兜底，见本节约末的契约断言。
+if not hasattr(os, "sysconf"):
+    os.sysconf = lambda name: 100 if name == "SC_CLK_TCK" else 0  # noqa: E731
 HZ = os.sysconf("SC_CLK_TCK")
 NOW = 1700000000.0          # 固定的"现在"：断言不许跟着墙钟漂
 
@@ -397,6 +400,17 @@ r = EN.running_stale(WD, run=fake_show(4242, DUMP),
                      proc=Path(tempfile.mkdtemp(prefix="engine-empty-")), now=NOW)
 check("/proc 里没有这个 pid → unknown，绝不退化成 current",
       r["state"] == "unknown", json.dumps(r, ensure_ascii=False))
+if sys.platform == "win32":
+    # Windows 无 /proc，且显式 proc 根之外也没有 ps 兜底：真实 pid 的年龄
+    # 必须读不到（None），running_stale 据此返回 unknown。这是平台缺口的
+    # 真实契约——不能用上面的合成 tick 桩冒充"Windows 能判进程新旧"。
+    check("Windows 真实进程年龄无来源时 _proc_age=None（不臆造新旧）",
+          EN._proc_age(4242, proc=None) is None,
+          str(EN._proc_age(4242, proc=None)))
+    rw = EN.running_stale(WD, run=fake_show(4242, DUMP), proc=None, now=NOW)
+    check("Windows 年龄读不到时 running_stale=unknown（不是 current/stale）",
+          rw["state"] == "unknown" and "年龄" in rw["msg"],
+          json.dumps(rw, ensure_ascii=False))
 r = stale_of(4242, f"/usr/bin/python3 {scr} --loop", age_s=60, mod_age_s=30)
 r = EN.running_stale(WD, run=fake_show(4242, "/usr/bin/python3 /没有/这个.py"),
                      proc=proc, now=NOW)
@@ -579,7 +593,7 @@ def _rels(base: Path, paths) -> set[str]:
     out: set[str] = set()
     for p in paths:
         try:
-            out.add(str(Path(p).relative_to(base)))
+            out.add(Path(p).relative_to(base).as_posix())
         except ValueError:
             out.add(f"<仓库外 {Path(p).name}>")
     return out
@@ -725,7 +739,8 @@ _mtime(p_top, 5)                      # 只有顶层包壳刚刚被改
 r = EN.running_stale(WD, run=fake_show(6969, f"/usr/bin/python3 -u {p_entry}"),
                      proc=proc, now=NOW, root=pre_repo)
 check("只改包壳的那次部署也会被判陈旧（而不是'入口没动 → current'）",
-      r["state"] == "stale" and r["changed"].endswith("pkg_a/__init__.py"),
+      r["state"] == "stale"
+      and Path(r["changed"]).as_posix().endswith("pkg_a/__init__.py"),
       json.dumps(r, ensure_ascii=False))
 
 # 真仓库的三条不变量：收窄**确实发生**、bridge 那种独立脚本**确实不在**、

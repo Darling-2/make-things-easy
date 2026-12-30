@@ -35,15 +35,35 @@ DENY = re.compile(r"\b(publish|release|upload|payment|purchase|credential|passwo
 SECRET = re.compile(r"(?i)(sk-[A-Za-z0-9_-]{16,}|AIza[0-9A-Za-z_-]{20,}|Bearer\s+\S+|api[_-]?key\s*[:=]\s*\S+)")
 
 
-def _active(unit: str) -> str:
-    from agent_stack.ops import engine as EN
+_FAILED_CACHE: dict = {"ts": 0.0, "names": frozenset()}
+
+
+def _failed_names() -> frozenset[str]:
+    """失败单元集合（10s 缓存，避免每个单元都跑一次 list-units）。"""
     try:
-        rc, out = EN._sh(["systemctl", "--user", "is-active", unit], timeout=3)
-        if rc == 0 and out == "active":
-            return "active"
-        if rc == 0 and out in {"inactive", "failed", "deactivating", "activating"}:
-            return out
-        return "unknown"
+        from agent_stack.ops import services
+        now = time.time()
+        if now - _FAILED_CACHE["ts"] > 10:
+            _FAILED_CACHE["names"] = frozenset(services.failed_units() or [])
+            _FAILED_CACHE["ts"] = now
+        return _FAILED_CACHE["names"]
+    except Exception:  # noqa: BLE001  # noqa: swallow（services 导入或查询失败时沿用上次失败单元缓存，最多 10 秒旧值，避免巡检崩溃）
+        return _FAILED_CACHE["names"]
+
+
+def _active(unit: str) -> str:
+    """服务状态（S3b：统一服务层；未知=unknown，异常带 probe_error 前缀）。"""
+    try:
+        from agent_stack.ops import services
+        from agent_stack.ops.loopd import service_state_text
+        st = services.status(unit)
+        state = service_state_text(st)
+        # status 的 active=False 不区分 failed/inactive；用失败集合补回 failed。
+        if state == "inactive":
+            base = str(unit).removesuffix(".service")
+            if any(base == str(f).removesuffix(".service") for f in _failed_names()):
+                state = "failed"
+        return state
     except Exception as exc:  # noqa: BLE001
         return f"probe_error:{type(exc).__name__}"
 
@@ -237,8 +257,11 @@ def snapshot() -> dict:
 def _issues(data: dict) -> list[str]:
     issues = []
     for service, state in (data.get("services") or {}).items():
-        if state not in {"active", "activating"}:
-            issues.append(f"服务 {service} 状态为 {state}")
+        # unknown=总线/后端问不到，not-installed=本机确实没装；二者都不是
+        # "服务挂了"的证据，不进故障清单（避免在非 systemd 平台误派修复）。
+        if state in {"active", "activating", "unknown", "not-installed"}:
+            continue
+        issues.append(f"服务 {service} 状态为 {state}")
     for row in data.get("quad") or []:
         if row.get("ledger_error"):
             issues.append(f"Topic {row.get('topic')} 的 Unit 账本不可读")

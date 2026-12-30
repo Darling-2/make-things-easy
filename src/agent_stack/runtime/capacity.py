@@ -789,6 +789,12 @@ def _lease_ttl_s() -> float:
 
 
 def _pid_alive(pid: object) -> bool:
+    """租约 owner 是否还活着；三平台统一走 ports.process.alive。
+
+    非法/非正 pid 直接判 False（租约文件损坏或无 owner，不能占槽）；
+    自身 pid 短路为 True。Windows 绝不能用 kill(pid,0)（那是
+    TerminateProcess）；POSIX 侧端口还会把僵尸判为已退出。
+    """
     try:
         pid_i = int(pid)  # type: ignore[arg-type]
     except (TypeError, ValueError):
@@ -797,21 +803,7 @@ def _pid_alive(pid: object) -> bool:
         return False
     if pid_i == os.getpid():
         return True
-    if os.name == "nt":
-        # Windows 探活走 ports.process（OpenProcess+GetExitCodeProcess，
-        # 绝不用 kill(pid, 0)——那在 Windows 是 TerminateProcess）。
-        # 只靠 TTL 的话 owner 被杀后槽位还要占满整个 TTL（CI 实证：
-        # 子进程终止后 active_sessions 仍报 1）。
-        return PPROC.alive(pid_i)
-    try:
-        os.kill(pid_i, 0)
-    except ProcessLookupError:
-        return False
-    except PermissionError:
-        return True
-    except OSError:
-        return True
-    return True
+    return PPROC.alive(pid_i)
 
 
 def _lease_paths() -> tuple[Path, Path, Path, Path]:

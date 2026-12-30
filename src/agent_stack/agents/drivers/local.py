@@ -22,10 +22,13 @@ import subprocess
 import threading
 from pathlib import Path
 
+from agent_stack.ports import process as PPROC
 from agent_stack.runtime.platform_resources import process_peak_mb
 
 TIMEOUT_RC = 124
 RSS_SAMPLE_INTERVAL_S = 0.25
+#: 优雅终止后等待进程组退出的宽限，再 SIGKILL / taskkill /F。
+KILL_GRACE_S = 0.5
 
 
 def _sample_rss(proc: subprocess.Popen, stop: threading.Event,
@@ -34,11 +37,17 @@ def _sample_rss(proc: subprocess.Popen, stop: threading.Event,
 
     非 Linux 没有 `wait_session` 的采样循环；没有这一步 admission 永远
     拿不到样本 → configured_ceiling() 恒为 1，并发被锁死在 1 路。
+
+    采样失败（platform_resources 返回 None/0 或抛异常）是"没测到"，
+    绝不能把 None 当数值比较而让采样线程死掉，也不能写入伪 0 峰值。
     """
     while not stop.is_set():
-        value = process_peak_mb(proc.pid)
-        if value > peak[0]:
-            peak[0] = value
+        try:
+            value = process_peak_mb(proc.pid)
+        except Exception:  # noqa: BLE001  # noqa: swallow（单次采样失败：跳过本轮，下轮再试）
+            value = None
+        if isinstance(value, (int, float)) and value > peak[0]:
+            peak[0] = float(value)
         if proc.poll() is not None:
             break
         stop.wait(RSS_SAMPLE_INTERVAL_S)
@@ -54,21 +63,43 @@ def _record_peak(peak: float) -> None:
         _ = exc
 
 
-def _kill_tree(proc: subprocess.Popen) -> None:
-    """超时收尸：尽量连孙进程一起杀，失败也不掩盖超时结论。"""
+def _kill_tree(proc: subprocess.Popen, *,
+               expect_identity: str | None = None,
+               pgid: int | None = None) -> None:
+    """超时收尸：尽量连孙进程一起杀，失败也不掩盖超时结论。
+
+    Windows 走 ``taskkill /T /F``（经 ports.process，带启动令牌身份校验：
+    若 PID 已被复用且令牌不符，拒绝 taskkill 整棵树，只对 Popen 句柄做
+    精确的单进程终止）。POSIX 用 start_new_session 建立的进程组 killpg，
+    先 SIGTERM 宽限再 SIGKILL；pgid 在起进程时缓存，避免组长先退出后
+    getpgid 失败而漏掉组内孙进程。
+    """
     if os.name == "nt":
         try:
-            subprocess.run(["taskkill", "/PID", str(proc.pid), "/T", "/F"],
-                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                           timeout=10)
+            PPROC.terminate(proc.pid, force=True,
+                            expect_identity=expect_identity)
             return
-        except (OSError, subprocess.SubprocessError):  # noqa: BLE001  # noqa: swallow（taskkill 不可用就退回单进程 kill，超时结论不变）
+        except OSError:  # noqa: BLE001  # noqa: swallow（身份不符/taskkill 失败：退回句柄级精确终止，不扩大误伤）
             pass
     else:
+        target_pgid = pgid
+        if target_pgid is None:
+            try:
+                target_pgid = os.getpgid(proc.pid)
+            except OSError:  # noqa: swallow（组长已退出：用 pid 兜底）
+                target_pgid = proc.pid
         try:
-            os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
-        except (ProcessLookupError, PermissionError):  # noqa: BLE001  # noqa: swallow（进程组已不存在，直接进 wait）
+            os.killpg(target_pgid, signal.SIGTERM)
+        except (ProcessLookupError, PermissionError, OSError):  # noqa: BLE001  # noqa: swallow（发 SIGTERM 时组已不存在：目标已自然退出，无需再发信号；超时结论仍由 proc.wait 与 rc=124 保证）
             pass
+        try:
+            proc.wait(timeout=KILL_GRACE_S)
+        except subprocess.TimeoutExpired:
+            try:
+                os.killpg(target_pgid, signal.SIGKILL)
+            except (ProcessLookupError, PermissionError, OSError):  # noqa: BLE001  # noqa: swallow（强杀时组已空：SIGTERM 已使其退出，无需补杀；下方句柄级 proc.kill 仍会兜底直接子进程）
+                pass
+    # 句柄级兜底：taskkill/killpg 都没让直接子进程退出时，按确切句柄终止。
     try:
         proc.kill()
     except OSError:  # noqa: BLE001  # noqa: swallow（进程已退出；真正的结论由 communicate 给出）
@@ -110,6 +141,20 @@ def run_process(argv: list[str], cwd: Path | str, env: dict | None = None,
     except OSError as exc:  # noqa: BLE001
         return 126, f"{type(exc).__name__}: {exc}"
 
+    # 记录启动令牌与进程组：超时收尸时做 PID 身份校验（防 PID 复用误杀），
+    # 并在组长先退出后仍能 killpg 到组内孙进程。取不到为 None（未知），
+    # 终止路径降级为句柄级精确终止，不伪造身份。
+    try:
+        identity = PPROC.identity(proc.pid)
+    except Exception:  # noqa: BLE001  # noqa: swallow（身份不可得：降级为 pid 级校验）
+        identity = None
+    pgid: int | None = None
+    if os.name != "nt":
+        try:
+            pgid = os.getpgid(proc.pid)
+        except OSError:  # noqa: swallow（启动瞬间退出：留 None，kill 时再取）
+            pgid = None
+
     limit = float(timeout or 0)
     peak = [0.0]
     stop = threading.Event()
@@ -120,7 +165,7 @@ def run_process(argv: list[str], cwd: Path | str, env: dict | None = None,
         out, _ = proc.communicate(timeout=limit or None)
         return int(proc.returncode), (out or "")
     except subprocess.TimeoutExpired:
-        _kill_tree(proc)
+        _kill_tree(proc, expect_identity=identity, pgid=pgid)
         try:
             out, _ = proc.communicate(timeout=10)
         except subprocess.TimeoutExpired:  # noqa: BLE001  # noqa: swallow（强杀后仍拿不到输出：只保留已经读到的部分）

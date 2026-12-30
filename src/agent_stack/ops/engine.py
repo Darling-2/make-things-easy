@@ -28,9 +28,11 @@ import ast
 import json
 import os
 import subprocess
+import sys
 import time
 from pathlib import Path
 
+from agent_stack.ops import services
 from agent_stack.ports import filelock as FILELOCK
 from agent_stack.runtime.paths import home as _paths_home
 
@@ -58,8 +60,12 @@ STATE_FILES = {"flow": "flow.json"}
 LOOP_UNITS = tuple(ENGINE_UNITS.values())
 
 
-def bus_env() -> dict:
+def bus_env(base: dict | None = None) -> dict:
     """补齐非登录 shell 里缺的 systemd 用户总线坐标。
+
+    ``base`` is merged into the returned environment.  On macOS/Windows the
+    native service managers do not use ``XDG_RUNTIME_DIR``; callers still get
+    the supplied overrides without inventing a Linux socket path.
 
     为什么要补：cron、不带 `-t` 的 ssh、CI、测试聚合器里 `XDG_RUNTIME_DIR` 与
     `DBUS_SESSION_BUS_ADDRESS` 常常是空的，systemctl 连不上总线 → `resolve()`
@@ -74,6 +80,8 @@ def bus_env() -> dict:
     Windows）时不许谎称有——那正是本模块"判不了就说判不了"那一节要防的。
     """
     env = dict(os.environ)
+    if base:
+        env.update({str(k): str(v) for k, v in base.items()})
     rd = env.get("XDG_RUNTIME_DIR") or ""
     if not rd:
         try:
@@ -101,6 +109,16 @@ def _sh(argv: list[str], timeout: float = 10.0) -> tuple[int, str]:
         return r.returncode, (r.stdout or "").strip()
     except (OSError, subprocess.SubprocessError) as exc:
         return -1, f"{type(exc).__name__}: {exc}"
+
+
+def _uses_linux_service(run) -> bool:
+    """Use Linux parsing when injected tests ask for systemd output.
+
+    The production default is ``_sh``; on macOS/Windows that default must not
+    be sent to systemctl.  An explicitly injected runner is a Linux test
+    double and keeps the old parser semantics on every development platform.
+    """
+    return sys.platform == "linux" or run is not _sh
 
 
 def persona_for(unit: str) -> str:
@@ -145,23 +163,14 @@ _SYSTEM_STATES = ("offline", "degraded", "initializing", "stopping",
 
 
 def has_bus(run=_sh) -> bool:
-    """这台机器有没有可用的 systemd 用户总线。
+    """这台机器有没有可用的用户服务总线。
 
-    用 `is-system-running` 而不是 `daemon-reload --dry-run`：前者只读、
-    且在"总线在但只读"的环境（容器里常见）也会给出非空答案。
-
-    `rc == -1` 单独判：那是 `_sh` 自己没跑成命令（**systemctl 不存在**或超时），
-    不是总线的状态。原先只按输出前缀过滤，`FileNotFoundError: ...` 会被当成
-    "一个没列出的状态" → 返回 True → 在没有 systemd 的机器上（Windows 测试、
-    精简容器）`resolve()` 走进"有总线"分支，两个单元都查不到，于是汇报
-    "两个推进器都没启用"——一个自信的错误答案。判不了就要说判不了。
+    Linux 保留旧的 systemd 用户总线语义；macOS/Windows 分别检查 launchd /
+    Task Scheduler 后端是否存在。``run`` 仅用于 Linux 测试注入。
     """
-    rc, out = run(["systemctl", "--user", "is-system-running"], 8.0)
-    if rc == -1:
-        return False
-    if rc == 0:
-        return True
-    return out in _SYSTEM_STATES
+    if _uses_linux_service(run):
+        return services._linux_has_bus(run=run)
+    return services.has_bus()
 
 
 #: `is-enabled` 各种输出的归类。"启用"= 开机后应当开车。
@@ -186,27 +195,17 @@ def _classify(out: str, yes: tuple[str, ...], no: tuple[str, ...]) -> bool | Non
 
 
 def is_enabled(unit: str, run=_sh) -> bool | None:
-    rc, out = run(["systemctl", "--user", "is-enabled", unit], 8.0)
-    if rc == 0 and out in _ENABLED_YES:
-        return True
-    if rc != 0 and out in _ENABLED_NO:
-        return False
-    v = _classify(out, _ENABLED_YES, _ENABLED_NO)
-    if v is None and any(out.startswith(x) for x in _UNDETERMINED):
-        return None
-    return v
+    """Enabled state; ``None`` means the backend could not answer."""
+    if _uses_linux_service(run):
+        return services._linux_enabled_state(unit, run=run)
+    return services.status(unit).enabled
 
 
 def is_active(unit: str, run=_sh) -> bool | None:
-    rc, out = run(["systemctl", "--user", "is-active", unit], 8.0)
-    if rc == 0 and out in _ACTIVE_YES:
-        return True
-    if rc != 0 and out in _ACTIVE_NO:
-        return False
-    v = _classify(out, _ACTIVE_YES, _ACTIVE_NO)
-    if v is None and any(out.startswith(x) for x in _UNDETERMINED):
-        return None
-    return v
+    """Active state; ``None`` means the backend could not answer."""
+    if _uses_linux_service(run):
+        return services._linux_active_state(unit, run=run)
+    return services.status(unit).active
 
 
 def resolve(run=_sh) -> dict:
@@ -303,13 +302,32 @@ def claim(loop: str, path: Path | None = None, run=_sh):
         return None
     # 先截断再写：上一任司机可能留了更长的内容，直接覆盖会留下尾巴，
     # 而 `holder()` 读到的是"半新半旧"的一行 JSON——那比读不到更糟。
+    payload = json.dumps({"loop": loop, "pid": os.getpid(),
+                          "at": time.strftime("%Y-%m-%d %H:%M:%S")},
+                         ensure_ascii=False)
     fh.truncate(0)
     fh.seek(0)
-    fh.write(json.dumps({"loop": loop, "pid": os.getpid(),
-                         "at": time.strftime("%Y-%m-%d %H:%M:%S")},
-                        ensure_ascii=False))
+    fh.write(payload)
     fh.flush()
+    if os.name == "nt":
+        # Windows 字节锁是强制锁：锁住第 0 字节后，其他句柄读 lease 会
+        # PermissionError。锁仍留在 lease 上（互斥），owner 另写旁路供
+        # holder() 在持锁期间读；未持锁时 holder 仍以 lease 正文为准。
+        try:
+            _lease_owner_path(Path(path) if path else lease_path()).write_text(
+                payload, encoding="utf-8")
+        except OSError:  # noqa: swallow（旁路写失败不改变已经拿到的锁）
+            pass
     return fh
+
+
+def _lease_owner_path(p: Path) -> Path:
+    return p.with_name(p.name + ".owner")
+
+
+def _read_owner(p: Path) -> dict:
+    d = json.loads(p.read_text(encoding="utf-8") or "{}")
+    return d if isinstance(d, dict) else {}
 
 
 def holder(path: Path | None = None) -> dict:
@@ -319,12 +337,16 @@ def holder(path: Path | None = None) -> dict:
     只能把此值作为诊断线索，不能据此判断正在运行的 owner 或安全启动。
     是否拿到锁只以 `claim()` 的结果为准。
     """
+    p = Path(path) if path else lease_path()
     try:
-        p = Path(path) if path else lease_path()
-        d = json.loads(p.read_text(encoding="utf-8") or "{}")
-        return d if isinstance(d, dict) else {}
-    except Exception:  # noqa: BLE001  # noqa: swallow（没有文件/半个 JSON 都算"没人"）
-        return {}
+        return _read_owner(p)
+    except Exception:  # noqa: BLE001
+        if os.name == "nt":
+            try:
+                return _read_owner(_lease_owner_path(p))
+            except Exception:  # noqa: BLE001  # noqa: swallow（旁路也没有=没人）
+                return {}
+        return {}  # noqa: swallow（没有文件/半个 JSON 都算"没人"）
 
 
 #: 看门狗。它自己也"知道该谁开车"（盯推进器的 pidfd、退出就拉），
@@ -351,7 +373,38 @@ def _proc_age(pid: int, proc: Path | None = None) -> float | None:
         return uptime - started
     except (OSError, ValueError, IndexError, AttributeError):
         # AttributeError 是 Windows：那里没有 `os.sysconf`，也没有 `/proc`。
+        # macOS 也没有 /proc，但可以用 ps 的相对 elapsed time 兜底；显式
+        # 传入测试 proc 根时仍严格只认替身，不偷偷读本机进程。
+        if proc is None and sys.platform == "darwin":
+            return _darwin_proc_age(pid)
         # 判不了就说判不了，不许退化成"那就是新的"。
+        return None
+
+
+def _darwin_proc_age(pid: int) -> float | None:
+    """Parse macOS ``ps -o etime=`` as elapsed seconds."""
+    try:
+        result = subprocess.run(
+            ["ps", "-o", "etime=", "-p", str(pid)],
+            capture_output=True, text=True, timeout=5, check=False,
+        )
+        text = (result.stdout or "").strip()
+        if result.returncode != 0 or not text:
+            return None
+        days = 0
+        if "-" in text:
+            day_part, text = text.split("-", 1)
+            days = int(day_part)
+        parts = text.split(":")
+        if len(parts) == 3:
+            hours, minutes, seconds = parts
+        elif len(parts) == 2:
+            hours, minutes, seconds = "0", parts[0], parts[1]
+        else:
+            return None
+        return float(days * 86400 + int(hours) * 3600
+                     + int(minutes) * 60 + float(seconds))
+    except (OSError, ValueError, subprocess.SubprocessError):  # noqa: swallow（ps 跑不起来或输出格式意外时返回 None，进程年龄按未知处理）
         return None
 
 
@@ -374,22 +427,29 @@ def script_of(unit: str, run=_sh) -> Path:
     反过来，编译型服务（`ExecStart=/usr/local/bin/x --flag`）没有参数路径，
     入口就是可执行文件本身，这时它的 mtime 才是答案。
     """
-    rc, out = run(["systemctl", "--user", "show", "-p", "ExecStart",
-                   "--value", unit], 10)
-    if rc != 0:
-        return Path()
+    if _uses_linux_service(run):
+        raw = services._linux_exec_start(unit, run=run)
+    else:
+        raw = services.exec_start(unit)
+    return _script_from_exec_start(raw or "")
+
+
+def _script_from_exec_start(exec_start: str) -> Path:
+    """Extract the real entry script from a raw ExecStart/command line."""
+    out = exec_start or ""
     seg = out.split("argv[]=", 1)[1] if "argv[]=" in out else out
     toks = [t.strip("\"'") for t in seg.split(";", 1)[0].split()]
     if not toks:
         return Path()
     exe = Path(toks[0].lstrip("-@:+!"))          # systemd 的前缀修饰符
     for t in toks[1:]:
-        if "/" in t:
+        if "/" in t or "\\" in t:
             p = Path(t)
             # 参数里点了个路径而它不存在：入口文件已经没了或还没装。
             # 这时拿解释器的新旧顶上去，等于给出一个自信的"是新的"。
             return p if p.is_file() else Path()
-    if exe.is_file() and exe.name not in _INTERPRETERS:
+    exe_name = exe.name.lower().removesuffix(".exe")
+    if exe.is_file() and exe_name not in _INTERPRETERS:
         return exe
     return Path()
 
@@ -410,7 +470,7 @@ def _rel(p: Path, root: Path | None = None) -> str:
     """报告里给相对路径（`src/agent_stack/ops/engine.py`），仓库外的文件退回文件名。
     一行终端输出里，绝对路径读成"哪个文件"的成本比相对路径高，而两者指同一个东西。"""
     try:
-        return str(Path(p).relative_to(Path(root) if root else _repo_root()))
+        return Path(p).relative_to(Path(root) if root else _repo_root()).as_posix()
     except (ValueError, OSError):
         return p.name
 
@@ -489,7 +549,10 @@ def _loads_repo(unit: str, script: Path, root: Path) -> bool:
             tuple(u.removesuffix(".service") for u in LOADED_UNITS):
         return True
     try:
-        return script.resolve().is_relative_to(root)
+        # macOS 的 /var 是 /private/var 的符号链接；比较前两侧都要 resolve，
+        # 否则临时目录里的入口会被误判为仓库外。
+        root_resolved = Path(root).resolve()
+        return script.resolve().is_relative_to(root_resolved)
     except (OSError, ValueError):   # resolve 失败（符号链环、权限）→ 不猜
         return False
 
@@ -831,19 +894,18 @@ def running_stale(unit: str, run=_sh, proc: Path | None = None,
     都是关于仓库的，不是关于系统的。
     """
     now = time.time() if now is None else now
-    rc, out = run(["systemctl", "--user", "show", "-p", "MainPID",
-                   "--value", unit], 10)
-    if rc != 0:
+    if _uses_linux_service(run):
+        pid, queried = services._linux_pid_state(unit, run=run)
+    else:
+        pid, queried = services.pid_state(unit)
+    if not queried:
         return {"unit": unit, "state": "unknown", "pid": 0, "age_s": None,
                 "script": "",
-                "msg": (f"问不到 MainPID（systemctl rc={rc}"
-                        f"{'：' + out[:60] if out else ''}）"
-                        "——没有用户总线或单元不存在时不猜新旧")}
-    txt = out.strip()
-    if not txt.isdigit() or int(txt) <= 0:
+                "msg": ("问不到 MainPID（服务后端查询失败）"
+                        "——没有用户总线、后端不可用或单元不存在时不猜新旧")}
+    if pid is None or pid <= 0:
         return {"unit": unit, "state": "stopped", "pid": 0, "age_s": None,
                 "script": "", "msg": "没有主进程（未运行/单元不存在），谈不上代码新旧"}
-    pid = int(txt)
     age = _proc_age(pid, proc=proc)
     script = script_of(unit, run=run)
     if age is None or not script.is_file():

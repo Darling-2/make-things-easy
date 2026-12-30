@@ -16,6 +16,18 @@
 
 ### Verification
 - 各批相关单测与五闸门全绿（test_cockpit、test_console_api、test-obs 等）；未证明项不变：默认入口待用户决定、doctor bash 收敛、通知催办、outbox affordance、SSE 未做。
+
+## [Unreleased] — 2026-12-30（Linux / macOS / Windows 三平台原生能力）
+
+### Added
+- **三平台 OS 沙箱**：`runtime/sandbox_seatbelt.py`（macOS Seatbelt `sandbox-exec`：默认 deny、最小可见只读白名单、只写 workspace/显式路径、`.git` 只读、会话私有 TMPDIR、`deny network*` 真禁网、`env -i` 清环境、root/HOME wd 拒绝、HOME 兄弟不可枚举、fail-closed）；`runtime/sandbox_windows.py` + `sandbox_windows_launch.py`（纯 ctypes AppContainer + Job Object：按 SID 精确 ACL、默认无网络 capability、`KILL_ON_JOB_CLOSE`、overlay 每会话临时副本、fail-closed）；`runtime/sandbox.py` 统一分发与 `is_isolated_note()`；`sandbox_policy.decision` 的 `auto` 三平台都要求原生沙箱、未知平台 fail-closed。
+- **三平台用户服务**：`ops/services.py` 统一抽象（Linux systemd `--user`、macOS launchd LaunchAgent、Windows Task Scheduler + `service_runner`），提供 status/install/start/stop/restart/reload/failed_units/diagnose 等；`ops/engine.py`、`bin/agent-stack`、supervisor、dashboard/console/诊断/外部 API 等调用面全部迁移，不再直调 systemctl。
+- **原生原语与入口**：`ports/filelock` Windows `LockFileEx/UnlockFileEx` 真共享/独占锁；`ports.process` / `runtime/liveness` 平台原生判活、启动令牌与进程树终止；`runtime/platform_resources` 增加真实磁盘/负载/峰值读数（不可用返回 None 不伪 0）；`runtime/priv.py` 显式能力查询与 `PrivilegeUnavailable` fail-closed（`priv-exec` 仅 Linux）；Windows 原生入口 `bin/agent-stack.cmd` / `.ps1` / `bin/agent-stack.py`。
+- **测试与 CI**：删除 `run-local.py` 的 `LINUX_ONLY`/`POSIX_MODULE_MISSING`/`PLATFORM_SKIP`/`PORTABLE_TESTS` 整文件平台跳过（仅剩外部 Hermes 依赖 `EXTERNAL_DEPS`）；平台夹具改为跨平台 Python/原生命令；新增 macOS/Windows/服务/锁/判活/特权/入口测试；`.github/workflows/ci.yml` 三平台矩阵 + `cross-platform-smoke` 真跑。
+
+### 诚实边界
+- macOS Seatbelt 无原生 mount/overlay：overlay 会话显式只读降级并记 `sandbox.overlay.degraded`（`AGENT_STACK_REQUIRE_OVERLAY_DISCARD=1` 可硬失败）；Windows AppContainer overlay 用静态路径改写的每会话副本；`priv-exec` 特权层仅 Linux；Windows 进程树用 `taskkill /T` + 身份校验。
+
 ## [6.87.0] — 2026-12-30（交互协议深化：机制变默认主路径）
 
 ### Added / Changed

@@ -55,20 +55,65 @@ def sh(cmd: list[str], timeout: int = 5) -> str:
     return r.out or ""
 
 
-def query_states(names: list[str], user_scope: bool) -> dict[str, str]:
-    """一次 systemctl 查一批单元；输出行数对不上就逐个查，保证不错位。
+def _same_unit(a: str, b: str) -> bool:
+    """跨后缀/前缀的单元名比较（agent-flow 与 agent-flow.service 视为同一个）。"""
+    def norm(x: str) -> str:
+        x = str(x or "").strip()
+        for pre in ("com.agent-stack.", "AgentStack\\"):
+            if x.startswith(pre):
+                x = x[len(pre):]
+        return x.removesuffix(".service").removesuffix(".timer").removesuffix(
+            ".path").removesuffix(".socket")
+    return norm(a) == norm(b)
 
-    本函数是它的唯一出处（2026-11-15 收编 agent-dashboard.py 里那份
+
+def query_states(names: list[str], user_scope: bool) -> dict[str, str]:
+    """批量查单元状态，返回 {unit: active/inactive/failed/unknown/...}。
+
+    S3b 迁移：不再直接跑 `systemctl is-active`，逐个走统一服务层
+    `services.status()`；Linux 后端语义等价（active/activating/failed 等）。
+    问不到（后端/总线不可用、输出无法识别）显式给 `unknown`，不默认
+    `inactive`——看板要把"查不到"和"没在跑"分开。
+
+    user_scope=False 是系统级单元（如 xrdp）。S3a 当前的 status/failed_units
+    只覆盖 user 总线、没有 system scope 参数，因此系统级查询暂时返回
+    `unknown`（而不是用 user 总线的"查无此单元"误报 inactive）；需要
+    S3a 补 `scope="system"` 后恢复系统级判活。
+
+    本函数是状态查询的唯一出处（2026-11-15 收编 agent-dashboard.py 里那份
     逐字重复的 `_query_states`）——措辞/行为改这里，别处只许 import。
     """
     if not names:
         return {}
-    base = ["systemctl"] + (["--user"] if user_scope else [])
-    raw = sh([*base, "is-active", *names]).split()
-    if len(raw) == len(names):
-        return dict(zip(names, raw))
-    return {n: (sh([*base, "is-active", n]).strip() or "inactive")
-            for n in names}
+    try:
+        from agent_stack.ops import services
+        from agent_stack.ops.loopd import service_state_text
+    except Exception:  # noqa: BLE001  # noqa: swallow（服务层未就绪：全部 unknown）
+        return {n: "unknown" for n in names}
+
+    failed: set[str] = set()
+    if user_scope:
+        try:
+            if services.has_bus():
+                failed = set(services.failed_units() or [])
+        except Exception:  # noqa: BLE001  # noqa: swallow（failed 列表是增强信息）
+            failed = set()
+
+    out: dict[str, str] = {}
+    for n in names:
+        try:
+            if not user_scope:
+                # S3a 待补 system scope：显式 unknown，不冒充 inactive。
+                out[n] = "unknown"
+                continue
+            txt = service_state_text(services.status(n))
+            if txt in ("inactive", "unknown") and any(
+                    _same_unit(n, f) for f in failed):
+                txt = "failed"
+            out[n] = txt
+        except Exception:  # noqa: BLE001  # noqa: swallow（单个单元失败不拖垮整批）
+            out[n] = "unknown"
+    return out
 
 _CACHE: dict[str, tuple[float, object]] = {}
 
@@ -985,7 +1030,7 @@ def _obs_collect() -> dict:
         units = loops + OBS_SERVICES
         states = query_states(units, user_scope=True)
         want = _expected_loop()
-        return [{"unit": u, "state": states.get(u, "inactive"),
+        return [{"unit": u, "state": states.get(u, "unknown"),
                  "loop": u in loops, "expected": u == want}
                 for u in units]
 

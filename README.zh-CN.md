@@ -58,7 +58,7 @@ mte 把一个目标变成 **Topic**：隔离工作区、递归 **Quad Unit** 树
 | 工作单元 | 类型化 **Unit 合同**（目标/交付物/验收/写集/预算份额） | 消息 / 提示词 / 图节点 | 会话 / 轮次 |
 | 谁判「完成」 | 确定性 `verify_commands` + 独立检查闸门（C1/C2/E1/C3/C4/F1） | 模型自报或人工 | 模型自报 |
 | 分解方式 | 自适应：默认 solo，收益超过协调成本才拆 | 固定角色或静态图 | 隐式 / 手动 |
-| 执行边界 | 项目级工作区、验绿才合入、Linux bwrap 沙箱 | 各异，常直连宿主 | 直接宿主 |
+| 执行边界 | 项目级工作区、验绿才合入、三平台原生 OS 沙箱（Linux bubblewrap / macOS Seatbelt / Windows AppContainer + Job Object） | 各异，常直连宿主 | 直接宿主 |
 | 可审计性 | 任务书、转录、attempt 账本、评分卡、`RESULT.md` | 通常只有日志 | 会话历史 |
 | 运行依赖 | **仅 Python 标准库**，4GB 树莓派可跑 | 通常多依赖 | 原生二进制 + 云服务 |
 
@@ -128,7 +128,7 @@ Unit 阶段：`INIT → MICRO_PLANNING → EXPLORING → AGGREGATING → MACRO_P
 
 ## 安全边界
 
-- 验证/假设命令在 Linux bwrap 中运行：只读根、仅工作区可写、`.git` 只读、环境清空、密钥路径遮蔽、**默认无网络**（先探测内核支持，显式 opt-in）；agent 会话保留网络走模型 API。
+- 验证/假设命令与 agent 会话都在平台原生 OS 沙箱中运行：Linux bubblewrap、macOS Seatbelt（`sandbox-exec`）、Windows AppContainer + Job Object。三平台统一默认拒绝最小可见、系统/工具链只读白名单、只写工作区/显式可写路径、清空环境后按白名单注入、**默认无网络**（Seatbelt `deny network*`；AppContainer 默认无网络 capability SID；bwrap 用网络命名空间，不可用时显式 fail-closed/opt-in）。后端缺失或建不起来一律 fail-closed，`sandbox: auto` 在任一平台都不静默降级为无沙箱执行；需要模型 API 的会话显式 opt-in 联网。
 - Frozen 区 fail-closed；委派不能绕策略拒绝；预算/深度/环/验收 fail-closed。
 - Gateway/dashboard 做 Host/Origin/Sec-Fetch/Content-Type 校验；转录捕获拒绝敏感路径、落盘前脱敏，副本 `0600`。
 - 密钥只在 gitignored 的 `config/private/`（0700/0600）或环境变量中，仓库不含任何密钥。
@@ -155,8 +155,8 @@ python3 scripts/arch-map.py --check
 python3 tests/test-architecture.py
 ```
 
-> Windows 用 `python` 代替 `python3`。Linux 专属（bwrap/systemd/`/proc`）与外部 Hermes 用例会带理由跳过；CI 在 Linux/macOS/Windows 跑同一套。
-> `bin/agent-stack` 是同一组入口（`demo`/`setup`/`submit`/`brief`/`result`/`doctor`）的包装，任意平台可用 `bash bin/agent-stack <cmd>` 调用。
+> Windows 用 `python` 代替 `python3`。平台能力在三平台均为原生实现：Linux bubblewrap / systemd `--user`，macOS Seatbelt / launchd LaunchAgent，Windows AppContainer+Job Object / Task Scheduler；只有依赖仓库外 Hermes 运行时（`~/.hermes/autonomous/agent_communication.py`）的测试会带缺失路径显式跳过。CI 在 Linux/macOS/Windows 跑同一套。
+> `bin/agent-stack` 是同一组入口（`demo`/`setup`/`submit`/`brief`/`result`/`doctor`）的包装：Linux/macOS 用 `bin/agent-stack`（bash），Windows 用原生 `bin\agent-stack.cmd` 或 `bin\agent-stack.ps1`（由 `bin/agent-stack.py` 承载），委托同一批 Python CLI 并保留参数与退出码。
 
 ```bash
 python3 scripts/flow.py submit "做一个整理桌面文件的工具，必须跨平台" --origin human --name my-task
@@ -186,8 +186,11 @@ chmod 600 config/private/secrets.env
 
 | 平台 | 能力 |
 |---|---|
-| **Linux** | 全能力：bwrap 沙箱（fail-closed）、systemd user units、`install.sh`、worktree/提交闸门。 |
-| **macOS / Windows** | 控制面、Quad 编排、数据层、外部驱动。bwrap 为 Linux 专属，`sandbox: "auto"` 显式降级并记录；只跑可信任务，严格隔离用 Linux `sandbox: "required"`。macOS 没有 systemd：推进器与看板用 `launchd/` 模板（见 `launchd/README.md`）；`agent-supervisor` 绑定 systemd，macOS 上缺位（进程崩溃重启由 launchd `KeepAlive` 承担）。 |
+| **Linux** | 全能力：bubblewrap OS 沙箱（fail-closed、最小可见）、`agent_stack.ops.services` 管理的 systemd `--user` 服务、`install.sh`、worktree/提交闸门、带白名单/黑名单的 Linux `priv-exec` helper。 |
+| **macOS** | 全能力，全部用原生机制：Seatbelt `sandbox-exec` 沙箱（默认 deny、只读白名单、只写工作区/显式路径、真实 `deny network*`、清环境、fail-closed；overlay 会话显式记录只读降级，可设 `AGENT_STACK_REQUIRE_OVERLAY_DISCARD=1` 硬失败）、launchd LaunchAgent 服务（自动生成 plist、`launchctl bootstrap/bootout/kickstart`、经 `services` 读真实状态/MainPID）、原生判活/进程令牌、POSIX `flock` 共享/独占锁、真实资源指标（`proc_pid_rusage`/host_statistics）、`bin/agent-stack`。`priv-exec` 特权 helper 在未单独安装管理员 helper 时显式不可用（fail-closed）。 |
+| **Windows** | 全能力，全部用原生机制：纯 ctypes AppContainer + Job Object 沙箱（`CreateAppContainerProfile`、按 SID 精确 ACL 授权、默认无网络 capability、`KILL_ON_JOB_CLOSE`、fail-closed）、Task Scheduler 用户任务服务（`schtasks` + 生成 XML + `service_runner` PID/日志包装）、`LockFileEx`/`UnlockFileEx` 真共享/独占文件锁、`GetProcessTimes` 启动令牌与进程树终止、GlobalMemoryStatusEx/GetSystemTimes 指标（无原生等价物如实返回 `None`）、Windows 原生入口 `bin\agent-stack.cmd` / `.ps1` / `bin/agent-stack.py`。`priv-exec` 特权 helper 在 Windows 上显式不可用（fail-closed）。 |
+
+服务抽象层 `agent_stack.ops.services` 在三平台统一提供 `install/uninstall/start/stop/restart/status/is_active/is_enabled/main_pid/list_installed/failed_units/diagnose`；`bin/agent-stack`、`doctor`、诊断与控制台都走它，不再直调 `systemctl`。测试在三平台原生运行，只有依赖仓库外 Hermes 运行时的测试带明确原因跳过。详细运行时契约见 [docs/RUNTIME-ADAPTER.md](docs/RUNTIME-ADAPTER.md) 与 [docs/ARCHITECTURE_ZH.md](docs/ARCHITECTURE_ZH.md)。
 
 ## 仓库地图
 

@@ -375,8 +375,8 @@ def _replay_repro(cmd: str, cwd: Path | None) -> tuple[bool, str]:
     if SB.refuse_reason(cmd):
         return False, "命令被沙箱拒绝"
     try:
-        if cwd is None or not SB.BWRAP:
-            return False, "缺少隔离副本或 bwrap，拒绝重放"
+        if cwd is None or not SB.available():
+            return False, "缺少隔离副本或平台原生沙箱，拒绝重放"
         argv, _ = SB.wrap(cmd, Path(cwd))
         r = PEXEC.run(argv, cwd=str(cwd), timeout=90)
         return r.rc == 0, f"rc={r.rc} {(r.out or '')[:80]}"

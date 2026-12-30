@@ -6,9 +6,10 @@
 
 ## 1. 这是什么（30 秒）
 
-面向 Linux / Raspberry Pi（macOS / Windows 可跑控制面、Quad 编排与外部驱动；
-非 Linux 的 `sandbox: auto` 会显式关闭 OS 隔离，限可信任务）的
-**递归单元式多智能体交付系统**（agent-stack v6.86.0）。
+面向 Linux / macOS / Windows（三平台原生 OS 沙箱、原生用户服务、原生进程/判活/文件锁/资源指标；
+Linux 另含 Raspberry Pi 模板）的**递归单元式多智能体交付系统**
+（agent-stack v6.86.0）。`sandbox: auto` 在三平台都要求各自原生沙箱，缺后端即 fail-closed，
+不静默降级为无沙箱执行。
 一条目标进入系统后成为 Topic，由根 Unit 先探索、再决定拆分；子 Unit 递归执行，
 所有 Unit 共用**一个项目级隔离工作区**，逐层过 C1/C2/E1/C3/C4 检查并向上汇总，
 根节点在提交给用户前做一次 F1 终审后关闭。
@@ -32,7 +33,7 @@ argv 模板，行为与旧版一致）；壳里可以换成 `http`（任意 HTTP
 src/agent_stack/           ← 主体。依赖只能向下，AST 锁死（scripts/arch-map.py --check）
   contracts/   数据形状（Topic/QuadUnit/Verdict/Defect…），零依赖
   ports/       IO 边界：exec/state/clock/session/filelock，唯一副作用收口
-  runtime/     沙箱(bwrap)、特权、容量、会话判活、优雅停止
+  runtime/     沙箱(bwrap/Seatbelt/AppContainer+Job Object)、特权、容量、平台资源指标、会话判活、优雅停止
   gateways/    model(选模/额度/计量) · message(agent 间队列) · external(外部提交与投影)
   agents/      一角色一文件，不知道流程；shell.py 是执行壳，drivers/ 是壳内后端
   flow/        编排：quad_runner（唯一引擎）、C1/C2/E1/C3/C4/F1、升级/干预、交付、自主、兼容
@@ -172,9 +173,12 @@ src/agent_stack/           ← 主体。依赖只能向下，AST 锁死（script
 
 ## 6. 运行时事实
 
-- systemd --user 单元：`agent-flow`（唯一推进器）、`agent-autonomy`、
-  `agent-supervisor`、`agent-dashboard`（:9200）、`agent-bridge.path/service`
-  （消息投递），以及 `agent-system-manager`、`hermes-dashboard` 等模板。
+- 用户服务由 `ops/services.py` 统一管理：Linux `systemd --user`
+  （`agent-flow` 唯一推进器、`agent-autonomy`、`agent-supervisor`、
+  `agent-dashboard` :9200、`agent-bridge.path/service` 等），macOS launchd
+  LaunchAgent（自动生成 plist + `launchctl bootstrap/bootout/kickstart`），
+  Windows Task Scheduler 用户任务（生成 XML + `schtasks` + `service_runner`）。
+  服务状态/MainPID/失败单元都读各平台真实结果，查询失败是 unknown 不伪 0；
   "谁是司机"的唯一判定在 `ops/engine.py`，CLI 只问不决定。
 - 数据根：`~/topics/`（项目，内含 `transcripts/` 与 `captures/`）、
   `~/life/`（子系统状态）、`~/builder/worktrees/`（工作树）、
@@ -182,8 +186,12 @@ src/agent_stack/           ← 主体。依赖只能向下，AST 锁死（script
   `~/agent-stack-mailbox/`（外部 agent 信箱）、`~/epics/`。
   **仓库里不存运行状态。**
 - 外部接口：`python3 scripts/agent-gateway.py --port 9300 --token <T>`；
-  默认只绑回环。沙箱策略 `config/runtime.json::sandbox`（auto/required/off），
-  Linux 默认 fail-closed，其他平台显式降级并留痕。
+  默认只绑回环。沙箱策略 `config/runtime.json::sandbox`（auto/required/off）：
+  `auto` 在三平台都要求各自原生沙箱（Linux bubblewrap、macOS Seatbelt、
+  Windows AppContainer + Job Object），后端不可用/构造失败即 fail-closed；
+  `off` 才是显式关闭并留痕。 macOS overlay 会话在无原生 overlay 挂载时显式
+  只读降级并记事件（`AGENT_STACK_REQUIRE_OVERLAY_DISCARD=1` 可改为硬失败）；
+  `priv-exec` 特权 helper 仅 Linux 可用，macOS/Windows 显式 fail-closed。
 - **部署 ≠ 生效**：服务 active 不证明新代码在跑；核对 `agent-stack doctor` 的
   `running_stale` 与重启后的源码哈希。
 
@@ -215,12 +223,12 @@ python3 scripts/hygiene.py --summary  # 长期卫生周检（报告型，不拦�
 ./bin/agent-stack doctor              # 部署体检（含 running_stale）
 ```
 
-`run-local.py` 在 `config/agents.json` 存在或缺失时均可运行；当前真实运行验收平台为
-macOS 本机，Linux / Pi 与 Windows 保持可移植与测试可跑（真实依赖 Linux 内核/服务的用例
-按 `TESTING-INVENTORY.md` 的跳过原因如实跳过，不作为本阶段阻塞缺口）。
-bwrap 沙箱、systemd 等 Linux 专属路径仅保留模板与离线/可移植测试。
-非 Linux 上 `sandbox: auto` 会显式关闭 OS 隔离，只限可信任务。全绿 ≠ 功能正确：
-闸门查的是它声明查的东西，先看清检查内容再引用结论。
+`run-local.py` 在 `config/agents.json` 存在或缺失时均可运行；三平台平台能力都用原生
+实现（bwrap/Seatbelt/AppContainer+Job Object、systemd/launchd/Task Scheduler、
+flock/LockFileEx、libproc/GetProcessTimes、host_statistics/GMSE），不再按平台关键词
+整文件跳过；仅依赖仓库外 Hermes 运行时的测试带明确缺失路径跳过。CI
+（`.github/workflows/ci.yml`）在 Linux/macOS/Windows 跑同一套回归与跨平台冒烟。
+全绿 ≠ 功能正确：闸门查的是它声明查的东西，先看清检查内容再引用结论。
 
 ## 9. 当前主要缺口（最新口径见 docs/STATUS_ZH.md，本节不复制易漂移数字）
 
@@ -232,10 +240,15 @@ bwrap 沙箱、systemd 等 Linux 专属路径仅保留模板与离线/可移植�
 - 项目级单工作区的写集锁按路径粒度工作；真正冲突的写仍会排队。跨 Topic 的
   调度仍由单一 `agent-flow` 驱动，文件层互不影响，但“多个 Topic 同时跑”属于
   调度策略，不是工作区隔离能自动提供的。
-- 当前真实运行验收以 macOS 本机为唯一平台（通过数以 docs/STATUS_ZH.md
-  顶部速览与 CI 实际结果为准，不在此复制）。
-  Linux / Pi 与 Windows 保持可移植与测试可跑，但不在本阶段做真机验收，不作为阻塞缺口。
+- 当前真实运行验收以 macOS 本机为唯一平台（通过数以 docs/STATUS_ZH.md 顶部速览与 CI
+  实际结果为准，不在此复制）；Linux / Windows 由 GitHub Actions 三平台矩阵 +
+  cross-platform-smoke 实跑验证，保持可移植与测试可跑，不在本阶段做真机验收。
+- 跨平台能力（2026-12-30）：三平台原生沙箱/服务/进程/锁/资源/入口已落地并各有真机或
+  CI 覆盖。诚实边界：macOS overlay 是显式只读降级（需真实写后丢弃必须用 Linux bwrap
+  或自行提供副本/挂载方案）；Windows AppContainer 与 Task Scheduler 的真机负向由
+  Windows CI 覆盖；Windows 进程树用 `taskkill /T` + 启动令牌身份校验（非 Job Object
+  级进程树）；`priv-exec` 特权层仅 Linux。
 - 外部驱动（http/mailbox）与跨平台执行器已有离线契约与 macOS 真实链路验证；
-  非 Linux 无沙箱路径的故障注入与 Linux bwrap/systemd 生产联调仍按平台边界保留。
+  Linux bwrap/systemd 生产联调仍按平台边界保留。
 - 公开仓库不包含内部工作分析（`analysis/`）、设计草稿、历史清理计划、个人配置与运行数据；
   发布前以 `scripts/privacy-scan.py` 与 `git status` 复核，历史内容只在 Git 历史中可追溯。

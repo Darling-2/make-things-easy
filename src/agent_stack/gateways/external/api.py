@@ -34,7 +34,6 @@ from pathlib import Path
 
 from agent_stack import limits as LIM
 from agent_stack.contracts import Origin, TopicPhase, WorkstreamState
-from agent_stack.ports import exec as P_EXEC
 from agent_stack.ports import process as PPROC
 from agent_stack.store.topic import TopicStore, resolve_topic_name
 
@@ -165,8 +164,42 @@ def health() -> dict:
     return out
 
 
+# 统一服务层探针（依赖倒置）。
+#
+# 分层锁（scripts/arch-map.py、tests/test-architecture.py）规定
+# gateways(rank2) 不得静态 import ops(rank4)，函数内延迟 `from ...ops import
+# services` 也会被 AST 抓到。因此这里不直接依赖 ops.services，而是：
+#   1. 上层装配（apps/console、入口）可通过 set_failed_units_provider 注入；
+#   2. 未注入时用 importlib 做**可选运行时定位**——ops 层不存在/后端不可用
+#      时返回 None，绝不直连 systemctl，也不伪造空列表。
+# 长期更干净的做法是 S3a 把只读服务探针下沉到 ports（rank0），或为该边补
+# 带理由的分层例外（需同时改 arch-map.py 与 test-architecture.py，超出 S3b
+# 文件范围）。
+_failed_units_provider = None
+
+
+def set_failed_units_provider(fn) -> None:
+    """注入 failed_units 探针；fn(*, limit) -> list[str] | None。"""
+    global _failed_units_provider
+    _failed_units_provider = fn
+
+
+def _locate_failed_units(*, limit: int = 12) -> list[str] | None:
+    """可选地定位 ops.services（运行时，非静态分层边）。"""
+    try:
+        import importlib
+
+        svc = importlib.import_module("agent_stack.ops.services")
+        if not svc.has_bus():
+            return None
+        names = [str(n).strip() for n in (svc.failed_units() or [])]
+        return [n for n in names if n][:limit]
+    except Exception:  # noqa: BLE001  # noqa: swallow（ops 层缺失/后端不可用=未知）
+        return None
+
+
 def failed_units(*, limit: int = 12) -> list[str] | None:
-    """systemd 自己报 failed 的用户单元；**问不到就返回 None**。
+    """服务后端自己报 failed 的单元；**问不到就返回 None**。
 
     这个键原来叫 `services_down`，而且没有任何一处给它赋值——恒为 null，
     于是 `health()` 里那句"服务健康"其实是半句空话：设备数字能读到，
@@ -174,16 +207,21 @@ def failed_units(*, limit: int = 12) -> list[str] | None:
     而反复崩溃重启的单元状态是 `activating`，**不是** `failed`。
     现在按实测的东西命名，不多承诺。
 
-    `rc != 0` 一律算"没问到"而不是"一切正常"：`systemctl --user` 在没有
-    user bus 的环境里直接报错，把这种失败读成空列表，就是造一条
-    "六个服务全掉线"级别的假数据——`scripts/health.py` 的 `_user_env`
-    注释里记着它被这个坑过（67 条采样全记成全挂）。
+    问不到（后端/总线不可用、服务层异常）一律返回 None 而不是 []：
+    把这种失败读成空列表，就是造一条"没有失败单元"的假数据——
+    `scripts/health.py` 旧 `_user_env` 注释记着它被这个坑过
+    （67 条采样全记成全挂）。
+
+    S3b：改走统一服务层（注入探针或运行时定位 `services.failed_units()`），
+    Linux 后端等价旧命令；macOS/Windows 由对应后端给出失败态（无此概念时
+    为 []）。
     """
-    r = P_EXEC.run(["systemctl", "--user", "list-units", "--state=failed",
-                    "--no-legend", "--plain"], timeout=5)
-    if not r.ok:
+    try:
+        if _failed_units_provider is not None:
+            return _failed_units_provider(limit=limit)
+        return _locate_failed_units(limit=limit)
+    except Exception:  # noqa: BLE001  # noqa: swallow（问不到就是 None，不抛给外部调用方）
         return None
-    return [ln.split()[0] for ln in r.out.splitlines() if ln.strip()][:limit]
 
 
 def queues() -> dict:

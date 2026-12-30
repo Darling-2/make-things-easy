@@ -110,6 +110,8 @@ SERVICES = [
 ]
 # xrdp 是系统级服务。之前和上面混在一起用 `systemctl --user` 查，
 # 结果永远是 inactive（user scope 里根本没有这个单元）。
+# S3b：状态查询已统一到 services；在 S3a 补 system scope 之前，
+# 系统级单元返回 unknown（而不是误报 inactive），见 obs_snapshot.query_states。
 SYSTEM_SERVICES = ["xrdp"]
 
 # hermes --profile <p> -z "<prompt>"  或  hermes -z "<prompt>"

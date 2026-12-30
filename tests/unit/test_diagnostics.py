@@ -55,6 +55,13 @@ os.environ["AGENT_STACK_DELIVERY_OUTBOX"] = str(Path(tmp) / "delivery-outbox")
 for _sub in ("topics", "life"):
     (Path(tmp) / _sub).mkdir(parents=True, exist_ok=True)
 
+if sys.platform == "win32":
+    # 显式把 LOCALAPPDATA 指到隔离临时目录，避免直接跑脚本时读到真实机器的
+    # 服务状态/缓存（run-local 也会隔离，这里让单文件直跑同样确定）。
+    # 只读 status 不应创建服务目录（src 已在 5b638a8 改为 create=False），
+    # 因此这里不再预热 mkdir；只读基线断言仍严格比较整个临时 HOME。
+    os.environ["LOCALAPPDATA"] = str(Path(tmp) / "AppData" / "Local")
+
 try:
     from agent_stack.apps import console as C
     from agent_stack.apps import diagnostics as D

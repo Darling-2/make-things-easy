@@ -20,6 +20,18 @@ from unittest.mock import patch
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "src"))
 
+def _exists_cmd(path: str, *, nonempty: bool = True) -> str:
+    """跨平台等价 ``test -s``（默认）/ ``test -f``：用当前解释器断言文件存在。
+
+    Windows 的 cmd.exe 没有 ``test``，Git Bash 的 test.exe 在 AppContainer
+    沙箱里还可能崩溃；统一走 ``sys.executable``，代码内部只用单引号、
+    ``-c`` 参数用外层双引号，sh 与 cmd.exe 都能正确解析。
+    """
+    size = " and p.stat().st_size > 0" if nonempty else ""
+    return (f'"{sys.executable}" -c "from pathlib import Path; '
+            f'p = Path({path!r}); assert p.is_file(){size}"')
+
+
 from agent_stack.contracts.unit import QuadPhase  # noqa: E402
 from agent_stack.flow import quad_runner as QR  # noqa: E402
 from agent_stack.flow import task_brief as TB  # noqa: E402
@@ -115,7 +127,7 @@ class GeneratedHoldoutTests(HoldoutPanelBase):
         # executor task prompt 不含原文
         task = {"id": "t", "kind": "executor", "goal": "实现",
                 "purpose": "build", "deliverable": "a.txt",
-                "write_set": ["a.txt"], "verify_commands": ["test -s a.txt"],
+                "write_set": ["a.txt"], "verify_commands": [_exists_cmd('a.txt')],
                 "rubric": []}
         prompt = QR._task_prompt(ctx, qs.load("root"), "executor", task, "")
         self.assertNotIn("secret_mod", prompt)
@@ -295,7 +307,7 @@ class HoldoutIntegrityTests(HoldoutPanelBase):
         fv = {
             "ok": False, "evaluated": True,
             "commands": [
-                {"source": "plan", "command": "test -s a.txt", "ok": True},
+                {"source": "plan", "command": _exists_cmd('a.txt'), "ok": True},
                 {"source": "holdout", "command": "", "ok": True},
                 {"source": "holdout", "command": "", "ok": False, "rc": 1},
             ],
@@ -324,7 +336,7 @@ class HoldoutIntegrityTests(HoldoutPanelBase):
         self.assertIn('"removed": 1', unit_events)
         # 修正后重跑的复验不再失败 → 不再仲裁、不烧调用
         clean_fv = {"ok": True, "evaluated": True, "commands": [
-            {"source": "plan", "command": "test -s a.txt", "ok": True},
+            {"source": "plan", "command": _exists_cmd('a.txt'), "ok": True},
             {"source": "holdout", "command": "", "ok": True}]}
         again = QR._maybe_arbitrate_holdout(
             self.ctx(name, lambda *a, **k: (_ for _ in ()).throw(
@@ -341,13 +353,13 @@ class HoldoutIntegrityTests(HoldoutPanelBase):
             "id": "t1", "kind": "executor", "goal": "实现并自测",
             "deliverable": "done.txt", "write_set": ["done.txt"],
             "verify_commands": ["python3 -m unittest -v",
-                                "test -s done.txt"],
+                                _exists_cmd('done.txt')],
             "rubric": []}]}
         (node / "phase1_plan.json").write_text(
             json.dumps(plan, ensure_ascii=False), encoding="utf-8")
         bad_cmd = ('python3 -c "import numkit; '
                    'assert numkit.clamp(0, -10, -2) == -10"')
-        cmds = ["python3 -m unittest -v", bad_cmd, "test -s done.txt"]
+        cmds = ["python3 -m unittest -v", bad_cmd, _exists_cmd('done.txt')]
         TB.commit_generated_holdout(
             self.store, name, cmds, quality={"status": "strong"})
         collected = FV.collect_verify_commands(self.store, name)
@@ -377,7 +389,7 @@ class HoldoutIntegrityTests(HoldoutPanelBase):
         self.assertIn("【复验失败的命令序号】[1]", prompts[0])
         # 只删原始第 1 条；与 plan 重复的第 0/2 条保留在承诺里
         self.assertEqual(TB.load_holdout(self.store, name)["commands"],
-                         ["python3 -m unittest -v", "test -s done.txt"])
+                         ["python3 -m unittest -v", _exists_cmd('done.txt')])
 
     def test_holdout_arbitration_right_marks_done_and_no_mutation(self):
         name, qs = self.topic()
@@ -425,7 +437,7 @@ class HoldoutIntegrityTests(HoldoutPanelBase):
             "holdout_degraded": True, "holdout_reason": "command_too_long",
             "holdout_quality": {}, "holdout_quality_degraded": False,
             "commands": [{
-                "command": "test -s a.txt", "unit": "root", "task": "build",
+                "command": _exists_cmd('a.txt'), "unit": "root", "task": "build",
                 "source": "plan", "ok": True, "rc": 0,
                 "env_failure": False, "censored": False}],
             "evaluated": True, "ok": True, "degraded": False,
@@ -515,7 +527,7 @@ class PanelWiringTests(HoldoutPanelBase):
                 {"id": "t", "kind": "executor", "purpose": "build",
                  "goal": "x", "deliverable": "a.txt",
                  "write_set": ["a.txt"],
-                 "verify_commands": ["test -s a.txt"]}]}), encoding="utf-8")
+                 "verify_commands": [_exists_cmd('a.txt')]}]}), encoding="utf-8")
         # workspace 里放产物，final_verify 干净快照/降级复制能验绿
         from agent_stack.flow import workspace as WS
         ws = WS.topic_workspace(name)

@@ -285,9 +285,19 @@ def health() -> dict:
     """系统现状：canary 8 项 + 失败单元 + 资源。"""
     h: dict = {}
     h["canary"], h["test_core"] = _canary_health()
-    failed = sh("systemctl", "--user", "list-units", "--state=failed",
-                "--no-legend", "--plain")
-    h["failed_units"] = [l.split()[0] for l in failed.splitlines() if l.strip()]
+    # S3b：失败单元走统一服务层；总线/后端问不到时标 unknown，
+    # 不把"没问到"渲染成"无失败单元"。
+    h["failed_units_unknown"] = False
+    try:
+        from agent_stack.ops import services
+        if services.has_bus():
+            h["failed_units"] = list(services.failed_units() or [])
+        else:
+            h["failed_units"] = []
+            h["failed_units_unknown"] = True
+    except Exception:  # noqa: BLE001  # noqa: swallow（服务层异常：未知）
+        h["failed_units"] = []
+        h["failed_units_unknown"] = True
     try:
         from agent_stack.runtime.platform_resources import memory_status
         reading = memory_status()
@@ -471,7 +481,9 @@ def _render_health_section(h: dict) -> list[str]:
            if c.get("fails") else "")
         + (f"　抖动重跑通过：{', '.join(c['flaky'])}" if c.get("flaky") else ""),
         f"- test-core：{h.get('test_core')}",
-        f"- 失败单元：{', '.join(h['failed_units']) if h['failed_units'] else '无'}",
+        "- 失败单元：" + (
+            "未知（服务后端/总线不可用）" if h.get("failed_units_unknown")
+            else (", ".join(h["failed_units"]) if h.get("failed_units") else "无")),
         f"- 内存可用 {h.get('mem_available_mb')}MB｜负载 {h.get('load') or '未知'}"
         f"｜温度 {h.get('temp_c')}℃｜磁盘 {h.get('disk_used_pct')}%", ""]
 

@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import json
-import os
 import time
 from datetime import datetime
 from pathlib import Path
@@ -159,11 +158,12 @@ def _scan_jsonl(path: Path, *, ts_keys: tuple[str, ...] = ("ts", "at"),
 def _probe_lock(path: Path) -> bool | None:
     """探测一个锁文件此刻是否被持有。None = 判不了。
 
-    flock 在进程退出时由内核释放，所以"拿不到锁"几乎等价于"有活着的写者"。
+    锁在进程退出时由内核释放，所以"拿不到锁"几乎等价于"有活着的写者"。
     只用 `r+` 打开（不创建文件），拿不到就立刻放回——观测不该留下锁竞争。
-    非 POSIX 平台不探：Windows 的 msvcrt 探测会改写文件内容。
+    POSIX 走 flock；Windows 走 LockFileEx 非阻塞共享锁探测（不改写文件内容）。
+    文件不存在/打不开/后端异常时返回 None（判不了）。
     """
-    if os.name == "nt" or not path.is_file():
+    if not path.is_file():
         return None
     try:
         fh = path.open("r+")
@@ -171,11 +171,13 @@ def _probe_lock(path: Path) -> bool | None:
         return None
     try:
         try:
-            FILELOCK.lock(fh, blocking=False)
+            FILELOCK.lock(fh, exclusive=False, blocking=False)
         except OSError:
             return True
         FILELOCK.unlock(fh)
         return False
+    except OSError:  # noqa: swallow（锁后端不支持该文件类型=判不了，写 None）
+        return None
     finally:
         fh.close()
 

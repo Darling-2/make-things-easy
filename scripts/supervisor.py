@@ -53,6 +53,7 @@ from agent_stack.ports import filelock as FILELOCK  # 跨平台文件锁
 from agent_stack.ports import process as PPROC  # 跨平台判活/终止/磁盘
 from agent_stack.ports import state as PSTATE  # 唯一状态实现
 from agent_stack.ops import engine as EN  # 该看着哪个推进器（唯一事实源）
+from agent_stack.ops import services  # 三平台用户服务控制面
 
 from agent_stack.runtime.paths import home as _paths_home
 
@@ -191,11 +192,8 @@ class ProcWatch:
 
     def arm(self) -> int:
         self.disarm()
-        rc, out = sh(["systemctl", "--user", "show", "-p", "MainPID", "--value", self.unit], 10)
-        try:
-            self.pid = int(out.strip() or 0)
-        except ValueError:
-            self.pid = 0
+        pid, queried = services.pid_state(self.unit)
+        self.pid = pid if queried and pid and pid > 0 else 0
         if self.pid <= 0:
             return -1
         try:
@@ -447,9 +445,10 @@ def _handle_kernel_events(events, *, read_fd, ino, cond, gw, poller,
                 # 就是和"急停"对着干——而且会变成每 15 秒一次的空转。
                 log("系统处于急停（HALTED）→ 不拉起推进器")
             elif limiter.allow("restart-loop"):
-                rc, out = sh(["systemctl", "--user", "reset-failed", want], 15)
-                rc2, out2 = sh(["systemctl", "--user", "start", want], 20)
-                log("已重新拉起推进器", unit=want, rc=rc2, out=out2[-200:])
+                services.reset_failed(want)
+                start_ok, out2 = services.start(want)
+                log("已重新拉起推进器", unit=want,
+                    rc=0 if start_ok else 1, out=str(out2)[-200:])
             else:
                 log("推进器重启被限速（1 小时内已 3 次），先观察")
             time.sleep(2)
@@ -459,8 +458,9 @@ def _handle_kernel_events(events, *, read_fd, ino, cond, gw, poller,
         elif fd == gw.fd:
             log("gateway 进程退出（pidfd）", pid=gw.pid)
             if limiter.allow("restart-gateway"):
-                sh(["systemctl", "--user", "restart", GATEWAY_UNIT], 60)
-                log("已重启 hermes-gateway")
+                ok, message = services.restart(GATEWAY_UNIT)
+                log("已重启 hermes-gateway" if ok else "重启 hermes-gateway 失败",
+                    rc=0 if ok else 1, out=str(message)[-200:])
             time.sleep(2)
             gw.arm()
             _rearm(poller, gw)
@@ -529,7 +529,9 @@ def _supervise_queue_bridge(state: dict, limiter,
     if not _unit_active("agent-bridge.path"):
         if limiter.allow("restart-bridge-path"):
             log("agent-bridge.path 不 active → 重新启动（消息投递入口）")
-            sh(["systemctl", "--user", "start", "agent-bridge.path"], 30)
+            ok, message = services.start("agent-bridge.path")
+            if not ok:
+                log("启动 agent-bridge.path 失败", out=str(message)[-200:])
             state["actions"].append({"at": now(), "do": "restart-bridge-path"})
     if q["stuck"]:
         if limiter.allow("requeue-stuck"):
@@ -547,7 +549,9 @@ def _supervise_queue_bridge(state: dict, limiter,
             f"{dl['last_run_age_s']}s"
             f"{'，从未启动过' if dl['never_invoked'] else ''}）"
             "→ 重启 agent-bridge.path 重挂 inotify")
-        sh(["systemctl", "--user", "restart", "agent-bridge.path"], 30)
+        ok, message = services.restart("agent-bridge.path")
+        if not ok:
+            log("重启 agent-bridge.path 失败", out=str(message)[-200:])
         state["actions"].append({"at": now(),
                                  "do": "restart-bridge-path-silent"})
     return next_queue_check
@@ -810,8 +814,9 @@ def _delivery_liveness() -> dict:
         return out          # 没人敲过门：无从判断，也没有待发投递
     w = wake.stat().st_mtime
     out["wake_age_s"] = int(time.time() - w)
-    _rc, o = sh(["systemctl", "--user", "show", "agent-bridge.service",
-                 "-p", "ExecMainStartTimestamp", "--value"], 20)
+    o = services.show_property(
+        "agent-bridge.service", "ExecMainStartTimestamp"
+    ) or ""
     last = _parse_ts(o)
     if last is None:
         out["never_invoked"] = out["broken"] = True
@@ -825,8 +830,11 @@ def _delivery_liveness() -> dict:
 
 
 def _unit_active(unit: str) -> bool:
-    rc, out = sh(["systemctl", "--user", "is-active", unit], 10)
-    return out.strip() == "active"
+    status = services.status(unit)
+    if status.active is not True:
+        return False
+    # Preserve the old strict semantics: "activating" is not yet active.
+    return (status.substate or "").strip().lower() in ("active", "running", "")
 
 
 def _requeue_stuck() -> None:

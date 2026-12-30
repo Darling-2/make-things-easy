@@ -19,6 +19,7 @@
 
 from __future__ import annotations
 
+import os
 import shutil
 import subprocess
 import sys
@@ -63,27 +64,47 @@ def _patch(m: dict) -> None:
 
 
 print("\n[C] 缺谁补谁")
-_patch({"python3": "/usr/bin/python3", "python": None, "pytest": None})
-try:
-    out = SB._with_interp_shims("python x.py")
-    check("缺 python → 挂 python→python3",
-          "ln -sf" in out and "/usr/bin/python3" in out and out.endswith("python x.py"), out)
-    check("PATH 追加（真解释器优先，不覆盖）", 'PATH="$PATH:' in out, out)
-    out2 = SB._with_interp_shims("pytest tests/")
-    check("缺 pytest → 挂 pytest→python3 -m pytest",
-          "-m pytest" in out2 and out2.endswith("pytest tests/"), out2)
-finally:
-    SB.shutil.which = _orig
+if os.name == "nt":
+    _patch({"python3": r"C:\\Python\\python3.exe", "python": None, "pytest": None})
+    try:
+        for cmd in ("python x.py", "pytest tests/"):
+            out = SB._with_interp_shims(cmd)
+            check("Windows 不注入 POSIX shim（原样返回）", out == cmd, out)
+    finally:
+        SB.shutil.which = _orig
+else:
+    _patch({"python3": "/usr/bin/python3", "python": None, "pytest": None})
+    try:
+        out = SB._with_interp_shims("python x.py")
+        check("缺 python → 挂 python→python3",
+              "ln -sf" in out and "/usr/bin/python3" in out and out.endswith("python x.py"), out)
+        check("PATH 追加（真解释器优先，不覆盖）", 'PATH="$PATH:' in out, out)
+        out2 = SB._with_interp_shims("pytest tests/")
+        check("缺 pytest → 挂 pytest→python3 -m pytest",
+              "-m pytest" in out2 and out2.endswith("pytest tests/"), out2)
+    finally:
+        SB.shutil.which = _orig
 
 print("\n[D] 真解释器存在不覆盖")
-_patch({"python3": "/usr/bin/python3", "python": "/usr/bin/python", "pytest": None})
-try:
-    out = SB._with_interp_shims("python x.py")
-    check("python 已在 → 不建 python shim", "ln -sf" not in out, out)
-    out2 = SB._with_interp_shims("pytest tests/")
-    check("pytest 缺 → 仍补 pytest", "-m pytest" in out2, out2)
-finally:
-    SB.shutil.which = _orig
+if os.name == "nt":
+    _patch({"python3": r"C:\\Python\\python3.exe",
+            "python": r"C:\\Python\\python.exe", "pytest": None})
+    try:
+        out = SB._with_interp_shims("python x.py")
+        check("Windows 有 python 时不改命令", out == "python x.py", out)
+        out2 = SB._with_interp_shims("pytest tests/")
+        check("Windows 不改写 pytest", out2 == "pytest tests/", out2)
+    finally:
+        SB.shutil.which = _orig
+else:
+    _patch({"python3": "/usr/bin/python3", "python": "/usr/bin/python", "pytest": None})
+    try:
+        out = SB._with_interp_shims("python x.py")
+        check("python 已在 → 不建 python shim", "ln -sf" not in out, out)
+        out2 = SB._with_interp_shims("pytest tests/")
+        check("pytest 缺 → 仍补 pytest", "-m pytest" in out2, out2)
+    finally:
+        SB.shutil.which = _orig
 
 print("\n[E] 没有 python3 不挂")
 _patch({"python3": None, "python": None, "pytest": None})

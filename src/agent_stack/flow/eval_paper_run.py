@@ -36,6 +36,7 @@ from agent_stack.flow.eval_paper_metrics import (
 from agent_stack.flow.eval_paper_runtime import (
     _R0_MSG,
     _RETIRED_MSG,
+    _artifact_nonempty_verify,
     _budget_cap,
     _cwd_prefixes,
     _drive,
@@ -54,6 +55,7 @@ from agent_stack.flow.eval_paper_preflight import (
     require_live_preflight,
     resolve_task_budgets,
 )
+
 
 
 def run_env(tmp: Path, *, executor: str, repo_root: Path):
@@ -86,7 +88,8 @@ def _quad_fake_context(store, topic_name: str, root_id: str, task: dict,
     if not verifies:
         # 无验收命令的题：兜底必须是**能失败**的产物存在检查——恒真
         # "true" 会被 C1 判无效命令打回，fake 全链假失败（minimal 题实测）。
-        verifies = [f"test -s {p}" for p in paths]
+        # 命令必须三平台可执行：Windows 没有 POSIX test(1)，用当前解释器。
+        verifies = [_artifact_nonempty_verify(p) for p in paths]
     goal = str(task.get("goal") or "")
 
     def llm(prompt, **kw):

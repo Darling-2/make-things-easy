@@ -1,27 +1,35 @@
 #!/usr/bin/env python3
 """聚合测试启动器。**不是生产组件。**
 
-为什么需要：目标环境是 Linux（树莓派），测试直接 `python3 tests/xxx.py`
-就能跑。本地开发机上 `fcntl` 不存在、`/proc` 不存在、`bwrap` 不存在，
-所以需要统一的引导：设好 `sys.path`，逐个跑测试文件，最后汇总。
+三平台（Linux/macOS/Windows）目标是**全量真跑**：本启动器不再按文件名或
+关键词（`/proc`、`fcntl.flock`、`bwrap`、`systemctl`、`/bin/sh`、`docker`…）
+整文件跳过。2026-12-30 跨平台收口后，这些字样大多只是夹具/断言文案，
+按正则跳过会把 macOS/Windows 上本可真实运行的测试误杀。
+
+跳过只保留两类，且都必须在汇总里打印**具体原因**：
+
+1. `EXTERNAL_DEPS`：测试依赖**仓库外**的 Hermes 运行时文件（消息库等）。
+   这不是平台能力缺失；文件不存在时无法在本机建立真实接线，显式跳过，
+   不伪装成通过。若某测试改用本地 stub/契约夹具真测，应从本映射移除。
+2. 测试文件**内部**的平台条件跳过（如 `@unittest.skipUnless(sys.platform…)`
+   或脚本自检后打印原因并以 0 退出）：由测试自己声明，启动器原样呈现，
+   不在此按关键词推断。
+
+真正的平台能力缺口（某原生后端尚未实现）应当表现为**失败**并由对应 owner
+补实现，而不是被启动器洗成绿色；Linux 内核专属的测试段落应在测试内部用
+`skipUnless` 限定，并在其它平台提供等价真行为测试。
 
 用法：
-    python tests/run-local.py                 # Windows/mac：跳过跑不了的（默认串行）
-    python3 tests/run-local.py                # Linux：全部真跑，一个不跳
+    python tests/run-local.py                 # 三平台全量真跑（默认串行）
     python3 tests/run-local.py --jobs 4       # 并行 4 路（每测试独立 HOME/TOPICS/XDG/TMP）
-
-判定"能不能本地跑"：文件里出现 `/proc`、`fcntl.flock`、`bwrap`、`systemctl`
-这些只在 Linux 上成立的东西，且**当前不是 Linux**，才跳过——**跳过要打印原因**，
-静默跳过会让"全绿"变成一个谎言。反过来，在 Linux 上还跳过就等于把
-`test-architecture.py`（分层锁）、`test-core.py`（回归基线）这类最该跑的
-闸门藏起来：2026-11-04 实测在树莓派上它跳掉了 13 个文件。
+    python tests/run-local.py <文件名子串>     # 只跑匹配的测试
+    AGENT_STACK_TEST_TIMEOUT_S=900 python tests/run-local.py  # 单文件超时（秒）
 """
 
 from __future__ import annotations
 
 import argparse
 import os
-import re
 import shutil
 import subprocess
 import sys
@@ -33,20 +41,12 @@ if hasattr(sys.stdout, "reconfigure"):
     sys.stdout.reconfigure(encoding="utf-8")
 
 ROOT = Path(__file__).resolve().parent.parent
-LINUX_ONLY = re.compile(
-    r"/proc/|fcntl\.flock|bwrap|systemctl|os\.getloadavg|signal\.SIGKILL"
-    r"|/sys/class/thermal|docker|pgrep|/var/run"
-    r"|/bin/(?:sh|bash|echo|sleep|cat)\b"
-)
-#: 运行期才发现缺 POSIX 标准库（测试本身没写 `/proc`，但它 import 的脚本
-#: 用了 `fcntl`）。这种失败是**平台缺失**，不是被测行为坏了：按跳过记账，
-#: 并且必须打印缺的是哪个模块——不打印就等于把真失败洗成绿色。
-POSIX_MODULE_MISSING = re.compile(
-    r"No module named '(fcntl|pwd|grp|termios|resource|tty|posix|syslog)'")
 
 #: 依赖**仓库外**运行时文件的测试：文件不存在时按"跳过"记账并打印缺什么。
-#: 这不是产品失败——这些测试测的是与外部 Hermes 运行时的接线，开发机上
-#: 没有那份运行时就无法验证，伪装成红只会掩盖真正的回归。
+#: 这不是产品失败，也不是平台差异——这些测试测的是与外部 Hermes 运行时的
+#: 真实接线，开发机/CI 上没有那份运行时就无法验证。伪装成红只会掩盖回归，
+#: 静默跳过又会把"没测"洗成"全绿"，因此必须显式打印缺失路径与用途。
+#: 若测试改为本地 stub/契约夹具、不再需要外部文件，应删除对应条目。
 EXTERNAL_DEPS = {
     "test-delivery-wiring.py": ("~/.hermes/autonomous/agent_communication.py",
                                 "外部 Hermes 运行时的消息库"),
@@ -57,51 +57,7 @@ EXTERNAL_DEPS = {
     "test-limits-knobs-real.py": (
         "~/.hermes/autonomous/agent_communication.py",
         "外部 Hermes 运行时的消息库（agent-bridge 装载）"),
-    "invariants-multiagent.py": (
-        "~/.hermes/autonomous/agent_communication.py",
-        "外部 Hermes 运行时的消息库（agent-bridge 装载）"),
 }
-
-#: 夹具本身就是 POSIX 命令（test/grep/sleep）或 Linux 专有进程观测/沙箱的测试：
-#: 非 Linux 上无法用同一套验收命令复现。跳过并写明原因；Linux/Pi 全量回归里照常跑。
-PLATFORM_SKIP = {
-    "test_react_baseline.py": "基准验收命令用 POSIX test/grep",
-    "test_eval_paper.py": "基准任务/验收命令按 Linux 运行时设计",
-    "test-supervise.py": "依赖 Linux pidfd 与 /proc 进程观测、POSIX sleep 命令",
-    "invariants-multiagent.py": ("依赖 Linux 沙箱隔离（tmpfs/bind）与 POSIX 命令"
-                                 "（grep/cat/bash）"),
-}
-
-
-#: 源码里出现 Linux 字样但实际无平台依赖的跨平台测试：显式豁免 LINUX_ONLY，
-#: 避免它们因夹具字符串（如 `/proc/meminfo` 解析样例、假 ExecPort 的
-#: `systemctl` 字样）在 Windows/macOS 上被误跳过。
-PORTABLE_TESTS = {
-    "test_platform_resources.py": "夹具覆盖三平台解析；Windows 真调 kernel32",
-    "test_external_intake.py": "systemctl 只出现在假 ExecPort 文案里",
-    # 纯静态/AST 闸门：只在规则文本里提到 /bin/sh、systemctl、fcntl.flock，
-    # 本身不调用 Linux 专有接口。2026-12-26 在 macOS 实测逐一通过。
-    "test-architecture.py": "AST 分层锁；Linux 专有字样只是被检查的文案",
-    "test-layering.py": "分层规则检查；/bin/echo 只是断言文本",
-    "test-progress-gates.py": "进度闸检查；fcntl.flock 只是断言文本",
-    "test-gen-match_rule.py": "规则匹配检查；systemctl 只是断言文本",
-    # 非 Linux 走 fail-closed 分支；假 HTTP/驱动契约可移植（2026-12-26 macOS 实测通过）。
-    "test_agent_shell.py": "无 bwrap 平台走拒绝执行分支，假 HTTP/驱动测试可移植",
-    "test_agent_drivers.py": "bwrap 只出现在断言文案，假驱动/配置测试可移植",
-    "test_orca_bridge.py": "bwrap 只在注释/文案里；假 Orca CLI 契约测试可移植",
-    # 2026-12-28 macOS 实测可移植：Linux 字样只出现在夹具/断言文案，
-    # 或测试显式走非 Linux 分支；加入后真实运行不再按关键词误跳过。
-    "test_checker_readonly.py": "bwrap 只出现在只读边界断言文案里，纯 mock 会话",
-    "test_v683_portability.py": "假 CLI /bin/sh 只在夹具；测试显式覆盖无 bwrap 分支",
-    "test_console_agents.py": "假 CLI /bin/sh 只在夹具，临时目录+空 PATH 不碰主机",
-    "test_mcp_client.py": "bwrap 只在沙箱拒绝分支断言里；假 MCP 服务可移植",
-    "test_swarm_ast_fallback.py": "bwrap 缺失分支用 mock 替换 BWRAP，不调 OS 沙箱",
-    "test_swarm_doctor_hermes.py": "假 CLI 包装说明里的 /bin/sh 注释；全程临时目录",
-    "test_swarm_doctor_perf.py": "假 CLI 包装说明里的 /bin/sh 注释；全程临时目录",
-    "test_swarm_tool_approval_cli.py": "bwrap 可用性打桩，只测 env 白名单",
-    "test_write_set_paths.py": "假 hook /bin/sh 只在夹具；写集规范化与合并逻辑可移植",
-}
-
 
 #: 辅助模块，不是测试。
 HELPER = {"run-local.py", "_fixtures.py"}
@@ -170,20 +126,18 @@ def _parse_args(argv: list[str]) -> tuple[str, int]:
     return ns.pattern, jobs
 
 
-def _preflight_skip(f: Path, on_linux: bool) -> str | None:
-    if not on_linux and f.name in PLATFORM_SKIP:
-        return PLATFORM_SKIP[f.name]
+def _preflight_skip(f: Path) -> str | None:
+    """仅对**仓库外运行时依赖**做文件级跳过。
+
+    不再按平台关键词跳过：平台能力缺失应表现为真实失败（或由测试内部
+    的显式 skipUnless 限定到具体机制段落），由对应 owner 补原生实现。
+    """
     dep = EXTERNAL_DEPS.get(f.name)
     if dep:
         rel, why = dep
         if not Path(rel).expanduser().is_file():
-            return f"缺外部依赖 {rel}（{why}）"
-    src = f.read_text(encoding="utf-8", errors="replace")
-    # **跳过只看平台，不看文件名。** 在 Linux 上还跳过就等于把
-    # test-architecture / test-core 这类最该跑的闸门藏起来。
-    if (LINUX_ONLY.search(src) and not on_linux
-            and f.name not in PORTABLE_TESTS):
-        return "本机非 Linux，依赖 Linux 专有接口"
+            return (f"缺仓库外运行时依赖 {rel}（{why}）；"
+                    "这是外部 Hermes 运行时边界，非平台能力缺失")
     return None
 
 
@@ -197,10 +151,19 @@ def _failure_detail(out: str) -> str:
         for _i, _l in enumerate(_lines):
             if _l.startswith(("FAIL:", "ERROR:")):
                 _pick.append(_l)
-                for _n in _lines[_i + 1:_i + 45]:
-                    if ("AssertionError" in _n or _n.startswith("AssertionError")
-                            or _n.startswith("Ran ")):
-                        _pick.append(_n.strip())
+                # Keep the actual reason (traceback tail / error message),
+                # not only AssertionError: Windows-only exceptions are often
+                # OSError/TypeError/RuntimeError and used to disappear.
+                _kept = 0
+                for _n in _lines[_i + 1:_i + 60]:
+                    if _n.startswith(("FAIL:", "ERROR:", "Ran ")) or _n.startswith("===="):
+                        break
+                    if _n.startswith("----") or not _n.strip():
+                        continue
+                    _pick.append(_n.rstrip())
+                    _kept += 1
+                    if _kept >= 30:
+                        break
         return ("[multi-failure]\n" + "\n".join(_pick[:60])
                 if _pick else out[trace_at:])
     if trace_at >= 0:
@@ -220,10 +183,13 @@ def _failure_detail(out: str) -> str:
     return "\n".join(keep[:50]) or out[-900:]
 
 
-def _run_one(f: Path, env: dict, on_linux: bool) -> tuple[str, object, float]:
+def _run_one(f: Path, env: dict) -> tuple[str, object, float]:
     """在独立的 HOME/TOPICS/XDG/TMP/gitconfig 下跑单个测试文件（cwd 保持仓库根）。
 
-    返回 `(status, detail, elapsed_s)`：status ∈ pass/skip/fail。
+    返回 `(status, detail, elapsed_s)`：status ∈ pass/fail。
+    平台缺失（如 Windows 上 import 不到 POSIX 模块）不再被自动记成 skip：
+    它会以非零退出/回溯成为真实失败，驱动对应 owner 改成跨平台实现或
+    测试内显式条件跳过。
     """
     t0 = time.monotonic()
     # 每个测试一份全新的环境目录：串行不串状态，并行不撞路径。
@@ -248,16 +214,23 @@ def _run_one(f: Path, env: dict, on_linux: bool) -> tuple[str, object, float]:
             capture_output=True, text=True, encoding="utf-8",
             errors="replace", timeout=timeout_s)
     except subprocess.TimeoutExpired as exc:
-        return "fail", ("timeout", f"单文件超时：{exc.timeout}s"), time.monotonic() - t0
+        _partial = ""
+        for _chunk in (exc.stdout, exc.stderr):
+            if _chunk:
+                _text = (_chunk.decode("utf-8", "replace")
+                         if isinstance(_chunk, bytes) else str(_chunk))
+                _partial += _text
+        _tail = _partial.strip()[-1500:]
+        detail = f"单文件超时：{exc.timeout}s"
+        if _tail:
+            detail += "\n--- partial output ---\n" + _tail
+        return "fail", ("timeout", detail), time.monotonic() - t0
     except OSError as exc:
         return "fail", (127, f"启动测试子进程失败：{exc}"), time.monotonic() - t0
     dt = time.monotonic() - t0
     out = (r.stdout or "") + (r.stderr or "")
     if r.returncode == 0:
         return "pass", None, dt
-    if not on_linux and POSIX_MODULE_MISSING.search(out):
-        mod = POSIX_MODULE_MISSING.search(out).group(1)
-        return "skip", f"本机非 Linux：依赖 POSIX 模块 {mod}", dt
     return "fail", (r.returncode, _failure_detail(out)), dt
 
 
@@ -312,12 +285,12 @@ def main(argv: list[str]) -> int:
         "PYTHONIOENCODING": "utf-8",
         "PYTHONUTF8": "1",
     }
-    on_linux = sys.platform.startswith("linux")
     total = len(files)
     # status: ("pass", None) / ("skip", why) / ("fail", (rc, detail))
+    # skip 仅用于仓库外运行时依赖（见 EXTERNAL_DEPS）。
     outcomes: dict[str, tuple[str, object]] = {}
     for f in files:
-        why = _preflight_skip(f, on_linux)
+        why = _preflight_skip(f)
         if why is not None:
             outcomes[f.name] = ("skip", why)
     runnable = [f for f in files if f.name not in outcomes]
@@ -328,13 +301,13 @@ def main(argv: list[str]) -> int:
         for f in runnable:
             done += 1
             print(f"[{done}/{len(runnable)}] {f.name}", flush=True)
-            st, det, dt = _run_one(f, env, on_linux)
+            st, det, dt = _run_one(f, env)
             outcomes[f.name] = (st, det)
             mark = {"pass": "✓", "fail": "✗", "skip": "–"}[st]
             print(f"  {mark} {f.name}（{dt:.1f}s）", flush=True)
     else:
         with ThreadPoolExecutor(max_workers=jobs) as pool:
-            futures = {pool.submit(_run_one, f, env, on_linux): f
+            futures = {pool.submit(_run_one, f, env): f
                        for f in runnable}
             for fut in as_completed(futures):
                 f = futures[fut]

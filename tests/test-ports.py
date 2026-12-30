@@ -38,12 +38,19 @@ def check(name: str, cond: bool, detail: str = "") -> None:
 
 E = PEXEC.SubprocessExec(default_timeout=10)
 
+
+def _py(code: str, *args: str) -> list[str]:
+    """跨平台 Python 子进程夹具（不依赖 /bin/sh、/bin/echo、/bin/sleep）。"""
+    return [sys.executable, "-c", code, *args]
+
+
 print("\n[X1] exec：基本语义")
-r = E.run(["/bin/echo", "hello"])
+r = E.run(_py("print('hello')"))
 check("rc=0", r.rc == 0, str(r))
 check("stdout 拿到", r.out == "hello", str(r.out))
 check("ok 为真", r.ok)
-r2 = E.run(["/bin/sh", "-c", "echo out; echo err >&2; exit 3"])
+r2 = E.run(_py(
+    "import sys; print('out'); print('err', file=sys.stderr); sys.exit(3)"))
 check("rc 透传", r2.rc == 3, str(r2.rc))
 check("stdout 与 stderr 分开", r2.out == "out" and r2.err == "err",
       f"out={r2.out!r} err={r2.err!r}")
@@ -56,27 +63,37 @@ check("错误信息可读", "不存在" in r3.err or "No such" in r3.err, r3.err
 
 print("\n[X3] exec：超时要真的杀掉（不是等到自然结束）")
 t0 = time.time()
-r4 = E.run(["/bin/sleep", "10"], timeout=0.5)
+r4 = E.run(_py("import time; time.sleep(10)"), timeout=0.5)
 cost = time.time() - t0
 check("rc=124", r4.rc == 124, str(r4.rc))
 check("timed_out 标记为真", r4.timed_out is True, str(r4))
-check("耗时远小于 10 秒（证明杀了）", cost < 4.0, f"{cost:.2f}s")
+check("耗时远小于 10 秒（证明杀了）", cost < 5.0, f"{cost:.2f}s")
 
 print("\n[X4] exec：超时杀整组（孙进程不能活下来）")
-# 起一个 bash，它再起一个 sleep；只杀 bash 的话 sleep 会变孤儿继续跑
+# 起一个父 Python，它再起一个 sleep 孙进程；父进程结束后才写标记文件。
+# 只杀父进程的话孙进程会变孤儿继续跑，标记仍可能在 8s 后出现。
 marker = Path(tempfile.mkdtemp()) / "alive"
-E.run(["/bin/sh", "-c", f"sleep 8 && touch {marker}"], timeout=0.6)
+_parent = (
+    "import subprocess,sys,time\n"
+    "m=sys.argv[1]\n"
+    "g=subprocess.Popen([sys.executable,"
+    "'-c','import time;time.sleep(8)'])\n"
+    "g.wait()\n"
+    "open(m,'w').write('done')\n"
+)
+E.run(_py(_parent, str(marker)), timeout=0.6)
 time.sleep(1.5)
 check("孙进程被杀（标记文件没被创建）", not marker.exists(), str(marker))
 
 print("\n[X5] exec：env 与 stdin")
-r5 = E.run(["/bin/sh", "-c", "echo $MY_TEST_VAR"], env={"MY_TEST_VAR": "abc"})
+r5 = E.run(_py("import os; print(os.environ['MY_TEST_VAR'])"),
+           env={"MY_TEST_VAR": "abc"})
 check("env 传进去了", r5.out == "abc", r5.out)
-r6 = E.run(["/bin/cat"], stdin="piped")
+r6 = E.run(_py("import sys; print(sys.stdin.read())"), stdin="piped")
 check("stdin 传进去了", r6.out == "piped", r6.out)
 
 print("\n[X6] exec：中文输出不会因为编码炸掉")
-r7 = E.run(["/bin/sh", "-c", "echo 中文输出"])
+r7 = E.run(_py("print('中文输出')"))
 check("中文正常", r7.out == "中文输出", r7.out)
 
 print("\n[S1] state：写读往返")

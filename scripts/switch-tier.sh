@@ -113,13 +113,54 @@ if back != new:
 print(f"配置已改：{new}（回读确认）")
 PY
 
+# S3b：不再直调 systemctl，统一走 agent_stack.ops.services
+# （Linux systemd --user / macOS launchd / Windows Task Scheduler）。
+SRC_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)/src"
+SVC_PY="${AGENT_STACK_PYTHON:-}"
+if [ -z "$SVC_PY" ]; then
+  for cand in "$HOME/miniconda3/envs/make-things-easy/bin/python" \
+              "$HOME/miniconda3/bin/python" python3; do
+    if [ -x "$cand" ] || command -v "$cand" >/dev/null 2>&1; then
+      SVC_PY="$cand"; break
+    fi
+  done
+fi
+
+svc() {
+  # svc restart|active|loghint <unit>
+  PYTHONPATH="$SRC_DIR" "$SVC_PY" - "$@" <<'PY'
+import sys
+from agent_stack.ops import services
+action, unit = sys.argv[1], sys.argv[2]
+if action == "active":
+    sys.exit(0 if services.is_active(unit) else 1)
+if action == "loghint":
+    try:
+        from agent_stack.ops.loopd import service_remedy
+        print(service_remedy("", unit, log=True))
+    except Exception:
+        print(f"journalctl --user -u {unit} -n 50")
+    sys.exit(0)
+if action == "restart":
+    ok, msg = services.restart(unit)
+    print(msg)
+    sys.exit(0 if ok else 1)
+print(f"unsupported svc action: {action}", file=sys.stderr)
+sys.exit(2)
+PY
+}
+
 echo "→ 重启网关 ..."
-systemctl --user restart hermes-gateway.service
+if ! svc restart hermes-gateway.service; then
+  echo "✗ 网关重启失败（配置已写入）" >&2
+  exit 1
+fi
 sleep 6
-if systemctl --user is-active hermes-gateway.service >/dev/null; then
+if svc active hermes-gateway.service; then
   echo "✓ 网关已重启"
 else
-  echo "✗ 网关启动失败，配置已写入但服务没起来——查 journalctl --user -u hermes-gateway -n 50" >&2
+  LOG_HINT="$(svc loghint hermes-gateway.service 2>/dev/null || true)"
+  echo "✗ 网关启动失败，配置已写入但服务没起来——查日志：${LOG_HINT}" >&2
   exit 1
 fi
 echo

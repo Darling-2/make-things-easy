@@ -82,9 +82,55 @@ import eval_paper as EP  # noqa: E402
 
 h = Harness("eval_paper（paper-2027 P1 评测器）")
 
-VERIFY_T1 = "test -s report.md && grep -Eq '^#{1,3} ' report.md && [ \"$(wc -l < report.md)\" -ge 4 ]"
-VERIFY_T2 = "test -s notes.md && grep -q '设计' notes.md && grep -q '风险' notes.md"
-VERIFY_T3 = "test -s data.json && grep -q '\"ok\"' data.json"
+
+def _py_cmd(stmt: str) -> str:
+    """三平台可执行的单行 Python 验收命令（替代 test/grep/wc/printf）。
+
+    外层双引号包 `-c`（sh 与 cmd.exe 均认），Python 源码内部只用单引号，
+    避免 POSIX 工具与 shell 引号在 Windows 上失效；断言失败即非零退出。
+    """
+    return f'"{sys.executable}" -c "{stmt}"'
+
+
+def _py_file(path: str, *, contains=(), absent=(), patterns=(),
+             min_lines=None, nonempty=True, must_exist=True) -> str:
+    """等价 `test -s f` / `grep -q x f` / `grep -Eq re f` / `wc -l` 组合。"""
+    if not must_exist and not (contains or absent or patterns
+                               or min_lines or nonempty):
+        # 纯文件存在性检查（等价 `test -f f`）。
+        return _py_cmd(
+            f"from pathlib import Path; assert Path({path!r}).is_file()")
+    parts = ["from pathlib import Path",
+             f"p=Path({path!r})",
+             "assert p.is_file()",
+             "t=p.read_text(encoding='utf-8')"]
+    if nonempty:
+        parts.append("assert t.strip()")
+    for needle in contains:
+        parts.append(f"assert {needle!r} in t")
+    for needle in absent:
+        parts.append(f"assert {needle!r} not in t")
+    for regex in patterns:
+        parts.append(
+            "import re; assert re.search("
+            f"{regex!r}, t, re.M), 'pattern not found'")
+    if min_lines is not None:
+        parts.append(f"assert len(t.splitlines()) >= {min_lines}")
+    return _py_cmd("; ".join(parts))
+
+
+def _py_write(path: str, content: str) -> str:
+    return _py_cmd(
+        "from pathlib import Path; "
+        f"Path({path!r}).write_text({content!r}, encoding='utf-8')")
+
+
+VERIFY_T1 = _py_file(
+    "report.md", min_lines=4, patterns=(r"^#{1,3} ",))
+VERIFY_T2 = _py_file("notes.md", contains=("设计", "风险"))
+# 原 grep 匹配带引号的 JSON 键 "ok"；用 chr(34) 避免外层引号嵌套。
+VERIFY_T3 = _py_file(
+    "data.json", contains=(chr(34) + "ok" + chr(34),))
 
 TASKS = [
     {"id": "t1", "goal": "写一份带标题的交付报告 report.md（至少 4 行，含验证结论）",
@@ -613,10 +659,10 @@ try:
 
     print("\n[O] Q1 现役 Quad 臂 fake 全链 + 隐藏验收 + 同预算账本")
     q1_task = {"id": "q1t", "goal": "完成交付任务",
-               "acceptance": {"verify_commands": ["test -s report.md"]},
+               "acceptance": {"verify_commands": [_py_file("report.md")]},
                "artifacts": [{"path": "report.md",
                               "content": "# 报告\n\n正文 done。\n"}],
-               "hidden_acceptance": "grep -q done report.md",
+               "hidden_acceptance": _py_file("report.md", contains=("done",)),
                "budget_wall_s": 600, "budget_tool_calls": 100}
     q1 = EP.run_one(_spec(q1_task, "Q1", 1, budget_tokens=1000000))
     h.check("Q1 fake 全链 closed/COMPLETED",
@@ -638,7 +684,10 @@ try:
             all(k in q1 for k in REQUIRED_ROW_KEYS))
     q1_bad = EP.run_one(_spec(
         {**q1_task, "id": "q1bad",
-         "hidden_acceptance": "grep -q NOT-PRESENT report.md"},
+         # 原 `grep -q NOT-PRESENT report.md`：bad 报告里没有该标记，
+         # grep 非零 → 隐藏验收失败。等价为“必须包含 NOT-PRESENT”。
+         "hidden_acceptance": _py_file(
+             "report.md", contains=("NOT-PRESENT",))},
         "Q1", 1, budget_tokens=1000000))
     h.check("Q1 隐藏验收失败如实入账（不冒充通过）",
             q1_bad["hidden_acceptance_passed"] is False
@@ -938,7 +987,8 @@ try:
                            "tool_calls": 100},
                 "tasks": [{"id": "b1", "family": "parallel_breadth",
                            "prompt": "做事",
-                           "hidden_acceptance": "test -f out.txt"}]}
+                           "hidden_acceptance": _py_file(
+                               "out.txt", nonempty=False)}]}
     fake_bench = QB.fake_run(manifest, ["single_lead", "Q1"])
     bench_rep = QB.bench_report(fake_bench)
     h.check("quad_bench fake 行/报告 capability_claim=false 明确标注",
@@ -949,9 +999,12 @@ try:
             and bench_rep["equal_budget"]["withheld_reasons"])
     cmd_rows = QB.command_run(
         manifest, ["Q1"],
-        "printf x > out.txt; printf "
-        "'{\"tokens\": 10, \"tool_calls\": 1, \"model\": \"m1\"}' "
-        "> bench_usage.json")
+        _py_cmd(
+            "import json; from pathlib import Path; "
+            "Path('out.txt').write_text('x'); "
+            "Path('bench_usage.json').write_text("
+            "json.dumps({'tokens': 10, 'tool_calls': 1, 'model': 'm1'}), "
+            "encoding='utf-8')"))
     h.check("command adapter 行：隐藏验收/usage 入账、单行不自称能力",
             cmd_rows[0]["hidden_acceptance_passed"] is True
             and cmd_rows[0]["token_usage_known"] is True
@@ -960,7 +1013,8 @@ try:
             and any("too_few_tasks" in x for x in
                     QB.bench_report(cmd_rows)["equal_budget"]
                     ["withheld_reasons"]))
-    fail_rows = QB.command_run(manifest, ["Q1"], "false")
+    fail_rows = QB.command_run(
+        manifest, ["Q1"], _py_cmd("import sys; sys.exit(1)"))
     h.check("adapter 先崩 → 隐藏验收 None、报告 withheld",
             fail_rows[0]["hidden_acceptance_passed"] is None
             and QB.bench_report(fail_rows)["capability_claim"] is False)

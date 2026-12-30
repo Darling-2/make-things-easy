@@ -294,10 +294,14 @@ def _accept(ctx, stage: Path, commands: list[str], state: JsonState,
             record: dict, check) -> list[dict]:
     enabled, required, sandbox_reason = SPOLICY.decision()
     if required:
-        if not SANDBOX.BWRAP or os.environ.get(SANDBOX.SANDBOXED_ENV):
+        if os.environ.get(SANDBOX.SANDBOXED_ENV):
             raise RuntimeError("parent_acceptance_requires_independent_sandbox")
-        SANDBOX.require_quad_sandbox()
-    sandbox_note = ("bwrap 已隔离" if enabled
+        try:
+            SANDBOX.require_quad_sandbox()
+        except SANDBOX.SandboxUnavailable as exc:
+            raise RuntimeError(
+                "parent_acceptance_requires_independent_sandbox") from exc
+    sandbox_note = (f"{SANDBOX.backend_name()} 已隔离" if enabled
                     else f"未隔离（{sandbox_reason}）")
     evidence = []
     for cmd in commands:

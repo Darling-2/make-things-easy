@@ -202,32 +202,48 @@ def _sh(argv: list[str], timeout: float = 6.0) -> tuple[int, str]:
 
 
 # ── 服务 ────────────────────────────────────────────────────
-def units(*, refresh: bool = False) -> list[dict]:
-    """用户级服务一览。问不到 systemd 时返回空列表 + `available=False`。"""
+def units(*, refresh: bool = False) -> dict:
+    """用户级服务一览。
+
+    S3b 迁移：枚举与状态统一走 `agent_stack.ops.services`（Linux systemd
+    --user / macOS launchd / Windows Task Scheduler），不再直调 systemctl。
+    后端/总线不可达时 `available=False` 并带 `reason`；单个单元查不到时
+    `active="unknown"`，不默认 inactive。行形状保留 unit/load/active/sub/desc，
+    另追加 enabled/pid/backend。
+    """
     def _load():
-        rc, out = _sh(["systemctl", "--user", "list-units", "--type=service",
-                       "--all", "--no-legend", "--plain"])
-        if rc != 0:
-            return {"available": False, "items": []}
-        items = []
-        for ln in out.splitlines():
-            parts = ln.split(None, 4)
-            if len(parts) < 4 or not parts[0].endswith(".service"):
-                continue
-            # 只列**这套系统自己的**单元。用户级 systemd 里还有 dbus、gnome、
-            # gcr-ssh-agent 等几十个桌面服务；把它们混进来，真正的
-            # "agent-flow failed" 会被淹掉——控制台的第一屏不是进程清单。
-            name = parts[0]
-            if not (name.startswith("agent-") or name.startswith("hermes-")
-                    or name.startswith("bot-")):
-                continue
-            items.append({
-                "unit": name,
-                "load": parts[1],
-                "active": parts[2],
-                "sub": parts[3],
-                "desc": parts[4].strip() if len(parts) > 4 else "",
-            })
+        try:
+            from agent_stack.ops import services
+            from agent_stack.ops.loopd import service_state_text
+        except Exception as exc:  # noqa: BLE001  # noqa: swallow（服务层导入失败时返回 unavailable 占位，控制台按无服务状态展示，不阻断总览）
+            return {"available": False, "backend": "unknown",
+                    "reason": f"服务层不可用: {type(exc).__name__}: {exc}",
+                    "items": []}
+
+        backend = services.backend_name()
+        try:
+            ok, reason = services.available()
+            if not ok or not services.has_bus():
+                return {"available": False, "backend": backend,
+                        "reason": reason or "用户服务总线不可达",
+                        "items": []}
+        except Exception as exc:  # noqa: BLE001  # noqa: swallow（探测异常不炸控制台）
+            return {"available": False, "backend": backend,
+                    "reason": f"{type(exc).__name__}: {exc}", "items": []}
+
+        try:
+            names = list(services.list_installed() or [])
+        except Exception:  # noqa: BLE001  # noqa: swallow（枚举失败按空处理）
+            names = []
+
+        # status 的 active=False 不区分 failed/inactive；用 failed_units()
+        # 补回 failed 子态（Linux 等价旧 list-units --state=failed）。
+        failed: set[str] = set()
+        try:
+            failed = set(services.failed_units() or [])
+        except Exception:  # noqa: BLE001  # noqa: swallow（failed_units 查询失败只少一项「失败单元」增强提示，不阻断服务状态总览）
+            failed = set()
+
         # 推进器的单元名**不在这里写死**：`ops/engine` 是唯一事实源。
         # 写死一份的后果是"换了引擎名字，控制台把两个都排到最后"，
         # 而界面上看不出排序错了。`tests/unit/test_engine.py` 用 AST 锁这条。
@@ -237,13 +253,66 @@ def units(*, refresh: bool = False) -> list[dict]:
             legacy_u = EN.ENGINE_UNITS["legacy"].removesuffix(".service")
         except Exception:  # noqa: BLE001  # noqa: swallow（引擎单元名读不到时排序键留空，控制台列表仍可打开）
             flow_u = legacy_u = ""
+
+        def _base_of(raw: str) -> str:
+            b = str(raw or "")
+            for pre in ("com.agent-stack.", "AgentStack\\"):
+                if b.startswith(pre):
+                    b = b[len(pre):]
+            return b.removesuffix(".service")
+
+        items = []
+        seen: set[str] = set()
+        for raw in names:
+            if raw in seen:
+                continue
+            seen.add(raw)
+            # 旧表只列 service 单元（--type=service）；path/timer 等不进这张表。
+            if str(raw).endswith((".path", ".timer", ".socket", ".target")):
+                continue
+            try:
+                st = services.status(raw)
+            except Exception:  # noqa: BLE001  # noqa: swallow（单个单元状态探针异常时跳过该行，不拖垮整个服务表；该单元下次刷新再试）
+                continue
+            base = str(getattr(st, "unit", "") or _base_of(raw))
+            # 只列**这套系统自己的**单元。用户级服务里还有 dbus、gnome 等
+            # 几十个桌面服务；混进来会把真正的 "agent-flow failed" 淹掉。
+            if not (base.startswith("agent-") or base.startswith("hermes-")
+                    or base.startswith("bot-")):
+                continue
+            text = service_state_text(st)
+            if text in ("inactive", "unknown") and any(
+                    base == f.removesuffix(".service") for f in failed):
+                text = "failed"
+            installed = getattr(st, "installed", None)
+            # 未安装且没有运行/失败证据的不展示（等价旧 --all 只列 loaded）。
+            if installed is False and text not in (
+                    "active", "activating", "reloading", "failed"):
+                continue
+            items.append({
+                "unit": services.label(raw),
+                "load": "loaded" if installed is not False else "not-found",
+                "active": text,
+                "sub": "running" if text == "active" else text,
+                "desc": str(getattr(st, "detail", "") or "")[:160],
+                "enabled": getattr(st, "enabled", None),
+                "pid": getattr(st, "main_pid", None),
+                "backend": backend,
+            })
+
         order = {flow_u: 0, legacy_u: 1, "agent-autonomy": 2,
                  "agent-supervisor": 3, "agent-dashboard": 4,
                  "agent-bridge": 5, "hermes-gateway": 6,
                  "hermes-dashboard": 7}
-        items.sort(key=lambda x: (order.get(x["unit"].removesuffix(".service"), 99),
-                                  x["unit"]))
-        return {"available": True, "items": items}
+        items.sort(key=lambda x: (
+            order.get(_base_of(x["unit"]), 99), x["unit"]))
+        return {
+            "available": True,
+            "backend": backend,
+            "reason": "",
+            "unknown": sum(i["active"] == "unknown" for i in items),
+            "items": items,
+        }
 
     if refresh:
         _TTL.pop("units", None)

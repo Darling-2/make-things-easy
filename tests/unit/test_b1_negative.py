@@ -25,7 +25,8 @@ fail-closed 闸门 + 全链路接线联测。规格书 §H：实现者不自审�
          DoS）；现固定为超限返回 None 走违规串、永不抛异常。
 
 零模型调用；崩溃注入走 subprocess os._exit(9)（真 kill-9 语义，同 T2）。
-依赖 fcntl.flock（Linux）；非 Linux 平台由 run-local.py 的 LINUX_ONLY 规则跳过。
+锁由产品层 ports.filelock 提供（POSIX flock / Windows LockFileEx），
+三平台均可直接运行；崩溃子进程用 sys.executable 生成的跨平台 Python 驱动。
 """
 from __future__ import annotations
 

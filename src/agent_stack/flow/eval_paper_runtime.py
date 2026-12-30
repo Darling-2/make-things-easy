@@ -280,6 +280,19 @@ def fake_usage_row(home: Path, cwd: str, model: str, i: int) -> None:
 
 # ── fake 剧本注入面（eval_scripted 同族）──────────────────────
 
+def _artifact_nonempty_verify(path: str) -> str:
+    escaped = str(path).replace("\\", "\\\\").replace('"', '\\"')
+    code = (
+        'import os,sys; sys.exit(0 if os.path.isfile("%s") '
+        'and os.path.getsize("%s") > 0 else 1)' % (escaped, escaped)
+    )
+    if os.name == "nt":
+        return subprocess.list2cmdline([sys.executable, "-c", code])
+    import shlex
+    return f"{shlex.quote(sys.executable)} -c {shlex.quote(code)}"
+
+
+
 def fake_scripts_for(task: dict) -> dict:
     """生成 R1 单原子容器剧本：executor 真写 artifacts，验收命令真跑。"""
     arts = list(task.get("artifacts") or
@@ -293,7 +306,8 @@ def fake_scripts_for(task: dict) -> dict:
     if not verifies:
         # 无验收命令的题：兜底必须是**能失败**的产物存在检查——恒真
         # "true" 会被 C1 判无效命令打回，fake 全链假失败（minimal 题实测）。
-        verifies = [f"test -s {p}" for p in paths]
+        # 命令必须三平台可执行：Windows 没有 POSIX test(1)，用当前解释器。
+        verifies = [_artifact_nonempty_verify(p) for p in paths]
     plan = {
         "skeleton": {"artifacts": [
             {"id": "a1", "producer": "u1", "kind": "doc",

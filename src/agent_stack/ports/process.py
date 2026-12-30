@@ -86,9 +86,17 @@ def alive(pid: int) -> bool:
     except ProcessLookupError:
         return False
     except PermissionError:
+        # 无权限探测：进程确实存在（EPERM），且无法读状态判僵尸，按活处理。
         return True
+    except OverflowError:  # noqa: swallow（pid 超出 C int 范围不可能是真实进程，按已退出处理）
+        # pid 超出 C int 表示范围（损坏/伪造的大数字）：不可能是真实进程。
+        return False
     except OSError as exc:
         return getattr(exc, "errno", None) == errno.EPERM
+    # kill(pid,0) 成功只说明进程条目还在；僵尸（已退出未回收）也会成功。
+    # 僵尸不能再收信号、不会继续干活，判活口径与 liveness 一致：不是"在跑"。
+    if _is_zombie(pid) is True:
+        return False
     return True
 
 
@@ -114,14 +122,17 @@ def _win_identity(pid: int) -> str | None:
         k32.CloseHandle(handle)
 
 
-def _darwin_libproc_identity(pid: int) -> str | None:
-    """macOS 原生指纹：libproc `proc_pidinfo(PROC_PIDTBSDINFO)` 的
-    `pbi_start_tvsec` / `pbi_start_tvusec`（微秒级进程启动时刻）。
+#: macOS `struct proc` 的进程状态：僵尸（已退出、父进程尚未 wait 回收）。
+#: 见 sys/proc.h 的 SZOMB；实测活进程 pbi_status=2（SRUN），僵尸时
+#: proc_pidinfo 直接返回 0（拿不到 bsdinfo），需 ps 兜底。
+_DARWIN_SZOMB = 5
 
-    相比外部 `ps` 命令：不启子进程（快、无进程数/沙箱拦截风险）、
-    微秒分辨率消除同秒 pid 复用撞指纹、不受 locale/TZ 影响。
-    受限沙箱或最小镜像里 `ps` 被拦/缺失时，这一条是主通道；
-    读不到返回 None，由 `identity()` 回落到 `_ps_identity()`。
+
+def _darwin_bsdinfo(pid: int):
+    """取 macOS ``proc_bsdinfo``；进程已退出/僵尸/无权限/库缺失时返回 None。
+
+    抽出为独立函数，供启动令牌（``identity``）与僵尸判定（``alive``）共用，
+    避免两处各写一份结构体偏移。
     """
     global _DARWIN_LIBPROC, _DARWIN_LIBPROC_UNAVAILABLE
     if sys.platform != "darwin" or _DARWIN_LIBPROC_UNAVAILABLE:
@@ -171,13 +182,79 @@ def _darwin_libproc_identity(pid: int) -> str | None:
         n = _DARWIN_LIBPROC.proc_pidinfo(pid, 3, 0, ctypes.byref(info), size)
         if n != size or info.pbi_pid != pid:
             return None
-        sec, usec = int(info.pbi_start_tvsec), int(info.pbi_start_tvusec)
-        if not sec and not usec:
-            return None
-        return f"proc-start:{sec}:{usec}"
+        return info
     except Exception:  # noqa: BLE001,S110  # noqa: swallow（libproc 缺失或目标进程刚退出时放弃原生通道，交由 ps 回落，不伪造指纹）
         _DARWIN_LIBPROC_UNAVAILABLE = True
         return None
+
+
+def _darwin_libproc_identity(pid: int) -> str | None:
+    """macOS 原生指纹：libproc `proc_pidinfo(PROC_PIDTBSDINFO)` 的
+    `pbi_start_tvsec` / `pbi_start_tvusec`（微秒级进程启动时刻）。
+
+    相比外部 `ps` 命令：不启子进程（快、无进程数/沙箱拦截风险）、
+    微秒分辨率消除同秒 pid 复用撞指纹、不受 locale/TZ 影响。
+    受限沙箱或最小镜像里 `ps` 被拦/缺失时，这一条是主通道；
+    读不到返回 None，由 `identity()` 回落到 `_ps_identity()`。
+    """
+    info = _darwin_bsdinfo(pid)
+    if info is None:
+        return None
+    sec, usec = int(info.pbi_start_tvsec), int(info.pbi_start_tvusec)
+    if not sec and not usec:
+        return None
+    return f"proc-start:{sec}:{usec}"
+
+
+def _darwin_is_zombie(pid: int) -> bool | None:
+    """macOS 僵尸判定。
+
+    僵尸（已退出、父进程尚未 wait）时 ``proc_pidinfo`` 拿不到 bsdinfo，
+    用 ``ps -o stat=`` 的首字符 ``Z`` 兜底；ps 也读不到（权限/已回收/
+    命令缺失）返回 None 表示未知，由调用方按"进程条目仍在"保守处理，
+    不把未知误判成已死。
+    """
+    info = _darwin_bsdinfo(pid)
+    if info is not None:
+        return int(info.pbi_status) == _DARWIN_SZOMB
+    try:
+        from . import exec as _PEXEC
+        result = _PEXEC.run(
+            ["ps", "-o", "stat=", "-p", str(pid)], timeout=5)
+    except Exception:  # noqa: BLE001  # noqa: swallow（ps 不可用：僵尸状态未知，不伪造结论）
+        return None
+    text = " ".join((getattr(result, "out", "") or "").split())
+    if not text:
+        return None
+    return text[:1] == "Z"
+
+
+def _linux_is_zombie(pid: int) -> bool | None:
+    """Linux 僵尸判定：/proc/<pid>/stat 状态字段为 Z。
+
+    读不到（无权限/进程刚退出）返回 None（未知）。
+    """
+    try:
+        with open(f"/proc/{pid}/stat", "rb") as fh:
+            raw = fh.read()
+    except OSError:  # noqa: swallow（无权限/已退出：交由 kill0 结论）
+        return None
+    try:
+        # comm 可能含空格/括号，最后一个 ')' 之后第一个字段才是 state。
+        state = raw[raw.rfind(b")") + 2:].split()[0]
+    except (IndexError, ValueError):  # noqa: swallow（stat 形状异常：未知）
+        return None
+    return state == b"Z"
+
+
+def _is_zombie(pid: int) -> bool | None:
+    """当前平台能否确认 pid 是僵尸；确认是→True，确认不是→False，
+    读不到→None（未知）。"""
+    if sys.platform.startswith("linux"):
+        return _linux_is_zombie(pid)
+    if sys.platform == "darwin":
+        return _darwin_is_zombie(pid)
+    return None
 
 
 def _ps_identity(pid: int) -> str | None:
@@ -239,9 +316,11 @@ def terminate(pid: int, *, force: bool = False,
     新调用方应传。
 
     权限不足等其它失败抛 OSError（不伪装成"已退出"）。`force=False` 在
-    POSIX 发 SIGTERM；Windows 上没有对等信号，`taskkill` 优雅关闭只对
-    窗口进程有效，控制台进程会失败，由调用方宽限期后的 `force=True`
-    （`taskkill /T /F`）收尾——与 scheduler 的两段式抢占同构。
+    POSIX 发 SIGTERM（pid 为独立进程组组长时杀整个进程组）；Windows 上
+    没有对等信号，`taskkill /T` 优雅关闭只对窗口进程有效，控制台进程会
+    失败，由调用方宽限期后的 `force=True`（`taskkill /T /F`）收尾——与
+    scheduler 的两段式抢占同构。非进程组组长的 pid 只杀其自身，不扩大
+    到所在组。
     """
     try:
         pid = int(pid)
@@ -260,6 +339,8 @@ def terminate(pid: int, *, force: bool = False,
             return False
     if os.name == "nt":
         from . import exec as _PEXEC
+        # /T 连同子进程树一起结束；expect_identity 已在上方复核，
+        # 身份不符时直接抛错，绝不拿 taskkill 去收一个可能被复用的 PID。
         argv = ["taskkill", "/PID", str(pid), "/T"]
         if force:
             argv.append("/F")
@@ -270,11 +351,26 @@ def terminate(pid: int, *, force: bool = False,
             return False
         raise OSError(result.rc, f"taskkill 失败：{result.tail(200)}")
     sig = signal.SIGKILL if force else signal.SIGTERM
+    # 只在 pid 是自己进程组组长（调用方以 start_new_session/setpgid 起的
+    # 会话）时用 killpg 收整棵树；非组长（例如未独立成组的测试子进程）
+    # 只给 pid 发信号，避免 killpg 误杀同组的无关进程。
     try:
-        os.kill(pid, sig)
-        return True
+        pgid = os.getpgid(pid)
     except ProcessLookupError:
         return False
+    except OSError:
+        pgid = pid
+    if pgid == pid:
+        try:
+            os.killpg(pgid, sig)
+        except ProcessLookupError:  # noqa: swallow（进程组已不存在说明整组已结束，按终止成功处理）
+            return False
+    else:
+        try:
+            os.kill(pid, sig)
+        except ProcessLookupError:  # noqa: swallow（进程已不存在说明已退出，按终止成功处理）
+            return False
+    return True
 
 
 def loadavg() -> tuple[float, float, float] | None:

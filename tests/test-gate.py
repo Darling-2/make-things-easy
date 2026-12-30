@@ -17,9 +17,11 @@ import subprocess
 import sys
 import tempfile
 from pathlib import Path
+from unittest.mock import patch
 
 STACK = Path(__file__).resolve().parent.parent  # 本测试所在的仓库根（worktree 也适用）
 sys.path.insert(0, str(STACK / "scripts"))
+sys.path.insert(0, str(STACK / "src"))
 
 P = F = 0
 FAILED: list[str] = []
@@ -37,6 +39,16 @@ def check(name: str, cond: bool, detail: str = "") -> None:
 
 
 import life as L  # noqa: E402
+
+
+def _file_exists_cmd(path: str) -> str:
+    """跨平台等价 ``test -f path``：用当前解释器断言常规文件存在。
+
+    Windows cmd.exe 没有 ``test``；这里只做存在性断言（不要求非空，等价 -f），
+    且命令内含真实 ``assert``，不会被恒真分类器剔掉。
+    """
+    return (f'"{sys.executable}" -c "from pathlib import Path; '
+            f'assert Path({path!r}).is_file()"')
 
 
 def _git(repo: Path, *args: str) -> subprocess.CompletedProcess:
@@ -126,7 +138,7 @@ check("全是恒真 → 判不通过（不是「没验证所以通过」）", ok
 check("不通过的理由写明了是「恒真」",
       any("恒真" in d for d in det1), str(det1))
 
-ok2, det2 = L.run_checks(["true", "test -f config/limits.json"])
+ok2, det2 = L.run_checks(["true", _file_exists_cmd("config/limits.json")])
 check("混着给 → 只跑能失败的那条，且通过", ok2 is True, str(det2))
 check("被剔掉的那条也留痕（审计能看到证据被削过）",
       any("恒真" in d for d in det2), str(det2))
@@ -173,13 +185,25 @@ print("\n[实现者的 cwd 必须和提示词说的一致]")
 # <attempt>/artifact/，于是 `rc=0 产物=[]` —— 活干完了被判成没产出。
 _tmp_att = Path(tempfile.mkdtemp(prefix="att-"))
 try:
-    _argv = L.sandboxed_cmd("life", "p", "m", _tmp_att)
+    # 这两条断言针对 Linux bwrap 的 --chdir/--bind argv 形态；macOS 上
+    # Seatbelt 用 `cd "$1"` 包装且无 --chdir。构造逻辑已与平台分发解耦，
+    # 这里强制走 bwrap 纯构造（BWRAP/_overlay_ok 由 mock 提供），真实
+    # bwrap 执行不在本脚本覆盖。
+    from agent_stack.runtime import sandbox as _SB
+    with patch.object(_SB, "backend_name", return_value="bwrap"), \
+            patch.object(_SB, "BWRAP", "/usr/bin/bwrap"), \
+            patch.object(_SB, "_overlay_ok", return_value=True):
+        _argv = L.sandboxed_cmd("life", "p", "m", _tmp_att)
     _i = _argv.index("--chdir") if "--chdir" in _argv else -1
     _cwd = _argv[_i + 1] if _i >= 0 else ""
     check("--chdir 指向 <attempt>/artifact（和提示词一致）",
           _cwd == str(_tmp_att / "artifact"), _cwd)
+    # 比较时对 argv 路径做 realpath 归一（macOS /var -> /private/var）。
+    _att_real = str(_tmp_att.resolve())
     check("artifact 目录不会被 bwrap 挡在可写范围外",
-          any(_tmp_att.as_posix() in a for a in _argv), "没有 --bind <attempt>")
+          any(_att_real in str(Path(a).resolve()) for a in _argv
+              if isinstance(a, str) and Path(a).is_absolute()),
+          "没有 --bind <attempt>")
 finally:
     import shutil
     shutil.rmtree(_tmp_att, ignore_errors=True)

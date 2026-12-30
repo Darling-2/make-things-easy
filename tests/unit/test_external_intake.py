@@ -15,7 +15,7 @@
 是最难查的缺口：读注释的人会放心。所以 [B][C][F] 三组钉的是"承诺与行为一致"。
 
 全程临时目录：面板写到临时 limits.json（要测的就是"面板改一下闸门跟着变"），
-topic 落到临时根，systemctl 走 `ports/exec` 的假实现——不碰生产配置、不真查服务。
+topic 落到临时根，服务查询走 `agent_stack.ops.services` 的桩——不碰生产配置、不真查服务。
 `set_value` 的下游（life.json 兜底副本、Hermes 四份 config.yaml）也一起指走：
 少拦一个就是在生产系统里做了一次真调参。
 """
@@ -37,6 +37,7 @@ from agent_stack import limits as LIM                           # noqa: E402
 from agent_stack.contracts import Origin, TopicPhase             # noqa: E402
 from agent_stack.gateways.external import api as EXT             # noqa: E402
 from agent_stack.gateways.external import intake as EI           # noqa: E402
+from agent_stack.ops import services as SVC                      # noqa: E402
 from agent_stack.ports import exec as P_EXEC                     # noqa: E402
 from agent_stack.ports.exec import ExecResult                    # noqa: E402
 from agent_stack.store.topic import TopicStore, slug, tag_for    # noqa: E402
@@ -536,40 +537,53 @@ try:
           bool(qrows) and qrows[0].get("engine") == "quad_step_v1",
           str(qrows[:1]))
 
-    # ── [E] failed_units：走 ports/exec，问不到就是 None ────────────
-    print("\n[E] 健康：failed_units 只报 systemd 真说过的话")
+    # ── [E] failed_units：走统一服务层，问不到就是 None ────────────
+    print("\n[E] 健康：failed_units 只报服务后端真说过的话")
     real_exec = P_EXEC._default
+    real_has_bus = SVC.has_bus
+    real_failed = SVC.failed_units
+    svc_calls: list[str] = []
+
+    def _fake_failed(names):
+        def _fn(*a, **k):
+            svc_calls.append("failed_units")
+            return list(names)
+        return _fn
+
     try:
-        fake = FakeExec("agent-flow.service  loaded active failed  Job 10233")
-        P_EXEC.set_default(fake)
+        SVC.has_bus = lambda *a, **k: (svc_calls.append("has_bus") or True)
+        SVC.failed_units = _fake_failed(["agent-flow.service"])
         got = EXT.failed_units()
         check("failed 单元按名字报出来", got == ["agent-flow.service"], str(got))
-        check("问的是 user 总线上的 failed 单元（本仓库 unit 全在 ~/.config/systemd/user）",
-              "--user" in fake.calls[0] and "--state=failed" in fake.calls[0],
-              fake.calls[0])
+        check("先问总线可用性、再取 failed 列表（不再自己拼 systemctl argv）",
+              "has_bus" in svc_calls and "failed_units" in svc_calls,
+              str(svc_calls))
 
-        P_EXEC.set_default(FakeExec(""))
+        SVC.failed_units = _fake_failed([])
         check("问到了、且没有失败单元 → 空列表（真的没东西坏）",
               EXT.failed_units() == [], str(EXT.failed_units()))
 
-        P_EXEC.set_default(FakeExec("", rc=1, err="Failed to connect to bus"))
-        check("问不到（rc≠0）时报 None 而不是 []——[] 会被读成一切正常",
+        SVC.has_bus = lambda *a, **k: False
+        check("总线不可用时报 None 而不是 []——[] 会被读成一切正常",
               EXT.failed_units() is None, str(EXT.failed_units()))
 
-        P_EXEC.set_default(FakeExec("", rc=127, err="命令不存在：systemctl"))
-        check("没有 systemctl 的机器上也是 None（不抛异常）",
+        def _boom(*a, **k):
+            raise RuntimeError("service backend unavailable")
+        SVC.has_bus = _boom
+        check("服务层抛异常（如没有 systemctl/后端不支持）也是 None（不抛出）",
               EXT.failed_units() is None, str(EXT.failed_units()))
 
-        many = "\n".join(f"u{i}.service  loaded active failed x" for i in range(30))
-        P_EXEC.set_default(FakeExec(many))
+        many = [f"u{i}.service" for i in range(30)]
+        SVC.has_bus = lambda *a, **k: True
+        SVC.failed_units = _fake_failed(many)
         check("给了上限就截断", len(EXT.failed_units(limit=12)) == 12,
               str(len(EXT.failed_units(limit=12))))
         check("默认上限也是 12（不把整份 unit 表塞给外部会话）",
               len(EXT.failed_units()) == 12, str(len(EXT.failed_units())))
 
-        P_EXEC.set_default(FakeExec("a.service  loaded active failed x", rc=1))
+        SVC.has_bus = lambda *a, **k: False
         h = EXT.health()
-        check("health 里的 failed_units 取自同一个端口（不真跑 systemctl）",
+        check("health 里的 failed_units 在总线不可用时为 None（不真跑 systemctl）",
               h["failed_units"] is None, str(h["failed_units"]))
         check("health 其余设备字段没被这次改动碰坏",
               set(h) >= {"mem_avail_mb", "disk_free_mb", "temp_c", "load1",
@@ -578,6 +592,8 @@ try:
               "services_down" not in h, str(sorted(h)))
     finally:
         P_EXEC.set_default(real_exec)
+        SVC.has_bus = real_has_bus
+        SVC.failed_units = real_failed
 
     # ── [F] 面板契约：external 两行是真旋钮 ─────────────────────────
     print("\n[F] 面板契约：external 两行可校验、有标签、被预设覆盖")

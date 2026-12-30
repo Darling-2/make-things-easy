@@ -34,12 +34,20 @@ def _metrics() -> dict:
 
 
 def _services() -> list[str]:
-    from agent_stack.ports import exec as PEXEC
+    """服务状态（S3b：统一服务层；问不到显式 unknown，不显示成 ?/inactive）。"""
     units = ("agent-flow", "agent-autonomy", "agent-system-manager", "agent-dashboard")
+    try:
+        from agent_stack.ops import services
+        from agent_stack.ops.loopd import service_state_text
+    except Exception:  # noqa: BLE001  # noqa: swallow（服务层未就绪：unknown）
+        return [f"{u}=unknown" for u in units]
     states = []
     for u in units:
-        r = PEXEC.run(["systemctl", "--user", "is-active", u], timeout=15)
-        states.append(f"{u}={r.stdout.strip() or '?'}")
+        try:
+            state = service_state_text(services.status(u))
+        except Exception:  # noqa: BLE001  # noqa: swallow（单个单元异常=unknown）
+            state = "unknown"
+        states.append(f"{u}={state}")
     return states
 
 

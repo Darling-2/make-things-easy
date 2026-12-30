@@ -45,10 +45,16 @@ flowchart LR
 rc、错误与对方声明的产物（复制到 `<topic>/captures/` 并记 sha256）。
 因此控制台与 HTTP 接口在 Hermes 会话库读不到时仍有对话可看。
 
-沙箱由 `core/sandbox_policy.py` 统一判定：`auto` 在 Linux 上要求 bwrap
-（fail-closed），在无 bwrap 的平台显式降级；`required` 任何平台都要求；
-`off` 明确关闭。降级会写日志与转录，不静默发生。完整契约见
-[AGENT-ADAPTER.md](AGENT-ADAPTER.md)。
+沙箱由 `core/sandbox_policy.py` 统一判定，三平台都用原生后端：Linux
+bubblewrap、macOS Seatbelt（`sandbox-exec`）、Windows AppContainer + Job
+Object（纯 ctypes）。`auto` 在三平台都要求各自原生沙箱，后端不可用/构造失败
+即 `SandboxUnavailable` fail-closed（不返回 off、不静默裸跑）；`required`
+任何平台都要求；`off` 才是显式关闭并留痕（日志与转录记 `sandbox=off`）。
+`wrap*` 的 note 由 `runtime.sandbox.is_isolated_note()` 统一判断是否已隔离；
+降级/未隔离路径必须带明确 note 与 `sandbox.*.degraded` 事件。诚实边界：
+macOS overlay 会话无原生 overlay 挂载时显式只读降级并记事件
+（`AGENT_STACK_REQUIRE_OVERLAY_DISCARD=1` 改为硬失败）；`priv-exec` 特权层
+仅 Linux。完整契约见 [RUNTIME-ADAPTER.md](RUNTIME-ADAPTER.md)。
 
 ## 单 Topic 的树式时序
 
@@ -215,8 +221,8 @@ Quad 单元的主路径是 `INIT → MICRO_PLANNING → EXPLORING → AGGREGATIN
   600 个 Unit、事件尾部窗口 2MB/2000 行、转录 800 行；超出时明确标 `partial`
   或 `truncated`，**不把抽样说成全量**。
 - 每主题审计行（`topics[]`）带事件/转录坏行、Unit 相位分布、介入/升级计数、
-  外部回执计数与**锁探测**（POSIX 下非阻塞试锁：拿到=没有写者，拿不到=有活着的
-  写入者；Windows 不探，写 `null`）。
+  外部回执计数与**锁探测**（POSIX `flock` / Windows `LockFileEx` 非阻塞试锁：
+  拿到=没有写者，拿不到=有活着的写入者；文件打不开或后端异常写 `null`）。
 - 深度追踪：`GET /api/console/trace?name=<topic>`，把主题事件、`nodes/*/events.jsonl`
   （以前只在 Unit 详情里可见）、会话槽、经典/Quad 人工介入、每个转录槽最后一行、
   外部回执与交付收口按时间合并；没有时间戳的行不输出。
@@ -439,7 +445,7 @@ Quad 单元的主路径是 `INIT → MICRO_PLANNING → EXPLORING → AGGREGATIN
 
 ## 附：独立测试与拼接
 
-### 14.1 单测清单（290 个，[A14] 会核对这张表）
+### 14.1 单测清单（300 个，[A14] 会核对这张表）
 
 | 文件 | 钉住什么 |
 |---|---|
@@ -733,4 +739,14 @@ Quad 单元的主路径是 `INIT → MICRO_PLANNING → EXPLORING → AGGREGATIN
 | `test_unit_tasks.py` | task DAG 与可选并行 |
 | `test_write_set_paths.py` | 文件/目录写集包含、嵌套互斥、提交与聚合路径一致性 |
 | `test_version_single_source.py` | 版本单一事实源 |
+| `test_entrypoint_cross_platform.py` | Windows 原生入口与 POSIX 入口一致性（路径引号、参数透传、Python 选择；S4b） |
+| `test_filelock.py` | `ports.filelock` 跨平台真实多进程锁行为（Windows 进程级强制锁与 POSIX flock 差异） |
+| `test_liveness_cross_platform.py` | `runtime.liveness` 跨平台判活/进程树终止/超时收口/RSS 容错（POSIX 真机，Windows 由 CI 覆盖） |
+| `test_priv_cross_platform.py` | 特权动作层三平台能力边界（S4b） |
+| `test_quad_common_pid.py` | `quad_common` pid 判活/启动令牌/预留过期保守策略，含非 POSIX 一律返回 True 的误判回归（S4a） |
+| `test_sandbox_macos.py` | macOS Seatbelt 真机负向：越界读/写拒绝、`allow_network=False` 禁外连与回环、env 白名单不泄漏、wd 读写与 read_only 不可写、HOME 兄弟目录不可枚举、overlay 只读降级与 hide 拒绝（S1） |
+| `test_sandbox_policy.py` | `sandbox_policy` 三平台 `auto/required/off` 与未知平台 fail-closed；`is_isolated_note` 统一识别 bwrap/Seatbelt/AppContainer 隔离注记（S1） |
+| `test_sandbox_windows.py` | Windows AppContainer 沙箱纯函数/规格测试；Win32 真机负向由 Windows CI 覆盖（S2） |
+| `test_services.py` | 跨平台服务抽象：生成 plist/XML、CSV 与 launchctl/systemd 输出解析 |
+| `test_services_migration.py` | S3b 服务调用面迁移回归 |
 

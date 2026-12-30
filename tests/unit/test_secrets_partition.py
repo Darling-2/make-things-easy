@@ -110,7 +110,8 @@ class SecretsPartitionTests(unittest.TestCase):
         ws = self.base / "ws"
         ws.mkdir()
         with patch.object(sandbox, "BWRAP", "/usr/bin/bwrap"), \
-                patch.object(sandbox, "_overlay_ok", return_value=True):
+                patch.object(sandbox, "_overlay_ok", return_value=True), \
+                patch.object(sandbox, "backend_name", return_value="bwrap"):
             argv, _note = sandbox.wrap_overlay_session(
                 ["/bin/true"], wd=ws, overlay_paths=(self.stack,),
                 writable_paths=(ws,),

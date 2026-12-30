@@ -176,10 +176,14 @@ with tempfile.TemporaryDirectory() as td:
         check("残留注册下能重建（会先 prune）", False,
               f"{type(exc).__name__}: {exc}")
 
-    # 建不出来时必须抛清晰错误，而不是返回一个不存在的路径
+    # 建不出来时必须抛清晰错误，而不是返回一个不存在的路径。
+    # 用「父路径是一个已存在的普通文件」做三平台确定不可创建的根
+    # （旧写法 /proc 在 macOS/Windows 上语义不同，且会被关键词误判为
+    # Linux 专属；这里不依赖任何 POSIX 伪文件系统）。
+    blocker = Path(td) / "not-a-directory"
+    blocker.write_text("blocker\n", encoding="utf-8")
     try:
-        WS.make_worktree(ws, "t", "y",
-                         root=Path("/proc/definitely-not-writable"))
+        WS.make_worktree(ws, "t", "y", root=blocker)
         check("建不出来时抛错（不返回假路径）", False, "居然没抛")
     except Exception as exc:  # noqa: BLE001
         check("建不出来时抛错（不返回假路径）",

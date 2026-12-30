@@ -532,24 +532,27 @@ def _unsandboxed_opt_in() -> bool:
 def _launch(cfg: dict) -> tuple[list[str], dict, str | None, str]:
     """server 启动形状：(argv, popen env, popen cwd, 沙箱 note)。
 
-    默认 bwrap 最小可见（见模块 docstring）；无 bwrap / netns
-    不可用且未声明 allow_network 时拒绝启动，运维 opt-in 才降级
-    并落事件。声明 env 先展开引用，展开失败在此 fail-closed。
+    默认走平台原生最小可见沙箱（bwrap / Seatbelt / AppContainer，见模块
+    docstring）；后端不可用或网络未隔离且未声明 allow_network 时拒绝启动，
+    运维 opt-in 才降级并落事件。声明 env 先展开引用，展开失败在此 fail-closed。
     """
+    import tempfile
     from agent_stack.runtime import sandbox as SANDBOX
 
     declared = _expand_env(cfg["env"], server=cfg["name"])
     inner = [cfg["command"], *cfg["args"]]
     cwd_declared = cfg["cwd"] or ""
-    if not SANDBOX.BWRAP:
+    ok, why = SANDBOX.probe()
+    if not ok:
         if not _unsandboxed_opt_in():
             raise McpError(
-                "MCP server 沙箱不可用（未安装 bwrap），拒绝启动；"
+                f"MCP server 沙箱不可用（{SANDBOX.backend_name()} 后端：{why}），"
+                "拒绝启动；"
                 f"运维确需裸跑请设 {ALLOW_UNSANDBOXED_ENV}=1",
                 server=cfg["name"], kind="transport")
         SANDBOX.emit_degraded(
             "sandbox.mcp.degraded",
-            [f"{cfg['name']} server 无 bwrap，运维 opt-in 裸跑"],
+            [f"{cfg['name']} server 原生沙箱不可用（{why}），运维 opt-in 裸跑"],
             fallback="unsandboxed-opt-in")
         return (inner, _server_env(declared), cwd_declared or None,
                 "未隔离（运维 opt-in 裸跑）")
@@ -559,7 +562,14 @@ def _launch(cfg: dict) -> tuple[list[str], dict, str | None, str]:
         path = Path(raw).expanduser()
         return path if path.is_absolute() else Path.cwd() / path
 
-    wd = _abs(cwd_declared) if cwd_declared else Path(SANDBOX.SANDBOX_HOME)
+    if cwd_declared:
+        wd = _abs(cwd_declared)
+    elif os.name == "nt":
+        # Windows 没有 POSIX /tmp；用系统临时目录下的专用空目录当默认 wd。
+        wd = Path(tempfile.gettempdir()) / "agent-stack-mcp-home"
+        wd.mkdir(parents=True, exist_ok=True)
+    else:
+        wd = Path(SANDBOX.SANDBOX_HOME)
     # 沙箱内 env = 声明 env；声明 allow_network 时再带代理/CA 一组
     # （代理后出网靠它们，声明值优先覆盖）。网络默认关时不带——
     # 用不上就不暴露。业务密钥仍只经声明 env 点名。
@@ -585,8 +595,8 @@ def _launch(cfg: dict) -> tuple[list[str], dict, str | None, str]:
         raise McpError(f"MCP server 沙箱构造失败：{exc}",
                        server=cfg["name"], kind="config") from exc
     if note.startswith("未隔离"):
-        # wrap_overlay 只在 enabled=False/无 bwrap 时这样返回；
-        # 上面已挡无 bwrap，这里是防御性 fail-closed。
+        # wrap_overlay 只在 enabled=False/后端返回未隔离 note 时这样返回；
+        # 上面已挡后端不可用，这里是防御性 fail-closed。
         raise McpError(f"MCP server 未隔离，拒绝启动（{note}）",
                        server=cfg["name"], kind="transport")
     if "网络未隔离" in note and not cfg["allow_network"]:

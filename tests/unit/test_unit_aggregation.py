@@ -51,7 +51,8 @@ class Context:
 class UnitAggregationTests(unittest.TestCase):
     def setUp(self):
         _enabled, required, _reason = SPOLICY.decision()
-        if required and (not SANDBOX.BWRAP or os.environ.get(SANDBOX.SANDBOXED_ENV)):
+        if required and (not SANDBOX.available()
+                         or os.environ.get(SANDBOX.SANDBOXED_ENV)):
             self.skipTest("requires an independent OS sandbox")
         self.temp = tempfile.TemporaryDirectory(prefix="unit-aggregation-")
         self.addCleanup(self.temp.cleanup)

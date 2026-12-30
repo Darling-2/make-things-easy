@@ -1,6 +1,7 @@
 name: ci
 
 on:
+  workflow_dispatch:
   push:
     branches: [main]
   pull_request:
@@ -72,12 +73,26 @@ jobs:
       - name: 入口可执行位
         if: runner.os != 'Windows'
         run: python -c "import os; assert os.access('bin/agent-stack', os.X_OK), 'bin/agent-stack 缺可执行位'"
+      # 原生入口冒烟：Windows 走 cmd.exe 启动器（bin/agent-stack.cmd），
+      # macOS/Linux 走 POSIX 包装。--help 必须 rc=0，证明三平台入口真实可起。
+      - name: 原生入口冒烟（POSIX：bin/agent-stack --help）
+        if: runner.os != 'Windows'
+        shell: bash
+        run: bin/agent-stack --help >/dev/null
+      - name: Windows 原生入口冒烟（cmd /c bin\agent-stack.cmd --help）
+        if: runner.os == 'Windows'
+        shell: cmd
+        run: bin\agent-stack.cmd --help
       - name: 发布卫生扫描（密钥/个人信息）
         run: python scripts/privacy-scan.py
 
       - name: 演示契约（30 秒零密钥）
         run: python tests/unit/test_demo.py
-      - name: 全量回归（零外部依赖）
+      # 三平台全量真跑。run-local 不再按 Linux 关键词/POSIX 模块/整文件
+      # PLATFORM_SKIP 跳过：平台能力缺失必须是真实失败，由对应 owner 补
+      # 原生实现；仅仓库外 Hermes 运行时依赖（EXTERNAL_DEPS）在缺文件时
+      # 显式文件级跳过并打印原因。
+      - name: 全量回归（零外部依赖，三平台真跑）
         shell: bash
         # tee 会吞掉左侧退出码：必须 pipefail，否则回归失败在 CI 上假绿。
         run: set -o pipefail && python tests/run-local.py 2>&1 | tee run-local.log
@@ -210,3 +225,67 @@ jobs:
       - name: 清理注入的本机文件
         if: always()
         run: rm -f config/agents.json config/hermes-profiles.json
+
+  # 跨平台原生能力快速反馈：Windows/macOS 上只跑锁/进程/资源/入口/服务/
+  # 沙箱这几组最易受平台差异影响的测试（含负向断言）。全量矩阵仍会跑全部
+  # 文件；这里的价值是在长回归之前用几分钟暴露“关键词误跳/原生实现缺失”。
+  # 每个 family 必须真实匹配到文件（run-local 对零匹配返回非零），不允许
+  # 用 if 存在性判断把缺失的原生测试静默跳过。
+  cross-platform-smoke:
+    name: 跨平台原生 smoke（锁/进程/资源/入口/服务/沙箱）
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, macos-latest]
+    env:
+      PYTHONIOENCODING: utf-8
+      PYTHONUTF8: "1"
+      AGENT_STACK_TEST_JOBS: "2"
+      AGENT_STACK_TEST_TIMEOUT_S: "300"
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - name: 配置测试用 Git 身份
+        run: |
+          git config --global user.name "ci"
+          git config --global user.email "ci@example.invalid"
+      - name: 安装测试依赖（apply-config 校验用 PyYAML）
+        run: python -m pip install --disable-pip-version-check pyyaml
+      - name: Windows 原生入口（cmd /c）
+        if: runner.os == 'Windows'
+        shell: cmd
+        run: bin\agent-stack.cmd --help
+      - name: macOS 原生入口（POSIX）
+        if: runner.os == 'macOS'
+        shell: bash
+        run: bin/agent-stack --help >/dev/null
+      - name: 原生能力负向 smoke（run-local 按 family 真跑）
+        shell: bash
+        # Run every family even if an earlier one fails, then fail the step:
+        # one broken family must not hide the state of the others.
+        run: |
+          set -uo pipefail
+          failed=""
+          for pat in \
+            filelock \
+            process_port \
+            platform_resources \
+            entrypoint \
+            services \
+            sandbox; do
+            echo "::group::cross-platform family: $pat"
+            python tests/run-local.py "$pat"
+            rc=$?
+            echo "::endgroup::"
+            if [ "$rc" -ne 0 ]; then failed="$failed $pat(rc=$rc)"; fi
+          done
+          if [ -n "$failed" ]; then
+            echo "failed families:$failed"
+            exit 1
+          fi

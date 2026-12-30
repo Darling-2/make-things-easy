@@ -16,6 +16,18 @@ from unittest.mock import patch
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "src"))
 
+def _exists_cmd(path: str, *, nonempty: bool = True) -> str:
+    """跨平台等价 ``test -s``（默认）/ ``test -f``：用当前解释器断言文件存在。
+
+    Windows 的 cmd.exe 没有 ``test``，Git Bash 的 test.exe 在 AppContainer
+    沙箱里还可能崩溃；统一走 ``sys.executable``，代码内部只用单引号、
+    ``-c`` 参数用外层双引号，sh 与 cmd.exe 都能正确解析。
+    """
+    size = " and p.stat().st_size > 0" if nonempty else ""
+    return (f'"{sys.executable}" -c "from pathlib import Path; '
+            f'p = Path({path!r}); assert p.is_file(){size}"')
+
+
 from agent_stack.contracts.brief import (  # noqa: E402
     BRIEF_SCHEMA,
     brief_prompt_text,
@@ -119,7 +131,7 @@ class BriefContractTests(unittest.TestCase):
     def test_external_delivery_merged(self) -> None:
         brief = build_brief("写一份调研报告", delivery={
             "requirements": [{"id": "r1", "text": "必须覆盖三家竞品",
-                              "cmd": "test -s report.md"}],
+                              "cmd": _exists_cmd('report.md')}],
         }, now="2026-12-17 00:00:00")
         ids = {d["id"] for d in brief["deliverables"]}
         self.assertIn("ext:r1", ids)
@@ -265,7 +277,7 @@ class DeliveryStandardTests(unittest.TestCase):
                  "write_set": ["notes.md"], "verify_commands": []},
                 {"id": "t", "kind": "executor", "purpose": "build",
                  "goal": "x", "deliverable": "a.txt",
-                 "write_set": ["a.txt"], "verify_commands": ["test -s a.txt"]},
+                 "write_set": ["a.txt"], "verify_commands": [_exists_cmd('a.txt')]},
             ]}), encoding="utf-8")
         calls = []
 

@@ -365,5 +365,143 @@ class ProcessPeakTests(unittest.TestCase):
         self.assertLess(elapsed, 15.0, f"elapsed={elapsed:.1f}s")
 
 
+class CrossPlatformProbeTests(unittest.TestCase):
+    """三平台资源原语的结构正确性与真机行为。
+
+    纯结构体/解析用例在任何平台都跑；依赖真实内核 API 的用例用
+    ``skipUnless(sys.platform == ...)`` 限定，Windows 真机在 CI 验证。
+    """
+
+    def test_windows_ctypes_struct_sizes_and_fields(self):
+        # 与 Win32 头文件一致的大小：MEMORYSTATUSEX=64、FILETIME=8、
+        # PROCESS_MEMORY_COUNTERS=72；RUSAGE_INFO_V2=160（16B uuid +
+        # 18 个 uint64）。字段偏移/宽度错了，真机调用会读错或直接失败。
+        import ctypes
+        self.assertEqual(ctypes.sizeof(PR._MEMORYSTATUSEX), 64)
+        self.assertEqual(ctypes.sizeof(PR._FILETIME), 8)
+        self.assertEqual(ctypes.sizeof(PR._PROCESS_MEMORY_COUNTERS), 72)
+        self.assertEqual(ctypes.sizeof(PR._RUSAGE_INFO_V2), 160)
+        # dwLength 必须由调用方填成结构体大小（GlobalMemoryStatusEx 要求）。
+        status = PR._MEMORYSTATUSEX()
+        self.assertEqual(status.dwLength, 0)  # 未填充前为 0
+        status.dwLength = ctypes.sizeof(status)
+        self.assertEqual(status.dwLength, 64)
+
+    def test_load_average_windows_is_honest_none(self):
+        # Windows 无原生 loadavg：即使在 macOS 上注入 win32，也必须 None，
+        # 不得伪造 0 或回退到宿主的 getloadavg。
+        self.assertIsNone(PR.load_average("win32"))
+
+    def test_load_average_unknown_platform_is_none(self):
+        self.assertIsNone(PR.load_average("plan9"))
+
+    @unittest.skipUnless(sys.platform == "darwin", "macOS real sysctl/mach probe")
+    def test_macos_memory_load_disk_are_real(self):
+        mem = PR.memory_status("darwin")
+        self.assertTrue(mem.known, mem.reason)
+        self.assertIsNotNone(mem.total_mb)
+        self.assertGreater(mem.total_mb, 0)
+        self.assertGreaterEqual(mem.avail_mb, 0)
+        self.assertLessEqual(mem.avail_mb, mem.total_mb)
+        # Mach 路径与 vm_stat 回退的来源都应可辨识，不能统一谎报成 mach。
+        self.assertTrue(
+            "host_statistics64" in mem.source or "vm_stat" in mem.source,
+            mem.source)
+
+        load = PR.load_average("darwin")
+        self.assertIsNotNone(load)
+        self.assertEqual(len(load), 3)
+        self.assertTrue(all(x >= 0 for x in load), load)
+
+        disk = PR.disk_usage(".", "darwin")
+        self.assertTrue(disk.known, disk.reason)
+        self.assertGreater(disk.total_mb, 0)
+        self.assertGreaterEqual(disk.free_mb, 0)
+        self.assertLessEqual(disk.free_mb, disk.total_mb)
+
+    @unittest.skipUnless(sys.platform == "darwin", "macOS real CPU counter probe")
+    def test_macos_cpu_usage_advances_under_busy_child(self):
+        # 空闲机器上 host_statistics 的短间隔计数可能因计时器合并而不推进，
+        # 因此用一个持续烧 CPU 的子进程保证 total 差分确定为正。
+        import subprocess
+        code = ("import time\n"
+                "end=time.time()+4\n"
+                "x=0\n"
+                "while time.time()<end:\n"
+                "    for i in range(20000):\n"
+                "        x += i\n")
+        proc = subprocess.Popen([sys.executable, "-c", code])
+        try:
+            idle_d = total_d = 0
+            deadline = time.time() + 5.0
+            while time.time() < deadline and total_d <= 0:
+                c0 = PR.cpu_times("darwin")
+                time.sleep(0.4)
+                c1 = PR.cpu_times("darwin")
+                idle_d = c1.idle - c0.idle
+                total_d = c1.total - c0.total
+            self.assertGreater(total_d, 0, "CPU 累计计数在烧 CPU 期间未推进")
+            usage = 100.0 * (1.0 - idle_d / total_d)
+            self.assertGreaterEqual(usage, 0.0)
+            self.assertLessEqual(usage, 100.0)
+            # 单核忙等在多核 Mac 上也应带来可测的非零占用（容忍极低核数/采样）。
+            self.assertGreater(usage, 0.5, f"usage={usage:.2f}%")
+            self.assertIn("host_statistics", c1.source)
+        finally:
+            proc.wait(timeout=10)
+
+    @unittest.skipUnless(sys.platform == "darwin", "macOS proc_pid_rusage probe")
+    def test_macos_process_peak_reading_real_child_and_unknown(self):
+        import subprocess
+        code = ("import time\n"
+                "buf = bytearray(96 * 1024 * 1024)\n"
+                "for i in range(0, len(buf), 4096):\n"
+                "    buf[i] = 1\n"
+                "time.sleep(0.8)\n")
+        proc = subprocess.Popen([sys.executable, "-c", code])
+        best = None
+        try:
+            deadline = time.time() + 8.0
+            while time.time() < deadline and proc.poll() is None:
+                reading = PR.process_peak_reading(proc.pid, "darwin")
+                if reading.known and (best is None or
+                                      reading.peak_mb > best.peak_mb):
+                    best = reading
+                time.sleep(0.03)
+        finally:
+            proc.wait(timeout=15)
+        self.assertIsNotNone(best, "未能读到子进程 footprint")
+        self.assertTrue(best.known)
+        self.assertGreater(best.peak_mb, 16.0, f"peak={best.peak_mb}")
+        self.assertIn("proc_pid_rusage", best.source)
+
+        # 非法/已退出 pid：结构化结果 known=False、peak=None、原因非空，
+        # 而不是伪造一个 0MB 峰值。
+        for bad_pid in (0, -1, "not-a-pid"):
+            r = PR.process_peak_reading(bad_pid, "darwin")
+            self.assertFalse(r.known, bad_pid)
+            self.assertIsNone(r.peak_mb)
+            self.assertTrue(r.reason, f"{bad_pid} 缺失败原因")
+        dead = PR.process_peak_reading(2 ** 30, "darwin")
+        self.assertFalse(dead.known)
+        self.assertIsNone(dead.peak_mb)
+        self.assertTrue(dead.reason)
+        # 旧 float 兼容接口仍以 0.0 作为“无样本”哨兵。
+        self.assertEqual(PR.process_peak_mb(0), 0.0)
+
+    @unittest.skipUnless(sys.platform == "win32", "Windows real API probe")
+    def test_windows_disk_real_and_peak_reading(self):
+        disk = PR.disk_usage("C:\\", "win32")
+        self.assertTrue(disk.known, disk.reason)
+        self.assertGreater(disk.total_mb, 0)
+        self.assertGreaterEqual(disk.free_mb, 0)
+
+        # 当前进程自身应能读到正的峰值工作集（PeakWorkingSetSize）。
+        me = PR.process_peak_reading(os.getpid(), "win32")
+        self.assertTrue(me.known, me.reason)
+        self.assertGreater(me.peak_mb, 0)
+        self.assertIn("PeakWorkingSetSize", me.source)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

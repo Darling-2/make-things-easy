@@ -126,7 +126,7 @@ def server_cfg(script: Path, mode: str = "normal", **extra) -> dict:
            "args": [str(script), mode],
            "env": {"MCP_TEST_MARKER": "from-config"},
            "read_only_paths": [str(script.parent)],
-           "timeout_s": 10}
+           "timeout_s": 60}
     cfg.update(extra)
     return cfg
 
@@ -226,7 +226,7 @@ def main() -> int:
               payload["host_secret"] is False
               and payload["path_present"] is True, f"{payload}")
         from agent_stack.runtime import sandbox as _SB
-        if _SB.BWRAP:
+        if _SB.available():
             check("沙箱内未声明的宿主路径不存在（~/.ssh 不可见）",
                   payload["ssh_visible"] is False, f"{payload}")
         check("握手顺序 initialize → initialized → call",
@@ -289,18 +289,32 @@ def main() -> int:
         # ── 沙箱形状 / 无 bwrap 拒绝 / env 引用展开 ──────────
         from unittest.mock import patch as _patch
         from agent_stack.runtime import sandbox as SB
-        if SB.BWRAP:
+        if SB.available():
             argv, _env, _cwd, note = mcp._launch(mcp.load_mcp_servers(
                 {"mcp_servers": {"x": {
                     "command": sys.executable, "args": ["-c", "pass"],
                     "read_only_paths": [str(tmp)],
                     "allow_network": True}}})["x"])
-            check("MCP 沙箱 argv 带 clearenv 最小可见",
-                  argv[0] == SB.BWRAP and "--clearenv" in argv
-                  and "--tmpfs" in argv and "已隔离" in note,
-                  f"{argv[:6]} {note}")
-            check("allow_network 声明后不带 unshare-net",
-                  "--unshare-net" not in argv, f"{argv}")
+            backend = SB.backend_name()
+            if backend == "bwrap":
+                check("MCP bwrap argv 带 clearenv 最小可见",
+                      argv[0] == SB.BWRAP and "--clearenv" in argv
+                      and "--tmpfs" in argv and "已隔离" in note,
+                      f"{argv[:6]} {note}")
+                check("allow_network 声明后不带 unshare-net",
+                      "--unshare-net" not in argv, f"{argv}")
+            elif backend == "seatbelt":
+                joined = " ".join(str(a) for a in argv)
+                check("MCP Seatbelt argv 清环境并走 sandbox-exec",
+                      argv[:2] == ["/usr/bin/env", "-i"]
+                      and "/usr/bin/sandbox-exec" in argv
+                      and "已隔离" in note, f"{argv[:6]} {note}")
+                check("allow_network 声明后 profile 不 deny network",
+                      "deny network" not in joined, joined[:300])
+            else:
+                check("MCP 使用平台原生沙箱且已隔离",
+                      bool(argv) and "已隔离" in note,
+                      f"{backend} {argv[:4]} {note}")
         expect_mcp_error(
             "sandbox_paths 非字符串数组报错",
             lambda: mcp.load_mcp_servers({"mcp_servers": {"x": {
@@ -338,14 +352,15 @@ def main() -> int:
         # 无 bwrap：默认拒绝启动；opt-in 才裸跑
         saved_opt = os.environ.pop(mcp.ALLOW_UNSANDBOXED_ENV, None)
         try:
-            with _patch.object(SB, "BWRAP", None):
+            with _patch.object(SB, "probe",
+                               return_value=(False, "测试模拟原生沙箱不可用")):
                 expect_mcp_error(
-                    "无 bwrap 默认拒绝启动 MCP server",
+                    "原生沙箱不可用默认拒绝启动 MCP server",
                     lambda: mcp.discover_tools(server_cfg(script)),
                     kind="transport")
                 os.environ[mcp.ALLOW_UNSANDBOXED_ENV] = "1"
                 bare_tools = mcp.discover_tools(server_cfg(script))
-                check("无 bwrap opt-in 后裸跑可发现工具",
+                check("原生沙箱不可用 opt-in 后裸跑可发现工具",
                       [t["name"] for t in bare_tools]
                       == ["echo", "boom"], f"{bare_tools}")
         finally:

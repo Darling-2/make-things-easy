@@ -20,7 +20,10 @@
 from __future__ import annotations
 
 import inspect
+import os
+import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
 
@@ -44,7 +47,15 @@ def check(name: str, cond: bool, detail: str = "") -> None:
 
 from agent_stack.runtime import liveness as PL  # noqa: E402  实现源
 
-CWD = Path("/tmp")
+# /tmp 是 POSIX 约定；Windows 上不存在（且盘根不可作工作目录）。用系统
+# 临时目录，三平台都真实存在。
+CWD = Path(tempfile.gettempdir())
+
+# 外部 `sleep` 只在 POSIX 有；用解释器内联等待，语义与 `sleep N` 相同，
+# 且不依赖 PATH 里的 coreutils（Windows 跑全量 CI 时没有 sleep.exe）。
+def _sleep_cmd(seconds: float) -> list[str]:
+    return [sys.executable, "-c", f"import time; time.sleep({seconds})"]
+
 
 print("\n[B] 正常命令")
 rc, out = PL.supervise([sys.executable, "-c", "print('hello')"], CWD, {})
@@ -55,18 +66,23 @@ print("\n[C] 安静但正常的进程**不许**被杀")
 # 这一条就是"不按时间猜"的保证：5 秒里一个字节都不输出，也不许动它。
 # 老版本在 stuck_after=2 时会把它杀掉（那条测试自己就写着 stuck_after=2）。
 t0 = time.time()
-rc, out = PL.supervise(["sleep", "5"], CWD, {})
+rc, out = PL.supervise(_sleep_cmd(5), CWD, {})
 cost = time.time() - t0
 check("没有被杀（退出码 0）", rc == 0, f"rc={rc} out={out[:80]}")
 check("真的跑完了 5 秒", cost >= 4.5, f"{cost:.1f}s")
 
 print("\n[D] 显式 timeout 仍然可用（运维要强制时）")
 t0 = time.time()
-rc, out = PL.supervise(["sleep", "30"], CWD, {}, timeout=2)
+rc, out = PL.supervise(_sleep_cmd(30), CWD, {}, timeout=2)
 cost = time.time() - t0
 check("返回 124", rc == 124, f"rc={rc}")
 check("理由写超时", "超时" in out, out[:80])
-check("2~6 秒内结束", 2 <= cost <= 6, f"{cost:.1f}s")
+# Windows 的 taskkill 对控制台进程先温和终止、最多等 3s 再 /F
+# （liveness._kill_group 的宽限窗口），墙钟上界要覆盖这段平台开销；
+# POSIX 收到 SIGTERM 立即退出，保持原来的 6s 上界。下界不变：必须在
+# 超时点附近结束，而不是真的等满 30s。
+upper = 10 if sys.platform == "win32" else 6
+check(f"2~{upper} 秒内结束", 2 <= cost <= upper, f"{cost:.1f}s")
 
 print("\n[E] 判据里不再有任何「按时间猜」的参数")
 _sig = inspect.signature(PL.supervise)
@@ -95,11 +111,44 @@ print("\n[H] 等子进程用的是 pidfd（内核事件），不是轮询")
 _live_path = STACK / "src" / "agent_stack" / "runtime" / "liveness.py"
 _live_src = (_live_path.read_text(encoding="utf-8") if _live_path.exists()
              else (STACK / "scripts" / "liveness.py").read_text(encoding="utf-8"))
+# 源码形状是跨平台不变量：Linux 的 pidfd 事件等待路径在同一文件里，
+# Windows/macOS 只是运行时拿不到 os.pidfd_open 而回退，源码仍必须保留它。
 check("wait_session 用了 os.pidfd_open", "pidfd_open" in _live_src,
       str(_live_path))
-check("等待循环里没有 time.sleep 轮询",
+check("wait_session 函数体里没有 time.sleep 轮询",
       "time.sleep" not in _live_src.split("def wait_session", 1)[-1],
       "等待循环里还有 sleep 轮询")
+# 真正的事件等待步是 _wait_ready（select/pidfd 或 proc.wait 阻塞），
+# time.sleep 只允许出现在杀进程后的宽限轮询里。
+try:
+    import inspect as _inspect
+    _ready_src = _inspect.getsource(PL._wait_ready)
+    check("事件等待步 _wait_ready 不做 sleep 轮询",
+          "time.sleep" not in _ready_src,
+          "_wait_ready 里仍有 time.sleep 轮询")
+except (OSError, TypeError):  # noqa: BLE001  # 独立加载路径取不到源码时退化为上面的文本检查
+    pass
+
+# 运行时平台行为必须真实：Linux 对存活子进程拿到有效 pidfd；
+# Windows/macOS 没有 pidfd，_open_pidfd 必须诚实返回 -1（走 wait 落回），
+# 不能在非 Linux 上假装事件可用，也不能让检查被 skip 冒充通过。
+if sys.platform == "linux":
+    _p = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(2)"])
+    try:
+        _fd = PL._open_pidfd(_p)
+        check("Linux: _open_pidfd 对活进程返回真实 fd", _fd >= 0, f"fd={_fd}")
+        if _fd >= 0:
+            os.close(_fd)
+    finally:
+        _p.terminate()
+        try:
+            _p.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            _p.kill()
+else:
+    check("非 Linux: 无 pidfd 时 _open_pidfd 诚实回退 -1",
+          PL._open_pidfd(None) == -1,
+          f"got {PL._open_pidfd(None)!r}")
 
 print("\n" + "=" * 50)
 print(f"通过 {P} / 失败 {F}")

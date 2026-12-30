@@ -371,7 +371,7 @@ SWALLOW_BASELINE: dict[str, dict[str, int]] = {
     'scripts/obs_snapshot.py': {'OSError|dirs = []': 1, 'OSError|paths = []': 1, 'OSError|return []': 3},
     'scripts/reuse-search.py': {"OSError|return ''": 1},
     'scripts/room.py': {"TypeError,ValueError|return (0, 'env')": 1, 'TypeError,ValueError|return 3': 1},
-    'scripts/supervisor.py': {'OSError|age = -1.0': 1, "OSError|return ''": 1, 'OSError|return False': 1, 'OSError|self.fd = -1': 1, 'ValueError,OSError|return None': 1, 'ValueError|self.pid = 0': 1},
+    'scripts/supervisor.py': {'OSError|age = -1.0': 1, "OSError|return ''": 1, 'OSError|return False': 1, 'OSError|self.fd = -1': 1, 'ValueError,OSError|return None': 1},
     'scripts/sync-profile.py': {'TypeError,ValueError|val = 0.0': 1},
     'scripts/system_manager.py': {"OSError,ValueError|return {'seen': {}, 'last_topic_at': 0}": 1, 'TypeError,ValueError|confidence = 0.0': 1},
     'scripts/system_status.py': {'OSError|return []': 1},
@@ -455,7 +455,7 @@ SWALLOW_BASELINE: dict[str, dict[str, int]] = {
     'src/agent_stack/gateways/model/usage.py': {'KeyError,TypeError,ValueError,OverflowError|return False': 1, 'OSError|return []': 1, "ValueError|return {'calls': None, 'ok': None, 'fail': None, 'tokens': None}": 1},
     'src/agent_stack/limits.py': {"OSError,ValueError|return {'ok': False, 'changed': {}, 'error': 'life.json 读不到，跳过兜底同步'}": 1, 'TypeError,ValueError|md = 0': 1, 'TypeError,ValueError|return None': 1},
     'src/agent_stack/ops/checker.py': {'TypeError,ValueError|value = None': 1},
-    'src/agent_stack/ops/engine.py': {'OSError,SyntaxError,ValueError|return None': 1, 'OSError,ValueError,IndexError,AttributeError|return None': 1, 'OSError,ValueError|return False': 1},
+    'src/agent_stack/ops/engine.py': {'OSError,SyntaxError,ValueError|return None': 1, 'OSError,ValueError|return False': 1},
     'src/agent_stack/ops/manager.py': {"OSError|return ''": 1},
     'src/agent_stack/ports/audit.py': {'OSError,ValueError|return None': 1},
     'src/agent_stack/ports/event.py': {'OSError|return None': 1},
@@ -467,16 +467,15 @@ SWALLOW_BASELINE: dict[str, dict[str, int]] = {
     'src/agent_stack/ports/state.py': {'FileNotFoundError,UnicodeDecodeError,OSError,ValueError|return []': 1, 'OSError,TypeError,ValueError|return False': 1},
     'src/agent_stack/runtime/ast_fallback.py': {'ValueError|return None': 1, 'ValueError|return {}': 1},
     'src/agent_stack/runtime/capability_host.py': {'FileNotFoundError|return {}': 1},
-    'src/agent_stack/runtime/capacity.py': {'OSError,ValueError|return None': 1, 'OSError|return True': 1, 'PermissionError|return True': 1, 'ProcessLookupError|return False': 1, 'TypeError,ValueError|return False': 1},
+    'src/agent_stack/runtime/capacity.py': {'OSError,ValueError|return None': 1, 'TypeError,ValueError|return False': 1},
     'src/agent_stack/runtime/liveness.py': {'AttributeError,OSError|return -1': 1, "OSError,IndexError|return ''": 2, "OSError,ValueError,IndexError|return ('', 0)": 1, 'OSError|return 0': 1, 'OSError|return False': 1, 'PermissionError|return True': 1, 'ProcessLookupError|return False': 1, 'TypeError,ValueError|exp = 0.0': 1, 'TypeError,ValueError|expires = 0.0': 1, "ValueError|operator_timeout = 0.0;timeout_source = 'default'": 1, 'sqlite3.Error|out = []': 1, 'sqlite3.Error|return None': 2, 'sqlite3.Error|rows = []': 1},
-    'src/agent_stack/runtime/platform_resources.py': {'AttributeError,OSError,ValueError,IndexError|return 0.0': 1, 'TypeError,ValueError|return 0.0': 1},
-    'src/agent_stack/runtime/sandbox.py': {'OSError,subprocess.SubprocessError|_NETNS_OK = False': 1, 'OSError,subprocess.SubprocessError|_OVERLAY_OK = False': 1, "OSError|current = ''": 1, 'OSError|return False': 2},
+    'src/agent_stack/runtime/sandbox.py': {'OSError,subprocess.SubprocessError|_NETNS_OK = False': 1, 'OSError,subprocess.SubprocessError|_OVERLAY_OK = False': 1, 'OSError|return False': 2},
     'src/agent_stack/store/delivery_outbox.py': {'TypeError,ValueError,IndexError|return None': 1},
     'src/agent_stack/store/event_envelope.py': {'OSError|return 1': 1, 'ValueError,TypeError,AttributeError|n = 0': 1},
     'src/agent_stack/store/outbox.py': {'TypeError,ValueError|return True': 1},
     'src/agent_stack/store/quad.py': {'FileNotFoundError|return {}': 1},
     'src/agent_stack/store/quad_budget.py': {"FileNotFoundError|return {'days': {}}": 1, 'TypeError,ValueError|usage[key] = 0': 1, 'TypeError,ValueError|usage[key] = 0.0': 1},
-    'src/agent_stack/store/quad_common.py': {'IndexError|return None': 1, 'OSError,subprocess.SubprocessError|return None': 1, 'OSError|return None': 1, 'OSError|return True': 1, 'PermissionError|return True': 1, 'ProcessLookupError|return False': 1, 'TypeError,ValueError|created = 0.0': 1, 'TypeError,ValueError|return None': 1, 'TypeError,ValueError|return True': 1},
+    'src/agent_stack/store/quad_common.py': {'IndexError|return None': 1, 'OSError,subprocess.SubprocessError|return None': 1, 'OSError|return None': 1, 'TypeError,ValueError|created = 0.0': 1, 'TypeError,ValueError|return None': 1, 'TypeError,ValueError|return True': 1},
     'src/agent_stack/store/quad_contracts.py': {'KeyError|return None': 1, 'ValueError,KeyError|return None': 1},
     'src/agent_stack/store/topic.py': {'ValueError|return None': 1},
     'src/agent_stack/store/transcripts.py': {'OSError|return True': 1},
@@ -485,7 +484,7 @@ SWALLOW_BASELINE: dict[str, dict[str, int]] = {
 
 def _baseline_for(p: Path) -> dict[str, int]:
     try:
-        rel = p.resolve().relative_to(STACK).as_posix()
+        rel = p.resolve().relative_to(Path(STACK).resolve()).as_posix()
     except (ValueError, OSError):  # noqa: swallow（仓外临时文件无基线，按零容忍查）
         return {}
     return SWALLOW_BASELINE.get(rel, {})

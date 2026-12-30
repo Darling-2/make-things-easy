@@ -13,6 +13,18 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent.parent
 sys.path.insert(0, str(ROOT / "src"))
 
+def _exists_cmd(path: str, *, nonempty: bool = True) -> str:
+    """跨平台等价 ``test -s``（默认）/ ``test -f``：用当前解释器断言文件存在。
+
+    Windows 的 cmd.exe 没有 ``test``，Git Bash 的 test.exe 在 AppContainer
+    沙箱里还可能崩溃；统一走 ``sys.executable``，代码内部只用单引号、
+    ``-c`` 参数用外层双引号，sh 与 cmd.exe 都能正确解析。
+    """
+    size = " and p.stat().st_size > 0" if nonempty else ""
+    return (f'"{sys.executable}" -c "from pathlib import Path; '
+            f'p = Path({path!r}); assert p.is_file(){size}"')
+
+
 
 def _prompt_with_pack(prompt: str) -> str:
     """文件模式下把短提示词指向的 TASK.md 一起读出来（内联模式原样返回）。"""
@@ -139,7 +151,7 @@ class DelegationPolicyTests(unittest.TestCase):
         self.assertEqual(
             normalize_execution_mode({"execution_mode": "direct"}, tasks),
             "standard")
-        tasks[0]["verify_commands"] = ["test -s report.md"]
+        tasks[0]["verify_commands"] = [_exists_cmd('report.md')]
         self.assertEqual(
             normalize_execution_mode({"execution_mode": "direct"}, tasks),
             "direct")
@@ -194,14 +206,14 @@ class DynamicDelegationIntegrationTests(unittest.TestCase):
                             "goal": "核实外部 API 的限流与错误语义",
                             "deliverable": "api.md",
                             "write_set": ["api.md"],
-                            "verify_commands": ["test -s api.md"],
+                            "verify_commands": [_exists_cmd('api.md')],
                         }]}
             return {"execution_mode": "direct", "mode": "executing",
                     "tasks": [{
                         "id": "build", "kind": "executor", "purpose": "build",
                         "goal": goal, "deliverable": "root.txt",
                         "write_set": ["root.txt"],
-                        "verify_commands": ["test -s root.txt"],
+                        "verify_commands": [_exists_cmd('root.txt')],
                     }]}
 
         root_calls = []
@@ -305,7 +317,7 @@ class DynamicDelegationIntegrationTests(unittest.TestCase):
                             "id": "build-new", "kind": "executor",
                             "purpose": "build", "goal": "build new deliverable",
                             "deliverable": "new.txt", "write_set": ["new.txt"],
-                            "verify_commands": ["test -s new.txt"],
+                            "verify_commands": [_exists_cmd('new.txt')],
                             "rubric": [], "depends_on": ["probe"],
                             "parallel": True}]}
             if kind == "macro":
@@ -324,7 +336,7 @@ class DynamicDelegationIntegrationTests(unittest.TestCase):
                         {"id": "build-old", "kind": "executor",
                          "purpose": "build", "goal": "build old deliverable",
                          "deliverable": "old.txt", "write_set": ["old.txt"],
-                         "verify_commands": ["test -s old.txt"],
+                         "verify_commands": [_exists_cmd('old.txt')],
                          "rubric": [], "depends_on": ["probe"],
                          "parallel": True}]}
 
@@ -372,7 +384,7 @@ class DynamicDelegationIntegrationTests(unittest.TestCase):
                             "id": "build-new", "kind": "executor",
                             "purpose": "build", "goal": "build new deliverable",
                             "deliverable": "new.txt", "write_set": ["new.txt"],
-                            "verify_commands": ["test -s new.txt"],
+                            "verify_commands": [_exists_cmd('new.txt')],
                             "rubric": [], "depends_on": ["probe"],
                             "parallel": True}]}
             if kind == "macro":
@@ -388,7 +400,7 @@ class DynamicDelegationIntegrationTests(unittest.TestCase):
                         {"id": "build-old", "kind": "executor",
                          "purpose": "build", "goal": "build old deliverable",
                          "deliverable": "old.txt", "write_set": ["old.txt"],
-                         "verify_commands": ["test -s old.txt"],
+                         "verify_commands": [_exists_cmd('old.txt')],
                          "rubric": [], "depends_on": ["probe"],
                          "parallel": True}]}
 
@@ -461,21 +473,21 @@ class DynamicDelegationIntegrationTests(unittest.TestCase):
                                    "purpose": "build", "goal": "retry bad module",
                                    "deliverable": "bad.txt",
                                    "write_set": ["bad.txt"],
-                                   "verify_commands": ["test -s bad.txt"]}]}
+                                   "verify_commands": [_exists_cmd('bad.txt')]}]}
             if "build good module" in prompt:
                 return {"execution_mode": "direct", "mode": "executing",
                         "tasks": [{"id": "good", "kind": "executor",
                                    "purpose": "build", "goal": "build good module",
                                    "deliverable": "good.txt",
                                    "write_set": ["good.txt"],
-                                   "verify_commands": ["test -s good.txt"]}]}
+                                   "verify_commands": [_exists_cmd('good.txt')]}]}
             if "build bad module" in prompt:
                 return {"execution_mode": "direct", "mode": "executing",
                         "tasks": [{"id": "bad", "kind": "executor",
                                    "purpose": "build", "goal": "build bad module",
                                    "deliverable": "bad.txt",
                                    "write_set": ["bad.txt"],
-                                   "verify_commands": ["test -s missing.txt"]}]}
+                                   "verify_commands": [_exists_cmd('missing.txt')]}]}
             return {"execution_mode": "standard", "mode": "executing",
                     "tasks": [{"id": "probe", "kind": "explorer",
                                "purpose": "discover", "goal": "probe modules",

@@ -11,7 +11,10 @@ is_file、`bin/agent-stack` 与 `launchd/` plist、`systemd/` 单元的反向引
 
 | 入口 | 用途 |
 |---|---|
-| `bin/agent-stack` | CLI 主入口（子命令分发） |
+| `bin/agent-stack` | CLI 主入口（POSIX bash，Linux/macOS/Git Bash；子命令分发） |
+| `bin/agent-stack.py` | 跨平台 Python 启动器（Windows 原生；注入 PYTHONPATH/AGENT_STACK_PYSRC，委托 flow.py 等现有 Python 入口，透传退出码） |
+| `bin/agent-stack.cmd` | Windows cmd.exe 包装：选 `py -3`/`python` 运行 `agent-stack.py`（路径加引号，`%*` 透传） |
+| `bin/agent-stack.ps1` | Windows PowerShell 包装：选 `py`/`python` 运行 `agent-stack.py`（`@args` 透传） |
 | `install.sh` | 幂等安装/重新应用到 Hermes（`agent-stack install`） |
 | `lib/apply-config.py` | 把 agent-stack 配置段幂等写入 Hermes config.yaml（doctor 读其 OWNED） |
 | `agent-stack-bootstrap`（pyproject `[project.scripts]` → `src/agent_stack/apps/bootstrap.py` 的 main） | pip 安装后的一键引导入口 |
@@ -93,6 +96,14 @@ is_file、`bin/agent-stack` 与 `launchd/` plist、`systemd/` 单元的反向引
 | `scripts/legacy-drain.py` | legacy 排空观测 |
 | `scripts/model-provenance.py` | 模型生成数据 provenance |
 | `scripts/entrypoint-check.py` | 本清单校验 |
-| `scripts/self_evolve.py` | 沙盒自进化（默认 prepare-only，不接调度自动落地） |
+| `scripts/self_evolve.py` | 沙盒自进化（**手动入口**：默认 prepare-only，不接调度/探索者自动落地） |
 | `scripts/live-proof.py` | 真实证明一键入口（手动入口：pilot/orca/magpie/overlay 四件，判读见 docs/LIVE_PROOF_RUNBOOK_ZH.md） |
-| `scripts/model-rateplan.py` | 限速计划查看/检查（薄壳转发 gateways.model.rateplan.main，bin 无对应命令） |
+| `scripts/model-rateplan.py` | 限速计划查看/检查（**手动入口**：薄壳转发 gateways.model.rateplan.main，bin 无对应命令） |
+
+## Windows 原生入口说明
+
+- `bin/agent-stack.py` 是跨平台 Python 启动器（macOS/Linux 也可直接 `python bin/agent-stack.py`）：注入 `PYTHONPATH=<root>/src`、`AGENT_STACK_PYSRC`、`AGENT_STACK_ROOT`，保留调用方的 `AGENT_STACK_HOME`，并把 `result/brief/status/flow/setup` 等核心命令原样委托给 `scripts/flow.py` 等现有 Python 入口，退出码透传。
+- `bin/agent-stack.cmd` / `bin/agent-stack.ps1` 是薄包装：分别用 `py -3`（不可用时回退 `python`）运行上述启动器，路径统一加引号、参数原样透传（`%*` / `@args`）。
+- 形态边界：`bin/` 与 `scripts/` 不进 wheel（`pyproject.toml` 仅注册 `agent-stack-bootstrap` console script，`packages.find` 只收 `src`）。因此 `result/brief/flow` 等源码入口在**源码检出**中可用；pip 安装形态只有 `agent-stack-bootstrap` 与 `python -m agent_stack.apps.*`，启动器在缺 `scripts/flow.py` 时会明确报错而非伪造成功。
+- 完整 `doctor` 配置/profile 体检、`install`、服务/`loop` 等由 POSIX bash 入口与 systemd/launchd 承载的命令，Windows 原生启动器尚未移植，会明确提示改用 Git Bash/WSL；这是诚实的能力边界，不是静默成功。
+- `.cmd` 为线性脚本（无 label/goto/括号块）以兼容 LF 检出；若 Windows 真机出现批处理解析问题，持久修复是在 `.gitattributes` 为 `*.cmd` 增加 `text eol=crlf`（该文件不在本入口 owner 改动范围）。Windows 真机行为由 CI 的 `cmd /c bin\agent-stack.cmd --help` 与 PowerShell 用例验证。

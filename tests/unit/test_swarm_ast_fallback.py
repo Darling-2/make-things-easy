@@ -103,11 +103,18 @@ with tempfile.TemporaryDirectory() as tmp:
     agent = ApiAgent("t", {"tools": "full", "endpoint": "http://x"})
     req = RunRequest(role="executor", prompt="p", cwd=tmp)
     saved_bwrap = SANDBOX.BWRAP
+    saved_wrap = SANDBOX.wrap
     saved_env = {k: os.environ.get(k) for k in (
         FB.FALLBACK_ENV, FB.ACK_ENV, ALLOW_UNSANDBOXED_ENV)}
     saved_mode = SPOLICY.mode
     try:
+        # 平台无关地模拟“原生沙箱后端不可用 → wrap 返回未隔离降级 note”：
+        # 路由到 Linux bwrap 的无 bwrap 词表降级实现（使用当前平台 shell）。
         SANDBOX.BWRAP = None
+        SANDBOX.wrap = lambda cmd, wd, **kw: SANDBOX.wrap_shell_bwrap(
+            cmd, wd, writable_wd=kw.get("writable_wd", True),
+            allow_network=kw.get("allow_network", False),
+            env=kw.get("env"))
         for k in saved_env:
             os.environ.pop(k, None)
         out = agent._tool(req, "run_command",
@@ -146,6 +153,7 @@ with tempfile.TemporaryDirectory() as tmp:
               out.startswith("ERROR") and "42" not in out, out)
     finally:
         SANDBOX.BWRAP = saved_bwrap
+        SANDBOX.wrap = saved_wrap
         SPOLICY.mode = saved_mode
         for k, v in saved_env.items():
             if v is None:

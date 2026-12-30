@@ -577,12 +577,23 @@ def metrics() -> str:
             lab = "".join(f',{k}="{v}"' for k, v in labels.items())
             out.append(f"{name}{{{lab[1:]}}} {val}" if lab else f"{name} {val}")
 
-    # ① 服务存活（来源：systemctl --user，同 units()）
+    # ① 服务存活（来源：统一服务层 services，同 units()）。
+    # unknown（后端/总线问不到）跳过该序列——不把"没查到"当成 0（掉线）。
     try:
-        emit("agent_stack_service_up", "systemd user unit active (1) or not (0)",
-             [({"unit": u["unit"]}, 1 if u["active"] == "active" else 0)
-              for u in (units().get("items") or [])])
-    except Exception as exc:  # noqa: swallow（systemd 问不到就少一节，不编 0）
+        rows = []
+        for u in (units().get("items") or []):
+            state = u.get("active")
+            if state == "active":
+                val = 1
+            elif state in ("inactive", "failed", "deactivating"):
+                val = 0
+            else:
+                continue  # activating/reloading/unknown：不给确定的 0/1
+            rows.append(({"unit": u["unit"]}, val))
+        emit("agent_stack_service_up",
+             "user service active (1) or definitively stopped/failed (0); "
+             "unknown states are omitted", rows)
+    except Exception as exc:  # noqa: swallow（服务层问不到就少一节，不编 0）
         out.append(f"# service_up unreadable: {type(exc).__name__}")
 
     # ② topic 阶段分布（来源：topics 账本，同控制台列表页）

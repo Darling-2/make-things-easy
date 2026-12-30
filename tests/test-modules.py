@@ -232,7 +232,9 @@ def t_topic() -> None:
 
 # ── 5. 沙箱与特权 ──────────────────────────────────────────────
 def t_sandbox() -> None:
-    sec("sandbox / priv — 执行边界", "模型命令进 bwrap；特权只走 priv-exec")
+    sec("sandbox / priv — 执行边界",
+        "模型命令进平台原生沙箱（Linux bwrap / macOS Seatbelt / "
+        "Windows AppContainer）；特权只走 priv-exec")
     try:
         from agent_stack.runtime import sandbox as SB
         # HOME 本身被沙箱硬边界拒绝（最小可见不许把宿主 HOME 整个挂进去）；
@@ -242,15 +244,38 @@ def t_sandbox() -> None:
         wd.mkdir(parents=True, exist_ok=True)
         argv, note = SB.wrap("echo hi", wd)
         joined = " ".join(argv)
+        low = joined.lower()
+        # 真正生效的隔离必须同时有原生机制 argv 与“已隔离”注记；
+        # 降级/网络无法核验等措辞不能被当成隔离。
+        isolated = ("已隔离" in note
+                    and not any(m in note for m in
+                                ("未隔离", "降级", "无法核验", "网络未隔离")))
+        backend = "unknown"
+        try:
+            backend = SB.backend_name()
+        except Exception:  # noqa: BLE001（旧版无 backend_name 时退回二进制判定）
+            backend = "unknown"
         if SB.BWRAP:
-            ok = "bwrap" in joined and "已隔离" in note
+            ok = "bwrap" in joined and isolated
             shown = f"bwrap｜{note[:40]}"
+        elif backend == "seatbelt":
+            # macOS 原生 Seatbelt：argv 走 sandbox-exec，注记为
+            # “Seatbelt 已隔离（最小可见）…”。后端不可用时 wrap 直接
+            # SandboxUnavailable（被下面 except 记为失败），不允许裸跑。
+            ok = ("sandbox-exec" in low or "seatbelt" in low) and isolated
+            shown = f"seatbelt｜{note[:60]}"
+        elif backend == "windows":
+            # Windows AppContainer/Job Object：原生后端 argv 或注记点名。
+            ok = isolated and (
+                "appcontainer" in low or "sandbox_windows" in low
+                or "appcontainer" in note.lower())
+            shown = f"windows-appcontainer｜{note[:60]}"
         else:
-            # 没装 bwrap：契约是「明确标注未隔离、不静默假装隔离」，
-            # 而不是每台机器都必须装 bwrap。
-            ok = "bwrap" not in joined and "未隔离" in note
-            shown = f"无 bwrap 降级标注｜{note[:60]}"
-        probe("sandbox.wrap(cmd, wd) → bwrap argv 或明确降级标注",
+            # 无可用原生后端（如 Linux 未装 bwrap）：契约是「明确标注
+            # 未隔离/降级、不静默假装隔离」，而不是每台机器都必须装 bwrap。
+            ok = ("未隔离" in note or "降级" in note) and not isolated
+            shown = f"无原生沙箱降级标注｜{note[:60]}"
+        probe("sandbox.wrap(cmd, wd) → 原生隔离 argv 或明确降级标注",
               "'echo hi'", shown, ok)
     except Exception as e:
         probe("sandbox.wrap()", "'echo hi'", f"异常 {type(e).__name__}: {e}", False)

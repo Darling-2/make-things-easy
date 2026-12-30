@@ -32,9 +32,11 @@ import stat
 import subprocess
 import sys
 import tempfile
+from unittest import mock
 from pathlib import Path
 
 STACK = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(STACK / "src"))
 
 P = F = 0
 FAILED: list[str] = []
@@ -64,12 +66,124 @@ def verdict(lines: list[str], needle: str) -> str:
     return next((ln.strip() for ln in lines if needle in ln), "")
 
 
+def run_cross_platform_static_checks() -> int:
+    """Non-Linux drift checks that do not execute install.sh.
+
+    The full install.sh/systemd integration remains Linux-only because it
+    exercises ``systemctl --user`` and the Linux installer's config rewrite.
+    This branch still pins the cross-platform service contract so a macOS or
+    Windows change cannot silently revert the launchd/Task Scheduler story.
+    """
+    print("[cross-platform] 服务抽象与安装文档静态漂移检查")
+    from agent_stack.ops import services as S
+
+    required = (
+        "ServiceStatus", "label", "unit_file", "exec_start", "status",
+        "is_active", "is_enabled", "main_pid", "pid_state", "install",
+        "uninstall", "start", "stop", "restart", "reset_failed",
+        "list_installed", "failed_units", "has_bus", "bus_env", "diagnose",
+    )
+    for name in required:
+        check(f"services.{name} 存在", hasattr(S, name), name)
+
+    readme = (STACK / "launchd" / "README.md").read_text(encoding="utf-8")
+    check(
+        "launchd README 说明由 services 自动生成",
+        "agent_stack.ops.services" in readme
+        and "install(" in readme
+        and "plistlib" in readme,
+    )
+    check(
+        "launchd README 不再宣称没有等价实现/只能手工 sed",
+        "没有等价实现" not in readme
+        and "唯一方式" not in readme
+        and "只能手工" not in readme,
+    )
+
+    cli = (STACK / "bin" / "agent-stack").read_text(encoding="utf-8")
+    check(
+        "bin/agent-stack 通过 services 查询真实状态",
+        "agent_stack.ops.services" in cli and "svc_state" in cli,
+    )
+    check(
+        "bin/agent-stack 不再把 macOS supervisor 写成平台缺位",
+        "macOS 无 agent-supervisor" not in cli
+        and "macOS 无 supervisor" not in cli,
+    )
+
+    for unit in ("agent-flow.service", "agent-supervisor.service"):
+        check(
+            f"Linux 参考模板仍在 systemd/ 中：{unit}",
+            (STACK / "systemd" / unit).is_file(),
+        )
+
+    tmp_home = Path(tempfile.mkdtemp(prefix="install-drift-home-"))
+    # Windows 的服务目录优先读 LOCALAPPDATA（见 services._windows_state_root），
+    # Linux 的 systemd 用户目录读 XDG_CONFIG_HOME；不隔离会落到真实机器目录。
+    local_appdata = tmp_home / "AppData" / "Local"
+    try:
+        with mock.patch.object(S, "_home", return_value=tmp_home), \
+                mock.patch.dict(os.environ, {
+                    "LOCALAPPDATA": str(local_appdata),
+                    "XDG_CONFIG_HOME": str(tmp_home / ".config"),
+                }):
+            path = S.unit_file("agent-flow")
+            if sys.platform == "darwin":
+                check(
+                    "macOS unit_file 指向 LaunchAgents plist",
+                    path is not None
+                    and path.parent == tmp_home / "Library" / "LaunchAgents"
+                    and path.name == "com.agent-stack.agent-flow.plist",
+                    str(path),
+                )
+                status = S.status("agent-flow")
+                check(
+                    "未安装的 macOS 单元返回确定的 installed=False",
+                    status.installed is False and status.backend == "launchd",
+                    str(status),
+                )
+            elif sys.platform == "win32":
+                check(
+                    "Windows unit_file 指向 agent-stack/services/agent-flow.xml",
+                    path is not None
+                    and path.name == "agent-flow.xml"
+                    and path.parent.name == "services"
+                    and path.parent.parent.name == "agent-stack"
+                    and str(path).endswith(
+                        os.path.join("agent-stack", "services", "agent-flow.xml")),
+                    str(path),
+                )
+                status = S.status("agent-flow")
+                # installed 由隔离目录下的 XML 是否存在决定；schtasks 本机是否
+                # 注册不影响这个文件侧判定。未安装时后端必须是 windows_task。
+                check(
+                    "未安装的 Windows 单元 backend=windows_task 且 installed=False",
+                    status.backend == "windows_task"
+                    and status.installed is False,
+                    str(status),
+                )
+            else:
+                # 本函数在 Linux 主流程不被调用（Linux 走完整 install.sh 集成），
+                # 这里保留 systemd 路径契约，便于直接调用时不出现平台空洞。
+                check(
+                    "Linux unit_file 指向 systemd/user 下的 .service",
+                    path is not None
+                    and path.name == "agent-flow.service"
+                    and path.parent.name == "user"
+                    and path.parent.parent.name == "systemd",
+                    str(path),
+                )
+    finally:
+        shutil.rmtree(tmp_home, ignore_errors=True)
+
+    return 1 if F else 0
+
+
 def main() -> int:
-    # 只在 Linux 上跑：install.sh 里非 check 分支会 `systemctl --user daemon-reload`、
-    # 重写 ~/.hermes/config.yaml，本地开发机连 bash 语义都不完整。
+    # install.sh 的 systemd/配置改写集成只在 Linux 真机跑；其它平台仍执行
+    # 上面的跨平台静态漂移检查，而不是整文件跳过。
     if sys.platform != "linux":
-        print(f"跳过：本测试要真的执行 install.sh，需要 Linux（当前 {sys.platform}）")
-        return 0
+        return run_cross_platform_static_checks()
     src = STACK / "plugins" / "agent_stack"
     check("A0 源插件在仓库里（否则下面全是空断言）", (src / "__init__.py").is_file(), str(src))
 

@@ -236,6 +236,130 @@ DUE_UNIT = "agent-due"
 #: 单元可能还没进 active，把这一瞬读成"没在跑"就会在同一秒把同一件事再派一遍。
 _DUE_RUNNING = frozenset({"active", "activating"})
 
+#: 原生 is-active 文本状态（含 transient 单元的 activating/reloading）。
+_KNOWN_STATES = frozenset(
+    {"active", "activating", "reloading", "inactive", "failed",
+     "deactivating", "unknown"})
+
+
+def service_state_text(st, *, failed: bool = False) -> str:
+    """把 `services.ServiceStatus` 映射回旧的 `is-active` 文本。
+
+    优先级：调用方传入的 `failed` 成员判定 > `substate`（Linux 运行态的
+    原始 is-active 输出）> `detail` 首 token 是原生状态 > `active` 布尔 >
+    unknown / not-installed。
+    **查不到（active 为 None 且非明确未安装）一律 unknown**，不能默认成
+    inactive——总线/后端不可达时把"没问到"读成"没在跑"会触发重复派发或
+    假掉线告警。
+
+    注意：failed 单元在 active=False 时 substate 为空（S3a 只在运行态回填
+    原始输出），需要"failed"语义的调用方应另查 `services.failed_units()`
+    并以 `failed=True` 传入。
+    """
+    if failed:
+        return "failed"
+    raw = str(getattr(st, "substate", "") or "").strip()
+    if not raw:
+        raw = str(getattr(st, "detail", "") or "").strip()
+    first = raw.split()[0] if raw else ""
+    if first in _KNOWN_STATES:
+        return first
+    active = getattr(st, "active", None)
+    installed = getattr(st, "installed", None)
+    detail_l = str(getattr(st, "detail", "") or "").lower()
+    probe_failed = any(k in detail_l for k in (
+        "failed", "unavailable", "unrecognized", "error", "exception",
+        "unsupported", "query failed", "bus"))
+    if active is True:
+        return "active"
+    if installed is False and not probe_failed:
+        # 本地单元文件/任务确实不存在（且不是查询失败）：这是"未安装"，
+        # 不是"总线断了"，也不该被算成需要重启的掉线。active=False 的
+        # not-found / task not registered 也归这一类。
+        return "not-installed"
+    if active is False:
+        # 后端明确给了"没在跑"（单元已安装但停止/failed）。
+        return "inactive"
+    # active is None：探针没拿到确定的运行态（总线断/输出无法识别）。
+    return "unknown"
+
+
+def _service_base(label: str) -> str:
+    """把规范 label 还原成短名（去掉 systemd .service / launchd/Windows 前缀）。"""
+    name = str(label or "")
+    for pre in ("com.agent-stack.", "AgentStack\\"):
+        if name.startswith(pre):
+            name = name[len(pre):]
+    return name.removesuffix(".service")
+
+
+def service_remedy(action: str, unit: str = "", *, log: bool = False) -> str:
+    """平台感知的人工处置命令（remedy 文案）。
+
+    统一走 `agent_stack.ops.services` 的 backend_name/label：Linux 仍是
+    `systemctl --user`，macOS 给 launchctl，Windows 给 schtasks。services 模块
+    尚未落地（S3a 并行实现中）时退回 Linux 文案，保证旧调用方不崩；
+    但生产代码的**实际执行**只走 services，本函数只拼提示字符串。
+    """
+    try:
+        from agent_stack.ops import services
+        backend = services.backend_name()
+        label = services.label(unit) if unit else ""
+    except Exception:  # noqa: BLE001  # noqa: swallow（S3a 未落地：退回 Linux 文案）
+        backend, label = "systemd", str(unit or "")
+    base = _service_base(label)
+    uid = os.environ.get("UID")
+    if not uid and hasattr(os, "getuid"):
+        try:
+            uid = str(os.getuid())
+        except OSError:  # noqa: swallow（非 POSIX：没有 UID）
+            uid = "$UID"
+    else:
+        uid = uid or "$UID"
+
+    if log:
+        if backend == "systemd":
+            return f"journalctl --user -u {label or base} -n 120"
+        if backend == "launchd":
+            return f"tail -n 120 ~/Library/Logs/agent-stack/{base}.log"
+        if backend == "taskscheduler":
+            return f"type \"%LOCALAPPDATA%\\agent-stack\\logs\\{base}.log\""
+        return "查看该服务的本机日志"
+
+    # action 可能带参数（如 "disable --now"），平台分支只看主动词。
+    verb = str(action or "").split()[0] if action else ""
+
+    if backend == "launchd":
+        target = f"gui/{uid}/{label}" if label else f"gui/{uid}"
+        if verb in ("start", "restart"):
+            return f"launchctl kickstart -k {target}"
+        if verb == "stop":
+            return f"launchctl bootout {target}"
+        if verb == "status":
+            return f"launchctl print {target}"
+        if verb in ("enable", "disable"):
+            return (f"launchctl {'bootstrap' if verb == 'enable' else 'bootout'} "
+                    f"gui/{uid} ~/Library/LaunchAgents/{label}.plist")
+        return f"launchctl {action} {target}"
+
+    if backend == "taskscheduler":
+        task = f"AgentStack\\{base}" if base else ""
+        if verb == "start":
+            return f'schtasks /Run /TN "{task}"'
+        if verb == "stop":
+            return f'schtasks /End /TN "{task}"'
+        if verb == "restart":
+            return (f'schtasks /End /TN "{task}" && '
+                    f'schtasks /Run /TN "{task}"')
+        if verb == "status":
+            return f'schtasks /Query /TN "{task}" /FO LIST /V'
+        return f'schtasks /{verb} /TN "{task}"'
+
+    if backend == "systemd":
+        return f"systemctl --user {action} {label}".strip()
+
+    return f"请用 {backend} 原生方式{action}服务 {label or base}"
+
 
 def due_state(unit: str = DUE_UNIT) -> str:
     """到期维护那个 transient 单元现在的状态。
@@ -243,10 +367,16 @@ def due_state(unit: str = DUE_UNIT) -> str:
     取**文本**而不是退出码：`is-active` 对"没在跑"和"单元不存在"都给非 0，
     而 D-Bus 不可达时它给 `unknown`——把"查不到"读成"没在跑"就等于在
     总线断掉的每一秒都新派一件维护。
+
+    状态来自统一服务层 `services.status()`（Linux 仍等价于 `is-active`）；
+    服务层缺失或查询异常时显式返回 `unknown`，不假装 inactive。
     """
-    r = PEXEC.run(["systemctl", "--user", "is-active", f"{unit}.service"],
-                  env=EN.bus_env())
-    return (r.out or "").strip() or "unknown"
+    try:
+        from agent_stack.ops import services
+        st = services.status(unit)
+    except Exception:  # noqa: BLE001  # noqa: swallow（S3a 未落地/后端不可用：unknown）
+        return "unknown"
+    return service_state_text(st)
 
 
 def due_busy(unit: str = DUE_UNIT) -> bool:
@@ -335,11 +465,18 @@ def idle_maintenance(*, due, log: Callable = _NOOP,
         log(f"  ! 到期维护派不出去：{name}｜{where}"
             f"（推进器继续，下一轮再试；维护不是正确性问题，卡住它才会）")
         return ""
+    if sys.platform == "linux":
+        progress = f"journalctl --user -u {DUE_UNIT} 看进度"
+    else:
+        # transient 派发目前仅 Linux 实现；非 Linux 成功分支理论上不可达，
+        # 给通用提示而不是硬编码 journalctl。
+        progress = "在本机服务日志中看进度"
     log(f"· 到期维护：{name}（{t.get('reason')}）→ 派给 {where}"
-        f"（不占推进器，journalctl --user -u {DUE_UNIT} 看进度）")
+        f"（不占推进器，{progress}）")
     return name
 
 
 __all__ = ["BEAT_EVERY", "DUE_UNIT", "heartbeat_path", "acquire", "halted",
            "tick_interval", "Beat", "write_state", "read_state",
-           "due_state", "due_busy", "spawn_due", "idle_maintenance"]
+           "due_state", "due_busy", "spawn_due", "idle_maintenance",
+           "service_state_text", "service_remedy"]

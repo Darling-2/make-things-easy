@@ -112,7 +112,12 @@ ENV_BASE = {
 
 
 def _call(**kw) -> dict:
-    with patch.dict(os.environ, ENV_BASE, clear=False):
+    # augmented_which 会补查 /opt/homebrew/bin 等常见目录（Alma 式发现）：
+    # 本文件断言"空 PATH 不发现任何 agent"，开发机上这些目录里真装了
+    # codebuddy/copilot/doubao 就会误报；这里把补查目录钉成空，等价于
+    # 干净 CI 容器里的空 PATH 环境。
+    with patch.dict(os.environ, ENV_BASE, clear=False), \
+            patch.object(REGISTRY, "_AUGMENT_DIRS", ()):
         return C.agents_overview(**kw)
 
 

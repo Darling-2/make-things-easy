@@ -424,7 +424,8 @@ class QuadEscalationTests(unittest.TestCase):
                      "goal": "root", "deliverable": "root.txt",
                      "write_set": ["root.txt"],
                      "verify_commands": [
-                         "python -c \"import os; assert os.path.getsize('root.txt') > 0\""]},
+                         f'"{sys.executable}" -c "import os; '
+                         f"assert os.path.getsize('root.txt') > 0\""]},
                 ]}
             return {"subdivide": False, "reason": "leaf", "children": []}
 

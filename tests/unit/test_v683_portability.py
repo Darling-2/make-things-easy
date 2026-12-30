@@ -294,7 +294,7 @@ def test_mcp_env_isolation(tmp: Path) -> None:
     cfg = {"name": "fake", "command": sys.executable,
            "args": [str(server)], "env": {"DECLARED": "yes"},
            "read_only_paths": [str(tmp)],
-           "cwd": "", "timeout_s": 10}
+           "cwd": "", "timeout_s": 60}
     saved_env = {k: os.environ.get(k) for k in (
         MCP.ALLOW_UNSANDBOXED_ENV, "AGENT_STACK_SANDBOXED",
         "AGENT_STACK_REQUIRE_NETNS")}

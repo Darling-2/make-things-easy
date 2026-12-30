@@ -422,8 +422,16 @@ def test_sandbox_policy(tmp: Path) -> None:
         enabled, required, why = SP.decision("linux")
         check("Linux auto 启用", enabled and required, why)
         enabled, required, why = SP.decision("win32")
-        check("Windows auto 降级", (not enabled) and (not required), why)
-        check("降级有原因", "降级" in why, why)
+        check("Windows auto 要求原生沙箱（不降级 off）",
+              enabled and required and "AppContainer" in why
+              and "不降级" in why, why)
+        enabled, required, why = SP.decision("darwin")
+        check("macOS auto 要求原生 Seatbelt（不降级 off）",
+              enabled and required and "Seatbelt" in why
+              and "不降级" in why, why)
+        enabled, required, why = SP.decision("plan9")
+        check("未知平台 auto fail-closed", enabled and required
+              and "fail-closed" in why, why)
 
         cfg.write_text(json.dumps({"sandbox": "required"}), encoding="utf-8")
         EX._CACHE = None

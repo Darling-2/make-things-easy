@@ -2,7 +2,7 @@
 
 > 更新：2026-12-30 · 当前版本 **6.87.0**（`pyproject.toml` / `src/agent_stack/__init__.py` / `CHANGELOG.md` 三处一致）。
 > 本文件是**当前口径**；带日期的批次流水已归档到 [docs/archive/STATUS_BATCH_LOG_ZH.md](archive/STATUS_BATCH_LOG_ZH.md)，不代表当前状态。版本历史见 [CHANGELOG.md](../CHANGELOG.md)。
-> 验收范围：macOS 本机为当前唯一实际运行验收平台；新增/修改功能保持跨平台可移植与测试可跑，其他平台不作为阻塞缺口。
+> 验收范围：Linux / macOS / Windows 三平台均用原生机制实现（bwrap / Seatbelt / AppContainer+Job Object、systemd / launchd / Task Scheduler、flock / LockFileEx、libproc / GetProcessTimes）；macOS 本机跑全量回归与静态闸门，Linux/Windows 由 GitHub Actions 三平台矩阵 + `cross-platform-smoke` 真机验证（CI run 以 Actions 实际结果为准）。
 > 测试阶段路由：`config/agents.json` 当前将各角色统一路由到 `doubao`；同模型独立上下文检查沿用单家族降级机制（阈值 0.75），跨家族检查能力保留在配置/代码中。
 
 ## 当前状态速览（2026-12-30）
@@ -12,9 +12,10 @@
 **已落地（以代码与闸门为准）**：
 - **引擎**：递归 Quad Unit 树，Unit 九态状态机、C1/C2/E1/C3/C4/F1 独立闸门、自适应委派与探索后重规划、typed spec/handoff/port、子树预算信封与硬预算闸、合并前验绿与失败局部化。
 - **legacy 收口**：legacy unit 引擎与经典 pipeline 的退役模块已物理删除（清单 `scripts/arch-map.py::RETIRED_LEGACY_MODULES` 共 10 项：`unit_runner` / `decompose` / `microfix` / `turnaround` / `budget` / `assembly` / `delivery_gate` / `escalation` / `slots` / `workstream`，其中 v6.86 删除 6 个共 2461 行），arch-map 退役闸防复活；`flow/runner.py` 是推进器入口、`flow/final_review.py` 是现役 F1 终审实现，均非 legacy 模块；legacy Topic 由 intake 显式拒绝，`scripts/legacy-drain.py` 只读观测遗留记录。
-- **安全与外部接入**：默认拒绝最小可见沙箱（Linux bwrap；verify 默认无网络）、冻结区 fail-closed、工具执行审批、决策闸门、护栏裁决、账本轮转、A2A 客户端/服务端与 Agent Card、多触发源（GitHub/Slack/Linear）、MCP client 与工具面审计、OTel 导出/metrics。
+- **安全与外部接入**：三平台原生默认拒绝最小可见沙箱（Linux bwrap / macOS Seatbelt / Windows AppContainer + Job Object；verify 默认无网络；`sandbox: auto` 缺后端即 fail-closed）、冻结区 fail-closed、工具执行审批、决策闸门、护栏裁决、账本轮转、A2A 客户端/服务端与 Agent Card、多触发源（GitHub/Slack/Linear）、MCP client 与工具面审计、OTel 导出/metrics。
 - **信任边界批（2026-12-30）**：脱敏单源、非沙箱会话 env 白名单、MCP 分级只升不降、permission gate 禁超时自动批准、坏 limits restrictive、decision gate 默认开、webhook 无签名拒绝、verify 硬黑名单+env 白名单、交付包密钥闸、push 专用凭据+A2A 归属主体化、SSRF 编码拒绝、出站禁重定向、账本 0600（`test_trust_boundary.py` 127 checks）。未证明：通信矩阵/工具审批默认关、sender 凭证化、Windows ACL/.bat。
 - **交互协议（6.87.0）**：QUESTION 提问建 decision gate 且推进默认咨询、裁决答案回注 prompt；route_to 先遣侦察真消费；返工指纹内容键跨轮收敛、objective 反馈合并、checker 跨轮缺陷记忆与 convergence 指标、申辩内容键摘除；子 Unit 层级状态不下沉、动态委派契约 finalize 合并、READY 载荷注入；compact_context 字段级装配；CI 五平台为绿证据。
+- **三平台原生能力（2026-12-30）**：macOS Seatbelt 沙箱、Windows AppContainer + Job Object 沙箱与每会话 overlay 副本、`ops/services.py` 统一用户服务（systemd / launchd / Task Scheduler）、Windows `LockFileEx` 文件锁 / 原生判活与进程树终止 / 真实资源读数、Windows 原生入口 `bin/agent-stack.{py,cmd,ps1}`；`run-local` 不再按平台整文件跳过（仅剩仓库外 Hermes 外部依赖跳过），CI 三平台矩阵 + cross-platform-smoke 实跑；诚实边界见 AGENTS §9。
 - **交付与观测**：任务书 `BRIEF.md`、转录与脱敏捕获、attempt 账本与策略阶梯、交付评分卡/RESULT.md、交付 outbox 幂等回执、控制台 `/console`（13 页签含 delivery-outbox 回执页）与任务驾驶舱 `/cockpit`（提交/介入/验收/决策全通）；2026-12-30 产品四批：驾驶舱闭环、上手一条龙（setup --init 接 bootstrap 发现）、决策写者结构化迁移、console 总览与驾驶舱同源收敛（hero/待办卡/标签表单一事实源）。默认入口仍 `/console`，是否升驾驶舱待用户决定。
 
 **验证口径**：
@@ -69,7 +70,7 @@ contracts → ports → runtime → gateways → agents → flow → apps
 |---|---|
 | `contracts/` | 零依赖数据形状：Unit 九态、typed spec/handoff/port、brief、proposal、serde 白名单 |
 | `ports/` | IO 边界：exec、filelock、state、event、obslog、process、clock |
-| `runtime/` | bwrap 沙箱、容量准入、liveness、路径推导、AST 执行降级层 |
+| `runtime/` | 三平台原生沙箱（bwrap/Seatbelt/AppContainer+Job Object）、容量准入、liveness、平台资源指标、路径推导、AST 执行降级层 |
 | `gateways/` | 模型供给、消息队列+通信矩阵、外部接入（A2A/triggers/账本轮转）、MCP client 与工具面 |
 | `agents/` | 角色适配、执行壳、驱动（CLI/HTTP/mailbox/API/Orca/Agents SDK）、guardrails、工具审批、注册表发现 |
 | `flow/` | 控制面主体：Quad 引擎、委派、预算、自治双角色、校准、人工干预、decision gate、A2A 委派、交付 |
@@ -471,20 +472,19 @@ driver/extras，缺失明确失败不伪造、不静默回退）。逐项：
 
 - 测试清单：`tests/unit/` **290** 个 `test_*.py` + `tests/` **75** 个顶层 `test*.py`
   （2026-12-30 实测，与 [TESTING-INVENTORY.md](TESTING-INVENTORY.md) 及 docscheck 计数闸一致）。
-- 最新已提交基线（2026-12-30 质量优化批）本地 macOS 全量回归：`run-local`
-  **329 通过 / 0 失败 / 30 跳过**；lint 487 文件、docscheck、privacy-scan
-  （Git 跟踪口径 **1046** 文件 0 命中）、arch-map `--check` 0 失败、
-  entrypoint-check、test-architecture **50/0**、`bash -n bin/agent-stack` 全绿。
-- 2026-12-30 质量批复跑静态闸：`lint`（487 文件）、`docscheck`（含跟踪文件计数闸）、
-  `privacy-scan`（1046 文件 0 命中）、`arch-map.py --check`（0 失败）、
-  `entrypoint-check`、`test-architecture`（50/0）全部通过；本批含 Archify 热点
-  复杂度优化、控制台 delivery-outbox 回执页与打包/CI 冒烟（`packaging-smoke` +
-  `.github/workflows/security.yml`）；并修复 `bin/agent-stack` 可执行位与非 POSIX
-  平台保留期死 pid 断言的兼容性。
-- CI：`.github/workflows/ci.yml` 三平台（Ubuntu/Windows/macOS）跑全量回归 +
-  静态闸门 + Python 3.10–3.12 矩阵 + `packaging-smoke` 打包安装冒烟；
-  `.github/workflows/security.yml` 跑 CodeQL 与咨询式 pip-audit；
-  绿证据以 GitHub Actions 实际运行结果为准。
+- 跨平台批次（2026-12-30，branch `feat/cross-platform`）本地 macOS 全量回归：`run-local`
+  **365 通过 / 0 失败 / 4 跳过（EXIT=0）**；4 个跳过全部是 `EXTERNAL_DEPS`（外部 Hermes
+  运行时缺失，打印路径），无平台能力跳过。静态闸：`lint`（493 文件）、`docscheck`、
+  `arch-map.py --check`（0 失败）、`entrypoint-check`、`test-architecture`（50/0）、
+  `privacy-scan`（见 PUBLICATION_MANIFEST 跟踪文件数，0 命中）全绿。
+- 本轮新增/加强的真实负向行为：macOS Seatbelt 越界读/写拒绝、HOME 兄弟目录/宿主 `/tmp`
+  邻居不可见、root/HOME wd 拒绝、`deny network*` 外连/回环拒绝、env 秘密不泄漏、overlay
+  只读降级与 hide 拒绝、文件锁跨进程共享/独占、launchd plist/`launchctl` 解析、Windows
+  AppContainer 规格/ACL/Job 纯函数测试（Windows CI 真机跑 Win32 分支）、三平台入口 smoke。
+- CI：`.github/workflows/ci.yml` 三平台（Ubuntu 3.10–3.12 / Windows 3.12 / macOS 3.12）跑
+  全量回归 + 静态闸门 + `packaging-smoke` + `cross-platform-smoke`（windows/macos 真跑
+  锁/进程/资源/入口/服务/沙箱 family）；`.github/workflows/security.yml` 跑 CodeQL 与
+  咨询式 pip-audit；绿证据以 GitHub Actions 实际运行结果为准。
 - 新闸门带负向测试：沙箱最小可见、checker 独立降级、硬预算并行拒绝、
   校准门槛/封顶/回滚、提议无来源拒绝、人工动作 fail-closed、
   config validate 负向、docscheck 计数闸、retired 防复活等均有专门用例。

@@ -700,6 +700,7 @@ def _build_session_env(*, role: str, topic_k: str, skey: str,
         "PATH", "HOME", "SHELL", "LANG", "LC_ALL", "LC_CTYPE", "TZ", "TERM",
         "USER", "LOGNAME", "TMPDIR", "TEMP", "TMP",
         "PYTHONUNBUFFERED", "PYTHONPATH", "VIRTUAL_ENV",
+        "PYTHONIOENCODING", "PYTHONUTF8",
         "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME",
         "CODEX_HOME", "CLAUDE_CONFIG_DIR", "HERMES_HOME",
         # Windows 进程起动必需（无密钥语义）

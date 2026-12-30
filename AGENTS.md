@@ -152,6 +152,8 @@ src/agent_stack/           ← 主体。依赖只能向下，AST 锁死（script
 | 外部提交 / 拓扑投影 | `gateways/external/`、`plugins/agent_stack/` |
 | CLI 引擎模板 / 沙箱策略 | `core/execution.py`、`core/sandbox_policy.py`、`config/runtime.json` |
 | 控制台 | `apps/console.py` + `dashboard/console.html`（HTTP 服务 `scripts/agent-dashboard.py`，端口 9200） |
+| 桌面工作台（Electron 渲染层 / smoke） | `desktop/`（`renderer/views/`、`components/session-card.js`、`scripts/smoke.mjs`） |
+| Agent 简报人话渲染 / 会话卡片投影 | `flow/agent_brief.py`、`apps/console_sessions.py`、`flow/prompt_pack.py` |
 | 模型选模 / 额度 / 计量 | `gateways/model/policy.py`、`rateplan.py`、`usage.py`；账本 `~/.hermes/state/llm/calls*.jsonl` |
 | 自主探索 / 管理者 | `flow/autonomy.py`、`scripts/autonomy.py`、`scripts/manager.py` |
 | 面板旋钮合法域 | `limits.py`（范围）+ `config/limits.json`（当前值） |
@@ -221,6 +223,7 @@ python3 tests/test-architecture.py    # AST 分层锁 + 测试纪律
 python3 scripts/entrypoint-check.py   # 入口清单一致
 python3 scripts/hygiene.py --summary  # 长期卫生周检（报告型，不拦门）
 ./bin/agent-stack doctor              # 部署体检（含 running_stale）
+cd desktop && node scripts/smoke.mjs  # 桌面 Electron 冒烟（真实主题，写 desktop/.smoke/ 截图）
 ```
 
 `run-local.py` 在 `config/agents.json` 存在或缺失时均可运行；三平台平台能力都用原生
@@ -240,9 +243,10 @@ flock/LockFileEx、libproc/GetProcessTimes、host_statistics/GMSE），不再按
 - 项目级单工作区的写集锁按路径粒度工作；真正冲突的写仍会排队。跨 Topic 的
   调度仍由单一 `agent-flow` 驱动，文件层互不影响，但“多个 Topic 同时跑”属于
   调度策略，不是工作区隔离能自动提供的。
-- 当前真实运行验收以 macOS 本机为唯一平台（通过数以 docs/STATUS_ZH.md 顶部速览与 CI
-  实际结果为准，不在此复制）；Linux / Windows 由 GitHub Actions 三平台矩阵 +
-  cross-platform-smoke 实跑验证，保持可移植与测试可跑，不在本阶段做真机验收。
+- 当前真实运行验收以 macOS 本机为唯一平台（通过数与联调证据以 docs/STATUS_ZH.md 顶部速览与
+  CI 实际结果为准，不在此复制；桌面端以 `cd desktop && node scripts/smoke.mjs` 真机冒烟为证据）；
+  Linux / Windows 由 GitHub Actions 三平台矩阵 + cross-platform-smoke 实跑验证，保持可移植与
+  测试可跑，不在本阶段做真机验收。
 - 跨平台能力（2026-12-30）：三平台原生沙箱/服务/进程/锁/资源/入口已落地并各有真机或
   CI 覆盖。诚实边界：macOS overlay 是显式只读降级（需真实写后丢弃必须用 Linux bwrap
   或自行提供副本/挂载方案）；Windows AppContainer 与 Task Scheduler 的真机负向由

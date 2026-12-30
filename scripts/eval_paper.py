@@ -185,6 +185,8 @@ from agent_stack.flow.eval_annotation import (  # noqa: E402
 )
 from agent_stack.flow.trajectory_export import export_jsonl  # noqa: E402
 
+from agent_stack.runtime.paths import life_dir as _life_dir  # noqa: E402
+
 from agent_stack.flow.eval_paper_metrics import (
     RANK_FILE,
     BOOTSTRAP_N,
@@ -198,7 +200,7 @@ from agent_stack.flow.eval_paper_metrics import (
     CAPTURE_STAGES,
     ARMS,
     TERMINAL_PHASES,
-    DEFAULT_OUT,
+    default_out,
     SUBMITTER,
     MAST_CATEGORIES,
     MAST_PATTERNS,
@@ -501,8 +503,8 @@ def _parse_args(argv: list[str]) -> argparse.Namespace:
                     help="fake=剧本离线（默认，测试/CI）；live=真供给真额度"
                          "（**pilot 才启用**，会烧真额度）")
     _add_budget_args(pr)
-    pr.add_argument("--out", default=DEFAULT_OUT,
-                    help="runs.jsonl（只追加；默认 ~/life/eval/paper/runs.jsonl）")
+    pr.add_argument("--out", default=default_out(),
+                    help="runs.jsonl（只追加；默认 <life>/eval/paper/runs.jsonl）")
     ppf = sub.add_parser(
         "preflight",
         help="Q1 live pilot 就绪检查（后端/供应探活/预算/隐藏验收/"
@@ -534,8 +536,8 @@ def _parse_args(argv: list[str]) -> argparse.Namespace:
                     help="fake=剧本离线（默认，测试/CI）；live=真供给真额度"
                          "（**pilot 才启用**，会烧真额度）")
     _add_budget_args(pm)
-    pm.add_argument("--out", default=DEFAULT_OUT,
-                    help="runs.jsonl（只追加；默认 ~/life/eval/paper/runs.jsonl）")
+    pm.add_argument("--out", default=default_out(),
+                    help="runs.jsonl（只追加；默认 <life>/eval/paper/runs.jsonl）")
     ppow = sub.add_parser("power",
                           help="功效分析辅助：两比例检验每臂所需 n 的正态近似"
                                "（α=0.05 双侧、power=0.8 钉死）")
@@ -587,7 +589,7 @@ def _parse_args(argv: list[str]) -> argparse.Namespace:
                      help="统一覆盖每题 wall 秒帽（两臂同帽；缺省取任务集顶层 budget）")
     ppf.add_argument("--budget-tool-calls", type=int, default=None,
                      help="统一覆盖每题 tool_calls 帽（两臂同帽；缺省取任务集顶层 budget）")
-    ppf.add_argument("--out", default=str(Path.home() / "life" / "eval" / "pilot.jsonl"))
+    ppf.add_argument("--out", default=str(_life_dir() / "eval" / "pilot.jsonl"))
     ppf.add_argument("--no-probe", action="store_true",
                      help="跳过本地网关 TCP 连通性检查")
     ppi = sub.add_parser("pilot",
@@ -604,7 +606,7 @@ def _parse_args(argv: list[str]) -> argparse.Namespace:
                      help="统一覆盖每题 wall 秒帽（两臂同帽；缺省取任务集顶层 budget）")
     ppi.add_argument("--budget-tool-calls", type=int, default=None,
                      help="统一覆盖每题 tool_calls 帽（两臂同帽；缺省取任务集顶层 budget）")
-    ppi.add_argument("--out", default=str(Path.home() / "life" / "eval" / "pilot.jsonl"))
+    ppi.add_argument("--out", default=str(_life_dir() / "eval" / "pilot.jsonl"))
     ppi.add_argument("--report", default="",
                      help="判读报告 md 路径（缺省 <out>.report.md）")
     ppi.add_argument("--yes-live", action="store_true",

@@ -229,11 +229,16 @@ class SiblingContractsAndManifestTest(unittest.TestCase):
         # 装得下时形状不变（list 原样）。
         small = PP.sibling_contracts_json([{"k": "v"}])
         self.assertEqual(json.loads(small), [{"k": "v"}])
-        # 两条渲染路径都走合法 JSON。
+        # 任务书里给人看的是一行一条的契约要点（不再倒 JSON 墙）；
+        # 超预算时仍保留 dropped_contracts 留痕，指向完整契约文件。
         md = PP.task_markdown(role="executor", unit_id="u", unit_goal="g",
                               task={"id": "t"}, context_json="{}",
                               sibling_contracts=contracts)
-        self.assertIn("dropped_contracts", md)
+        self.assertIn("api-0（v1，unit-0 → parent）", md)
+        self.assertNotIn('"interface"', md)
+        from agent_stack.flow import agent_brief as AB
+        brief = AB.sibling_contracts_brief(contracts, limit=80)
+        self.assertIn("dropped_contracts", brief)
 
     def test_pack_manifest_receipt_and_prune_keeps_it(self):
         import hashlib

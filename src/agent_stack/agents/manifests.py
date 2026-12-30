@@ -152,6 +152,9 @@ BUILTIN: dict[str, dict] = {
                            "argv": ["--resume", "{resume}"]}],
         "capabilities": ["code", "write", "search", "tools"],
         "family": "codebuddy", "resume": True,
+        # 标准 hook 的每轮注入开关：session.py 用这个 flag 传 inline JSON
+        # （--settings 合并用户设置，实测 -p 模式会触发 SessionStart 等事件）。
+        "hook_settings_flag": "--settings",
         "json_output": {
             "text": "result",
             "session_id": "session_id",
@@ -191,7 +194,7 @@ BUILTIN: dict[str, dict] = {
         "argv_template": ["doubao",
                           {"when": "resume",
                            "argv": ["--resume", "{resume}"]},
-                          "-p", "{prompt}", "--output-format", "json",
+                          "-p", "{prompt}", "--output-format", "stream-json",
                           "--permission-mode", "always_allow"],
         "capabilities": ["code", "write", "search", "tools"],
         "family": "doubao", "resume": True,

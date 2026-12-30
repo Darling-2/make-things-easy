@@ -363,11 +363,6 @@ def _add_ancestor_traverse(
         current = parent
 
 
-def _add_parent_traverse(grants: dict[str, dict[str, Any]], path: str) -> None:
-    """精确文件的父目录只给遍历/读属性，不给列举目录内容。"""
-    _add_ancestor_traverse(grants, path)
-
-
 def _protected_system_roots() -> tuple[str, ...]:
     """OS-owned dirs whose default DACL already grants AppContainer read.
 

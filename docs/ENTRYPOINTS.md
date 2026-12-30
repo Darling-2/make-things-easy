@@ -70,6 +70,7 @@ is_file、`bin/agent-stack` 与 `launchd/` plist、`systemd/` 单元的反向引
 | `scripts/programmatic_profile_compression.py` | 程序化 profile 功能裁剪 |
 | `scripts/providers-status.py` | 模型供应商摘要（doctor/status 用） |
 | `scripts/quad-bench.py` | Quad/single 同预算基准 |
+| `scripts/agent-hooks.py` | 会话实时状态 hook 安装/检查（codebuddy 每轮 --settings 自动注入；copilot/codex 显式 install/uninstall，保留他人条目） |
 | `scripts/queue-gc.py` | 消息队列死水清理 |
 | `scripts/recover.py` | 独立于主执行器的恢复路径 |
 | `scripts/room.py` | 群聊房间（共享频道） |

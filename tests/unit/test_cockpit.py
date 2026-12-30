@@ -103,6 +103,19 @@ class CockpitTests(unittest.TestCase):
         self.assertIsNone(view["spend"]["tokens"])
         self.assertIn("未记录", view["spend"]["unknown_reason"])
 
+    # [A3] 超过 1 小时没更新的 running 任务在 verdict 里点名「疑似停滞」
+    def test_a3_stale_running_is_called_out(self):
+        stale = [{"state": {"code": "running"},
+                  "freshness": {"stale": True}}]
+        verdict = CK._verdict({"running": 1}, stale, 0)
+        self.assertIn("正在推进", verdict)
+        self.assertIn("疑似停滞", verdict)
+        self.assertIn("超过 1 小时", verdict)
+        fresh = [{"state": {"code": "running"},
+                  "freshness": {"stale": False}}]
+        self.assertEqual(CK._verdict({"running": 1}, fresh, 0),
+                         "1 个任务正在推进，无需你介入")
+
     # [B] needs-human → 决策卡（选项/后果/默认）
     def test_b_needs_human_becomes_decision_card(self):
         ledger = self.home / "life" / "needs-human.jsonl"

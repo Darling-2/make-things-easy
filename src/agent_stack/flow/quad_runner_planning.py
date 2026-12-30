@@ -963,8 +963,11 @@ def _manifest_file_lines(manifest: list[dict]) -> str:
 
 def _conclusion_line(goal: str, done: int, total: int, file_count: int,
                      missing: list | None, pending: list[str] | None) -> str:
-    """结论首句 + 未产出/未完成计数提示。"""
-    conclusion = (f"{goal}：本单元已完成 {done}/{total} 个任务，"
+    """结论首句 + 未产出/未完成计数提示。
+
+    报告标题已有目标，首句不再重复一遍 goal（人读一句话就够）。
+    """
+    conclusion = (f"本单元已完成 {done}/{total} 个任务，"
                   f"产出 {file_count} 个文件。")
     if missing:
         conclusion += f" 有 {len(missing)} 项声明未产出（见「限制」）。"
@@ -1010,8 +1013,13 @@ def _canonical_report(goal: str, scope: dict, manifest: list[dict],
     """
     verify = _verify_section(phase2_text)
     files = _manifest_file_lines(manifest)
-    scope_bits = (f"task_count={scope['task_count']}；"
-                  f"write_set={json.dumps(scope['write_set'], ensure_ascii=False)}")
+    write_files = [str(x) for x in (scope.get("write_set") or []) if str(x).strip()]
+    if write_files:
+        shown = "、".join(write_files[:12])
+        more = f" 等 {len(write_files)} 个" if len(write_files) > 12 else ""
+        scope_bits = (f"{scope['task_count']} 个任务；可写范围：{shown}{more}")
+    else:
+        scope_bits = f"{scope['task_count']} 个任务"
     total = int(scope.get("task_count") or 0)
     done = total if completed_count is None else int(completed_count)
     conclusion = _conclusion_line(

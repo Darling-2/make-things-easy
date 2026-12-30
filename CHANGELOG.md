@@ -6,6 +6,16 @@
 
 格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)。
 
+## [Unreleased] — 2026-12-30（深度合并：origin/main #13..#30 × 三平台原生能力 × 桌面工作台/简报/实时会话线）
+
+### Merged
+- 语义合并三条线：origin/main 10 个 squash 提交（自进化二期、交互协议 6.87.0、真实证明线、产品可观测四批、Alma 复用、信任边界、结构收敛 #29/#30）、`origin/feat/cross-platform`（66 提交三平台原生沙箱/服务/进程/锁/资源/入口）与本地开发线（Electron 桌面工作台、`flow/agent_brief.py`、`store/session_live.py`、`apps/console_sessions.py`、agent hooks、流式 local driver）。
+- 冲突按语义并集解决：`sandbox.py` 保留 bwrap/Seatbelt/Windows/overlay 分发与上游 toolchain/hard-deny/refuse_reason 再导出；`local.py` 融合流式读+空闲看门狗与启动令牌身份校验整组终止、精确 env 语义；`prompt_pack.py` 统一结构化收缩为单一 `_shrink_value`（保留 `_shrink_json_value` 别名、身份/决策字段优先、转义回缩）；`session.py` 护栏函数拆到 `session_guardrails.py` 守 1500 行闸并保留再导出，env 白名单并入实时账本键；`cockpit.py` 保留 gate 四裁决与 `run` 下一步动作；`eval_paper.py`/`react_baseline.py` 默认输出走 `life_dir()`。
+- 结构闸善后：上游清空 God-file 豁免后拆出 `sandbox_pydeps.py`/`sandbox_windows_ctypes.py`/`services_windows.py`/`session_guardrails.py`；swallow noqa 补齐并下调 lint/arch-map 基线；死代码 helper 清零；文档计数对齐（1139 跟踪文件 / 303 单测 / 75 顶层测试 / 517 lint 文件）。
+
+### Verification
+- 本地 macOS 全量 `run-local` **378 通过 / 0 失败 / 4 跳过**；`lint`（517 文件）、`docscheck`、`arch-map --check`（0 失败）、`entrypoint-check`、`test-architecture`、`privacy-scan`（1139 文件 0 命中）、`hygiene --summary`（死代码 0 / 上帝模块 0）全绿。
+
 ## [Unreleased] — 2026-12-30（产品与可观测四批：驾驶舱闭环/上手一条龙/决策闭环/同源收敛）
 
 ### Added / Changed
@@ -27,6 +37,62 @@
 
 ### 诚实边界
 - macOS Seatbelt 无原生 mount/overlay：overlay 会话显式只读降级并记 `sandbox.overlay.degraded`（`AGENT_STACK_REQUIRE_OVERLAY_DISCARD=1` 可硬失败）；Windows AppContainer overlay 用静态路径改写的每会话副本；`priv-exec` 特权层仅 Linux；Windows 进程树用 `taskkill /T` + 身份校验。
+
+## [Unreleased] — 2026-12-30（桌面工作台 agent 卡片、子智能体式简报与质量收尾）
+
+### Added
+- 桌面工作台 agent 卡片：`apps/console_sessions.py` 新增 `card` 投影（清晰短标题/单元/状态/最近进展/耗时/tokens/模型）与 `live_agents()` 实时「已开始」投影（未结算预算预留 + 已派发未完成任务，结算即消失、6 小时老化、已结束主题不展示）；会话页、项目抽屉、实时页与主题页统一卡片渲染（`desktop/renderer/components/session-card.js`、`views/live.js` 等），`tests/unit/test_console_session_cards.py` 32 项检查。
+- 子智能体式人话简报 `flow/agent_brief.py`：任务短名（`task_title`/`unit_label`/`action_phrase`）、上下文/兄弟契约/召回材料可读渲染；`prompt_pack`、`context_budget`、`unit_tasks`（新增 `title`）与 planner/runner 提示统一接入；`tests/unit/test_agent_brief.py` 24 测试。
+- 桌面转录把角色说明拆成默认折叠的 `<details class="msg-brief">`，任务提示保留为正文；会话选择器与页头使用清晰短名 + 单元标签。
+- 驾驶舱与侧栏「疑似停滞」提示：running/blocked 超过 1 小时未更新时 verdict 点名、侧栏行显示疑似停滞、聚焦卡加警示 pill。
+- 路径隔离收尾：`eval_paper_metrics.default_out()`、`scripts/eval_paper.py`、`scripts/react_baseline.py` 默认输出改走 `runtime.paths.life_dir()` 调用时求值；`test_v682_closure` [G] 豁免缩到 `self_evolve.py`/`daily_digest.py`。
+- 桌面 `scripts/smoke.mjs` 增加会话卡短标题、单元标签、无 task_id chip、抽屉会话名无 task_id 后缀、角色说明默认折叠断言。
+
+### 界面精简（桌面端直觉化）
+- 8 个视图移除与标题栏重复的 `.page-head` 页头与开发向说明文字，页面直接从内容开始；全局动作（搜索/刷新/新建任务/打开目录）留在标题栏或内容行右侧。
+- `desktop/renderer/dom.js` 新增人话化映射 `humanPhase` / `humanTaskType` / `humanScore` / `humanBudget` / `humanPreset` 与显式展开组件 `expandableText`：顶栏、概览、抽屉、实时、执行者、交付与投递回执、设置页不再直接暴露 `quad_step_v1`、`COMPLETED`、`rubric`、`UNIT/EDGE`、`incomplete`、接口路径等内部词；用户可见处「主题」统一为「任务」、「外部回执」改为「投递回执」、「交付与文件」改为「交付」。
+- 任务长目标与项目目标默认两行截断并提供「展开全文 / 收起」按钮；消息拓扑 SVG 按节点范围动态计算 `viewBox` 高度，去掉固定 420 高位留白。
+- 设置页：预设改中文 chip（不限量/均衡/省额度，说明放悬停与确认弹窗）；86 个系统参数收进「高级参数」分组 `<details>` 默认折叠，每行仅留名称+控件（路径/说明进 title），左侧导航点击自动展开目标分组，重绘后保持已展开状态。
+- 驾驶舱动作/决策文案缩短为「查看成果 / 查看失败原因 / 重跑」等短句，任务行支持 Enter/Space 打开；新建任务弹窗去掉提示 chip、字段改「任务目标」；执行者卡片/角色列表/交付状态/回执统计改中文短标签。
+- `desktop/scripts/smoke.mjs` 增加去重复页头、视图无接口路径、状态栏「个任务」、目标展开/收起、抽屉无原始枚举、拓扑画布不留大片空白、高级参数默认折叠与展开可见、新建任务精简等断言，并新增 `16b-settings-advanced.png` 截图。
+
+### 界面精简（第二轮：角色/事件/单元标签与驾驶舱分工）
+- 单元标签人话化：`console_sessions.unit_hint` 新增 `human_unit_name`（`root-integration`→根整合、`beta-impl`→beta 实现、`root`→根单元），会话卡、转录、单元树节点与检查器标题统一中文单元名，不再把英文 slug 或短哈希当名称；会话卡耗时改「59 秒 / 1 分 24 秒 / 1 小时 5 分」。
+- 会话转录角色与工具 pill 中文化（执行者/汇总者/命令行等）；交付页评分卡与任务书状态、检查结论（通过/未通过）、工作契约类型（单单元/执行单元/标准流程）、时间线与实时页事件及附加字段（原因、质量、路径、类型等）不再在行内暴露原始枚举，原始值保留在悬停提示；项目列表目标去「工作区当前为空…」套话，项目抽屉头去掉裸 hash。
+- 驾驶舱把失败任务从「其他进行中」拆为独立「已失败」分组并带状态标签；焦点卡「在汇总子成果：…」与任务标题重复时只留动作短语；状态栏删除引擎与重复版本号、改为「可用内存 / 待你处理」，侧栏改「工作区任务」并去掉底部版本号。
+- 检查器交接摘要长文本默认折叠 6 行并提供「展开全文」；`desktop/scripts/smoke.mjs` 增加失败分组与状态标签、会话单元/耗时中文化、抽屉无原始角色/工具、单元树与检查器无裸哈希、交付/时间线/实时无原始枚举、状态栏去噪等断言。
+
+### 界面精简（第三轮：术语统一、路径剥离与页面收尾）
+- 状态词统一为「正在推进」（任务列表、筛选与状态标签不再混用「运行中」）；任务/项目概览的「进度」改「阶段」，预算单位统一 `Token`，质量评分标题简化为「质量评分项」，交付标准全部通过时不再重复显示成功总结。
+- 交付包文件列表与预览头只显示包内相对路径（如 `alpha/metrics.py`），存储层 `files/units/<unit_id>/` 路径与哈希仅保留在悬停提示/复制/定位用的原路径中；任务详情文件预览头区分「交付包 / …」与「工作区 / …」。
+- 项目概览仅在启用契约库时渲染契约库卡片，未启用时不再出现「未启用 / 未启用（默认）」重复空卡。
+- 执行者页后端与路由改中文（本机命令行 / HTTP 接口 / 模型 API，`doubao · cli` → `doubao · 本机命令行`），扩展类型去掉原始枚举，「MCP server」改「MCP 服务」。
+- 实时页 agent 卡片在名称已表达身份（你 / 消息总线 / 同一中文角色）时隐藏重复角色副行。
+- 设置页左侧导航高亮当前分组并随点击切换；去掉右栏顶部与导航重复的「桌面端偏好」标题；底部平台只显示中文名（macOS / Windows / Linux），不再出现 `darwin arm64`。
+- `desktop/scripts/smoke.mjs` 增加第三轮断言：任务列表无「运行中」且筛选为「正在推进」、项目/任务概览无「未启用（默认）」与 `token` 小写、文件/交付预览头与列表无 `files/units/`、执行者无 `agent-cli`/`· cli`、实时卡片无重复名称角色、设置导航唯一高亮且无原始平台标识。
+
+### 工程规范与可访问性（标准对照：WCAG 2.2 / WAI-ARIA APG / PEP 621+639 / Electron 安全）
+- 模态弹窗管理器（`desktop/renderer/overlay.js`）按 WAI-ARIA Dialog 模式重写：同一时刻仅一个弹窗、背景 `#app` inert、焦点陷阱（Tab/Shift+Tab 环绕）、Esc 只触发一次关闭并归还焦点、自动用 `.modal-title` 绑定 `aria-labelledby`；并修复 Esc 触发 `onClose` 两次的旧问题。
+- 全局快捷键在弹窗打开时停用，避免在新建任务弹窗内按 ⌘N/⌘K 叠出第二个弹窗；侧栏切钮同步 `aria-expanded`。
+- 命令面板改为标准 combobox/listbox：输入框 `role=combobox` + `aria-controls`/`aria-expanded`/`aria-activedescendant`，选项 `role=option` + `aria-selected`，支持 ↑/↓/Home/End 与悬停同步，弹窗带 `aria-label`。
+- 页签统一 WAI-ARIA Tabs 手动激活模式（`role=tablist/tab`、`aria-selected`、`tabindex`、方向键与 Home/End 移动焦点）；任务/项目/交付/抽屉页签全部接入。
+- 单元树节点主体改为原生 `<button class="ut-main">`（可 Tab 聚焦、Enter/Space 选择、`aria-label`/`aria-pressed`），折叠按钮为兄弟节点并带 `aria-expanded`，消除嵌套交互控件；拓扑图会话提示去掉嵌套按钮角色。
+- 语义与无障碍名称补齐：侧栏改 `<nav aria-label="主导航">` 且当前页 `aria-current="page"`；标题栏/侧栏图标按钮补 `aria-label`；设置导航改 `<nav>` + `aria-current="location"`，外观分组 `role=group`/`aria-label`、按钮 `aria-pressed`，开关 `role=switch` 带名称，高级参数输入补 `aria-label`；项目抽屉改 `role=complementary`，关闭按钮带名称且 Esc 尊重弹窗优先级；滚动动画尊重 `prefers-reduced-motion`。
+- Electron 安全：自定义协议响应补 `X-Content-Type-Options: nosniff` 与 `Referrer-Policy: no-referrer`；页面补 `color-scheme` 声明。
+- 打包元数据：`pyproject.toml` 升到 PEP 639 写法（`setuptools>=77`、`license = "MIT"`、`license-files`、`authors`、`[project.urls]`，移除已弃用的 License classifier）；`desktop/package.json` 与 lock 补 `engines.node >=20`、`repository`/`bugs`/`homepage`。
+- `desktop/scripts/smoke.mjs` 增加规范回归断言：导航地标与 `aria-current`、图标按钮可访问名、模态焦点陷阱/inert/单实例/快捷键隔离/Esc 焦点归还、command palette combobox 语义与方向键、页签 ARIA 与方向键、单元树原生按钮、设置控件语义；并同步单元树选择器到 `.ut-main`。
+
+### Changed
+- `store/session_live.py::fold_records` 拆出 `_round_gate` / `_live_info`，消除复杂度热点（hygiene 复杂度热点回到 0）。
+- `agent_brief.context_brief` 拆分为小 helper；写集路径做 Windows 反斜杠归一化并跳过 src/lib/tests 等通用容器目录再推模块名；`console_sessions.live_agents` 拆成事件折叠/在途任务/预留卡小函数，hygiene 复杂度热点与死代码清零。
+- 文档同步：`AGENTS.md` 补桌面端与简报/会话投影入口、验证基线；`docs/STATUS_ZH.md` 同步计数与路径隔离口径。
+
+### Fixed
+- `context_brief` 对单条 dict 形状的 `sibling_contracts` 输出「1 条」且无空白行；Windows 风格写集 `alpha\a.py` 可正确推出「实现 alpha 模块」，`src/legacy_inventory.py` 不再误称「实现 src 模块」。
+- 陈旧 running 主题不再在侧栏只显示「运行中 · 2 天前」。
+
+### Verification
+- macOS 本地 `run-local` 332 通过 / 0 失败 / 30 跳过（含 `test_console_session_cards.py` 32/0）；`lint` 493 文件、`docscheck`、`privacy-scan` 1082 文件 0 命中、`arch-map --check` 0 失败、`entrypoint-check`、`test-architecture` 50/0、`hygiene --summary`（死代码 0 / 复杂度热点 0 / 上帝模块 0）全绿；桌面 Electron smoke 通过（含三轮去页头/人话化/目标展开收起/高级参数折叠/失败分组/角色与事件翻译/单元树去哈希/状态词统一/交付包路径剥离/设置导航高亮断言）。
 
 ## [6.87.0] — 2026-12-30（交互协议深化：机制变默认主路径）
 

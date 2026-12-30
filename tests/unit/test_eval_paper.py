@@ -1034,6 +1034,35 @@ try:
     except QB.ReportRefusedError as exc:
         h.check("quad_bench 预算不一致报告拒绝",
                 "budget_mismatch" in str(exc))
+
+    # [S] 默认输出路径调用时求值：认 AGENT_STACK_HOME / AGENT_STACK_LIFE_DIR，
+    # 不在 import 时冻结真家目录（隔离运行不写真实 ~/life）。
+    from agent_stack.flow import eval_paper_metrics as EPM
+    saved_home = os.environ.get("AGENT_STACK_HOME")
+    saved_life = os.environ.get("AGENT_STACK_LIFE_DIR")
+    try:
+        iso = tmp_root / "iso-default-out"
+        os.environ["AGENT_STACK_HOME"] = str(iso)
+        os.environ.pop("AGENT_STACK_LIFE_DIR", None)
+        expect = str(iso / "life" / "eval" / "paper" / "runs.jsonl")
+        h.check("default_out 认 AGENT_STACK_HOME（不冻结真家目录）",
+                EPM.default_out() == expect and EP.default_out() == expect)
+        os.environ["AGENT_STACK_LIFE_DIR"] = str(iso / "custom-life")
+        h.check("default_out 认 AGENT_STACK_LIFE_DIR",
+                EPM.default_out() == str(iso / "custom-life" / "eval"
+                                         / "paper" / "runs.jsonl"))
+        h.check("pilot 默认输出同口径认 life_dir",
+                str(EP._life_dir() / "eval" / "pilot.jsonl").startswith(
+                    str(iso / "custom-life")))
+    finally:
+        if saved_home is None:
+            os.environ.pop("AGENT_STACK_HOME", None)
+        else:
+            os.environ["AGENT_STACK_HOME"] = saved_home
+        if saved_life is None:
+            os.environ.pop("AGENT_STACK_LIFE_DIR", None)
+        else:
+            os.environ["AGENT_STACK_LIFE_DIR"] = saved_life
 finally:
     shutil.rmtree(tmp_root, ignore_errors=True)
 

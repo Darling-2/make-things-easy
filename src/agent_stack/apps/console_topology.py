@@ -19,6 +19,7 @@ from agent_stack.apps.console_delivery import (
     sessions,
     topic_graph,
 )
+from agent_stack.apps.console_sessions import decorate_sessions
 from agent_stack.contracts import TopicPhase
 from agent_stack.runtime.paths import life_dir
 from agent_stack.store.jsonio import read_json
@@ -1109,7 +1110,7 @@ def project_tree(store: TopicStore | None = None, name: str = "") -> dict:
     store = store or TopicStore()
     t = store.load(name)
     wss = store.load_workstreams(name)
-    sess = sessions(store, name)
+    sess = decorate_sessions(store, name, sessions(store, name))
     evs = events(store, name, limit=800)
     ivs = IV.summary(store, name)
     try:

@@ -183,7 +183,7 @@ def _rubric(raw, task_id: str) -> list[str]:
 #: （prompt_pack）↔ plan_check 四者共用同一词表。语义字段必须透传到
 #: executor/checker，不许白名单静默丢弃；未知字段进 extra 有界透传。
 TASK_FIELDS = (
-    "id", "kind", "purpose", "goal", "deliverable", "write_set",
+    "id", "kind", "title", "purpose", "goal", "deliverable", "write_set",
     "read_set", "inputs", "outputs", "ports", "verify_commands",
     "rubric", "depends_on", "parallel", "approval", "outreach",
     "requirement_ids", "edge_cases", "human_decisions", "docs_impact",
@@ -378,7 +378,12 @@ def _build_task_record(*, task_id: str, kind: str, goal: str, deps: list,
                        item: dict) -> dict:
     """组装归一化 task 字典；语义字段与未知字段有界透传，不做白名单丢弃。"""
     return {
-        "id": task_id, "kind": kind, "goal": goal[:_MAX_TEXT],
+        "id": task_id, "kind": kind,
+        # title 是给人看的短名（会话卡片/任务书标题/planner 也可写）；
+        # 缺省留空，渲染时由 agent_brief.task_title 按目标/写集推导。
+        "title": _plain(item.get("title"), field="title",
+                        task_id=task_id)[:48],
+        "goal": goal[:_MAX_TEXT],
         # purpose/deliverable 不参与调度，但 C1 的拆分契约要检查：
         # 这一块是调研、环境准备还是实现，最终交什么可检查的东西。
         "purpose": _plain(item.get("purpose"), field="purpose",

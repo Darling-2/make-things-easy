@@ -6,6 +6,23 @@
 
 格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)。
 
+## [Unreleased] — 2026-12-30（A2A OAuth client_secret_post + RFC 8414 metadata 发现）
+
+### Added
+- **A2A OAuth2 客户端认证方式**：`a2a_oauth.py` 新增 `client_secret_post`；post 模式把 `client_id`/`client_secret` 放入 `application/x-www-form-urlencoded` 请求体，不发送 HTTP Basic 头。`client_secret_basic` 仍是 metadata 缺失/未声明方法时的默认行为。
+- **RFC 8414 Authorization Server Metadata 发现**：从 token endpoint 的 origin 尝试 `/.well-known/oauth-authorization-server`，并按常见 issuer path（如 Keycloak `/realms/{realm}/protocol/openid-connect/token`）尝试 path-inserted 位置；metadata 请求不携带凭据，沿用超时、响应大小、禁重定向、禁环境代理、同源/allowlist 与 https/loopback 传输检查。
+- **可预测的方法选择与 fail-closed**：`token_endpoint_auth_methods_supported` 仅声明 post 时自动选 post；basic/post 同时声明时保持 basic；`AGENT_STACK_A2A_OAUTH_TOKEN_AUTH_METHOD=basic|post` 可显式指定。metadata 404/缺失回落 basic；metadata 畸形、issuer 与发现位置不一致、token_endpoint 与 card 不一致或跨未批准 origin、显式方法未被声明支持、无 basic/post 可用时均报 `oauth`/`bad_url` 错误且不发 token 请求，不静默换方法或降级匿名。
+- **测试**：在既有 `tests/unit/test_swarm_a2a_oauth.py` 内扩展 loopback 假 IdP 用例（41→57 项检查），覆盖 post 请求体与无 Authorization 头、metadata 驱动选择、env 显式指定、basic 回归、404 回落、path insertion、畸形/矛盾/不支持方法、跨 origin token_endpoint、secret 不进异常链、缓存与 401 刷新。未新增测试文件。
+
+### Changed
+- `a2a_client.py` 再导出 `OAUTH_TOKEN_AUTH_METHOD_ENV`、两种认证方式常量与 metadata 选择/发现 helper；`clear_oauth_token_cache()` 同时清理 metadata 缓存。
+- 文档同步：`docs/STATUS_ZH.md` 顶部能力、§4.7、§7、§8 与 `docs/ARCHITECTURE_ZH.md`、`docs/SWARM_ORCA_REUSE_ZH.md` 明确“仅 loopback 假 IdP 验证，真实 OAuth IdP/Keycloak 未联调”。
+
+### Verification
+- conda Python 3.12.16：`tests/unit/test_swarm_a2a_oauth.py` **57 通过 / 0 失败**；`test_live_proof_a2a_v1.py` 15/0、`test_swarm_a2a_push_views.py` 21/0、`test_swarm_doctor.py` 34/0、`test_swarm_doctor_deps.py` 16/0、`test_config_cli_upgrade.py` 17/0。
+- 静态闸：`scripts/lint.py` 525 文件通过；`scripts/docscheck.py`、`scripts/arch-map.py --check`、`scripts/entrypoint-check.py`、`tests/test-architecture.py` 64/0、`tests/test-layering.py` 15/0、`scripts/privacy-scan.py` 1156 个 Git 跟踪文件 0 命中、`scripts/hygiene.py --summary`（死代码 0、复杂度热点 0、上帝模块 0）通过。
+- 未跑全量 `tests/run-local.py`；未连接真实 IdP，metadata 真实发布形态、真实 post 兼容与独立 IdP allowlist 的生产网络行为仍待真机/真账号验证。计数口径不变：未新增或删除跟踪文件、测试文件。
+
 ## [Unreleased] — 2026-12-30（五批整合收口：覆盖率棘轮 + 出站 webhook + OTel logs + Python CLI + 配置卫生）
 
 ### Changed

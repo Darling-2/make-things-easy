@@ -37,12 +37,17 @@
     缺省 AGENT_STACK_A2A_OAUTH_CLIENT_ID/SECRET，可用
     oauth_client_id_env/oauth_client_secret_env 点名），进程内
     缓存到过期前刷新，资源端回 401 时失效缓存、刷新一次重试。
+    支持 client_secret_basic 与 client_secret_post；默认按
+    RFC 8414 Authorization Server Metadata 的
+    token_endpoint_auth_methods_supported 选择（元数据缺失/404
+    保持 basic），也可用
+    AGENT_STACK_A2A_OAUTH_TOKEN_AUTH_METHOD=basic|post 显式指定。
     card 未声明 oauth2 不走 OAuth（显式传 oauth 参数也明确
     报错）；声明了却取不到 token/凭据缺失一律明确报错，
     **绝不降级匿名或静态 token 裸发**。authorizationCode 等
     其它 flow 不支持，声明了就明确报 unsupported，不假装。
-    tokenUrl 默认必须与 card 同 origin；真实 IdP 独立域名须由
-    用户把 IdP origin 显式列入环境变量
+    tokenUrl/metadata 默认必须与 card 同 origin；真实 IdP 独立
+    域名须由用户把 IdP origin 显式列入环境变量
     AGENT_STACK_A2A_OAUTH_TOKEN_ORIGIN_ALLOWLIST（https 精确
     origin，无通配符；回环 http 供本机联调），未列名异 origin
     永远收不到 client_secret，http 非回环列名也拒绝。
@@ -100,14 +105,22 @@ from agent_stack.gateways.external.a2a_card import (  # noqa: F401
     validate_card,
 )
 from agent_stack.gateways.external.a2a_oauth import (  # noqa: F401
+    OAUTH_AUTH_METHOD_BASIC,
+    OAUTH_AUTH_METHOD_POST,
     OAUTH_CLIENT_ID_ENV,
     OAUTH_CLIENT_SECRET_ENV,
+    OAUTH_TOKEN_AUTH_METHOD_ENV,
     _OAUTH_CACHE,
     _OAUTH_DEFAULT_TTL,
     _OAUTH_LOCK,
+    _OAUTH_METADATA_CACHE,
     _OAuthTokenProvider,
+    _fetch_oauth_metadata,
+    _oauth_metadata_candidates,
     _oauth_requirement,
     _resolve_oauth,
+    _select_token_auth_method,
+    _token_auth_method_from_env,
     clear_oauth_token_cache,
 )
 from agent_stack.gateways.external.agent_card import (
@@ -1012,8 +1025,9 @@ __all__ = ["A2AClientError", "RemoteCard", "A2AResult", "A2AStreamEvent",
            "_push_config", "_validate_push_url", "_protocol_dialect",
            "_rpc_method", "_rpc_headers",
            "OAUTH_CLIENT_ID_ENV", "OAUTH_CLIENT_SECRET_ENV",
-           "MAX_RESPONSE_BYTES", "MAX_STREAM_BYTES", "MAX_STREAM_EVENTS",
-           "DEFAULT_TIMEOUT"]
+           "OAUTH_TOKEN_AUTH_METHOD_ENV", "OAUTH_AUTH_METHOD_BASIC",
+           "OAUTH_AUTH_METHOD_POST", "MAX_RESPONSE_BYTES",
+           "MAX_STREAM_BYTES", "MAX_STREAM_EVENTS", "DEFAULT_TIMEOUT"]
 
 
 # --- patch 面同步 ---------------------------------------------------

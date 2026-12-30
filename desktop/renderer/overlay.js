@@ -40,15 +40,25 @@ function syncBackgroundInert() {
   if (app) app.inert = Boolean(activeModal);
 }
 
+// 同时保留的 toast 上限：异常风暴（如后端反复失败）时不让节点与定时器无限堆积。
+const MAX_TOASTS = 4;
+
 export function toast(message, kind = 'info', ms = 3600) {
   if (!toastRoot) return;
+  while (toastRoot.children.length >= MAX_TOASTS) {
+    const oldest = toastRoot.firstElementChild;
+    if (!oldest) break;
+    if (oldest._dismissTimer) clearTimeout(oldest._dismissTimer);
+    if (oldest._removeTimer) clearTimeout(oldest._removeTimer);
+    oldest.remove();
+  }
   const node = h('div', { class: `toast ${kind}`, role: 'status', attrs: { 'aria-atomic': 'true' } },
     h('span', { class: 'toast-text', text: String(message) }));
   toastRoot.appendChild(node);
   requestAnimationFrame(() => node.classList.add('in'));
-  setTimeout(() => {
+  node._dismissTimer = setTimeout(() => {
     node.classList.remove('in');
-    setTimeout(() => node.remove(), 220);
+    node._removeTimer = setTimeout(() => node.remove(), 220);
   }, ms);
 }
 

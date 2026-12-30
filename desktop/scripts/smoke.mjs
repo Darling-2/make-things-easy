@@ -26,7 +26,8 @@ const childEnv = { ...process.env };
 delete childEnv.ELECTRON_RUN_AS_NODE;
 delete childEnv.NODE_OPTIONS;
 // 受限沙箱/容器里需要关闭 Chromium 沙箱与 GPU 进程，避免子进程反复崩溃（仅影响冒烟进程）
-const smokeFlags = ['--no-sandbox', '--disable-gpu', `--remote-debugging-port=${PORT}`];
+// --expose-gc：生命周期回归里强制 GC；--enable-precise-memory-info：让 performance.memory 读数更准。
+const smokeFlags = ['--no-sandbox', '--disable-gpu', '--expose-gc', '--enable-precise-memory-info', `--remote-debugging-port=${PORT}`];
 const child = appBin
   ? spawn(appBin, smokeFlags, {
     cwd: ROOT,
@@ -772,6 +773,84 @@ async function main() {
   const restoreTheme = JSON.stringify(prevTheme || 'system');
   await evalJs(`window.mte.app.setSetting('theme', ${restoreTheme})`);
   await sleep(300);
+
+  // ── 资源生命周期回归：多轮全视图往返 + 弹窗/toast，定时器/监听/作用域/缓存不得累积 ──
+  console.log('— 资源生命周期回归（反复切视图）');
+  const lifecycle = await evalJs(`(async () => {
+    const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+    const dom = await import('mte://app/dom.js');
+    const overlay = await import('mte://app/overlay.js');
+    const views = ['cockpit', 'projects', 'topics', 'deliveries', 'agents', 'live', 'diagnostics', 'settings'];
+    const nav = async (v) => {
+      const btn = document.querySelector('[data-view="' + v + '"]');
+      if (btn) btn.click();
+      await sleep(320);
+    };
+    const gc = () => { try { if (window.gc) window.gc(); } catch (e) {} };
+    for (let round = 0; round < 2; round++) {
+      for (const v of views) await nav(v);
+    }
+    await nav('cockpit');
+    await sleep(700);
+    gc();
+    const nodesA = document.getElementsByTagName('*').length;
+    const heapA = (performance.memory && performance.memory.usedJSHeapSize) || 0;
+    // 再来一轮，比较 DOM 节点是否随往返线性增长（允许少量动态数据波动）。
+    for (const v of views) await nav(v);
+    await nav('cockpit');
+    await sleep(700);
+    gc();
+    const nodesB = document.getElementsByTagName('*').length;
+    const heapB = (performance.memory && performance.memory.usedJSHeapSize) || 0;
+
+    // toast 并发上限：连续触发 12 条，DOM 中最多保留 MAX_TOASTS(4) 条。
+    for (let i = 0; i < 12; i++) overlay.toast('lifecycle-' + i, 'info', 60000);
+    await sleep(50);
+    const toastCount = document.querySelectorAll('#toasts .toast').length;
+
+    // 有界 LRU：超过容量后最旧项被淘汰。
+    const lru = dom.createLru(3);
+    lru.set('a', 1); lru.set('b', 2); lru.set('c', 3); lru.set('d', 4);
+    const lruSize = lru.size;
+    const lruEvicted = !lru.has('a') && lru.has('d');
+
+    const stats = dom.lifecycleStats();
+    return {
+      stats,
+      nodesA, nodesB, heapA, heapB,
+      toastCount, lruSize, lruEvicted,
+      graphLeft: document.querySelectorAll('.graph-viewport').length,
+      modalLeft: document.querySelectorAll('.modal-scrim').length,
+    };
+  })()`);
+  console.log(`  生命周期：${JSON.stringify(lifecycle)}`);
+  // 离开 projects 后不应残留图视口；弹窗应已关闭。
+  if (lifecycle.graphLeft !== 0) {
+    errors.push(`切走项目视图后仍有 ${lifecycle.graphLeft} 个图视口残留（Observer/监听泄漏）`);
+  }
+  if (lifecycle.modalLeft !== 0) {
+    errors.push(`生命周期往返后仍有 ${lifecycle.modalLeft} 个模态未关闭`);
+  }
+  // 应用常驻作用域 1 个 + 当前 cockpit 视图 1 个；其余视图必须已 dispose。
+  if (lifecycle.stats.scopes !== 2) {
+    errors.push(`视图作用域未释放：期望 2（app+cockpit），实际 ${lifecycle.stats.scopes}`);
+  }
+  if (lifecycle.stats.listeners > 3) {
+    errors.push(`全局监听器累积：${lifecycle.stats.listeners}（期望 ≤3）`);
+  }
+  if (lifecycle.stats.timers > 2) {
+    errors.push(`定时器累积：${lifecycle.stats.timers}（期望 ≤2）`);
+  }
+  if (lifecycle.toastCount > 4) {
+    errors.push(`toast 未限流：${lifecycle.toastCount} 条（期望 ≤4）`);
+  }
+  if (lifecycle.lruSize !== 3 || !lifecycle.lruEvicted) {
+    errors.push(`LRU 缓存淘汰异常：size=${lifecycle.lruSize}, evicted=${lifecycle.lruEvicted}`);
+  }
+  if (lifecycle.nodesB > lifecycle.nodesA * 1.3 + 400) {
+    errors.push(`多轮切换后 DOM 节点疑似线性增长：${lifecycle.nodesA} → ${lifecycle.nodesB}`);
+  }
+  await shot('21-lifecycle-cockpit');
 
   const finalText = await evalJs("document.body.innerText.slice(0, 600)");
   if (errors.length) {

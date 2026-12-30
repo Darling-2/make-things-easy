@@ -4,7 +4,7 @@ import {
   h, icon, clear, append, pill, relTime, fmtTime, fmtInt, fmtTokens,
   clip, shortId, topicState, unitState, emptyState, loadingBlock, md, fmtBytes,
   humanPhase, humanTaskType, humanScore, humanBudget, expandableText, shortGoal,
-  humanSpecKind, humanVerdict, humanEventDetail, tabAttrs, setupTablist,
+  humanSpecKind, humanVerdict, humanEventDetail, tabAttrs, setupTablist, createScope,
 } from '../dom.js';
 import { UnitTreeGraph, PhasePipeline, countTreeUnits } from '../components/unit-tree.js';
 import { TopologyGraph } from '../components/topology-graph.js';
@@ -59,6 +59,7 @@ function topoStats(payload) {
 }
 
 export function mount(ctx, container, params) {
+  const scope = createScope('projects');
   let selected = (params && params.topic) || ctx.state.topic || '';
   let activeTab = 'units'; // units | topology | overview
   let listQuery = '';
@@ -125,19 +126,19 @@ export function mount(ctx, container, params) {
         ctx.api.get(`/api/console/project_tree?name=${enc(selected)}`).catch(() => null),
         ctx.api.get(`/api/console/blackboard?name=${enc(selected)}`).catch(() => null),
       ]);
-      if (seq !== reqSeq) return;
+      if (!scope.alive || seq !== reqSeq) return;
       detail = d;
       tree = t;
       blackboard = bb;
       projectError = null;
     } catch (err) {
-      if (seq !== reqSeq) return;
+      if (!scope.alive || seq !== reqSeq) return;
       projectError = err;
       detail = null;
       tree = null;
       blackboard = null;
     } finally {
-      if (seq === reqSeq) projectLoading = false;
+      if (scope.alive && seq === reqSeq) projectLoading = false;
     }
   }
 
@@ -177,6 +178,20 @@ export function mount(ctx, container, params) {
     if (topoGraph) topoGraph.select(null, null);
   }
 
+  // 整壳重建（切 tab/筛选/切换任务/强制刷新）前必须显式销毁旧图：
+  // UnitTreeGraph 的 ResizeObserver 与图内监听不会随 detached 节点自动释放，
+  // 否则每次状态变化都会泄漏一个 observer 与整棵图的闭包。
+  function disposeGraphs() {
+    if (unitGraph) {
+      try { unitGraph.destroy(); } catch { /* 旧图销毁失败不阻断重建 */ }
+      unitGraph = null;
+    }
+    if (topoGraph) {
+      try { topoGraph.destroy(); } catch { /* 同上 */ }
+      topoGraph = null;
+    }
+  }
+
   async function openUnitDrawer(id, { reload = false } = {}) {
     if (!id) return;
     const same = drawer && drawer.type === 'unit' && drawer.id === id;
@@ -195,13 +210,13 @@ export function mount(ctx, container, params) {
     }
     try {
       const data = await ctx.api.get(`/api/console/quad_unit?name=${enc(selected)}&unit_id=${enc(id)}`);
-      if (!drawer || drawer.id !== id) return;
+      if (!scope.alive || !drawer || drawer.id !== id) return;
       drawer.payload = data;
       drawer.error = null;
       drawer.loading = false;
       renderDrawer();
     } catch (err) {
-      if (!drawer || drawer.id !== id) return;
+      if (!scope.alive || !drawer || drawer.id !== id) return;
       drawer.error = err;
       drawer.loading = false;
       renderDrawer();
@@ -242,13 +257,13 @@ export function mount(ctx, container, params) {
     renderDrawer();
     try {
       const data = await ctx.api.get(`/api/console/session?topic=${enc(selected)}&key=${enc(key)}&limit=220`);
-      if (!drawer || drawer.sessionKey !== key) return;
+      if (!scope.alive || !drawer || drawer.sessionKey !== key) return;
       drawer.sessionData = data;
     } catch (err) {
-      if (!drawer || drawer.sessionKey !== key) return;
+      if (!scope.alive || !drawer || drawer.sessionKey !== key) return;
       drawer.sessionError = err;
     } finally {
-      if (drawer && drawer.sessionKey === key) {
+      if (scope.alive && drawer && drawer.sessionKey === key) {
         drawer.sessionLoading = false;
         renderDrawer();
       }
@@ -1074,6 +1089,7 @@ export function mount(ctx, container, params) {
   }
 
   function renderShell(force = false) {
+    if (!scope.alive) return;
     const items = decorate();
     ensureSelected(items);
     const sig = shellSignature() + `|${listFilter}|${selected}`;
@@ -1088,10 +1104,10 @@ export function mount(ctx, container, params) {
       return;
     }
     shellSig = sig;
+    // 先销毁旧图（断开 ResizeObserver/移除监听），再清空容器，避免泄漏。
+    disposeGraphs();
     clear(container);
     drawerEl = null;
-    unitGraph = null;
-    topoGraph = null;
 
     const layout = h('div', { class: 'projects-layout' }, projectRail(items), h('section', { class: 'pj-main' }));
 
@@ -1161,12 +1177,14 @@ export function mount(ctx, container, params) {
         shellSig = '';
       }
       await loadProject(force);
+      if (!scope.alive) return;
       renderShell(force);
       // 抽屉打开时同步刷新单元/会话数据（轻量）
       if (drawer && drawer.type === 'unit' && !drawer.loading && drawer.payload && force) {
         openUnitDrawer(drawer.id, { reload: true });
       }
     } catch (err) {
+      if (!scope.alive) return;
       projectError = err;
       renderShell(true);
     }
@@ -1179,7 +1197,8 @@ export function mount(ctx, container, params) {
       closeDrawer();
     }
   };
-  document.addEventListener('keydown', onKey);
+  scope.listen(document, 'keydown', onKey);
+  scope.onCleanup(disposeGraphs);
 
   collapsedUnits = readCollapsed('units', selected);
   collapsedTopo = readCollapsed('topo', selected);
@@ -1188,9 +1207,8 @@ export function mount(ctx, container, params) {
   return {
     refresh,
     destroy() {
-      document.removeEventListener('keydown', onKey);
-      if (unitGraph) unitGraph.destroy();
-      if (topoGraph) topoGraph.destroy();
+      // scope.dispose 会移除 keydown、断开 observer 并执行 disposeGraphs。
+      scope.dispose();
     },
     showError(err) {
       projectError = err;

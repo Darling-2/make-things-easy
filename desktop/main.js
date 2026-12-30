@@ -11,11 +11,15 @@ const { spawn } = require('node:child_process');
 const { pathToFileURL } = require('node:url');
 
 const { Settings } = require('./src/settings');
-const { Backend } = require('./src/backend');
+const { Backend, terminateProcessTree } = require('./src/backend');
 const { request } = require('./src/api');
 
 const APP_NAME = 'Make Things Easy';
 const isMac = process.platform === 'darwin';
+const LOG_MAX_BYTES = 1024 * 1024;
+const LOG_KEEP_COUNT = 3;
+const MAX_SEEN_ATTENTION = 500;
+const SHUTDOWN_HARD_TIMEOUT_MS = 2600;
 
 app.setName(APP_NAME);
 
@@ -30,10 +34,16 @@ let mainWindow = null;
 let tray = null;
 let settings = null;
 let backend = null;
-let quitting = false;
 let saveBoundsTimer = null;
+let shutdownStarted = false;
+let shutdownPromise = null;
+let shutdownReason = '';
+let rendererCrashCount = 0;
 let summaryState = { needsYou: 0, running: 0, failed: 0, verdict: '', attention: [] };
 const seenAttention = new Set();
+const activeNotifications = new Set();
+const activeFlowChildren = new Set();
+const logBytes = new Map();
 let attentionSeeded = false;
 
 const RENDERER_DIR = path.join(__dirname, 'renderer');
@@ -299,12 +309,22 @@ function registerIpc() {
     }
     return new Promise((resolve) => {
       let settled = false;
+      let timer = null;
       const finish = (value) => {
         if (settled) return;
         settled = true;
+        if (timer) clearTimeout(timer);
+        activeFlowChildren.delete(child);
         resolve(value);
       };
-      const child = spawn(py, args, { cwd: repo, env: backend.pythonEnv(), stdio: ['ignore', 'pipe', 'pipe'] });
+      const child = spawn(py, args, {
+        cwd: repo,
+        env: backend.pythonEnv(),
+        stdio: ['ignore', 'pipe', 'pipe'],
+        detached: true,
+        windowsHide: true,
+      });
+      activeFlowChildren.add(child);
       let out = '';
       let err = '';
       child.stdout.on('data', (buf) => {
@@ -313,20 +333,18 @@ function registerIpc() {
       child.stderr.on('data', (buf) => {
         if (err.length < 20000) err += buf.toString('utf8');
       });
-      const timer = setTimeout(() => {
+      timer = setTimeout(async () => {
         try {
-          child.kill('SIGKILL');
+          await terminateProcessTree(child, { graceMs: 800, forceMs: 300 });
         } catch {
-          // 进程已退出
+          // 进程可能在终止过程中退出。
         }
         finish({ ok: false, error: '命令超时', output: `${out}${err}`.trim().slice(-1600) });
       }, 30000);
       child.on('error', (e) => {
-        clearTimeout(timer);
         finish({ ok: false, error: e.message });
       });
       child.on('exit', (code) => {
-        clearTimeout(timer);
         finish({ ok: code === 0, rc: code, output: `${out}${err}`.trim().slice(-1600) });
       });
     });
@@ -344,13 +362,48 @@ async function openLogsFile() {
   return err ? { ok: false, error: err } : { ok: true };
 }
 
+function rotateLogFile(file) {
+  try {
+    if (fs.existsSync(`${file}.${LOG_KEEP_COUNT}`)) {
+      fs.rmSync(`${file}.${LOG_KEEP_COUNT}`, { force: true });
+    }
+    for (let i = LOG_KEEP_COUNT - 1; i >= 1; i -= 1) {
+      const source = `${file}.${i}`;
+      if (fs.existsSync(source)) {
+        fs.renameSync(source, `${file}.${i + 1}`);
+      }
+    }
+    fs.renameSync(file, `${file}.1`);
+  } catch {
+    // 轮转失败时保留原文件；下一次写入仍有大小上限检查，避免日志无限增长。
+  }
+}
+
 function appendLog(name, line) {
   try {
     const dir = path.join(app.getPath('userData'), 'logs');
     fs.mkdirSync(dir, { recursive: true });
-    fs.appendFileSync(path.join(dir, name), `[${new Date().toISOString()}] ${line}\n`);
+    const file = path.join(dir, name);
+    if (!fs.existsSync(file)) {
+      fs.writeFileSync(file, `[${new Date().toISOString()}] Make Things Easy desktop started\n`);
+      logBytes.set(name, Buffer.byteLength(`[${new Date().toISOString()}] Make Things Easy desktop started\n`));
+    }
+
+    const entry = `[${new Date().toISOString()}] ${line}\n`;
+    let bytes = logBytes.get(name);
+    if (bytes === undefined) {
+      bytes = fs.statSync(file).size;
+      logBytes.set(name, bytes);
+    }
+    const entryBytes = Buffer.byteLength(entry);
+    if (bytes > 0 && bytes + entryBytes > LOG_MAX_BYTES) {
+      rotateLogFile(file);
+      bytes = 0;
+    }
+    fs.appendFileSync(file, entry);
+    logBytes.set(name, bytes + entryBytes);
   } catch {
-    // 写日志失败不阻塞主流程
+    // 写日志失败不阻塞主流程；退出清理仍会尝试 flush 窗口状态。
   }
 }
 
@@ -408,7 +461,7 @@ function updateBadges() {
       label: '刷新',
       click: () => navigateFromMain({ action: 'refresh' }),
     },
-    { label: '退出', click: () => app.quit() },
+    { label: '退出', click: () => requestQuit('tray-menu') },
   ]);
   tray.setContextMenu(menu);
 }
@@ -416,6 +469,17 @@ function updateBadges() {
 function maybeNotify() {
   if (!Notification.isSupported()) return;
   const keys = new Set(summaryState.attention.map((item) => `${item.task || ''}:${item.id || item.question || ''}`));
+
+  // 已消失的待决项不再保留；长期运行时集合大小与当前注意力规模一致。
+  for (const key of [...seenAttention]) {
+    if (!keys.has(key)) seenAttention.delete(key);
+  }
+  while (seenAttention.size > MAX_SEEN_ATTENTION) {
+    const oldest = seenAttention.values().next().value;
+    if (oldest === undefined) break;
+    seenAttention.delete(oldest);
+  }
+
   if (!attentionSeeded) {
     for (const key of keys) seenAttention.add(key);
     attentionSeeded = true;
@@ -430,7 +494,12 @@ function maybeNotify() {
   const title = '需要你决定';
   const body = (first && (first.question || first.problem)) || summaryState.verdict || `${summaryState.needsYou} 个任务等待你的决定`;
   const note = new Notification({ title, body: String(body).slice(0, 180) });
-  note.on('click', () => navigateFromMain({ task: (first && first.task) || '', attention: true }));
+  activeNotifications.add(note);
+  note.on('close', () => activeNotifications.delete(note));
+  note.on('click', () => {
+    activeNotifications.delete(note);
+    navigateFromMain({ task: (first && first.task) || '', attention: true });
+  });
   note.show();
 }
 
@@ -448,13 +517,22 @@ function restoredBounds() {
   return visible ? saved : null;
 }
 
-function saveBounds() {
+function writeBounds() {
+  if (!mainWindow || mainWindow.isDestroyed() || mainWindow.isFullScreen()) return;
+  const bounds = mainWindow.getNormalBounds();
+  settings.set('bounds', { ...bounds, maximized: mainWindow.isMaximized() });
+}
+
+function saveBounds(immediate = false) {
   if (!mainWindow || mainWindow.isDestroyed() || mainWindow.isFullScreen()) return;
   clearTimeout(saveBoundsTimer);
+  if (immediate) {
+    writeBounds();
+    return;
+  }
   saveBoundsTimer = setTimeout(() => {
-    if (!mainWindow || mainWindow.isDestroyed()) return;
-    const bounds = mainWindow.getNormalBounds();
-    settings.set('bounds', { ...bounds, maximized: mainWindow.isMaximized() });
+    saveBoundsTimer = null;
+    writeBounds();
   }, 300);
 }
 
@@ -491,9 +569,9 @@ function createWindow() {
     mainWindow.show();
   });
 
-  mainWindow.on('resize', saveBounds);
-  mainWindow.on('move', saveBounds);
-  mainWindow.on('close', saveBounds);
+  mainWindow.on('resize', () => saveBounds());
+  mainWindow.on('move', () => saveBounds());
+  mainWindow.on('close', () => saveBounds(true));
 
   mainWindow.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
   mainWindow.webContents.on('will-navigate', (event, url) => {
@@ -502,6 +580,27 @@ function createWindow() {
 
   mainWindow.on('closed', () => {
     mainWindow = null;
+  });
+
+  mainWindow.webContents.on('render-process-gone', (_event, details) => {
+    appendLog('desktop.log', `renderer gone reason=${details && details.reason} exitCode=${details && details.exitCode}`);
+    if (shutdownStarted || !mainWindow || mainWindow.isDestroyed()) return;
+    if (details && details.reason === 'clean-exit') return;
+
+    rendererCrashCount += 1;
+    if (rendererCrashCount <= 3) {
+      setTimeout(() => {
+        if (!shutdownStarted && mainWindow && !mainWindow.isDestroyed()) {
+          mainWindow.reload();
+        }
+      }, 500);
+      return;
+    }
+
+    dialog.showErrorBox(
+      '界面连续崩溃',
+      '桌面界面多次异常退出。控制面已保留；请重启应用，或查看日志后反馈。',
+    );
   });
 
   mainWindow.loadURL('mte://app/index.html');
@@ -671,6 +770,98 @@ function registerProtocol() {
 
 // ── 应用生命周期 ──────────────────────────────────────────────────
 
+function clearTrayAndNotifications() {
+  try {
+    if (tray) tray.destroy();
+  } catch {
+    // 托盘已销毁时无需重复处理。
+  }
+  tray = null;
+  try {
+    if (app.dock && typeof app.dock.setBadge === 'function') app.dock.setBadge('');
+  } catch {
+    // 某些平台/版本没有 Dock 徽标 API。
+  }
+  for (const note of activeNotifications) {
+    try {
+      note.close();
+    } catch {
+      // 通知已由系统关闭。
+    }
+  }
+  activeNotifications.clear();
+}
+
+async function shutdownApplication(reason) {
+  shutdownStarted = true;
+  shutdownReason = reason;
+  appendLog('desktop.log', `shutdown requested reason=${reason}`);
+  clearTimeout(saveBoundsTimer);
+
+  try {
+    saveBounds(true);
+  } catch (err) {
+    appendLog('desktop.log', `flush bounds failed: ${err.message}`);
+  }
+
+  clearTrayAndNotifications();
+
+  const children = [...activeFlowChildren];
+  const tasks = [];
+  if (backend) {
+    tasks.push(backend.stop({ quitting: true, timeoutMs: 2000 }).catch((err) => {
+      appendLog('desktop.log', `backend stop failed: ${err.message}`);
+    }));
+  }
+  for (const child of children) {
+    tasks.push(terminateProcessTree(child, { graceMs: 800, forceMs: 300 }).catch((err) => {
+      appendLog('desktop.log', `flow child cleanup failed: ${err.message}`);
+    }));
+  }
+
+  await Promise.allSettled(tasks);
+  appendLog('desktop.log', `shutdown complete reason=${reason}`);
+}
+
+function requestQuit(reason = 'quit', exitCode = 0) {
+  if (shutdownPromise) return shutdownPromise;
+
+  shutdownPromise = shutdownApplication(reason)
+    .catch((err) => {
+      appendLog('desktop.log', `shutdown failed: ${err && err.stack ? err.stack : err}`);
+    })
+    .finally(() => {
+      try {
+        app.exit(exitCode);
+      } catch {
+        process.exit(exitCode);
+      }
+    });
+
+  // 即使某个子进程忽略 SIGTERM/SIGKILL 或关闭流程异常，也必须在硬上限内退出。
+  const hardTimer = setTimeout(() => {
+    try {
+      app.exit(exitCode);
+    } catch {
+      process.exit(exitCode);
+    }
+  }, SHUTDOWN_HARD_TIMEOUT_MS);
+  shutdownPromise.finally(() => clearTimeout(hardTimer));
+  return shutdownPromise;
+}
+
+function installProcessGuards() {
+  process.on('uncaughtException', (err) => {
+    appendLog('desktop.log', `uncaughtException: ${err && err.stack ? err.stack : err}`);
+    if (!shutdownPromise) requestQuit('uncaught-exception', 1);
+    setTimeout(() => process.exit(1), 1500).unref();
+  });
+
+  process.on('unhandledRejection', (reason) => {
+    appendLog('desktop.log', `unhandledRejection: ${reason && reason.stack ? reason.stack : reason}`);
+  });
+}
+
 const gotLock = app.requestSingleInstanceLock();
 if (!gotLock) {
   app.quit();
@@ -678,12 +869,17 @@ if (!gotLock) {
   app.on('second-instance', () => showWindow());
 
   app.whenReady().then(async () => {
+    installProcessGuards();
     settings = new Settings(path.join(app.getPath('userData'), 'settings.json'));
     nativeTheme.themeSource = ['system', 'light', 'dark'].includes(settings.get('theme'))
       ? settings.get('theme')
       : 'system';
 
-    backend = new Backend({ settings, appDir: __dirname });
+    backend = new Backend({
+      settings,
+      appDir: __dirname,
+      userData: app.getPath('userData'),
+    });
     backend.on('state', (state) => {
       broadcast('backend:state', state);
       appendLog('desktop.log', `backend phase=${state.phase}${state.error ? ` error=${state.error}` : ''}${state.port ? ` port=${state.port}` : ''}`);
@@ -705,24 +901,44 @@ if (!gotLock) {
       callback(permission === 'clipboard-sanitized-write' || permission === 'notifications');
     });
 
-    await backend.start();
+    backend.start().catch((err) => {
+      appendLog('desktop.log', `backend start rejected: ${err && err.stack ? err.stack : err}`);
+    });
   });
 
   app.on('activate', () => {
+    if (shutdownStarted) return;
     if (BrowserWindow.getAllWindows().length === 0) createWindow();
     else showWindow();
   });
 
+  // macOS 关闭最后一个窗口也退出：不保留隐藏窗口、托盘或 Python sidecar。
   app.on('window-all-closed', () => {
-    if (!isMac) app.quit();
+    if (shutdownPromise) return;
+    app.quit();
   });
 
-  app.on('before-quit', () => {
-    quitting = true;
-    if (backend) backend.stop();
+  app.on('before-quit', (event) => {
+    if (shutdownPromise) {
+      event.preventDefault();
+      return;
+    }
+    event.preventDefault();
+    requestQuit('before-quit');
   });
 
-  app.on('will-quit', () => {
-    if (backend) backend.stop();
+  app.on('will-quit', (event) => {
+    if (shutdownPromise) {
+      event.preventDefault();
+      return;
+    }
+    event.preventDefault();
+    requestQuit('will-quit');
   });
+
+  // 终端信号和系统关机/注销尽量走同一条路径；未捕获异常由 installProcessGuards 兜底。
+  for (const signal of ['SIGTERM', 'SIGINT']) {
+    process.on(signal, () => requestQuit(signal.toLowerCase()));
+  }
+  app.on('session-end', () => requestQuit('session-end'));
 }

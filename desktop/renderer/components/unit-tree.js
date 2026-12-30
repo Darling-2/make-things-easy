@@ -110,16 +110,23 @@ export class UnitTreeGraph {
     this.container.appendChild(this.viewport);
     this._bindInteractions();
     this._ro = new ResizeObserver(() => {
-      if (this.fitMode) this.fit();
+      if (!this._destroyed && this.fitMode) this.fit();
     });
     this._ro.observe(this.viewport);
   }
 
   destroy() {
+    this._destroyed = true;
     try {
-      this._ro.disconnect();
+      this._ro && this._ro.disconnect();
     } catch {
       // ignore
+    }
+    if (this._handlers) {
+      for (const [type, fn, opts] of this._handlers) {
+        try { this.viewport.removeEventListener(type, fn, opts); } catch { /* 已失效 */ }
+      }
+      this._handlers = [];
     }
     clear(this.container);
   }
@@ -370,7 +377,7 @@ export class UnitTreeGraph {
   }
 
   _bindInteractions() {
-    this.viewport.addEventListener('wheel', (e) => {
+    const onWheel = (e) => {
       e.preventDefault();
       const rect = this.viewport.getBoundingClientRect();
       if (e.ctrlKey || e.metaKey) {
@@ -381,27 +388,35 @@ export class UnitTreeGraph {
         this.fitMode = false;
         this._apply();
       }
-    }, { passive: false });
-    this.viewport.addEventListener('pointerdown', (e) => {
+    };
+    const onDown = (e) => {
       if (e.button !== 0) return;
       if (e.target.closest('.ut-node')) return;
       this._dragging = { x: e.clientX, y: e.clientY, tx: this.tx, ty: this.ty };
       this.viewport.setPointerCapture(e.pointerId);
       this.viewport.classList.add('dragging');
-    });
-    this.viewport.addEventListener('pointermove', (e) => {
+    };
+    const onMove = (e) => {
       if (!this._dragging) return;
       this.tx = this._dragging.tx + (e.clientX - this._dragging.x);
       this.ty = this._dragging.ty + (e.clientY - this._dragging.y);
       this.fitMode = false;
       this._apply();
-    });
-    const end = () => {
+    };
+    const onUp = () => {
       if (!this._dragging) return;
       this._dragging = null;
       this.viewport.classList.remove('dragging');
     };
-    this.viewport.addEventListener('pointerup', end);
-    this.viewport.addEventListener('pointercancel', end);
+    this._handlers = [
+      ['wheel', onWheel, { passive: false }],
+      ['pointerdown', onDown],
+      ['pointermove', onMove],
+      ['pointerup', onUp],
+      ['pointercancel', onUp],
+    ];
+    for (const [type, fn, opts] of this._handlers) {
+      this.viewport.addEventListener(type, fn, opts);
+    }
   }
 }

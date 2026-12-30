@@ -129,6 +129,169 @@ export function clear(el) {
   while (el.firstChild) el.removeChild(el.firstChild);
 }
 
+// ── 渲染层资源生命周期 ───────────────────────────────────────────
+// 每个视图/长生命周期组件持有一个 scope：定时器、window/document 监听、
+// Observer 等统一登记，destroy/dispose 时逆序释放。解决切视图后旧轮询
+// 定时器、全局监听、Observer 仍被闭包持有导致的 detached DOM 与堆增长。
+// 元素自身的 click 监听随节点移除而释放，不在此登记。
+const resourceStats = { scopes: 0, timers: 0, listeners: 0, observers: 0 };
+
+export function lifecycleStats() {
+  return { ...resourceStats };
+}
+
+export function createScope(name = 'view') {
+  let disposed = false;
+  const cleanups = [];
+  const timers = new Set();
+  const listeners = [];
+  const observers = new Set();
+  resourceStats.scopes += 1;
+
+  const scope = {
+    name,
+    get alive() { return !disposed; },
+
+    /** 注册额外清理函数（如图表 destroy、IPC 退订）；dispose 时逆序执行。 */
+    onCleanup(fn) {
+      if (typeof fn !== 'function') return;
+      if (disposed) { try { fn(); } catch { /* 清理异常不影响卸载 */ } return; }
+      cleanups.push(fn);
+    },
+
+    /** 登记 addEventListener，dispose 时自动 removeEventListener。 */
+    listen(target, type, fn, options) {
+      if (!target || typeof target.addEventListener !== 'function' || typeof fn !== 'function') {
+        return () => {};
+      }
+      target.addEventListener(type, fn, options);
+      const entry = { target, type, fn, options };
+      listeners.push(entry);
+      resourceStats.listeners += 1;
+      return () => {
+        const i = listeners.indexOf(entry);
+        if (i >= 0) listeners.splice(i, 1);
+        try { target.removeEventListener(type, fn, options); } catch { /* 已失效 */ }
+        resourceStats.listeners = Math.max(0, resourceStats.listeners - 1);
+      };
+    },
+
+    /** 登记 setTimeout；dispose 时 clearTimeout。返回可 cancel 的句柄。 */
+    timeout(fn, ms) {
+      let id = 0;
+      let cancelled = false;
+      const release = () => {
+        timers.delete(id);
+        resourceStats.timers = Math.max(0, resourceStats.timers - 1);
+      };
+      id = setTimeout(() => {
+        release();
+        if (!disposed && !cancelled) { try { fn(); } catch { /* 定时器回调异常不影响卸载 */ } }
+      }, ms);
+      timers.add(id);
+      resourceStats.timers += 1;
+      return {
+        id,
+        cancel() {
+          if (cancelled) return;
+          cancelled = true;
+          clearTimeout(id);
+          release();
+        },
+      };
+    },
+
+    /** 登记 setInterval；dispose 时 clearInterval。返回可 cancel 的句柄。 */
+    interval(fn, ms) {
+      const id = setInterval(() => {
+        if (disposed) { clearInterval(id); timers.delete(id); return; }
+        try { fn(); } catch { /* 回调异常不影响轮询节奏 */ }
+      }, ms);
+      timers.add(id);
+      resourceStats.timers += 1;
+      return {
+        id,
+        cancel() { clearInterval(id); timers.delete(id); resourceStats.timers = Math.max(0, resourceStats.timers - 1); },
+      };
+    },
+
+    /** 登记 ResizeObserver/IntersectionObserver/MutationObserver。 */
+    observe(observer) {
+      if (!observer || typeof observer.disconnect !== 'function') return observer;
+      observers.add(observer);
+      resourceStats.observers += 1;
+      return observer;
+    },
+
+    /** 代际令牌：异步回调里 `if (scope.stale(token)) return;` 丢弃过期响应。 */
+    generation() {
+      let seq = 0;
+      return {
+        next() { return ++seq; },
+        current() { return seq; },
+        stale(token) { return disposed || token !== seq; },
+      };
+    },
+
+    dispose() {
+      if (disposed) return;
+      disposed = true;
+      resourceStats.scopes = Math.max(0, resourceStats.scopes - 1);
+      for (const id of timers) {
+        try { clearTimeout(id); clearInterval(id); } catch { /* 已清理 */ }
+      }
+      resourceStats.timers = Math.max(0, resourceStats.timers - timers.size);
+      timers.clear();
+      for (const e of listeners) {
+        try { e.target.removeEventListener(e.type, e.fn, e.options); } catch { /* 已失效 */ }
+      }
+      resourceStats.listeners = Math.max(0, resourceStats.listeners - listeners.length);
+      listeners.length = 0;
+      for (const ob of observers) {
+        try { ob.disconnect(); } catch { /* 已失效 */ }
+      }
+      resourceStats.observers = Math.max(0, resourceStats.observers - observers.size);
+      observers.clear();
+      for (let i = cleanups.length - 1; i >= 0; i -= 1) {
+        try { cleanups[i](); } catch { /* 单个清理失败不阻断其余清理 */ }
+      }
+      cleanups.length = 0;
+    },
+  };
+  return scope;
+}
+
+/**
+ * 有界 LRU（Map 插入顺序实现）。用于按 id 累积、轮询期间只增不减的
+ * 缓存（如已展开过的单元详情），避免随浏览的单元数线性增长。
+ */
+export function createLru(max = 120) {
+  const cap = Math.max(1, Math.floor(Number(max) || 120));
+  const map = new Map();
+  return {
+    get(key) {
+      if (!map.has(key)) return undefined;
+      const value = map.get(key);
+      map.delete(key);
+      map.set(key, value);
+      return value;
+    },
+    set(key, value) {
+      if (map.has(key)) map.delete(key);
+      map.set(key, value);
+      while (map.size > cap) {
+        const oldest = map.keys().next().value;
+        map.delete(oldest);
+      }
+      return value;
+    },
+    has(key) { return map.has(key); },
+    delete(key) { return map.delete(key); },
+    clear() { map.clear(); },
+    get size() { return map.size; },
+  };
+}
+
 /** 尊重系统「减少动态效果」偏好（滚动/过渡用）。 */
 export function prefersReducedMotion() {
   try {
@@ -554,9 +717,19 @@ function appendInline(parent, text) {
   if (last < text.length) parent.appendChild(document.createTextNode(text.slice(last)));
 }
 
-export function md(text) {
+/** 单个 Markdown 块渲染的最大字符数：超大报告/日志不一次性建全量 DOM。 */
+const MD_MAX_CHARS = 200_000;
+
+export function md(text, opts = {}) {
   const frag = document.createDocumentFragment();
-  const lines = String(text ?? '').replace(/\r\n/g, '\n').split('\n');
+  let raw = String(text ?? '');
+  const maxChars = Number(opts.maxChars) > 0 ? Number(opts.maxChars) : MD_MAX_CHARS;
+  let truncated = false;
+  if (raw.length > maxChars) {
+    raw = raw.slice(0, maxChars);
+    truncated = true;
+  }
+  const lines = raw.replace(/\r\n/g, '\n').split('\n');
   let inCode = false;
   let codeLines = [];
   let para = [];
@@ -628,6 +801,12 @@ export function md(text) {
   }
   if (inCode) flushCode();
   else flushPara();
+  if (truncated) {
+    frag.appendChild(h('p', {
+      class: 'muted',
+      text: '…内容过长，仅渲染前一部分；完整内容请查看原始文件。',
+    }));
+  }
   return frag;
 }
 

@@ -1,7 +1,7 @@
 // 交付物 — 全部已收口交付包、文件清单与内联预览
 import {
   h, icon, clear, pill, relTime, fmtBytes, fmtInt, clip, emptyState, loadingBlock, md, fileLabel, displayPath,
-  tabAttrs, setupTablist,
+  tabAttrs, setupTablist, createScope,
 } from '../dom.js';
 
 const COMPLETE_CN = { complete: '完整', incomplete: '不完整', partial: '部分完整', unknown: '未知' };
@@ -25,18 +25,21 @@ function gatesFull(gates) {
 }
 
 export function mount(ctx, container) {
+  const scope = createScope('deliveries');
   let items = null;
   let listError = null;
   let selected = '';
   let detail = null;
   let detailError = null;
   let detailLoading = false;
+  let detailInFlight = false;
   let selectedFile = null;
   let fileData = null;
   let fileError = '';
   let fileLoading = false;
   let fileToken = 0;
-  let lastHash = '';
+  let listHash = '';
+  let detailHash = '';
   let inlinePreview = null;
   let mode = 'deliveries'; // deliveries | outbox
   let outbox = null;
@@ -108,14 +111,16 @@ export function mount(ctx, container) {
     detailLoading = true;
     detailError = null;
     detail = null;
+    detailHash = '';
     ctx.api.get(`/api/console/delivery?name=${encodeURIComponent(topic)}`).then((data) => {
-      if (selected !== topic) return;
+      if (!scope.alive || selected !== topic) return;
       detail = data;
+      detailHash = JSON.stringify(data);
     }).catch((err) => {
-      if (selected !== topic) return;
+      if (!scope.alive || selected !== topic) return;
       detailError = err;
     }).finally(() => {
-      if (selected !== topic) return;
+      if (!scope.alive || selected !== topic) return;
       detailLoading = false;
       render();
     });
@@ -132,13 +137,13 @@ export function mount(ctx, container) {
     render();
     try {
       const res = await window.mte.app.readFile('deliverable-file', selected, path);
-      if (token !== fileToken) return;
+      if (!scope.alive || token !== fileToken) return;
       if (!res || !res.ok) fileError = (res && res.error) || '读取失败';
       else fileData = res;
     } catch (err) {
-      if (token === fileToken) fileError = err.message || '读取失败';
+      if (scope.alive && token === fileToken) fileError = err.message || '读取失败';
     } finally {
-      if (token === fileToken) {
+      if (scope.alive && token === fileToken) {
         fileLoading = false;
         render();
       }
@@ -296,6 +301,7 @@ export function mount(ctx, container) {
   }
 
   function render() {
+    if (!scope.alive) return;
     const scrollHost = container.closest('#view');
     const prevScroll = scrollHost ? scrollHost.scrollTop : 0;
     clear(container);
@@ -351,6 +357,7 @@ export function mount(ctx, container) {
           return null;
         }),
       ]);
+      if (!scope.alive) return;
       items = (data && data.items) || [];
       if (ob) {
         outbox = ob;
@@ -360,25 +367,29 @@ export function mount(ctx, container) {
       if (items.length && (!selected || !items.some((it) => it.topic === selected))) {
         selected = items[0].topic;
         detail = null;
+        detailHash = '';
         ensureDetail(selected);
-      } else if (selected && detail) {
-        // 轮询时静默刷新当前交付包详情，数据有变化才重绘
+      } else if (selected && detail && !detailLoading && !detailInFlight) {
+        // 轮询时静默刷新当前交付包详情；独立 detailHash 判变，避免与列表哈希
+        // 互相覆盖导致每轮都全量重绘，也避免详情请求重叠。
+        detailInFlight = true;
         ctx.api.get(`/api/console/delivery?name=${encodeURIComponent(selected)}`).then((next) => {
-          if (selected !== next.topic) return;
-          const hashBefore = JSON.stringify(detail);
-          if (JSON.stringify(next) !== hashBefore && JSON.stringify(next) !== lastHash) {
+          if (!scope.alive || selected !== next.topic) return;
+          const nextHash = JSON.stringify(next);
+          if (nextHash !== detailHash) {
             detail = next;
-            lastHash = JSON.stringify(next);
+            detailHash = nextHash;
             render();
           }
-        }).catch(() => {});
+        }).catch(() => {}).finally(() => { detailInFlight = false; });
       }
       const hash = JSON.stringify({ items, mode, outbox: outbox ? { counts: outbox.counts, n: (outbox.recent || []).length, at: outbox.at } : null });
-      if (force || hash !== lastHash) {
-        lastHash = hash;
+      if (force || hash !== listHash) {
+        listHash = hash;
         render();
       }
     } catch (err) {
+      if (!scope.alive) return;
       listError = err;
       render();
     }
@@ -387,7 +398,7 @@ export function mount(ctx, container) {
   render();
   return {
     refresh,
-    destroy() {},
+    destroy() { scope.dispose(); },
     showError(err) {
       listError = err;
       if (!items) render();

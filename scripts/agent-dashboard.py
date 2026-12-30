@@ -19,6 +19,7 @@ import json
 import os
 import re
 import secrets as _secrets
+import signal
 import subprocess
 import sys
 import threading
@@ -1315,6 +1316,106 @@ def _is_loopback_bind(host: str) -> bool:
         return False
 
 
+def _pid_alive(pid: int) -> bool:
+    if not pid or pid <= 0:
+        return False
+    if os.name == "nt":
+        try:
+            import ctypes
+            kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            handle = kernel32.OpenProcess(0x1000, False, pid)
+            if not handle:
+                return False
+            kernel32.CloseHandle(handle)
+            return True
+        except OSError:  # noqa: swallow（Windows 探测失败交给下轮，不伪装退出）
+            return False
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:  # noqa: swallow（PID 不存在是确定的死亡信号）
+        return False
+    except (PermissionError, OSError):  # noqa: swallow（无权限/其他错误按存活处理）
+        return True
+    return True
+
+def _parent_gone(parent_pid: int) -> bool:
+    if not _pid_alive(parent_pid):
+        return True
+    if os.name != "nt":
+        try:
+            return os.getppid() != parent_pid
+        except OSError:  # noqa: swallow（取不到 PPID 时保留 kill 探测结果）
+            return False
+    return False
+
+
+def install_desktop_lifecycle_hooks(
+    server: "DashboardHTTPServer", parent_pid: int = 0, watch_stdin: bool = False,
+) -> threading.Event:
+    """显式启用的桌面 sidecar 看门狗；裸跑 dashboard 行为不变。"""
+    stop_event = threading.Event()
+    def exit_now() -> None:
+        try:
+            server.shutdown()
+        finally:
+            close_server = getattr(server, "server_close", None)
+            if callable(close_server):
+                try:
+                    close_server()
+                except OSError:  # noqa: swallow（退出时套接字关闭失败无需重试）
+                    pass
+            os._exit(0)
+
+    def request_shutdown(reason: str) -> None:
+        if stop_event.is_set():
+            return
+        stop_event.set()
+        hard_exit = threading.Timer(2.0, os._exit, args=(0,))
+        hard_exit.daemon = True
+        hard_exit.start()
+        try:
+            print(f"agent-dashboard: lifecycle shutdown ({reason})",
+                  file=sys.stderr, flush=True)
+        except OSError:  # noqa: swallow（stderr 已关闭时退出优先）
+            pass
+        threading.Thread(target=exit_now, daemon=True).start()
+
+    def watch_stdin_eof() -> None:
+        if not watch_stdin:
+            return
+        try:
+            buffer = getattr(sys.stdin, "buffer", None)
+            if buffer is not None:
+                while buffer.read(1):
+                    pass
+        except OSError:  # noqa: swallow（管道错误等同 EOF）
+            pass
+        request_shutdown("stdin-eof")
+
+    def watch_parent_pid() -> None:
+        if parent_pid <= 0:
+            return
+        while not stop_event.wait(0.5):
+            if _parent_gone(parent_pid):
+                request_shutdown("parent-exited")
+                return
+
+    if watch_stdin:
+        threading.Thread(target=watch_stdin_eof, daemon=True).start()
+    if parent_pid > 0:
+        threading.Thread(target=watch_parent_pid, daemon=True).start()
+
+    def handle_signal(signum: int, _frame) -> None:
+        request_shutdown(f"signal-{signum}")
+
+    for sig in (signal.SIGTERM, signal.SIGINT):
+        try:
+            signal.signal(sig, handle_signal)
+        except (ValueError, OSError):  # noqa: swallow（非主线程时保留默认行为）
+            pass
+    return stop_event
+
+
 def _register_otel_export_hook() -> bool:
     """OTel 可选导出：仅 endpoint 显式配置时注册关闭 hook（与
     scripts/flow.py 同口径，默认零变化）。console 关单走
@@ -1347,6 +1448,10 @@ def main() -> int:
     ap.add_argument("--once", action="store_true")
     ap.add_argument("--obs", action="store_true",
                     help="配合 --once：打印观测台快照（调试 /api/obs 用）")
+    ap.add_argument("--parent-pid", type=int, default=0,
+                    help="桌面端父进程 PID；父进程消失后自动退出（仅桌面托管启用）")
+    ap.add_argument("--watch-stdin", action="store_true",
+                    help="stdin 管道 EOF 后自动退出（仅桌面托管启用）")
     args = ap.parse_args()
 
     if args.once:
@@ -1370,10 +1475,23 @@ def main() -> int:
     _register_otel_export_hook()
     srv = DashboardHTTPServer((bind, args.port), Handler)
     print(f"agent dashboard → http://{bind}:{args.port}")
+
+    lifecycle_enabled = args.parent_pid > 0 or args.watch_stdin
+    if lifecycle_enabled:
+        install_desktop_lifecycle_hooks(
+            srv,
+            parent_pid=args.parent_pid,
+            watch_stdin=args.watch_stdin,
+        )
+
     try:
         srv.serve_forever()
     except KeyboardInterrupt:  # noqa: swallow（Ctrl-C 收尾：HTTP 服务正常退出，不该甩 traceback）
         pass
+    finally:
+        close_server = getattr(srv, "server_close", None)
+        if callable(close_server):
+            close_server()
     return 0
 
 

@@ -1,6 +1,6 @@
 // app.js — Make Things Easy 桌面端渲染层入口
 // 壳：侧栏 + 标题栏 + 主视图；数据全部经 preload → 主进程 → 本机控制面 HTTP API。
-import { h, icon, clear, topicState, relTime, fmtInt, fmtDuration, clip } from './dom.js';
+import { h, icon, clear, topicState, relTime, fmtInt, fmtDuration, clip, createScope } from './dom.js';
 import { setOverlayRoots, toast, openModal, confirmDialog, promptDialog, isModalOpen } from './overlay.js';
 
 import * as CockpitView from './views/cockpit.js';
@@ -50,8 +50,13 @@ const state = {
   mountedOnce: false,
 };
 
-let pollTimer = null;
+let pollHandle = null;
+let pollGeneration = 0;
+let pollFailures = 0;
+let viewEpoch = 0;
 let currentBundle = null;
+// 应用级资源：全局快捷键、页面可见性、IPC 退订（窗口生命周期内常驻）。
+const appScope = createScope('app');
 
 // ── API 封装 ──────────────────────────────────────────────────────
 
@@ -372,6 +377,7 @@ function mountView() {
       // 旧视图清理失败不影响新视图
     }
   }
+  viewEpoch += 1;
   const container = document.getElementById('view');
   clear(container);
   container.scrollTop = 0;
@@ -384,24 +390,33 @@ function mountView() {
 }
 
 async function refreshAll({ force = false, toast: withToast = false } = {}) {
-  if (!state.backend || state.backend.phase !== 'ready') return;
-  if (state.refreshing) return;
+  if (!state.backend || state.backend.phase !== 'ready') return false;
+  if (state.refreshing) return true; // 上一轮仍在飞：跳过，不算失败
   state.refreshing = true;
+  const epoch = viewEpoch;
+  let viewError = null;
+  let sidebarOk = true;
   try {
-    let viewError = null;
-    await refreshSidebarData().catch(() => {});
+    sidebarOk = await refreshSidebarData().catch(() => false);
+    if (epoch !== viewEpoch) return false; // 刷新途中已切视图：旧结果不再落 UI
     if (currentBundle && typeof currentBundle.refresh === 'function') {
       try {
         await currentBundle.refresh(force);
       } catch (err) {
         viewError = err;
-        if (currentBundle && currentBundle.showError) currentBundle.showError(err);
+        // 仅当视图仍挂载时展示错误，避免旧请求把错误写到新视图。
+        if (epoch === viewEpoch && currentBundle && currentBundle.showError) {
+          currentBundle.showError(err);
+        }
       }
     }
-    if (withToast) toast(viewError ? `刷新失败：${viewError.message}` : '已刷新', viewError ? 'bad' : 'ok', 2200);
+    if (withToast && epoch === viewEpoch) {
+      toast(viewError ? `刷新失败：${viewError.message}` : '已刷新', viewError ? 'bad' : 'ok', 2200);
+    }
   } finally {
     state.refreshing = false;
   }
+  return sidebarOk && !viewError;
 }
 
 let overviewAt = 0;
@@ -424,6 +439,7 @@ async function refreshSidebarData() {
       }
     }).catch(() => {});
   }
+  return cockpitRes.status === 'fulfilled' || topicsRes.status === 'fulfilled';
 }
 
 function pushSummary() {
@@ -446,21 +462,83 @@ function pushSummary() {
   });
 }
 
-function startPolling() {
+const DEFAULT_POLL_MS = 4000;
+const HIDDEN_POLL_MS = 30000;
+const MAX_BACKOFF_MS = 30000;
+
+function basePollMs() {
+  const ms = Number(state.info && state.info.settings && state.info.settings.pollMs);
+  return Math.max(1500, Math.min(60000, ms || DEFAULT_POLL_MS));
+}
+
+/** 连续失败时指数退避（4s→8s→16s→30s 封顶），避免后端抖动时请求风暴。 */
+function currentDelayMs(hidden = false) {
+  if (hidden) return Math.max(basePollMs(), HIDDEN_POLL_MS);
+  if (pollFailures <= 0) return basePollMs();
+  return Math.min(MAX_BACKOFF_MS, basePollMs() * (2 ** Math.min(pollFailures, 4)));
+}
+
+function schedulePoll(delayMs) {
   stopPolling();
-  const ms = Math.max(1500, Math.min(60000, Number(state.info && state.info.settings && state.info.settings.pollMs) || 4000));
-  pollTimer = setInterval(() => {
-    if (document.hidden) return;
-    if (!state.backend || state.backend.phase !== 'ready') return;
-    refreshAll({ force: false }).catch(() => {});
-  }, ms);
+  const generation = ++pollGeneration;
+  pollHandle = appScope.timeout(() => {
+    pollHandle = null;
+    if (generation !== pollGeneration) return;
+    void runPollCycle(generation);
+  }, delayMs);
+}
+
+async function runPollCycle(generation) {
+  if (generation !== pollGeneration) return;
+  if (document.hidden) {
+    schedulePoll(currentDelayMs(true));
+    return;
+  }
+  if (!state.backend || state.backend.phase !== 'ready') {
+    schedulePoll(basePollMs());
+    return;
+  }
+  let ok = false;
+  try {
+    ok = await refreshAll({ force: false });
+  } catch {
+    ok = false;
+  }
+  if (generation !== pollGeneration) return;
+  pollFailures = ok ? 0 : pollFailures + 1;
+  schedulePoll(currentDelayMs(false));
+}
+
+function startPolling() {
+  pollFailures = 0;
+  schedulePoll(basePollMs());
 }
 
 function stopPolling() {
-  if (pollTimer) {
-    clearInterval(pollTimer);
-    pollTimer = null;
+  pollGeneration += 1;
+  if (pollHandle) {
+    pollHandle.cancel();
+    pollHandle = null;
   }
+}
+
+/** 窗口从后台恢复：立即补一次刷新并重置退避，不必等下一个轮询间隔。 */
+function resumePollingImmediately() {
+  if (!state.backend || state.backend.phase !== 'ready') return;
+  pollFailures = 0;
+  pollGeneration += 1;
+  if (pollHandle) {
+    pollHandle.cancel();
+    pollHandle = null;
+  }
+  const generation = pollGeneration;
+  refreshAll({ force: true }).then((ok) => {
+    if (generation !== pollGeneration) return;
+    pollFailures = ok ? 0 : pollFailures + 1;
+    schedulePoll(currentDelayMs(false));
+  }).catch(() => {
+    if (generation === pollGeneration) schedulePoll(currentDelayMs(false));
+  });
 }
 
 // ── 启动遮罩 / 状态提示 ─────────────────────────────────────────
@@ -590,7 +668,10 @@ function setBackend(next) {
     }
 
   } else {
+    // 后端未就绪（启动中/失败/断连）时不发轮询请求，避免空转与重试风暴；
+    // 恢复 ready 后由上面的分支重新启动。
     state.readyHandled = false;
+    stopPolling();
   }
 }
 
@@ -836,19 +917,23 @@ function handleMenuAction(payload) {
 }
 
 function bindMainEvents() {
-  window.mte.on.backend((next) => setBackend(next));
-  window.mte.on.theme((payload) => {
-    if (payload && typeof payload.dark === 'boolean') applyTheme(payload.dark);
-  });
-  window.mte.on.menu((payload) => handleMenuAction(payload));
-  window.mte.on.navigate((payload) => {
-    if (!payload) return;
-    if (payload.view) navigate({ view: payload.view });
-    if (payload.action) handleMenuAction(payload);
-    if (payload.task) navigate({ view: 'topics', topic: payload.task });
-    else if (payload.attention) navigate({ view: 'cockpit' });
-  });
-  window.addEventListener('keydown', (e) => {
+  const unsubs = [
+    window.mte.on.backend((next) => setBackend(next)),
+    window.mte.on.theme((payload) => {
+      if (payload && typeof payload.dark === 'boolean') applyTheme(payload.dark);
+    }),
+    window.mte.on.menu((payload) => handleMenuAction(payload)),
+    window.mte.on.navigate((payload) => {
+      if (!payload) return;
+      if (payload.view) navigate({ view: payload.view });
+      if (payload.action) handleMenuAction(payload);
+      if (payload.task) navigate({ view: 'topics', topic: payload.task });
+      else if (payload.attention) navigate({ view: 'cockpit' });
+    }),
+  ];
+  appScope.onCleanup(() => unsubs.forEach((off) => { try { off && off(); } catch { /* 已退订 */ } }));
+
+  appScope.listen(window, 'keydown', (e) => {
     // 弹窗打开时快捷键交给弹窗自己处理，避免叠出第二个弹窗或误跳视图。
     if (isModalOpen()) return;
     const mod = e.metaKey || e.ctrlKey;
@@ -865,6 +950,11 @@ function bindMainEvents() {
         navigate({ view: item.id, topic: item.id === 'topics' ? state.topic : '' });
       }
     }
+  });
+
+  // 隐藏（最小化/切到其他应用）时降频；重新可见立即刷新，避免后台空转。
+  appScope.listen(document, 'visibilitychange', () => {
+    if (!document.hidden) resumePollingImmediately();
   });
 }
 

@@ -22,6 +22,9 @@
     "start": "electron .",
     "dev": "electron . --remote-debugging-port=9333",
     "pack": "node scripts/pack.mjs",
+    "pack:install": "node scripts/pack.mjs --install",
+    "pack:verify": "node scripts/pack.mjs --verify",
+    "pack:uninstall": "node scripts/pack.mjs --uninstall",
     "smoke": "node scripts/smoke.mjs"
   },
   "devDependencies": {

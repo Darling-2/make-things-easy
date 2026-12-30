@@ -1,7 +1,7 @@
 // 驾驶舱 — 需要你决定的事、正在推进的任务、消耗与下一步动作
 import {
   h, icon, clear, pill, relTime, fmtInt, fmtTokens, fmtDuration,
-  shortGoal, loadingBlock, prefersReducedMotion,
+  shortGoal, loadingBlock, prefersReducedMotion, createScope,
 } from '../dom.js';
 
 const STATE_TONE = {
@@ -22,6 +22,7 @@ function scrollToAttention() {
 }
 
 export function mount(ctx, container) {
+  const scope = createScope('cockpit');
   let data = ctx.state.cockpit || null;
   let lastHash = '';
   let error = null;
@@ -368,6 +369,7 @@ export function mount(ctx, container) {
   }
 
   function render() {
+    if (!scope.alive) return;
     clear(container);
     if (error && !data) {
       container.appendChild(ctx.errorBlock(error, () => refresh(true)));
@@ -465,7 +467,7 @@ export function mount(ctx, container) {
   render();
   return {
     refresh,
-    destroy() {},
+    destroy() { scope.dispose(); },
     showError(err) {
       error = err;
       if (!data) render();

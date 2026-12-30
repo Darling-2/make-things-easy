@@ -1,6 +1,6 @@
 // 执行者 — 本机 CLI agent 注册表、默认路由、角色与沙箱策略
 import {
-  h, icon, clear, pill, dot, relTime, fmtInt, clip, emptyState, loadingBlock,
+  h, icon, clear, pill, dot, relTime, fmtInt, clip, emptyState, loadingBlock, createScope,
 } from '../dom.js';
 
 function statusPill(ok, yes = '可用', no = '不可用') {
@@ -18,6 +18,7 @@ const CAP_CN = {
 const BACKEND_CN = { 'agent-cli': '本机命令行', cli: '本机命令行', http: 'HTTP 接口', api: '模型 API' };
 
 export function mount(ctx, container) {
+  const scope = createScope('agents');
   let data = null;
   let error = null;
   let lastHash = '';
@@ -210,6 +211,7 @@ export function mount(ctx, container) {
   }
 
   function render() {
+    if (!scope.alive) return;
     const scrollHost = container.closest('#view');
     const prevScroll = scrollHost ? scrollHost.scrollTop : 0;
     clear(container);
@@ -271,7 +273,7 @@ export function mount(ctx, container) {
   render();
   return {
     refresh,
-    destroy() {},
+    destroy() { scope.dispose(); },
     showError(err) {
       error = err;
       if (!data) render();

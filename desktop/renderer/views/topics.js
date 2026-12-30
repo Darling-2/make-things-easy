@@ -4,7 +4,7 @@ import {
   clip, shortGoal, shortId, topicState, unitState, emptyState, loadingBlock, md, fileLabel, displayPath,
   humanPhase, humanTaskType, humanScore, humanBudget, expandableText,
   humanEvent, humanEventDetail, humanEventExtra, humanInline, humanUnitName, humanSpecKind, humanVerdict,
-  tabAttrs, setupTablist,
+  tabAttrs, setupTablist, createScope, createLru,
 } from '../dom.js';
 import { UnitTreeGraph, countTreeUnits } from '../components/unit-tree.js';
 import { messageBlock } from '../components/transcript.js';
@@ -20,6 +20,9 @@ const CATEGORY_LABEL = {
   failed: '失败',
   done: '已完成',
 };
+
+// 单个会话在渲染层保留的消息上限（用户反复「加载更多」时的内存兜底）。
+const SESSION_MSG_CAP = 8000;
 
 function taskCodeMap(ctx) {
   const map = new Map();
@@ -46,6 +49,7 @@ function categoryOf(topic, code, attention) {
 // ── 列表视图 ──────────────────────────────────────────────────────
 
 function mountList(ctx, container) {
+  const scope = createScope('topics-list');
   let filter = 'all';
   let query = '';
   let lastHash = '';
@@ -108,6 +112,7 @@ function mountList(ctx, container) {
   }
 
   function render() {
+    if (!scope.alive) return;
     clear(container);
     if (error && !topics().length) {
       container.appendChild(ctx.errorBlock(error, () => refresh(true)));
@@ -180,6 +185,7 @@ function mountList(ctx, container) {
           ctx.state.cockpit = await ctx.api.get('/api/console/cockpit').catch(() => null);
         }
       }
+      if (!scope.alive) return;
       error = null;
       const hash = JSON.stringify(ctx.state.topics) + JSON.stringify(ctx.state.cockpit && ctx.state.cockpit.counts);
       if (force || hash !== lastHash) {
@@ -195,7 +201,7 @@ function mountList(ctx, container) {
   render();
   return {
     refresh,
-    destroy() {},
+    destroy() { scope.dispose(); },
     showError(err) {
       error = err;
       if (!ctx.state.topics.length) render();
@@ -258,18 +264,21 @@ function gatesRow(gates) {
 }
 
 function mountDetail(ctx, container, name) {
+  const scope = createScope('topics-detail');
   let detail = null;
   let graph = null;
   let timeline = null;
   let detailError = null;
   let activeTab = 'overview';
   let selectedUnit = '';
-  let unitCache = new Map();
+  // 单元详情按浏览过的 id 缓存；有界 LRU，避免长时间逐个点开后内存随单元数线性增长。
+  let unitCache = createLru(120);
   let unitPending = new Set();
   let inspectorEl = null;
   let unitGraphInstance = null;
   let sessionKey = '';
   let sessionData = null;
+  let sessionTrimmed = false;
   let sessionError = null;
   let sessionLoading = false;
   let sessionPendingKey = '';
@@ -303,6 +312,7 @@ function mountDetail(ctx, container, name) {
     } finally {
       unitPending.delete(id);
     }
+    if (!scope.alive) return;
     if (activeTab === 'tree' && selectedUnit === id && inspectorEl && document.body.contains(inspectorEl)) {
       renderInspector(inspectorEl);
     }
@@ -470,21 +480,29 @@ function mountDetail(ctx, container, name) {
       let path = `/api/console/session?topic=${enc(name)}&key=${enc(key)}&limit=300`;
       if (append && sessionData && sessionData.next_offset) path += `&offset=${sessionData.next_offset}`;
       const data = await ctx.api.get(path);
-      if (sessionKey !== key) return;
+      if (!scope.alive || sessionKey !== key) return;
       if (append && sessionData) {
-        sessionData = { ...data, messages: [...(sessionData.messages || []), ...(data.messages || [])] };
+        let merged = [...(sessionData.messages || []), ...(data.messages || [])];
+        // 分页追加的旧消息只做保留上限：超长会话释放最早的页，避免转录随
+        // 「加载更多」无限累积；服务端 next_offset 仍在，可继续翻更早的。
+        if (merged.length > SESSION_MSG_CAP) {
+          merged = merged.slice(merged.length - SESSION_MSG_CAP);
+          sessionTrimmed = true;
+        }
+        sessionData = { ...data, messages: merged };
       } else {
+        sessionTrimmed = false;
         sessionData = data;
       }
     } catch (err) {
-      if (sessionKey === key) {
+      if (scope.alive && sessionKey === key) {
         if (append) ctx.toast(`加载失败：${err.message}`, 'bad');
         else sessionError = err;
       }
     } finally {
       if (sessionPendingKey === key) sessionPendingKey = '';
       sessionLoading = false;
-      if (activeTab === 'sessions' && sessionKey === key) rerender(true);
+      if (scope.alive && activeTab === 'sessions' && sessionKey === key) rerender(true);
     }
   }
 
@@ -497,6 +515,7 @@ function mountDetail(ctx, container, name) {
     if (allSessions.length && (!sessionKey || !allSessions.some((s) => s.key === sessionKey))) {
       sessionKey = defaultSessionKey(allSessions);
       sessionData = null;
+      sessionTrimmed = false;
       sessionError = null;
       if (sessionKey) loadSession(sessionKey);
     }
@@ -538,6 +557,7 @@ function mountDetail(ctx, container, name) {
             if (sessionKey === s.key && sessionData) return;
             sessionKey = s.key;
             sessionData = null;
+            sessionTrimmed = false;
             sessionError = null;
             rerender(true);
             loadSession(s.key);
@@ -570,6 +590,7 @@ function mountDetail(ctx, container, name) {
     } else {
       const meta = h('div', { class: 'row wrap small faint', style: { marginBottom: '2px' } },
         h('span', { text: `${sessionData.count || (sessionData.messages || []).length} 条消息` }),
+        sessionTrimmed ? h('span', { text: '· 更早的消息已超出渲染层保留上限，可重新加载或查看原始会话库' }) : null,
         sessionLoading ? h('span', { class: 'spinner', style: { width: '11px', height: '11px' } }) : null,
       );
       chat.appendChild(meta);
@@ -596,7 +617,7 @@ function mountDetail(ctx, container, name) {
       deliveryDetail = { ok: false, ready: false, why: err.message || '读取交付包失败', files: [] };
     } finally {
       deliveryLoading = false;
-      if (activeTab === 'files') rerender(true);
+      if (scope.alive && activeTab === 'files') rerender(true);
     }
   }
 
@@ -609,13 +630,13 @@ function mountDetail(ctx, container, name) {
     rerender(true);
     try {
       const res = await window.mte.app.readFile(source === 'delivery' ? 'deliverable-file' : 'topic-file', name, path);
-      if (token !== fileToken) return;
+      if (!scope.alive || token !== fileToken) return;
       if (!res || !res.ok) fileError = (res && res.error) || '读取失败';
       else fileData = res;
     } catch (err) {
-      if (token === fileToken) fileError = err.message || '读取失败';
+      if (scope.alive && token === fileToken) fileError = err.message || '读取失败';
     } finally {
-      if (token === fileToken) {
+      if (scope.alive && token === fileToken) {
         fileLoading = false;
         rerender(true);
       }
@@ -1121,7 +1142,7 @@ function mountDetail(ctx, container, name) {
     const inspector = h('div', { class: 'inspector', attrs: { id: 'unit-inspector' } });
     const wrap = h('div', { class: 'tree-graph-layout' }, h('div', { class: 'graph-col' }, toolbar, canvas), inspector);
     requestAnimationFrame(() => {
-      if (!document.body.contains(canvas)) return;
+      if (!scope.alive || !document.body.contains(canvas)) return;
       unitGraphInstance = new UnitTreeGraph(canvas, {
         collapsed: folded,
         selectedId: selectedUnit,
@@ -1151,6 +1172,7 @@ function mountDetail(ctx, container, name) {
   }
 
   function render() {
+    if (!scope.alive) return;
     const scrollHost = container.closest('#view');
     const prevScroll = scrollHost ? scrollHost.scrollTop : 0;
     if (unitGraphInstance) {
@@ -1214,6 +1236,7 @@ function mountDetail(ctx, container, name) {
           return null;
         }),
       ]);
+      if (!scope.alive) return;
       detail = d;
       graph = g;
       timeline = tl;
@@ -1263,6 +1286,7 @@ function mountDetail(ctx, container, name) {
         }
         unitGraphInstance = null;
       }
+      scope.dispose();
     },
     showError(err) {
       detailError = err;

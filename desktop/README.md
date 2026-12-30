@@ -28,7 +28,10 @@ npm install                 # 只装 devDependencies：electron + @electron/pack
 npm start                   # 启动桌面端（自动拉起本机控制面 sidecar）
 npm run dev                 # 同上，附 --remote-debugging-port=9333
 npm run smoke               # 逐视图截图 + 渲染错误检查（输出到 desktop/.smoke/）
-npm run pack                # 打包本机平台应用（输出到 desktop/dist/）
+npm run pack                # 打包、本地 ad-hoc 签名并校验（输出到 desktop/dist/）
+npm run pack:install        # 打包并原子安装到 /Applications/Make Things Easy.app
+npm run pack:verify         # 校验已安装应用；未安装时校验最新 dist
+npm run pack:uninstall      # 把已安装 .app 移到废纸篓（保留用户数据）
 ```
 
 - **Node**：≥ 20（Electron 45 自带 Chromium/Node，无需系统装 Node 运行）。
@@ -46,6 +49,89 @@ npm run pack                # 打包本机平台应用（输出到 desktop/dist/
   ```
 
   打包同理：`ELECTRON_MIRROR=... npm run pack`。
+
+## macOS 打包、签名、安装与卸载
+
+`npm run pack` 输出 `desktop/dist/Make Things Easy-darwin-arm64/Make Things Easy.app`。
+@electron/packager 20 默认把应用代码打进 `Contents/Resources/app.asar`；仓库的
+`scripts/`、`README.md`、`node_modules/`、`dist/`、`.smoke/` 等不会进入包内。
+打包后脚本会自动执行本地 ad-hoc 重签与严格校验：
+
+```bash
+codesign --force --deep --timestamp=none --sign - "<App>.app"
+codesign --verify --deep --strict --verbose=2 "<App>.app"
+plutil -lint "<App>.app/Contents/Info.plist"
+```
+
+校验的关键字段包括 `CFBundleName` / `CFBundleDisplayName`、
+`CFBundleIdentifier=dev.make-things-easy.desktop`、版本号、可执行文件名、
+`CFBundleIconFile=icon.icns`、`LSMinimumSystemVersion`、
+`NSHighResolutionCapable=true`、`LSUIElement=false`、应用分类和版权信息。
+自定义图标会复制为 `Contents/Resources/icon.icns`，不再沿用 Electron 的
+`electron.icns` 文件名。
+
+### 安装到 /Applications
+
+```bash
+npm run pack:install
+# 等价于：
+node scripts/pack.mjs --install
+```
+
+安装流程是：构建 → ad-hoc 签名 → `plutil` 与 `codesign` 校验 → 若应用正在运行则
+先通过 AppleScript 优雅退出（超时后发 `SIGTERM`，不发 `SIGKILL`）→ 用 `ditto`
+复制到 `/Applications` 下的隐藏临时目录并复检 → 旧版本先改名为同目录备份 →
+原子 `rename` 到 `/Applications/Make Things Easy.app` → 安装后再次校验并执行
+`lsregister -f` 刷新 LaunchServices。若安装后校验失败，脚本会尝试恢复旧版本，
+并把失败产物保留在 `/Applications` 下的隐藏 `*.failed-*` 目录。
+
+- 不需要 `sudo`；当前用户必须对 `/Applications` 有写权限。
+- 如果 `/Applications/Make Things Easy.app` 的 Bundle ID 不是
+  `dev.make-things-easy.desktop`，安装脚本会拒绝覆盖，避免误删同名但不同来源的应用。
+- 也可以复用已有产物：`node scripts/pack.mjs --install --no-build`，或指定
+  `node scripts/pack.mjs --install --app /path/to/Make Things Easy.app`。
+- 单独校验已安装应用或最新构建：`npm run pack:verify`；指定包：
+  `node scripts/pack.mjs --verify --app /path/to/Make Things Easy.app`。
+- 默认使用本地 ad-hoc 签名（`Signature=adhoc`），不是 Developer ID 签名，也没有
+  公证。本机直接构建的产物通常没有 `com.apple.quarantine`；若产物来自其他机器或
+  下载渠道并带隔离属性，可在 Finder 中右键“打开”，或由用户显式执行
+  `xattr -dr com.apple.quarantine "<App>.app"`。脚本不会关闭系统 Gatekeeper。
+- 如需使用本机 Developer ID 证书，可设置 `MTE_CODESIGN_IDENTITY` 或传
+  `--identity "Developer ID Application: ..."`；当前离线环境未验证公证流程。
+
+安装后的应用不依赖 `/private/tmp` 下的开发 worktree。仓库根仍按
+`MTE_REPO` → 设置中的 `repoPath` → 打包目录上级（打包后通常不是有效仓库）→
+`~/orca/make-things-easy` → `~/agent-stack` → `~/make-things-easy` 探测；
+本机已有 `~/orca/make-things-easy` 时会命中。
+
+### 退出、自启动与卸载
+
+- 应用不会注册登录项、LaunchAgent、后台守护进程或开机自启；桌面端拉起的
+  `agent-dashboard.py` 是应用子进程，退出时会走统一清理流程并终止进程树。
+- 当前 macOS 主进程在关闭最后一个窗口时也会触发退出：保存窗口状态、移除托盘和
+  通知、停止控制面 sidecar 与 flow 子进程，并有硬超时兜底；`Cmd+Q`、终端信号和
+  系统注销走同一条退出路径。
+- 用户数据、设置和日志位于：
+
+  ```text
+  ~/Library/Application Support/Make Things Easy/
+  ├── settings.json
+  └── logs/
+      ├── desktop.log
+      └── backend.log
+  ```
+
+- 干净卸载只移除应用包：
+
+  ```bash
+  npm run pack:uninstall
+  # 等价于：node scripts/pack.mjs --uninstall
+  ```
+
+  该命令会先优雅退出应用，再把 `/Applications/Make Things Easy.app` 移到
+  `~/.Trash`，并注销旧路径的 LaunchServices 注册。它**不会删除**
+  `~/Library/Application Support/Make Things Easy`；确认不再需要设置、日志和缓存后，
+  可在退出应用后手动删除该目录。
 
 ## 它长什么样
 
@@ -181,9 +267,13 @@ cd desktop && node scripts/smoke.mjs
 
 # 打包产物（macOS 例）
 npm run pack
+npm run pack:verify
 SMOKE_APP_BIN="$PWD/dist/Make Things Easy-darwin-arm64/Make Things Easy.app/Contents/MacOS/Make Things Easy" \
   node scripts/smoke.mjs
 ```
+
+安装到 `/Applications` 后，也可以用 `npm run pack:verify` 复检已安装包；
+安装/卸载命令见上文「macOS 打包、签名、安装与卸载」。
 
 `smoke.mjs` 覆盖：驾驶舱 → 项目（单元树图表 → 点节点开抽屉 → 抽屉内会话转录 →
 拓扑图 → 概览）→ 任务列表 → 任务详情（概览 / 单元树图表 + 点子单元 / 会话 /
@@ -205,10 +295,13 @@ SMOKE_APP_BIN="$PWD/dist/Make Things Easy-darwin-arm64/Make Things Easy.app/Cont
 - **控制面仍是数据权威**：桌面端不缓存写状态、不自己造数；控制面未就绪时只展示
   引导/错误与最近一帧（重启期间保留上一帧并显示顶部提示条）。
 - **截图类能力**：只内联 `png/jpg/jpeg/gif/webp`；其余二进制只提供「在 Finder 显示」。
-- **打包分发**：未做代码签名/公证/自动更新；`npm run pack` 输出未签名 `.app`。
-  Electron 二进制从 `devDependencies` 获取，离线环境需要预先有缓存或镜像。
-  图标源在 `scripts/make-icons.mjs`（纯 Node + macOS `sips`/`iconutil`）；`assets/icon.icns`
-  属于生成物不入库，macOS 打包时会自动补生成。
+- **打包分发**：macOS 本机构建会自动做 ad-hoc 深签并通过 `codesign --verify --deep --strict`，
+  支持原子安装到 `/Applications` 与移到废纸篓的卸载；但尚未配置 Developer ID 签名、
+  公证、自动更新或正式分发渠道。Electron 二进制从 `devDependencies` 获取，离线环境
+  需要预先有缓存或镜像。图标源在 `scripts/make-icons.mjs`（纯 Node + macOS
+  `sips`/`iconutil`）；`assets/icon.icns` 属于生成物不入库，macOS 打包时会自动补生成。
+- **关窗与退出**：当前实现为 macOS 关闭最后一个窗口即退出，并清理 sidecar/flow
+  子进程；最终安装验证仍需确认真实关窗、`Cmd+Q`、异常退出和残留 Python 进程。
 - **与网页控制台的关系**：网页控制台（`dashboard/`，:9200）保持原样，仍是运维
   全量面板与 PWA 入口；桌面端复用同一数据层与动作白名单，并已合并「项目/拓扑、
   实时拓扑、外部回执」等核心可视化，不替代网页端。网页端独有的 **Swarm 面、

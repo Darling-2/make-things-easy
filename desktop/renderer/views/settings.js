@@ -1,11 +1,12 @@
 // 设置 — 桌面端偏好 + 本机控制面旋钮（config/limits.json）
 import {
-  h, icon, clear, pill, relTime, loadingBlock, humanPreset, prefersReducedMotion,
+  h, icon, clear, pill, relTime, loadingBlock, humanPreset, prefersReducedMotion, createScope,
 } from '../dom.js';
 
 const POLL_CHOICES = [2000, 4000, 8000, 15000];
 
 export function mount(ctx, container) {
+  const scope = createScope('settings');
   let data = null;
   let error = null;
   let lastHash = '';
@@ -60,7 +61,7 @@ export function mount(ctx, container) {
       POLL_CHOICES.map((ms) => h('option', { value: String(ms), selected: ms === pollMs, text: `${ms / 1000} 秒` })),
     );
     pollSelect.addEventListener('change', () => {
-      setLocal('pollMs', Number(pollSelect.value), '刷新频率已保存（重新打开窗口后生效）');
+      setLocal('pollMs', Number(pollSelect.value), '刷新频率已保存，下一轮刷新生效');
     });
 
     // 说明收进悬停提示，每行只留「名称 + 控件」。
@@ -310,6 +311,7 @@ export function mount(ctx, container) {
   }
 
   function render() {
+    if (!scope.alive) return;
     const scrollHost = container.closest('#view');
     const prevScroll = scrollHost ? scrollHost.scrollTop : 0;
     clear(container);
@@ -402,7 +404,7 @@ export function mount(ctx, container) {
   render();
   return {
     refresh,
-    destroy() {},
+    destroy() { scope.dispose(); },
     showError(err) {
       error = err;
       if (!data) render();

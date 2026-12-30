@@ -1,7 +1,7 @@
 // 实时 — 当前 agent 活动、动作流与全局事件
 import {
   h, svg, icon, clear, pill, dot, relTime, fmtInt, fmtTokens, fmtDuration, clip, emptyState, loadingBlock, truncateToWidth,
-  humanRole, humanEvent, humanEventExtra,
+  humanRole, humanEvent, humanEventExtra, createScope,
 } from '../dom.js';
 
 const COL_X = [96, 300, 504, 708];
@@ -22,6 +22,7 @@ function agentColumn(name) {
 }
 
 export function mount(ctx, container) {
+  const scope = createScope('live');
   let flow = null;
   let activity = null;
   let events = null;
@@ -238,6 +239,7 @@ export function mount(ctx, container) {
   }
 
   function render() {
+    if (!scope.alive) return;
     const scrollHost = container.closest('#view');
     const prevScroll = scrollHost ? scrollHost.scrollTop : 0;
     clear(container);
@@ -316,7 +318,7 @@ export function mount(ctx, container) {
   render();
   return {
     refresh,
-    destroy() {},
+    destroy() { scope.dispose(); },
     showError(err) {
       error = err;
       if (!flow && !events) render();

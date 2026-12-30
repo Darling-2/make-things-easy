@@ -67,7 +67,21 @@ export class TopologyGraph {
   }
 
   destroy() {
+    this._destroyed = true;
+    if (this._handlers) {
+      for (const [type, fn, opts] of this._handlers) {
+        try { this.viewport.removeEventListener(type, fn, opts); } catch { /* 已失效 */ }
+      }
+      this._handlers = [];
+    }
     clear(this.container);
+  }
+
+  _scheduleFit() {
+    if (this._destroyed || !this.fitMode) return;
+    requestAnimationFrame(() => {
+      if (!this._destroyed) this.fit();
+    });
   }
 
   setData(payload, { selected } = {}) {
@@ -75,21 +89,21 @@ export class TopologyGraph {
     if (selected !== undefined) this.selected = selected;
     this._prepare();
     this._render();
-    if (this.fitMode) requestAnimationFrame(() => this.fit());
+    this._scheduleFit();
   }
 
   setCollapsed(ids) {
     this.collapsed = new Set(ids || []);
     this._prepare();
     this._render();
-    if (this.fitMode) requestAnimationFrame(() => this.fit());
+    this._scheduleFit();
   }
 
   expandAll() {
     this.collapsed.clear();
     this._prepare();
     this._render();
-    if (this.fitMode) requestAnimationFrame(() => this.fit());
+    this._scheduleFit();
   }
 
   collapseAll() {
@@ -101,7 +115,7 @@ export class TopologyGraph {
     walk(this.view.tree);
     this._prepare();
     this._render();
-    if (this.fitMode) requestAnimationFrame(() => this.fit());
+    this._scheduleFit();
   }
 
   select(kind, id) {
@@ -589,28 +603,35 @@ export class TopologyGraph {
     this.onToggle(id, this.collapsed.has(id));
     this._prepare();
     this._render();
-    if (this.fitMode) requestAnimationFrame(() => this.fit());
+    this._scheduleFit();
   }
 
   _bindPan() {
-    this.viewport.addEventListener('pointerdown', (e) => {
+    const onDown = (e) => {
       if (e.button !== 0) return;
       if (e.target.closest('.pt-node')) return;
       this._drag = { x: e.clientX, y: e.clientY, left: this.viewport.scrollLeft, top: this.viewport.scrollTop };
       this.viewport.setPointerCapture(e.pointerId);
       this.viewport.classList.add('dragging');
-    });
-    this.viewport.addEventListener('pointermove', (e) => {
+    };
+    const onMove = (e) => {
       if (!this._drag) return;
       this.viewport.scrollLeft = this._drag.left - (e.clientX - this._drag.x);
       this.viewport.scrollTop = this._drag.top - (e.clientY - this._drag.y);
-    });
-    const end = () => {
+    };
+    const onUp = () => {
       if (!this._drag) return;
       this._drag = null;
       this.viewport.classList.remove('dragging');
     };
-    this.viewport.addEventListener('pointerup', end);
-    this.viewport.addEventListener('pointercancel', end);
+    this._handlers = [
+      ['pointerdown', onDown],
+      ['pointermove', onMove],
+      ['pointerup', onUp],
+      ['pointercancel', onUp],
+    ];
+    for (const [type, fn] of this._handlers) {
+      this.viewport.addEventListener(type, fn);
+    }
   }
 }

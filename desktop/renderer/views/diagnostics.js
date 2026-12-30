@@ -1,6 +1,6 @@
 // 诊断 — 与 /api/console/diagnostics 同源的体检结论、证据与修复建议
 import {
-  h, icon, clear, pill, relTime, fmtInt, fmtBytes, emptyState, loadingBlock,
+  h, icon, clear, pill, relTime, fmtInt, fmtBytes, emptyState, loadingBlock, createScope,
 } from '../dom.js';
 
 const LEVEL_LABEL = { ok: '通过', warn: '警告', error: '错误', unknown: '未知' };
@@ -8,6 +8,7 @@ const LEVEL_ICON = { ok: 'check', warn: 'alert', error: 'x', unknown: 'info' };
 const AREA_TONE = { ok: 'ok', warn: 'warn', error: 'bad', unknown: 'muted' };
 
 export function mount(ctx, container) {
+  const scope = createScope('diagnostics');
   let data = null;
   let error = null;
   let levelFilter = 'all';
@@ -62,6 +63,7 @@ export function mount(ctx, container) {
   }
 
   function render() {
+    if (!scope.alive) return;
     const scrollHost = container.closest('#view');
     const prevScroll = scrollHost ? scrollHost.scrollTop : 0;
     clear(container);
@@ -209,7 +211,7 @@ export function mount(ctx, container) {
   render();
   return {
     refresh,
-    destroy() {},
+    destroy() { scope.dispose(); },
     showError(err) {
       error = err;
       if (!data) render();

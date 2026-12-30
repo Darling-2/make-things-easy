@@ -18,7 +18,7 @@ config.yaml、兜底副本 config/life.json）也一样被 redirect 拦住——
   [C] set_value 拒绝越界/未知路径、绝不悄悄夹取；get() 对间隔类套地板
   [D] 列表型阶梯：字符串解析、越界拒绝、预设整体写入
   [E] overlays 真的把面板值覆盖到旧键名上（消费者仍在读旧键）
-  [F] limits.json 被写坏时 load() 回退到出厂值，不抛异常
+  [F] limits.json 被写坏时 load() restrictive 回退，不抛异常、不提权
 """
 from __future__ import annotations
 
@@ -223,18 +223,24 @@ try:
           L.overlay_models_policy()["window_s"] == 55,
           str(L.overlay_models_policy()["window_s"]))
 
-    # ── [F] 坏文件回退到出厂值，不抛异常 ────────────────────────────
+    # ── [F] 坏文件 restrictive 回退，不抛异常 ──────────────────────
     print("\n[F] 损坏的 limits.json 不能让循环停摆")
     L.LIMITS_FILE.write_text("{ this is not valid json ", encoding="utf-8")
     got = raises(lambda: L.load())
     check("load() 面对垃圾内容不抛异常", got is None, repr(got))
-    check("load() 回退到 SAFE_FALLBACK", L.load() == copy.deepcopy(L.SAFE_FALLBACK),
-          str(L.load())[:120])
+    _fb = L.load()
+    check("load() 损坏回退 restrictive（自主/外部关、预算有限）",
+          _fb.get("_fallback_restrictive") is True
+          and _fb["autonomy"]["enabled"] is False
+          and _fb["external"]["submit_enabled"] is False
+          and 0 < _fb["attempt_budget"]["per_day"] < 1000,
+          str(_fb)[:120])
     # 半截对象（能解析但不是 dict）也要兜住
     L.LIMITS_FILE.write_text("[1, 2, 3]", encoding="utf-8")
     got2 = raises(lambda: L.load())
-    check("load() 面对非对象内容也不抛，回退 SAFE_FALLBACK",
-          got2 is None and L.load() == copy.deepcopy(L.SAFE_FALLBACK), repr(got2))
+    check("load() 面对非对象内容也不抛，回退 restrictive",
+          got2 is None and L.load().get("_fallback_restrictive") is True,
+          repr(got2))
 
 finally:
     for _a, _v in _real.items():

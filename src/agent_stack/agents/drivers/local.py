@@ -81,12 +81,16 @@ def run_process(argv: list[str], cwd: Path | str, env: dict | None = None,
 
     rc 语义与 `runtime/liveness` 一致：命令自己退出用它的返回码；
     超时用 124；命令不存在用 127；启动失败用 126。
+
+    env 语义：None = 继承宿主（控制面自用探针）；给了 dict = 精确
+    使用该环境，不再合并宿主 env——旧版合并使上层白名单形同虚设，
+    非沙箱 agent 拿到全量宿主密钥。
     """
     if not argv:
         return 126, "命令为空"
     kwargs: dict = {
         "cwd": str(cwd),
-        "env": {**os.environ, **(env or {})},
+        "env": dict(env) if env is not None else None,
         "stdin": subprocess.DEVNULL,
         "stdout": subprocess.PIPE,
         "stderr": subprocess.STDOUT,

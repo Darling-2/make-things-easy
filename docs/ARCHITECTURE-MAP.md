@@ -97,6 +97,7 @@ contracts → ports → runtime → gateways → agents → flow → apps
 | `flow/workspace.py` | 项目级工作区、写锁、提交/合并、write-set 校验 |
 | `runtime/sandbox.py` / `sandbox_env.py` | bwrap 沙箱，fail-closed；命令词表拦截 + 不可绕过硬黑名单（`hard_deny_reason`：清盘/fork bomb/写块设备/关机，approval=off 也拒绝）；环境白名单、PATH 清洗与 pydeps bootstrap 在 `sandbox_env.py` |
 | `runtime/ast_executor.py` / `ast_executor_code.py` / `ast_executor_support.py` | 受限 AST 执行器；代码解析/超时入口在 `ast_executor_code.py`，授权导入、异常、安全求值原语在 `ast_executor_support.py` |
+| `ports/httpguard.py` | 出站 HTTP 守卫：禁重定向（Authorization 不随 302 外发）+ 禁环境代理，模型网关/MCP HTTP/A2A 共用 |
 | `ports/masking.py` | 出站脱敏：敏感值（密钥/私钥/token/DSN/JWT/邮箱/卡号）→ 稳定 keyed-hash 占位符（同值同号保 prompt prefix cache），回包/工具参数/流式分片还原；默认关（`AGENT_STACK_OUTBOUND_MASK`） |
 | `runtime/capacity.py` / `admission.py` | 并发/内存准入 |
 | `runtime/capability_host.py` | 外部能力绑定宿主（Magpie/Orca 等）：三模式解析、探活与缓存、降级原因、不可信任务拒绝；只负责“谁提供能力”，不替业务执行 |

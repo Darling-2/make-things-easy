@@ -55,7 +55,45 @@ def resolve_root(root: str | Path | None = None) -> Path:
 def channel_dir(root: Path | str, channel: str) -> Path:
     safe = "".join(c for c in str(channel or "worker")
                    if c.isalnum() or c in "-_.") or "worker"
+    # "." / ".." 清洗后仍是穿越段（旧版 channel=".." 直达 root/..）。
+    if safe in (".", "..") or safe.startswith("."):
+        raise ValueError(f"channel 非法：{channel!r}")
     return _expand(root) / safe
+
+
+_MAX_RESULT_BYTES = 4 * 1024 * 1024
+
+
+def _read_json_bounded(path: Path) -> dict | None:
+    """有界 nofollow 读 JSON 对象：符号链接/FIFO/超大一律拒绝。
+
+    共享信箱目录里植入的链接可把读引到任意文件，FIFO 会让轮询
+    永久阻塞，/dev/zero 链接内存 DoS——都不是合法结果形状。
+    """
+    import stat as _stat
+    try:
+        st = path.lstat()
+    except FileNotFoundError:
+        return None
+    if not _stat.S_ISREG(st.st_mode):
+        raise ValueError(f"不是普通文件，拒绝读取：{path}")
+    if st.st_size > _MAX_RESULT_BYTES:
+        raise ValueError(f"文件超过 {_MAX_RESULT_BYTES} 字节上限：{path}")
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(path, flags)
+    try:
+        with os.fdopen(fd, "rb") as fh:
+            fd = -1
+            raw = fh.read(_MAX_RESULT_BYTES + 1)
+    finally:
+        if fd >= 0:
+            os.close(fd)
+    if len(raw) > _MAX_RESULT_BYTES:
+        raise ValueError(f"文件超过 {_MAX_RESULT_BYTES} 字节上限：{path}")
+    data = json.loads(raw.decode("utf-8"))
+    if not isinstance(data, dict):
+        raise ValueError(f"结果不是 JSON 对象：{path}")
+    return data
 
 
 def _inbox(channel_root: Path) -> Path:
@@ -85,10 +123,19 @@ def write_task(channel_root: Path, task: dict, prompt: str) -> Path:
     """写出任务信封与提示词全文。返回任务 JSON 路径。"""
     task_id = safe_task_id(str(task["task_id"]))
     prompt_file = _inbox(channel_root) / f"{task_id}.prompt.txt"
-    prompt_file.parent.mkdir(parents=True, exist_ok=True)
-    # 写字节而不是文本：Windows 的文本模式会把 \n 变成 \r\n，外部 agent
-    # 读到的提示词就与系统发出去的不完全一致。
-    prompt_file.write_bytes(str(prompt).encode("utf-8"))
+    prompt_file.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    # O_EXCL|O_NOFOLLOW：预植符号链接不能把 prompt 写到信箱外。
+    # 写字节而不是文本：Windows 文本模式会改写换行。
+    flags = (os.O_WRONLY | os.O_CREAT | os.O_EXCL
+             | getattr(os, "O_NOFOLLOW", 0))
+    fd = os.open(prompt_file, flags, 0o600)
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            fd = -1
+            fh.write(str(prompt).encode("utf-8"))
+    finally:
+        if fd >= 0:
+            os.close(fd)
     task = {**task, "prompt_file": str(prompt_file)}
     path = _inbox(channel_root) / f"{task_id}.json"
     atomic_json(path, task)
@@ -97,13 +144,7 @@ def write_task(channel_root: Path, task: dict, prompt: str) -> Path:
 
 def read_result(channel_root: Path, task_id: str) -> dict | None:
     path = _outbox(channel_root) / f"{safe_task_id(task_id)}.json"
-    try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-    except FileNotFoundError:
-        return None
-    if not isinstance(data, dict):
-        raise ValueError(f"结果不是 JSON 对象：{path}")
-    return data
+    return _read_json_bounded(path)
 
 
 def parse_result(data: dict, *, task_id: str) -> RunResult:
@@ -221,8 +262,8 @@ def pending_tasks(root: Path | str, channel: str) -> list[dict]:
         if (_outbox(channel_root) / path.name).exists():
             continue
         try:
-            data = json.loads(path.read_text(encoding="utf-8"))
-        except (OSError, ValueError):  # noqa: swallow（写了一半的任务跳过；它会在下一次扫描出现）
+            data = _read_json_bounded(path)
+        except (OSError, ValueError):  # noqa: swallow（写了一半/不安全形状的任务跳过）
             continue
         if isinstance(data, dict):
             rows.append(data)
@@ -236,10 +277,9 @@ def load_task(root: Path | str, channel: str, task_id: str) -> dict | None:
         return None
     path = _inbox(channel_dir(root, channel)) / f"{tid}.json"
     try:
-        data = json.loads(path.read_text(encoding="utf-8"))
+        return _read_json_bounded(path)
     except (OSError, ValueError):
         return None
-    return data if isinstance(data, dict) else None
 
 
 def save_result(root: Path | str, channel: str, task_id: str,
@@ -251,8 +291,8 @@ def save_result(root: Path | str, channel: str, task_id: str,
         raise ValueError(f"没有这个任务：{tid}")
     if not isinstance(result, dict):
         raise ValueError("结果必须是 JSON 对象")
-    payload = {"protocol": PROTOCOL, "task_id": tid,
-               "completed_at": time.strftime("%Y-%m-%d %H:%M:%S"), **result}
+    payload = {**result, "protocol": PROTOCOL, "task_id": tid,
+               "completed_at": time.strftime("%Y-%m-%d %H:%M:%S")}
     path = _outbox(channel_root) / f"{tid}.json"
     atomic_json(path, payload)
     return path

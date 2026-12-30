@@ -190,6 +190,34 @@ def _audit_from_events(tdir: Path) -> dict | None:
     return last
 
 
+_SECRET_NAMES = {".env", "id_rsa", "id_ed25519", "credentials",
+                 ".netrc", ".npmrc", ".pypirc", "secrets.env",
+                 "stack.env", "auth.json"}
+_SECRET_SUFFIXES = {".pem", ".key", ".p12", ".pfx", ".keystore"}
+_SECRET_PARTS = {".ssh", ".aws", ".gnupg", ".kube"}
+
+
+def _secret_refused(rel: str, data: bytes) -> bool:
+    """交付包密钥闸：敏感名/路径或内容命中密钥形状即拒绝复制。
+
+    旧版收集只查大小/哈希，agent 把 .env 或 env dump 写进
+    workspace 并声明 write_set 即进交付包，控制台局域网可读、
+    outbox 回执再往外发。与 transcripts capture 同口径：
+    整份拒绝并记 missing，不打码复制（哈希对不上声明）。
+    """
+    parts = [p.lower() for p in str(rel).split("/")]
+    name = parts[-1] if parts else ""
+    if name in _SECRET_NAMES or name.startswith(".env.") \
+            or Path(name).suffix in _SECRET_SUFFIXES \
+            or set(parts) & _SECRET_PARTS \
+            or any(a == "config" and b == "private"
+                   for a, b in zip(parts, parts[1:])):
+        return True
+    from agent_stack.ports.obslog import redact
+    text = data.decode("utf-8", "ignore")
+    return redact(text) != text
+
+
 def _file_entry(dest: Path, rel: str, src: Path, workstream: str,
                 data: bytes | None = None) -> dict:
     if data is None:
@@ -197,6 +225,8 @@ def _file_entry(dest: Path, rel: str, src: Path, workstream: str,
         # 跟随源路径上的 symlink。
         from agent_stack.flow import unit_aggregation as UA
         data = UA._read(src.parent, src.name)
+    if _secret_refused(rel, data):
+        raise ValueError(f"含密钥形状或敏感文件名，拒绝复制进交付包：{rel}")
     # 所有入口只写已经校验的字节快照，不能再按 src 路径复制一次，否则
     # 检查后被替换成链接仍会读取外部内容。
     from agent_stack.flow import unit_aggregation as UA
@@ -337,8 +367,12 @@ class _DeliveryCollector:
     def note_missing(self, row: dict, kind: str = "") -> None:
         """记录交付缺口；kind 供回执/控制台汇总，不靠前端解析中文原因。"""
         why = str(row.get("why") or "")
+        if kind == "copy_failed" and "密钥" in why:
+            kind = "secret_refused"
         if not kind:
-            if "哈希" in why:
+            if "密钥" in why:
+                kind = "secret_refused"
+            elif "哈希" in why:
                 kind = "hash_mismatch"
             elif "超过" in why or "上限" in why:
                 kind = "too_large"
@@ -628,6 +662,10 @@ class _DeliveryCollector:
                     self.note_missing({"path": REPORT_COPY, "why": "汇总报告为空"},
                                       "report_failed")
                 if body.strip():
+                    # 报告是叙事文本：落盘前脱敏（密钥形状/home 用户名），
+                    # 不原样复制进局域网可读的交付包。
+                    from agent_stack.ports.obslog import redact
+                    body = redact(body)
                     atomic_text(self.dest / REPORT_COPY, body)
                     self.report_body = body
                     self.report_entry = {
@@ -773,7 +811,9 @@ class _DeliveryCollector:
         if not brief:
             return None
         try:
-            atomic_text(self.dest / BRIEF_COPY, brief_to_markdown(brief))
+            from agent_stack.ports.obslog import redact
+            atomic_text(self.dest / BRIEF_COPY,
+                        redact(brief_to_markdown(brief)))
             return {"path": BRIEF_COPY,
                     "bytes": (self.dest / BRIEF_COPY).stat().st_size,
                     "sha256": sha256_file(self.dest / BRIEF_COPY)}

@@ -395,7 +395,7 @@ class OrcaDriver:
                       false 时状态明示 disabled）
       decision_gate   escalation/question 自动建 decision gate；
                       缺省读环境变量 AGENT_STACK_DECISION_GATE，
-                      默认关。建 gate 只阻塞后续派发等裁决，
+                      默认开（显式 off 关）。建 gate 只阻塞后续派发等裁决，
                       本驱动仍不擅自 approve Orca 侧权限提示。
     """
 
@@ -422,7 +422,7 @@ class OrcaDriver:
         else:
             self.decision_gate = os.environ.get(
                 "AGENT_STACK_DECISION_GATE", "").strip().lower() \
-                in ("1", "on", "true", "yes")
+                not in ("0", "off", "false", "no")
         # 本实例已建 gate 的 notice 指纹：同一 escalation 在一轮
         # run 内被重复投递只调一次 sink（sink 侧另有 dedupe_key
         # 跨实例防重复，两层都防）。

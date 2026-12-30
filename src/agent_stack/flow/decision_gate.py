@@ -272,6 +272,14 @@ def _validate_new(gate: DecisionGate) -> None:
         raise DecisionGateError(
             "default_option 策略必须声明合法的 default_option 选项，"
             f"现有选项 {gate.option_ids}")
+    if gate.kind == "permission" \
+            and gate.timeout_policy == "default_option" \
+            and gate.default_option == "allow":
+        # 创建者（可能是模型驱动的代码）声明「超时自动批准」即绕过
+        # 人审：permission 类超时只能 hold/escalate/自动 deny。
+        raise DecisionGateError(
+            "permission 类 gate 禁止 default_option=allow"
+            "（超时自动批准绕过人审）；改 hold/escalate 或自动 deny")
     if not (gate.topic or gate.unit_id or gate.task_id):
         raise DecisionGateError(
             "gate 必须绑定被阻塞的 topic/unit/task 至少一个，"
@@ -590,13 +598,19 @@ def _persist_gate_creation(life: Path | None, gate: DecisionGate,
                 target=gate.gate_id, now=base)
             return None, error_response
         rotation["expired"] = [t["gate_id"] for t in tombstones]
+        rotation["expired_sigs"] = [
+            t["mirrored_sig"] for t in tombstones if t.get("mirrored_sig")]
         _delete_excess_segments(excess, rotation)
     return {"result": "ok", "gate": gate}, None
 
 
 def _audit_rotated_expirations(life: Path | None, rotation: dict,
                                now: datetime) -> None:
-    """为本次轮转清理掉的 pending gate 写过期审计行。"""
+    """为本次轮转清理掉的 pending gate 写过期审计行并关镜像行。"""
+    for sig in rotation.get("expired_sigs") or []:
+        close_mirrored_row(
+            life, sig, note="decision gate 轮转过期，阻塞解除",
+            who="system", now=now)
     for gid in rotation["expired"]:
         _audit(life, who="system", action="gate_expire_rotation",
                target=gid, result="expired",
@@ -723,13 +737,17 @@ _WIRING_ENV = "AGENT_STACK_DECISION_GATE"
 _TRUTHY = ("1", "on", "true", "yes")
 
 
+_FALSY = ("0", "off", "false", "no")
+
+
 def wiring_enabled() -> bool:
     """推进安全点咨询 can_advance / Orca 自动建 gate 的总开关。
 
-    默认关：关时 quad_runner 不咨询谓词、Orca driver 不建 gate，
-    行为与接线前一致。写错词按关处理（笔误不能悄悄改变调度语义）。
+    默认开：gate 只在被创建时才阻塞，默认关等于「能建能裁但
+    不挡推进」，治理面形同虚设。显式 off/0/false/no 才关；
+    写错词按开处理（治理开关笔误不能悄悄解除阻塞）。
     """
-    return os.environ.get(_WIRING_ENV, "").strip().lower() in _TRUTHY
+    return os.environ.get(_WIRING_ENV, "").strip().lower() not in _FALSY
 
 
 def _orca_notice_question(ntype: str, subject: str, body: str) -> str:
@@ -1358,6 +1376,11 @@ def cancel_gate(gate_id: str, *, by: str = "human", reason: str = "",
     else:
         out = {"ok": True, "result": state["result"], "gate": row,
                "detail": f"gate {gate_id} 已取消，阻塞解除"}
+        if state["result"] == "ok" and row.get("mirrored_sig"):
+            close_mirrored_row(
+                life, row["mirrored_sig"],
+                note=f"decision gate 已取消：{reason}"[:200],
+                who=by, now=now)
     return _finish(life, out, who=by, action="gate_cancel",
                    target=gate_id, now=now)
 
@@ -1395,6 +1418,15 @@ def sweep_timeouts(*, life: Path | None = None,
             actions.append({"gate_id": gate.gate_id,
                             "action": "escalated",
                             "detail": "已标升级，仍阻塞"})
+        elif gate.timeout_policy == "default_option" \
+                and gate.kind == "permission" \
+                and gate.default_option == "allow":
+            # 存量非法 gate（创建校验上线前落账）：绝不自动批准，
+            # 继续阻塞并明说，等人裁决。
+            actions.append({
+                "gate_id": gate.gate_id, "action": "hold",
+                "detail": "permission 类 default_option=allow 为非法"
+                          "存量配置，拒绝超时自动批准，继续阻塞等裁决"})
         elif gate.timeout_policy == "default_option":
             out = resolve_gate(gate.gate_id, gate.default_option,
                                by="timeout-policy",

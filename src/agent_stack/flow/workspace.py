@@ -1094,13 +1094,22 @@ def verify(task: dict, wd: Path, *, timeout: int = 120) -> tuple[bool, str]:
         # 无隔离执行模型产出的命令。按环境问题上交（不烧产物轮数），等
         # 运维修好 bwrap 再跑。非 Linux 的 auto 策略显式降级，required=False。
         isolated = str(note).startswith(("bwrap 已隔离", "已在沙箱内"))
-        if required and not isolated:
+        # netns 不可用（常见容器环境）时 note 带「网络未隔离」警告：
+        # 文件系统隔离仍在、env 已白名单，默认放行但留痕；运维设
+        # AGENT_STACK_VERIFY_REQUIRE_NETNS=1 时警告即拒绝（严格口径）。
+        import os as _os
+        _netns_strict = _os.environ.get(
+            "AGENT_STACK_VERIFY_REQUIRE_NETNS", "").strip().lower() \
+            in ("1", "on", "true", "yes")
+        if required and (not isolated
+                         or (_netns_strict and "网络未隔离" in str(note))):
             details.append(_verify_neutralize(
                 f"✗ {str(c)[:60]} 沙箱不可用（{policy_why}）：{note}"))
             return False, "; ".join(details) + "||VERIFY_ENV"
         try:
             r = PEXEC.run(argv, capture_output=True, text=True,
-                          timeout=timeout, cwd=str(wd))
+                          timeout=timeout, cwd=str(wd),
+                          env=SANDBOX.verify_env(), exact_env=True)
             if r.returncode == 127:
                 # 命令本身不存在——这是**验证命令的问题**（环境/拼写），
                 # 不是产物的错。照 infra 处理：不判产物不过，把它当

@@ -1119,10 +1119,16 @@ class McpHttpClient(McpClient):
             self._cfg["url"], data=data, headers=headers,
             method=method)
         try:
-            with urllib.request.urlopen(req, timeout=timeout) as resp:
+            from agent_stack.ports.httpguard import urlopen_no_redirect
+            with urlopen_no_redirect(req, timeout=timeout) as resp:
+                # 有界读：远程 server 可用无界响应 OOM 控制面。
+                body = resp.read(4 * 1024 * 1024 + 1)
+                if len(body) > 4 * 1024 * 1024:
+                    raise McpError(
+                        "HTTP 响应超过 4MiB 上限", server=self.name)
                 return (resp.status,
                         {k.lower(): v for k, v in resp.headers.items()},
-                        resp.read())
+                        body)
         except urllib.error.HTTPError as exc:
             try:
                 body = exc.read()

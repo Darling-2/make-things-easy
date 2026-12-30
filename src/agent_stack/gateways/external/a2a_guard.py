@@ -72,9 +72,8 @@ def _is_blocked_push_host(host: str) -> bool:
     if lowered == "localhost" or lowered.endswith(".localhost") \
             or lowered.endswith(".local"):
         return True
-    try:
-        addr = ipaddress.ip_address(host)
-    except ValueError:
+    addr = _canonical_ip(host) or _loose_ipv4(host)
+    if addr is None:
         return False
     return bool(addr.is_loopback or addr.is_private
                 or addr.is_link_local or addr.is_multicast
@@ -101,6 +100,28 @@ def _origin(url: str) -> tuple[str, str, int]:
     return scheme, _host_of(parts), port
 
 
+def _loose_ipv4(host: str):
+    """inet_aton 宽松形 IPv4：2130706433 / 0x7f000001 / 0177.0.0.1 /
+    127.1 都解析为 127.0.0.1，字面量 ip_address 判定全漏。"""
+    import re
+    import socket
+    if not re.fullmatch(r"[0-9a-fx.]+", host or ""):
+        return None
+    try:
+        return ipaddress.IPv4Address(socket.inet_aton(host))
+    except (OSError, ValueError):
+        return None
+
+
+def _canonical_ip(host: str):
+    try:
+        addr = ipaddress.ip_address(host)
+    except ValueError:
+        return None
+    mapped = getattr(addr, "ipv4_mapped", None)
+    return mapped or addr
+
+
 def _validate_url(url: str, what: str) -> str:
     url = str(url or "").strip()
     parts = urllib.parse.urlsplit(url)
@@ -110,9 +131,29 @@ def _validate_url(url: str, what: str) -> str:
     if parts.username or parts.password:
         raise A2AClientError(
             "bad_url", f"{what} 带 userinfo 凭据，拒绝（凭据走 token_env）")
-    if _host_of(parts) in _METADATA_HOSTS:
+    host = _host_of(parts)
+    # 非常规 IP 编码一律拒绝：解析器之间口径不一（urllib/系统
+    # resolver/代理各认各的），是 SSRF 硬线的经典绕过面。
+    loose = _loose_ipv4(host)
+    if loose is not None and _canonical_ip(host) is None:
+        raise A2AClientError(
+            "bad_url",
+            f"{what} 主机是非常规 IP 编码（{host!r} → {loose}），拒绝")
+    canon = _canonical_ip(host)
+    if host in _METADATA_HOSTS or (
+            canon is not None and str(canon) in _METADATA_HOSTS):
         raise A2AClientError(
             "bad_url", f"{what} 指向云元数据端点，拒绝（SSRF 硬线）")
+    # query/fragment 凭据：会进日志/账本/错误回显，拒绝。
+    for key, _val in urllib.parse.parse_qsl(
+            parts.query + "&" + parts.fragment):
+        if key.lower() in ("token", "api_key", "apikey", "secret",
+                           "password", "auth", "access_token",
+                           "signature", "sig", "key"):
+            raise A2AClientError(
+                "bad_url",
+                f"{what} 在 query/fragment 带凭据参数 {key!r}，拒绝"
+                "（凭据走 Authorization 头）")
     return url
 
 
@@ -159,7 +200,10 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
 
 
 def _urlopen(req, timeout: float):
-    return urllib.request.build_opener(_NoRedirect).open(
+    # ProxyHandler({}) 禁用环境代理：HTTP_PROXY 能把带凭据请求
+    # 整体搬给代理，且绕过本模块的 SSRF/同源判定。
+    return urllib.request.build_opener(
+        _NoRedirect, urllib.request.ProxyHandler({})).open(
         req, timeout=timeout)
 
 #: 硬拉闸开关：AGENT_STACK_A2A_CLIENT=off 时显式调用也拒绝联网。

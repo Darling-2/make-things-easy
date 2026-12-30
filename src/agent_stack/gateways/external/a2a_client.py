@@ -935,10 +935,16 @@ def _push_config(card: RemoteCard, push_notification) -> dict:
     credential, _env_name, schemes = _push_credential(
         push_notification, authentication)
 
-    url = _validate_push_url(
-        _text(push_notification.get("url")),
-        env=push_notification.get("_env")
-        if isinstance(push_notification.get("_env"), dict) else None)
+    # _env 不再接受调用方注入：私网放行只能来自进程环境显式开关，
+    # 不能由构造 push_notification 的 dict 自行声明。
+    url = _validate_push_url(_text(push_notification.get("url")))
+    if credential:
+        # 单一解析器产出规范 config 后统一判定：全部凭据别名形状
+        # （顶层 token/credentials_env/tokenEnv/authentication.*）
+        # 都在此收口。凭据随请求发给远端、远端再回发回调，两段
+        # 都只走 https 或真回环，明文 http 公网回调可截获重放。
+        _require_credential_transport(card.url, "card.url（push 凭据）")
+        _require_credential_transport(url, "push_notification.url")
     config: dict = {"url": url}
     config_id = _text(push_notification.get("id")
                       or push_notification.get("configId"))
@@ -987,16 +993,7 @@ def send_task(card: RemoteCard, text: str, *, skill_id: str = "",
     params, message_id = _message_params(card, text, skill_id)
     push_config = None
     if push_notification is not None:
-        auth = push_notification.get("authentication")
-        has_credential = bool(
-            _text(push_notification.get("token_env"))
-            or _text(push_notification.get("credentials"))
-            or (isinstance(auth, dict) and (
-                auth.get("credentials") or auth.get("credentials_env")
-                or auth.get("token") or auth.get("token_env"))))
-        if has_credential:
-            # push 凭据会随请求发给远端，同样只走 https/回环。
-            _require_credential_transport(card.url, "card.url（push token）")
+        # 凭据形状与传输判定在 _push_config 单一解析器内收口。
         push_config = _push_config(card, push_notification)
         params["configuration"] = {
             "pushNotificationConfig": push_config}
@@ -1020,7 +1017,7 @@ def send_task(card: RemoteCard, text: str, *, skill_id: str = "",
             record_sent_task(
                 normalized.task_id, push_config=push_config,
                 credential=credential)
-        except OSError:  # noqa: swallow（发送归属账本写失败：任务已发出，网关可走显式白名单兜底）
+        except (OSError, ValueError):  # noqa: swallow（发送归属账本写失败/损坏：任务已发出，网关可走显式白名单兜底）
             # 归属账本写失败不影响已成功发出的任务；网关仍可通过显式
             # 白名单/环境变量配置承接回调。
             pass

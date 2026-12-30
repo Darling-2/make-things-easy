@@ -439,7 +439,7 @@ Quad 单元的主路径是 `INIT → MICRO_PLANNING → EXPLORING → AGGREGATIN
 
 ## 附：独立测试与拼接
 
-### 14.1 单测清单（281 个，[A14] 会核对这张表）
+### 14.1 单测清单（282 个，[A14] 会核对这张表）
 
 | 文件 | 钉住什么 |
 |---|---|
@@ -544,6 +544,7 @@ Quad 单元的主路径是 `INIT → MICRO_PLANNING → EXPLORING → AGGREGATIN
 | `test_v678_reuse.py` | v6.78 OTel gen_ai 导出/registry+probe 接线 |
 | `test_v679_closure.py` | 探索者模型 analyzer 降级防伪造、MCP 工具注入审计、校准有界调阈回滚、install opt-in/config validate |
 | `test_v680_human.py` | needs-human 编号动作 resolve/snooze/retry、隔离一键恢复幂等、人工审计账 |
+| `test_trust_boundary.py` | 安全信任边界负向语料：脱敏 env 名形/厂商前缀/home 路径、会话 env 白名单、MCP 自报不降级、gate 超时自动批准封堵、坏 limits restrictive、verify 硬黑名单、交付包密钥闸、A2A SSRF 编码/push 注册表、webhook 无签名拒绝、账本 0600 |
 | `test_v680_obslog.py` | 结构化 JSON 日志脱敏/级别、进程内计数器与 Prometheus 导出、接线事件 |
 | `test_v683_portability.py` | per-Unit CLI 混用真接线（manifest/零配置发现/fallback 降级）、网关带鉴权 probe、bootstrap 不覆盖、MCP env 隔离、ApiAgent 参数协商 |
 | `test_mcp_client.py` | MCP stdio JSON-RPC client（initialize/list/call/超时/结构化错误） |

@@ -294,6 +294,38 @@ class Handler(BaseHTTPRequestHandler):
             out["approve"] = legacy
         return out
 
+    def _given_token(self) -> str:
+        header = str(self.headers.get("Authorization") or "")
+        given = header[7:].strip() if header.lower().startswith("bearer ") else ""
+        if not given:
+            given = (parse_qs(urlparse(self.path).query).get("t") or [""])[0]
+        return given
+
+    def _push_token(self) -> str:
+        return str(getattr(self.server, "push_token", "") or "")
+
+    def _is_push_credential(self) -> bool:
+        """push 专用凭据（AGENT_STACK_A2A_PUSH_TOKEN）。
+
+        配了它之后，远端回调只认这把钥匙、且这把钥匙只能调
+        /v1/a2a/push：旧版回调被迫共用 operate 令牌，远端被
+        攻陷即可反向调 SendMessage/CancelTask 全部 POST。
+        """
+        cand = self._push_token()
+        given = self._given_token()
+        return bool(cand and given and hmac.compare_digest(
+            given.encode("utf-8"), cand.encode("utf-8")))
+
+    def _principal(self) -> tuple[str, bool]:
+        """A2A 主体：token 指纹派生（不可伪造）+ 是否管理员。"""
+        import hashlib
+        role = self._auth_role()
+        given = self._given_token()
+        if given:
+            fp = hashlib.sha256(given.encode("utf-8")).hexdigest()[:16]
+            return f"a2a:{fp}", role == "approve"
+        return "a2a:loopback", role == "approve"
+
     def _auth_role(self) -> str | None:
         """请求角色；未配任何 token 时回环直连 = approve（旧口径）。"""
         tokens = self._role_tokens()
@@ -301,13 +333,13 @@ class Handler(BaseHTTPRequestHandler):
             if self.headers.get("X-Forwarded-For") or self.headers.get("X-Real-IP"):
                 return None
             return "approve" if _loopback(self.client_address[0]) else None
-        header = str(self.headers.get("Authorization") or "")
-        given = header[7:].strip() if header.lower().startswith("bearer ") else ""
-        if not given:
-            given = (parse_qs(urlparse(self.path).query).get("t") or [""])[0]
+        given = self._given_token()
         matched = None
         for role, cand in tokens.items():
-            if given and hmac.compare_digest(given, cand):
+            # bytes 比较：非 ASCII token 旧版 compare_digest(str,str)
+            # 抛 TypeError 断连（500 形状），应是干净的 401。
+            if given and hmac.compare_digest(
+                    given.encode("utf-8"), cand.encode("utf-8")):
                 if matched is None or ROLE_RANK[role] > ROLE_RANK[matched]:
                     matched = role
         return matched
@@ -399,7 +431,20 @@ class Handler(BaseHTTPRequestHandler):
                                       "form-encoded 只认 "
                                       "/v1/triggers/<name>）"})
             return
-        if not self._authorized_or_reject("operate"):
+        # 路由级 scope：push 专用凭据只能进 push 路由；配了 push
+        # token 后 push 路由只认它（operate/approve 不再作回调凭据）。
+        if parts == ["v1", "a2a", "push"] and self._push_token():
+            if not self._is_push_credential():
+                self._record_auth_result(False)
+                self._send(401, {"ok": False,
+                                 "error": "push 回调需要 push 专用凭据"})
+                return
+            self._record_auth_result(True)
+        elif self._is_push_credential():
+            self._send(403, {"ok": False,
+                             "error": "push 凭据只能调用 /v1/a2a/push"})
+            return
+        elif not self._authorized_or_reject("operate"):
             return
         try:
             raw, payload = self._read_body(form_encoded=form_encoded)
@@ -459,7 +504,7 @@ class Handler(BaseHTTPRequestHandler):
             self._send(200, EXT.deliveries(state=state, reply_to=reply_to,
                                            limit=_limit(query, 50)))
             return
-        self._send(404, {"ok": False, "error": f"没有这个路由：{self.path}"})
+        self._send(404, {"ok": False, "error": f"没有这个路由：{urlparse(self.path).path}"})
 
     def _agent_card(self) -> None:
         """A2A Agent Card：registry 描述符投影，只读。
@@ -835,8 +880,10 @@ class Handler(BaseHTTPRequestHandler):
                     payload: dict, raw: bytes = b"",
                     form_encoded: bool = False) -> None:
         if parts in ([], ["v1", "a2a"]):
+            principal, admin = self._principal()
             response, extra = A2AE.jsonrpc_response(
-                payload, self.headers.get("A2A-Version", ""))
+                payload, self.headers.get("A2A-Version", ""),
+                principal=principal, admin=admin)
             self._send(200, response, extra, stamp=False)
             return
         if parts == ["v1", "tasks"]:
@@ -862,18 +909,22 @@ class Handler(BaseHTTPRequestHandler):
                 parts[2], by=str(payload.get("by") or "agent-gateway"))
             self._send(200 if result.get("ok") else 400, result)
             return
-        self._send(404, {"ok": False, "error": f"没有这个路由：{self.path}"})
+        self._send(404, {"ok": False, "error": f"没有这个路由：{urlparse(self.path).path}"})
 
 
 def create_server(host: str = "127.0.0.1", port: int = 9300,
                   token: str = "", *, verbose: bool = True,
                   triggers_config: str = "",
-                  role_tokens: dict | None = None) -> GatewayServer:
+                  role_tokens: dict | None = None,
+                  push_token: str = "") -> GatewayServer:
     """建一个可测试的服务器（测试传 port=0 拿随机端口）。"""
     server = GatewayServer((host, int(port)), Handler)
     server.token = str(token or "")
     server.role_tokens = {r: str(t or "") for r, t in
                           (role_tokens or {}).items() if t}
+    server.push_token = str(
+        push_token
+        or os.environ.get("AGENT_STACK_A2A_PUSH_TOKEN", "") or "").strip()
     server.verbose = verbose
     server.triggers_config = str(
         triggers_config
@@ -894,6 +945,13 @@ def main(argv: list[str] | None = None) -> int:
     role_tokens = {r: os.environ.get(
         f"AGENT_STACK_GATEWAY_TOKEN_{r.upper()}", "").strip()
         for r in ROLE_RANK}
+    if not _loopback(args.host) and not token \
+            and not any(role_tokens.values()):
+        # 与 dashboard 同口径：非回环无 token 拒启，不靠每请求 401
+        # 兜底（慢速连接照样占满槽位，且反代剥头即变回环全权）。
+        print("拒绝启动：非回环绑定必须配置 token"
+              "（--token 或 AGENT_STACK_GATEWAY_TOKEN_*）")
+        return 2
     server = create_server(args.host, args.port, token, verbose=not args.quiet,
                            role_tokens=role_tokens)
     host, port = server.server_address[:2]

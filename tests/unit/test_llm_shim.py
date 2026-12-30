@@ -51,7 +51,7 @@ check("实现只有一份，在 gateways/model/",
       sorted(p.stem for p in (SRC / "gateways" / "model").glob("*.py")
              if p.stem != "__init__")
       == sorted([*SUBS, "attempts", "external_gateway", "prior",
-                 "probe_state", "rank_table", "resilience"]),
+                 "probe_state", "rank_table", "resilience", "service"]),  # service=门面实现（消环拆分）
       str(sorted(p.name for p in (SRC / "gateways" / "model").glob("*.py"))))
 
 # ══════════════════════════════════════════════════════════

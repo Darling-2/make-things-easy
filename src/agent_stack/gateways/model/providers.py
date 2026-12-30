@@ -462,7 +462,7 @@ def family(model: str, provider: str = "") -> str:
         return ""
     # 直接读低层排序表模块：不经过 policy，避免 providers ↔ policy 导入环。
     try:
-        from . import rank_table as _rank_table
+        import agent_stack.gateways.model.rank_table as _rank_table
         rows = _rank_table.entries()
     except Exception:  # noqa: BLE001  # noqa: swallow（读不到表就往下走）
         rows = []

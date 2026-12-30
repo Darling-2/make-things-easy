@@ -222,7 +222,7 @@ bwrap 沙箱、systemd 等 Linux 专属路径仅保留模板与离线/可移植�
 非 Linux 上 `sandbox: auto` 会显式关闭 OS 隔离，只限可信任务。全绿 ≠ 功能正确：
 闸门查的是它声明查的东西，先看清检查内容再引用结论。
 
-## 9. 当前主要缺口（2026-12-28；最新口径见 docs/STATUS_ZH.md）
+## 9. 当前主要缺口（最新口径见 docs/STATUS_ZH.md，本节不复制易漂移数字）
 
 - 多目标自由定向返工仍走现有升级（任意层父级 `reject_child` 逐层打回已实现，见 §2）。
 - C1/C2/E1/C3/C4/F1 仍共用 checker 接口；测试阶段按用户约定统一路由 doubao，允许同模型在独立上下文检查；
@@ -232,9 +232,8 @@ bwrap 沙箱、systemd 等 Linux 专属路径仅保留模板与离线/可移植�
 - 项目级单工作区的写集锁按路径粒度工作；真正冲突的写仍会排队。跨 Topic 的
   调度仍由单一 `agent-flow` 驱动，文件层互不影响，但“多个 Topic 同时跑”属于
   调度策略，不是工作区隔离能自动提供的。
-- 控制台尚未单列 `delivery-outbox` 回执页。
-- 当前真实运行验收以 macOS 本机为唯一平台（2026-12-28：`run-local` 325 通过 / 0 失败 / 31 跳过；
-  `e2e-example` 10/10、`e2e-example` 21/21 verify 判据（holdout 生成降级未执行）、scorecard 100、F1 pass、`closed/succeeded`）。
+- 当前真实运行验收以 macOS 本机为唯一平台（通过数以 docs/STATUS_ZH.md
+  顶部速览与 CI 实际结果为准，不在此复制）。
   Linux / Pi 与 Windows 保持可移植与测试可跑，但不在本阶段做真机验收，不作为阻塞缺口。
 - 外部驱动（http/mailbox）与跨平台执行器已有离线契约与 macOS 真实链路验证；
   非 Linux 无沙箱路径的故障注入与 Linux bwrap/systemd 生产联调仍按平台边界保留。

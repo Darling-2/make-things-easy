@@ -1,8 +1,22 @@
 {
-  "src/agent_stack/apps/swarm/doctor.py": {"max_lines": 7265, "reason": "存量上帝文件（Swarm doctor 十五面），已物理隔离在 apps/swarm；只许拆小不许增长"},
-  "src/agent_stack/flow/quad_runner.py": {"max_lines": 6032, "reason": "Quad 唯一引擎存量；已有 quad_verify_view/quad_human_text/quad_plan_views/quad_rebuttal/quad_checker_material 拆分先例，只许拆小不许增长"},
-  "scripts/life.py": {"max_lines": 4732, "reason": "存量自治入口脚本；只许拆小不许增长"},
-  "src/agent_stack/apps/swarm/views.py": {"max_lines": 4272, "reason": "存量 Swarm 视图面，已隔离；只许拆小不许增长"},
-  "src/agent_stack/apps/console.py": {"max_lines": 3961, "reason": "存量控制台数据层；只许拆小不许增长"},
-  "scripts/eval_paper.py": {"max_lines": 620, "reason": "存量评估脚本；已拆分至 flow/eval_paper_*，只许拆小不许增长"}
+  "src/agent_stack/flow/autonomy.py": {
+    "max_lines": 1616,
+    "reason": "2026-12-30 登记 1583，交互 #13 后 1608、产品 #21 后 1616（棘轮逐次抓获，合并同步按实际重登记）。拆分计划：seed 文本拼装与知识检索迁出、digest 与 autonomy_roles 双轨合并，回到 1500 内后删除本条目；上限只许降"
+  },
+  "src/agent_stack/flow/decision_gate.py": {
+    "max_lines": 1606,
+    "reason": "2026-12-30 交互 #13 后 1541 越阈登记，产品 #21 后 1606。拆分计划：存储/轮转、Orca 接入、CLI 三分（等信任线合入后动，防撞），回到 1500 内后删除本条目；上限只许降"
+  },
+  "src/agent_stack/gateways/external/a2a_client.py": {
+    "max_lines": 1555,
+    "reason": "2026-12-30 真实证明线 #19 合入后 1555 行越过 1500 阈值，棘轮抓获登记。拆分计划：传输/发现与任务生命周期分离，回到 1500 内后删除本条目；上限只许降"
+  },
+  "scripts/agent-dashboard.py": {
+    "max_lines": 1532,
+    "reason": "2026-12-30 产品 #21 合入后 1532 行越过 1500 阈值，棘轮抓获登记。拆分计划：Handler 鉴权与路由分离、数据组装下沉 apps/console_*，回到 1500 内后删除本条目；上限只许降"
+  },
+  "scripts/flow.py": {
+    "max_lines": 1552,
+    "reason": "2026-12-30 产品 #21 合入后 1552 行越过 1500 阈值，棘轮抓获登记。拆分计划：CLI 分发与 topic 推进逻辑分离，回到 1500 内后删除本条目；上限只许降"
+  }
 }

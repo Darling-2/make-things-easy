@@ -5,15 +5,9 @@
 """
 from __future__ import annotations
 
-import ast
 import json
-import os
 import re
-import threading
 import time
-from concurrent.futures import Future
-from datetime import datetime
-from pathlib import Path
 
 from agent_stack.apps.console_core import (
     _cached,
@@ -24,12 +18,6 @@ from agent_stack.apps.console_core import (
     SERVICE_FILE,
     agents_usage,
 )
-from agent_stack import __version__ as _VERSION
-from agent_stack.contracts import PausedBy, TopicPhase
-from agent_stack.runtime.paths import hermes_dir, home, life_dir, stack_root
-from agent_stack.store.jsonio import read_json
-from agent_stack.store.topic import TopicStore
-from agent_stack.apps.needs_human import needs_human as _needs_human
 from agent_stack.apps.console_blackboard import blackboard_state
 
 
@@ -325,7 +313,7 @@ def _ao_rolebook(roles_cfg, role_files, DRIVERS, SHELL, errors):
         try:
             eff_name, eff_opts = DRIVERS.select(role)
             eff_type = str(eff_opts.get("type") or eff_name)
-        except Exception as exc:  # noqa: BLE001  # noqa: swallow（解析不了明说）
+        except Exception as exc:  # noqa: BLE001  # noqa: swallow（驱动解析失败把异常类型写进eff_type明说，不假装已解析）
             eff_name, eff_type = "", f"未解析：{type(exc).__name__}: {exc}"
         try:
             st = SHELL.backend_status(role)

@@ -13,7 +13,8 @@
 用标准库就能查：
   · 语法 → `py_compile`
   · 未定义名字 → `symtable`（拿到每个作用域的 global/free 标记）+ `ast`
-  · 吞异常 → `ast` 找 except 体只有 pass/continue/return 且无 log/print
+  · 吞异常 → `ast` 找 except 体只有 pass/continue/return/回退常量
+    且无真实日志调用；贴了标记的站点全部查理由质量（见 _swallow_sites）
   · 重复函数 → 归一化 body 指纹（保留名字/字面量，去空白/注释）跨文件比对
 
 用法
@@ -196,38 +197,309 @@ GENERIC_REASONS = (
 POINTER_WORDS = ("同上", "见上", "同上。", "同上，", "同前", "如前")
 
 
-def _swallow_sites(src: str) -> list[tuple[int, str]]:
-    """除异常被真正处理掉以外的所有 `except`。
+#: 宽异常：裸 except / Exception / BaseException。吞掉它们等于吞掉
+#: 编程错误（NameError/TypeError 都在里面），回退常量也必须写理由。
+BROAD_EXC_NAMES = {"Exception", "BaseException"}
+#: 算"异常已留痕"的日志调用名（AST 判定，见 _has_log_call）。
+LOG_CALL_NAMES = {"log", "print"}
+LOG_CALL_ATTRS = {"log", "debug", "info", "warning", "error",
+                  "exception", "critical"}
 
-    返回 (行号, 标记后面的理由文字)；没写标记时理由为 None。
-    体里有 log/print 的不算吞异常（异常已经留下了痕迹）。
+
+def _is_const_expr(node: ast.AST) -> bool:
+    """常量表达式：字面量、负数字面量、以及只含常量的容器字面量。"""
+    if isinstance(node, ast.Constant):
+        return True
+    if isinstance(node, (ast.List, ast.Tuple, ast.Set)):
+        return all(_is_const_expr(x) for x in node.elts)
+    if isinstance(node, ast.Dict):
+        return all((k is None or _is_const_expr(k)) and _is_const_expr(v)
+                   for k, v in zip(node.keys, node.values))
+    if isinstance(node, ast.UnaryOp) and isinstance(node.op, (ast.USub, ast.UAdd)):
+        return _is_const_expr(node.operand)
+    return False
+
+
+def _stmt_class(stmt: ast.stmt) -> str | None:
+    """except 体单条语句的吞异常形状：core / expanded / None（做实事）。
+
+    core 是旧口径（pass/continue/break/裸 return）；expanded 是
+    2026-12-30 补的漏检面——`return None/False/{}`、`x = 默认值`
+    这类"回退常量"和 pass 一样把异常静默变成缺省值，旧判定却放行
+    （`return None` 的 value 是 ast.Constant 而非 None，当年漏检
+    实锤：全仓 381 处回退常量站点不在管辖内）。
+    """
+    if isinstance(stmt, (ast.Pass, ast.Continue, ast.Break)):
+        return "core"
+    if isinstance(stmt, ast.Return):
+        if stmt.value is None:
+            return "core"
+        return "expanded" if _is_const_expr(stmt.value) else None
+    if isinstance(stmt, ast.Assign):
+        return "expanded" if _is_const_expr(stmt.value) else None
+    if isinstance(stmt, ast.AnnAssign):
+        if stmt.value is not None and _is_const_expr(stmt.value):
+            return "expanded"
+        return None
+    if isinstance(stmt, ast.Expr):
+        return "expanded" if _is_const_expr(stmt.value) else None
+    return None
+
+
+def _is_log_call(node: ast.AST) -> bool:
+    if not isinstance(node, ast.Call):
+        return False
+    func = node.func
+    if isinstance(func, ast.Name):
+        return func.id in LOG_CALL_NAMES or func.id.endswith("_log")
+    if isinstance(func, ast.Attribute):
+        return func.attr in LOG_CALL_ATTRS or func.attr.endswith("_log")
+    return False
+
+
+def _has_log_call(body: list[ast.stmt]) -> bool:
+    """except 体里真有日志调用（AST 判定，不看文本）。
+
+    旧实现是 `"log(" in 源码片段`：注释或字符串里写一句 log( 就能
+    免检，`catalog(` 也含 log(。现在只认真实 Call 节点，且不进
+    嵌套函数/类/lambda——定义了一个会 log 的闭包不等于 log 过。
+    """
+    stack: list[ast.AST] = list(body)
+    while stack:
+        node = stack.pop()
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef,
+                             ast.ClassDef, ast.Lambda)):
+            continue
+        if _is_log_call(node):
+            return True
+        stack.extend(ast.iter_child_nodes(node))
+    return False
+
+
+def _exc_names(node: ast.ExceptHandler) -> tuple[str, ...]:
+    if node.type is None:
+        return ("<bare>",)
+    if isinstance(node.type, ast.Tuple):
+        return tuple(ast.unparse(e) for e in node.type.elts)
+    return (ast.unparse(node.type),)
+
+
+def _is_broad(node: ast.ExceptHandler) -> bool:
+    return node.type is None or any(
+        name.split(".")[-1] in BROAD_EXC_NAMES for name in _exc_names(node))
+
+
+def _site_fingerprint(node: ast.ExceptHandler) -> str:
+    """棘轮基线的站点指纹：异常类型 + 体形状（不含行号，挪行不失效）。"""
+    return ",".join(_exc_names(node)) + "|" + ";".join(
+        ast.unparse(x) for x in node.body)
+
+
+def _swallow_sites(src: str) -> list[dict]:
+    """所有进管辖的 except 站点。
+
+    管辖口径（2026-12-30 对齐，审计前只有约 616/1381 处标记在管辖内）：
+      · 贴了 `noqa: swallow` 的站点**全部**进管辖——标记即声明"我在
+        吞异常"，理由质量与复用率都要查，不因体里做了实事就免检；
+      · 未标记但体是 core/expanded 形状的进管辖（回退常量也算吞）；
+      · 体里有真实日志调用且未标记的算已处理，不进管辖。
+    返回 dict：line / reason（未标记为 None）/ cls / broad / fingerprint。
     """
     try:
         tree = ast.parse(src)
     except SyntaxError:
         return []
     lines = src.splitlines()
-    out: list[tuple[int, str | None]] = []
+    out: list[dict] = []
     for node in ast.walk(tree):
         if not isinstance(node, ast.ExceptHandler):
             continue
-        body = node.body or []
-        trivial = all(
-            isinstance(x, (ast.Pass, ast.Continue, ast.Break)) or
-            (isinstance(x, ast.Return) and x.value is None)
-            for x in body)
-        if not trivial:
-            continue
-        seg = ast.get_source_segment(src, node) or ""
-        if "log(" in seg or "print(" in seg:
-            continue
+        classes = [_stmt_class(x) for x in node.body]
+        if all(c == "core" for c in classes):
+            cls: str | None = "core"
+        elif all(c is not None for c in classes):
+            cls = "expanded"
+        else:
+            cls = None
         line_txt = lines[node.lineno - 1] if 0 < node.lineno <= len(lines) else ""
-        if SWALLOW_MARK not in line_txt:
-            out.append((node.lineno, None))
+        marked = SWALLOW_MARK in line_txt
+        if not marked and (cls is None or _has_log_call(node.body)):
             continue
-        reason = line_txt.split(SWALLOW_MARK, 1)[1].strip()
-        out.append((node.lineno, reason))
+        reason = (line_txt.split(SWALLOW_MARK, 1)[1].strip()
+                  if marked else None)
+        out.append({"line": node.lineno, "reason": reason, "cls": cls,
+                    "broad": _is_broad(node),
+                    "fingerprint": _site_fingerprint(node)})
     return out
+
+
+#: 窄异常回退常量的**存量棘轮基线**（2026-12-30 登记，294 处/134 文件）。
+#:
+#: expanded 口径上线时，窄异常（ValueError/OSError/…）回退常量有
+#: 294 处存量未标记——多数是"解析失败给缺省"的类型化契约，逐处补
+#: 理由会造出新的橡皮图章，所以登记基线过渡：基线内站点放行，
+#: **新增**同类站点必须贴标记写理由（超基线即红）；站点被修掉/
+#: 贴上标记后基线条目必须同步下调（登记多于实际即红，见
+#: swallow_baseline_stale）；基线总量只许降（SWALLOW_BASELINE_TOTAL
+#: 是天花板，往基线里加条目会先撞它）。宽异常与 core 形状不进
+#: 基线——那 86 处宽异常存量已在同批逐处补标记清零。
+#: 指纹格式：`异常类型|体语句`，值是该文件内同指纹站点数。
+SWALLOW_BASELINE_TOTAL = 292
+SWALLOW_BASELINE: dict[str, dict[str, int]] = {
+    'plugins/agent_stack/__init__.py': {"TypeError,ValueError|return (0, 'env')": 1},
+    'scripts/action-exec.py': {'TypeError,ValueError|return False': 1, 're.error|return False': 1},
+    'scripts/activity.py': {'KeyboardInterrupt|return 0': 1},
+    'scripts/agent-bridge.py': {'OSError|return None': 1, 'TypeError,ValueError|env_depth = 0': 1, 'TypeError,ValueError|secs = 0': 1, 'TypeError,ValueError|secs = None': 1},
+    'scripts/agent-dashboard.py': {'TypeError,ValueError|limit = 50': 1, 'ValueError,IndexError|return False': 1, 'ValueError|lim = 120': 1, 'ValueError|lim = 1200': 1, 'ValueError|lim = 80': 1, 'ValueError|n = 0': 2, 'ValueError|offset = 0': 1, 'ValueError|return False': 4, 'ValueError|seq = -1': 1},
+    'scripts/agent-gateway.py': {'ValueError|length = 0': 1, 'ValueError|offset = 0': 1, 'ValueError|return False': 1, 'ValueError|return None': 2},
+    'scripts/agent-inbox.py': {'OSError|rows = []': 1},
+    'scripts/check_sources.py': {"IndexError|return ''": 1},
+    'scripts/daily_review.py': {"OSError|old = ''": 1},
+    'scripts/delegation.py': {'OSError|return 0': 1, 'TypeError,ValueError|return 0': 1, 'ValueError,IndexError|return 0': 1},
+    'scripts/entrypoint-check.py': {'OSError,SyntaxError|tree = None': 1},
+    'scripts/eval_baseline.py': {'ValueError,TypeError|return None': 1},
+    'scripts/eval_compare.py': {'ValueError,TypeError|return None': 1},
+    'scripts/eval_replay.py': {'ValueError|return 0.0': 1},
+    'scripts/fitness.py': {'OSError|return []': 1, 'TypeError,ValueError|conf = 0.7': 1},
+    'scripts/handoff.py': {"OSError|return ''": 1},
+    'scripts/idle.py': {'OSError|return 0.0': 1},
+    'scripts/lint.py': {'SyntaxError|return []': 2},
+    'scripts/maintenance.py': {'ValueError|return 0.0': 1},
+    'scripts/manager.py': {"OSError|out['needs_human'] = []": 1, 'OSError|return 0': 1},
+    'scripts/manager_patrol.py': {'ValueError,TypeError|return 1000000000.0': 1},
+    'scripts/model-supply-sync.py': {'OSError,ValueError|old_rank = {}': 1, 'OSError,ValueError|return {}': 2, 'TypeError,ValueError|return False': 1, 'ValueError|age = None': 1},
+    'scripts/obs_snapshot.py': {'OSError|dirs = []': 1, 'OSError|paths = []': 1, 'OSError|return []': 3},
+    'scripts/reuse-search.py': {"OSError|return ''": 1},
+    'scripts/room.py': {"TypeError,ValueError|return (0, 'env')": 1, 'TypeError,ValueError|return 3': 1},
+    'scripts/supervisor.py': {'OSError|age = -1.0': 1, "OSError|return ''": 1, 'OSError|return False': 1, 'OSError|self.fd = -1': 1, 'ValueError,OSError|return None': 1, 'ValueError|self.pid = 0': 1},
+    'scripts/sync-profile.py': {'TypeError,ValueError|val = 0.0': 1},
+    'scripts/system_manager.py': {"OSError,ValueError|return {'seen': {}, 'last_topic_at': 0}": 1, 'TypeError,ValueError|confidence = 0.0': 1},
+    'scripts/system_status.py': {'OSError|return []': 1},
+    'scripts/tell.py': {'ImportError|cap = 3': 1, "TypeError,ValueError|return (0, 'env')": 1},
+    'scripts/user-activity.py': {'FileNotFoundError|return False': 1, "OSError|return b''": 1},
+    'src/agent_stack/agents/context.py': {'OSError,ValueError|return None': 1, 'OSError,ValueError|return {}': 1, 'sqlite3.Error|return (0, False)': 1, 'sqlite3.Error|rows = []': 1},
+    'src/agent_stack/agents/drivers/api_agent.py': {"IndexError,KeyError,TypeError|return ('', 0, 0, '', '响应缺少 choices[0].message.content', [])": 1, "ValueError|args_error = '工具参数不是合法 JSON'": 1},
+    'src/agent_stack/agents/drivers/mailbox.py': {'FileNotFoundError|return None': 1, 'OSError,ValueError|return None': 1, 'ValueError|return None': 1},
+    'src/agent_stack/agents/drivers/transport.py': {'ValueError|return 120.0': 1},
+    'src/agent_stack/agents/explorer.py': {'ValueError|return None': 1},
+    'src/agent_stack/agents/handoff.py': {"OSError|return ''": 1, 'OSError|size = 0': 1},
+    'src/agent_stack/agents/planner.py': {"OSError|return ''": 1, 'TypeError,ValueError|_stage = 0': 1},
+    'src/agent_stack/agents/tool_approval.py': {'FileNotFoundError|return None': 1},
+    'src/agent_stack/apps/activity.py': {'TypeError,ValueError|return 0.0': 1},
+    'src/agent_stack/apps/config_cli.py': {"ValueError|return 'URL 不可解析'": 1},
+    'src/agent_stack/apps/console.py': {'TypeError,ValueError|hours = 168': 1, 'TypeError,ValueError|hours = 24': 1},
+    'src/agent_stack/apps/console_core.py': {"TypeError,ValueError|return ('bad', None, 0.0)": 1},
+    'src/agent_stack/apps/console_delivery.py': {'FileNotFoundError|return None': 1, "FileNotFoundError|return {'text': '', 'truncated': False}": 1, "KeyError,ValueError|return {'ok': False, 'why': 'unit not found'}": 1, "KeyError|return {'ok': False, 'why': 'topic not found'}": 1, 'OSError|lines = []': 1, "OSError|return ''": 1, 'OSError|return {}': 1, 'OSError|size = 0': 1, 'TypeError,ValueError|started = None': 1},
+    'src/agent_stack/apps/console_topology.py': {'TypeError,ValueError|n = 0': 1},
+    'src/agent_stack/apps/dashboard_data.py': {"FileNotFoundError|return ({}, 'file not found')": 1, 'ValueError,IndexError|elapsed = 0': 1},
+    'src/agent_stack/apps/diagnostics_common.py': {"FileNotFoundError|return (None, 'missing')": 1, 'OSError|return None': 1, 'OSError|return True': 1, 'ValueError|return None': 1},
+    'src/agent_stack/apps/life_apply.py': {'ValueError|return None': 1},
+    'src/agent_stack/apps/life_archive.py': {'OSError|return []': 1},
+    'src/agent_stack/apps/life_session.py': {"OSError|return ''": 1, 'OSError|return None': 1, 'OSError|target = None': 1},
+    'src/agent_stack/apps/life_verify.py': {'SyntaxError|return 0': 1},
+    'src/agent_stack/apps/swarm/views_handoff.py': {"ValueError|key = ''": 1},
+    'src/agent_stack/contracts/ag_contract.py': {'TypeError,ValueError|return 0': 1},
+    'src/agent_stack/contracts/unit_spec.py': {'TypeError,ValueError|return None': 1},
+    'src/agent_stack/core/capabilities.py': {"OSError|return ''": 1},
+    'src/agent_stack/core/filecache.py': {'OSError|return None': 1},
+    'src/agent_stack/flow/attempt_ledger.py': {'TypeError,ValueError|return None': 1},
+    'src/agent_stack/flow/autonomy.py': {'ValueError|age = 1000000000.0': 1, "ValueError|return '未知'": 1, 'ValueError|return True': 1},
+    'src/agent_stack/flow/benchmark_contracts.py': {"OSError|return ''": 3},
+    'src/agent_stack/flow/blackboard.py': {'FileNotFoundError,OSError|return []': 1, "FileNotFoundError|return ''": 1, 'FileNotFoundError|return None': 1},
+    'src/agent_stack/flow/budget_envelope.py': {"TypeError,ValueError|return '子 Unit budget_share 不是数字'": 1, 'TypeError,ValueError|return None': 1},
+    'src/agent_stack/flow/cancel_queue.py': {'KeyError|unit = None': 1},
+    'src/agent_stack/flow/context_budget.py': {"OSError|return ''": 1, 'TypeError,ValueError|max_chars = None': 1},
+    'src/agent_stack/flow/critical_path.py': {'TypeError,ValueError|est_tokens = 0.0': 1},
+    'src/agent_stack/flow/decision_gate_approval.py': {'gate_error|return False': 1},
+    'src/agent_stack/flow/deliverables.py': {'OSError,ValueError|return None': 1, "OSError|return ''": 1, "ValueError|return ''": 1},
+    'src/agent_stack/flow/delivery_standard.py': {'OSError,ValueError|return None': 1, "OSError|report = ''": 1, "OSError|return ''": 1, 'OSError|return None': 1},
+    'src/agent_stack/flow/eval_paper_preflight.py': {'TypeError,ValueError|return None': 1},
+    'src/agent_stack/flow/eval_paper_run.py': {'FileNotFoundError,ValueError|return False': 1},
+    'src/agent_stack/flow/eval_paper_runtime.py': {'TypeError,ValueError|return 0': 1},
+    'src/agent_stack/flow/human_actions.py': {"ValueError|age = '—'": 1},
+    'src/agent_stack/flow/human_ledger.py': {'PAUDIT.AuditError|chain_ok = False': 1},
+    'src/agent_stack/flow/plan_check.py': {'SyntaxError|return False': 1, 'TypeError,ValueError,OverflowError|count = 0': 1, 'TypeError,ValueError,OverflowError|need = 0': 1, 'TypeError,ValueError|parsed = 0': 1, 'TypeError,ValueError|return 5': 1},
+    'src/agent_stack/flow/plan_scoring.py': {'TypeError,ValueError|net = None': 1, 'TypeError,ValueError|tokens = 0.0': 1},
+    'src/agent_stack/flow/planner_evidence.py': {'OSError|size = 0': 1},
+    'src/agent_stack/flow/quad_artifacts.py': {"OSError|return ''": 1},
+    'src/agent_stack/flow/quad_bench.py': {'TypeError,ValueError|return None': 1, 'ValueError|usage = {}': 1, "subprocess.TimeoutExpired|return ('adapter timeout', True)": 1},
+    'src/agent_stack/flow/quad_context.py': {'TypeError,ValueError|return 0.0': 1, 'TypeError,ValueError|return None': 1},
+    'src/agent_stack/flow/quad_decomposition.py': {'TypeError,ValueError|cap_value = 0': 1, 'TypeError,ValueError|timeout_value = 0': 1},
+    'src/agent_stack/flow/quad_delegation.py': {'TypeError,ValueError|value = None': 1, 'TypeError,ValueError|weight = 0.0': 1},
+    'src/agent_stack/flow/quad_handoff.py': {'TypeError,ValueError|size = 0': 1},
+    'src/agent_stack/flow/quad_plan_views.py': {"OSError|return ''": 1},
+    'src/agent_stack/flow/quad_rebuttal.py': {'ValueError,TypeError|feedback_obj = None': 1},
+    'src/agent_stack/flow/quad_rework.py': {'FileNotFoundError|return False': 1, "OSError,ValueError|state = {'tasks': {}}": 1},
+    'src/agent_stack/flow/quad_runner_check.py': {'QR.TargetedReworkError|return None': 1},
+    'src/agent_stack/flow/quad_runner_session.py': {'TypeError,ValueError|return False': 1},
+    'src/agent_stack/flow/quad_unit_archive.py': {'OSError,ValueError|write_set = []': 1},
+    'src/agent_stack/flow/recovery_policy.py': {'TypeError,ValueError|attempts = 0': 1, 'TypeError,ValueError|return None': 1},
+    'src/agent_stack/flow/strategy.py': {'TypeError,ValueError|value = 0': 1, 'ValueError|age = 1000000000.0': 1, 'ValueError|raw = {}': 1},
+    'src/agent_stack/flow/tree_surgery.py': {'TypeError,ValueError|return None': 3},
+    'src/agent_stack/flow/unit_tasks.py': {'TypeError,ValueError|cap = 1': 2},
+    'src/agent_stack/gateways/external/a2a_guard.py': {'ValueError|return False': 1},
+    'src/agent_stack/gateways/external/triggers.py': {'UnicodeDecodeError,ValueError|return False': 1},
+    'src/agent_stack/gateways/message/flows.py': {"ValueError|return 'invalid'": 1},
+    'src/agent_stack/gateways/message/hermes_compat.py': {'OSError|return []': 1},
+    'src/agent_stack/gateways/message/queue.py': {'OSError,ValueError|return None': 1, 'OSError|return False': 2, 'ValueError,IndexError|return 0': 1, "ValueError|return 'invalid'": 1},
+    'src/agent_stack/gateways/model/gateway.py': {'ValueError|stall = 120.0': 1},
+    'src/agent_stack/gateways/model/magpie.py': {'_CH.CapabilityConfigError|return False': 1},
+    'src/agent_stack/gateways/model/policy.py': {'OSError|return None': 1, 'TypeError,ValueError|ctx = 0': 1},
+    'src/agent_stack/gateways/model/policy_scoring/scoring.py': {'TypeError,ValueError|s = 0.0': 1},
+    'src/agent_stack/gateways/model/prior.py': {'TypeError,ValueError,OverflowError|return 0.0': 1},
+    'src/agent_stack/gateways/model/probe.py': {'KeyboardInterrupt|return 0': 1, 'OSError|return None': 1},
+    'src/agent_stack/gateways/model/providers.py': {'TypeError,ValueError|return 50': 1},
+    'src/agent_stack/gateways/model/rateplan.py': {'TypeError,ValueError,OverflowError|return None': 1, 'TypeError,ValueError|_cap = 0': 1},
+    'src/agent_stack/gateways/model/resilience.py': {'TypeError,ValueError|wait = None': 1},
+    'src/agent_stack/gateways/model/supply.py': {'OSError,ValueError|return {}': 1, 'OSError|return {}': 1},
+    'src/agent_stack/gateways/model/usage.py': {'KeyError,TypeError,ValueError,OverflowError|return False': 1, 'OSError|return []': 1, "ValueError|return {'calls': None, 'ok': None, 'fail': None, 'tokens': None}": 1},
+    'src/agent_stack/limits.py': {"OSError,ValueError|return {'ok': False, 'changed': {}, 'error': 'life.json 读不到，跳过兜底同步'}": 1, 'TypeError,ValueError|md = 0': 1, 'TypeError,ValueError|return None': 1},
+    'src/agent_stack/ops/checker.py': {'TypeError,ValueError|value = None': 1},
+    'src/agent_stack/ops/engine.py': {'OSError,SyntaxError,ValueError|return None': 1, 'OSError,ValueError,IndexError,AttributeError|return None': 1, 'OSError,ValueError|return False': 1},
+    'src/agent_stack/ops/manager.py': {"OSError|return ''": 1},
+    'src/agent_stack/ports/audit.py': {'OSError,ValueError|return None': 1},
+    'src/agent_stack/ports/event.py': {'OSError|return None': 1},
+    'src/agent_stack/ports/exec.py': {"ImportError|return ([], ('rlimit 不可用：本平台无 resource 模块，命令仅受超时与输出上限约束',))": 1, 'ValueError|stall_s = 0.0': 1, "subprocess.TimeoutExpired|return (True, '')": 1},
+    'src/agent_stack/ports/liveness.py': {'ValueError|obj = None': 1},
+    'src/agent_stack/ports/obslog.py': {'OSError|_persist_mtime = 0.0': 1, 'OSError|return {}': 1},
+    'src/agent_stack/ports/process.py': {'OSError,AttributeError|return None': 1, 'OSError|return None': 1, 'PermissionError|return True': 1, 'ProcessLookupError|return False': 2, 'TypeError,ValueError|return False': 2, 'TypeError,ValueError|return None': 1},
+    'src/agent_stack/ports/session.py': {"OSError,ValueError|return {'version': 1, 'sessions': {}}": 1},
+    'src/agent_stack/ports/state.py': {'FileNotFoundError,UnicodeDecodeError,OSError,ValueError|return []': 1, 'OSError,TypeError,ValueError|return False': 1},
+    'src/agent_stack/runtime/ast_fallback.py': {'ValueError|return None': 1, 'ValueError|return {}': 1},
+    'src/agent_stack/runtime/capability_host.py': {'FileNotFoundError|return {}': 1},
+    'src/agent_stack/runtime/capacity.py': {'OSError,ValueError|return None': 1, 'OSError|return True': 1, 'PermissionError|return True': 1, 'ProcessLookupError|return False': 1, 'TypeError,ValueError|return False': 1},
+    'src/agent_stack/runtime/liveness.py': {'AttributeError,OSError|return -1': 1, "OSError,IndexError|return ''": 2, "OSError,ValueError,IndexError|return ('', 0)": 1, 'OSError|return 0': 1, 'OSError|return False': 1, 'PermissionError|return True': 1, 'ProcessLookupError|return False': 1, 'TypeError,ValueError|exp = 0.0': 1, 'TypeError,ValueError|expires = 0.0': 1, "ValueError|operator_timeout = 0.0;timeout_source = 'default'": 1, 'sqlite3.Error|out = []': 1, 'sqlite3.Error|return None': 2, 'sqlite3.Error|rows = []': 1},
+    'src/agent_stack/runtime/platform_resources.py': {'AttributeError,OSError,ValueError,IndexError|return 0.0': 1, 'TypeError,ValueError|return 0.0': 1},
+    'src/agent_stack/runtime/sandbox.py': {'OSError,subprocess.SubprocessError|_NETNS_OK = False': 1, 'OSError,subprocess.SubprocessError|_OVERLAY_OK = False': 1, "OSError|current = ''": 1, 'OSError|return False': 2},
+    'src/agent_stack/store/delivery_outbox.py': {'TypeError,ValueError,IndexError|return None': 1},
+    'src/agent_stack/store/event_envelope.py': {'OSError|return 1': 1, 'ValueError,TypeError,AttributeError|n = 0': 1},
+    'src/agent_stack/store/outbox.py': {'TypeError,ValueError|return True': 1},
+    'src/agent_stack/store/quad.py': {'FileNotFoundError|return {}': 1},
+    'src/agent_stack/store/quad_budget.py': {"FileNotFoundError|return {'days': {}}": 1, 'TypeError,ValueError|usage[key] = 0': 1, 'TypeError,ValueError|usage[key] = 0.0': 1},
+    'src/agent_stack/store/quad_common.py': {'IndexError|return None': 1, 'OSError,subprocess.SubprocessError|return None': 1, 'OSError|return None': 1, 'OSError|return True': 1, 'PermissionError|return True': 1, 'ProcessLookupError|return False': 1, 'TypeError,ValueError|created = 0.0': 1, 'TypeError,ValueError|return None': 1, 'TypeError,ValueError|return True': 1},
+    'src/agent_stack/store/quad_contracts.py': {'KeyError|return None': 1, 'ValueError,KeyError|return None': 1},
+    'src/agent_stack/store/topic.py': {'ValueError|return None': 1},
+    'src/agent_stack/store/transcripts.py': {'OSError|return True': 1},
+}
+
+
+def _baseline_for(p: Path) -> dict[str, int]:
+    try:
+        rel = p.resolve().relative_to(STACK).as_posix()
+    except (ValueError, OSError):  # noqa: swallow（仓外临时文件无基线，按零容忍查）
+        return {}
+    return SWALLOW_BASELINE.get(rel, {})
+
+
+def check_baseline_total() -> list[dict]:
+    total = sum(sum(v.values()) for v in SWALLOW_BASELINE.values())
+    if total <= SWALLOW_BASELINE_TOTAL:
+        return []
+    return [{"file": str(STACK / "scripts" / "lint.py"), "line": 0,
+             "kind": "swallow_baseline_grew",
+             "msg": f"吞异常棘轮基线总量 {total} > 天花板 "
+                    f"{SWALLOW_BASELINE_TOTAL}（只许降：新站点贴标记写理由，"
+                    "不要往基线里加条目）"}]
 
 
 def _reason_inner(reason: str) -> str:
@@ -243,11 +515,29 @@ def _reason_inner(reason: str) -> str:
 
 def check_swallowed(p: Path) -> list[dict]:
     src = p.read_text(encoding="utf-8", errors="replace")
+    sites = _swallow_sites(src)
+    baseline = dict(_baseline_for(p))
+    actual: dict[str, int] = {}
+    for site in sites:
+        if site["reason"] is None and site["cls"] == "expanded" \
+                and not site["broad"]:
+            actual[site["fingerprint"]] = actual.get(site["fingerprint"], 0) + 1
     out = []
-    for line, reason in _swallow_sites(src):
+    for site in sites:
+        line, reason = site["line"], site["reason"]
         if reason is None:
-            out.append({"file": str(p), "line": line, "kind": "swallowed",
-                        "msg": "except 体只有 pass/return，异常被静默吞掉"})
+            if site["cls"] == "core" or site["broad"]:
+                out.append({"file": str(p), "line": line, "kind": "swallowed",
+                            "msg": "except 体只有 pass/return/回退常量，"
+                                   "异常被静默吞掉（宽异常与 core 形状"
+                                   "必须贴标记写理由）"})
+            elif baseline.get(site["fingerprint"], 0) > 0:
+                baseline[site["fingerprint"]] -= 1
+            else:
+                out.append({"file": str(p), "line": line, "kind": "swallowed",
+                            "msg": "窄异常回退常量未贴标记且不在棘轮基线内："
+                                   "新站点写 `# noqa: swallow（丢了什么、"
+                                   "为什么可以丢）`，不要往基线里加条目"})
             continue
         inner = _reason_inner(reason)
         if not inner:
@@ -266,6 +556,13 @@ def check_swallowed(p: Path) -> list[dict]:
             out.append({"file": str(p), "line": line, "kind": "swallow_thin",
                         "msg": f"吞异常理由太短：{inner[:40]}——一句话说清"
                                "丢了什么、丢了会怎样"})
+    for fp, registered in sorted(_baseline_for(p).items()):
+        if actual.get(fp, 0) < registered:
+            out.append({"file": str(p), "line": 0,
+                        "kind": "swallow_baseline_stale",
+                        "msg": f"棘轮基线登记 {registered} 处 [{fp}]，实际只剩 "
+                               f"{actual.get(fp, 0)} 处——把 scripts/lint.py "
+                               "SWALLOW_BASELINE 对应条目下调（只许降）"})
     return out
 
 
@@ -280,12 +577,12 @@ def check_reason_reuse(files: list[Path]) -> list[dict]:
     seen: dict[str, list[tuple[str, int]]] = {}
     for f in files:
         src = f.read_text(encoding="utf-8", errors="replace")
-        for line, reason in _swallow_sites(src):
-            if reason is None:
+        for site in _swallow_sites(src):
+            if site["reason"] is None:
                 continue
-            inner = _reason_inner(reason)
+            inner = _reason_inner(site["reason"])
             if inner:
-                seen.setdefault(inner, []).append((str(f), line))
+                seen.setdefault(inner, []).append((str(f), site["line"]))
     out = []
     for inner, sites in sorted(seen.items(), key=lambda kv: (-len(kv[1]), kv[0])):
         if len(sites) <= MAX_REASON_REUSE:
@@ -366,6 +663,15 @@ def run(paths: list[Path] | None = None) -> list[dict]:
         problems += check_swallowed(f)
     problems += check_reason_reuse(files)
     problems += check_duplicates(files)
+    problems += check_baseline_total()
+    if paths is None:
+        for rel in sorted(SWALLOW_BASELINE):
+            if not (STACK / rel).is_file():
+                problems.append({
+                    "file": str(STACK / rel), "line": 0,
+                    "kind": "swallow_baseline_stale",
+                    "msg": "棘轮基线指向的文件已不存在——删掉 "
+                           "SWALLOW_BASELINE 对应条目（只许降）"})
     return problems
 
 

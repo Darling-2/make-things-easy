@@ -130,7 +130,7 @@ def _load_manifest(topic: str, manifest: dict | None):
         try:
             from agent_stack.flow import deliverables as DLV
             manifest = DLV.load_manifest(topic)
-        except Exception:  # noqa: BLE001
+        except Exception:  # noqa: BLE001  # noqa: swallow（manifest补读失败记None，投递按无清单的既有路径处置）
             manifest = None
     return manifest
 
@@ -540,7 +540,7 @@ def _collect_final_manifest(store: TopicStore, topic: str, *, collect: bool):
     else:
         try:
             manifest = DLV.load_manifest(topic)
-        except Exception:  # noqa: BLE001
+        except Exception:  # noqa: BLE001  # noqa: swallow（收集后manifest重读失败记None，最终按空清单返回）
             manifest = None
     return manifest if isinstance(manifest, dict) else {}
 

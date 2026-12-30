@@ -87,6 +87,6 @@ def extract_json(text: str) -> dict:
         return {}
     try:
         out = json.loads(raw)
-    except Exception:  # noqa: BLE001  # 坏 JSON 等同于"没给 JSON"
+    except Exception:  # noqa: BLE001  # 坏 JSON 等同于"没给 JSON"  # noqa: swallow（坏JSON等同于没给JSON，调用方按空对象走缺失分支）
         return {}
     return out if isinstance(out, dict) else {}

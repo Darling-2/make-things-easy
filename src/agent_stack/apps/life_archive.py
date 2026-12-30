@@ -213,7 +213,7 @@ def user_busy() -> tuple[bool, str]:
                            capture_output=True, text=True, timeout=10,
                            env={**os.environ, "USER_ACTIVE_TTL": str(grace)})
         return r.returncode == 0, (r.stdout or "").strip()
-    except Exception:  # noqa: BLE001
+    except Exception:  # noqa: BLE001  # noqa: swallow（用户活跃探针跑不起来按不忙处理，自主轮次照常推进）
         return False, ""
 
 
@@ -276,7 +276,7 @@ def finding_recently_tried(fid: str, hours: int) -> bool:
                     continue
                 try:
                     when = datetime.strptime(rec.get("ts") or "", "%Y-%m-%d %H:%M:%S").timestamp()
-                except Exception:  # noqa: BLE001
+                except Exception:  # noqa: BLE001  # noqa: swallow（archive里坏时间戳记0不算近期命中，其余行继续扫）
                     when = 0
                 if when >= cutoff:
                     return True
@@ -289,7 +289,7 @@ def finding_recently_tried(fid: str, hours: int) -> bool:
                 continue
             try:
                 when = datetime.strptime(x.get("at") or "", "%Y-%m-%d %H:%M:%S").timestamp()
-            except Exception:  # noqa: BLE001
+            except Exception:  # noqa: BLE001  # noqa: swallow（state里坏时间戳记0不算近期尝试，其余记录继续比对）
                 when = 0
             if when >= cutoff:
                 return True
@@ -330,7 +330,7 @@ def recently_attempted(title: str, hours: int) -> bool:
                 try:
                     when = datetime.strptime(rec.get("ts") or "",
                                              "%Y-%m-%d %H:%M:%S").timestamp()
-                except Exception:  # noqa: BLE001
+                except Exception:  # noqa: BLE001  # noqa: swallow（归档记录坏时间戳记0，冷却判定只认能解析的时间）
                     when = 0
                 if when >= cutoff:
                     return True
@@ -386,7 +386,7 @@ def attempt_age(title: str, fid: str = "") -> float | None:
             try:
                 when = datetime.strptime(x.get("at") or "",
                                          "%Y-%m-%d %H:%M:%S").timestamp()
-            except Exception:  # noqa: BLE001  # noqa: swallow（同上）
+            except Exception:  # noqa: BLE001  # noqa: swallow（attempts里坏时间戳记0，latest只取能解析的记录）
                 when = 0
             latest = max(latest, when)
     except Exception:  # noqa: BLE001  # noqa: swallow（读不到 state 就只用 archive）

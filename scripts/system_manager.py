@@ -99,7 +99,7 @@ def _process_summary() -> list[dict]:
                     _note_skip("ps_row", exc)
                     continue
         return rows
-    except Exception:
+    except Exception:  # noqa: swallow（ps进程表整体读不到返回空行集，系统巡检该区块留空）
         return []
 
 
@@ -174,7 +174,7 @@ def _software_version() -> str:
     try:
         version = (STACK / "pyproject.toml").read_text(encoding="utf-8")
         version = re.search(r'^version\s*=\s*"([^"]+)', version, re.M).group(1)
-    except Exception:  # noqa: BLE001
+    except Exception:  # noqa: BLE001  # noqa: swallow（pyproject版本读不到记unknown，巡检报告明说未知）
         version = "unknown"
     return version
 
@@ -189,7 +189,7 @@ def _git_state() -> tuple[str, int]:
                               cwd=STACK, timeout=10).all
         dirty = GITCMD.run(["status", "--short"], cwd=STACK, timeout=10).all
         dirty_count = len([line for line in dirty.splitlines() if line.strip()])
-    except Exception:
+    except Exception:  # noqa: swallow（git信息取不到记unknown与-1，危险配置被拒也落这一档）
         git_head, dirty_count = "unknown", -1
     return git_head, dirty_count
 
@@ -287,7 +287,7 @@ def _verified_free_model() -> str:
     try:
         from agent_stack.gateways.model import catalog
         rows = catalog.rows(kind="ops", agent="system-manager")
-    except Exception:
+    except Exception:  # noqa: swallow（免费模型目录读不到返回空串，不拿未验证模型冒充免费）
         return ""
     for row in rows:
         raw = row.get("_raw") if isinstance(row, dict) else None

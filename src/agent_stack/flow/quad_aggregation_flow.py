@@ -283,7 +283,7 @@ def _verify_aggregation_c3(ctx: QuadContext, u: QuadUnit, agg: Path, wt: Path,
         try:
             tasks = QR._tasks(QR._read_json(QR._node_dir(ctx, u.unit_id)
                                             / "phase1_plan.json", {}))
-        except Exception:  # noqa: BLE001
+        except Exception:  # noqa: BLE001  # noqa: swallow（phase1计划任务读不到按空任务组装证据视图，聚合不中断）
             tasks = []
     # 证据视图压成结构完整的紧凑 JSON：完整 evidence.json 可达 20K+，旧版
     # 直接内联会被 gate_prompt 的 material[:12000] 从中间腰斩。manifest/

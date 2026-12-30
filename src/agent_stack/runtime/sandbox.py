@@ -78,6 +78,18 @@ from pathlib import Path
 from agent_stack.runtime import paths as PATHS
 from agent_stack.runtime.paths import home as _home
 
+from .sandbox_toolchain import (  # noqa: F401  再导出保面
+    _SYSTEM_RO_PATHS,
+    TOOLCHAIN_RO_ENV,  # noqa: F401  再导出保面
+    _covered_by_system_ro,
+    _closure_dirs,  # noqa: F401  再导出保面
+    _resolve_toolchain_exe,  # noqa: F401  再导出保面
+    _toolchain_env_mounts,  # noqa: F401  再导出保面
+    _dedupe_covered_mounts,  # noqa: F401  再导出保面
+    _toolchain_closure,
+    _home_roots,  # noqa: F401  再导出保面
+    _path_reject_reason,
+)
 from .sandbox_env import (
     SANDBOXED_ENV,
     _SAFE_ENV_KEYS,
@@ -104,27 +116,6 @@ _EGRESS_PROXY_OK = re.compile(r"^(?:https?|socks5h?)://[^\s/]+(?::\d+)?/?$")
 
 #: 最小可见沙箱里的 HOME：tmpfs /tmp 下的空目录，宿主 HOME 不可见。
 SANDBOX_HOME = "/tmp/home"
-
-#: strict 路径额外只读挂载的显式点名清单（os.pathsep 分隔）。
-#: agent 工具链若不在二进制目录/Python 前缀/系统路径里（如 nvm 的
-#: Node、~/.local/share 里的运行时），部署方在这里点名——点名才可见，
-#: 不存在或写了根目录则明确降级（见 wrap_argv），不静默放宽。
-TOOLCHAIN_RO_ENV = "AGENT_STACK_SANDBOX_RO_PATHS"
-
-#: 最小可见时只读绑定的系统必需路径（存在才挂，--ro-bind-try）。
-#: /usr 承载 python/git/sh 本体与库；/lib*/bin/sbin 是 usrmerge 前的
-#: 布局与动态链接器入口；/etc 只给必需子集——ssl/ca-certificates
-#: （TLS 校验）、resolv.conf/hosts/nsswitch.conf（名字解析）、
-#: passwd/group（uid/gid 名字）、localtime（时区）、alternatives
-#: （/usr/bin/awk 等符号链接的目标）。/etc 其余部分（sudoers、ssh
-#: 配置等）与 /home、/opt、/root、/var 一律不进沙箱。
-_SYSTEM_RO_PATHS = (
-    "/usr", "/lib", "/lib64", "/bin", "/sbin",
-    "/etc/ssl", "/etc/ca-certificates", "/etc/resolv.conf",
-    "/etc/hosts", "/etc/nsswitch.conf", "/etc/passwd", "/etc/group",
-    "/etc/localtime", "/etc/alternatives",
-)
-
 
 class SandboxUnavailable(RuntimeError):
     """Required OS isolation is unavailable; callers must not run unsandboxed."""
@@ -235,73 +226,6 @@ def _pydeps_env_args(pydeps: Path, bootstrap: Path, wd: Path,
         out += ["--setenv", "PIP_TARGET", str(pydeps)]
     return out
 
-def _home_roots() -> tuple[Path, ...]:
-    """宿主 HOME 的几种口径（env HOME / Path.home / AGENT_STACK_HOME）。"""
-    roots: list[Path] = []
-    for raw in (os.environ.get("HOME"), os.environ.get("AGENT_STACK_HOME")):
-        if raw:
-            p = Path(raw).expanduser()
-            try:
-                p = p.resolve()
-            except OSError:  # noqa: swallow（解析失败按字面比对）
-                pass
-            if p not in roots:
-                roots.append(p)
-    try:
-        p = Path.home().resolve()
-    except (OSError, RuntimeError):  # noqa: swallow（无 HOME 时只用 env 口径）
-        p = None
-    if p is not None and p not in roots:
-        roots.append(p)
-    return tuple(roots)
-
-
-#: 命名挂载永不接受的系统根（精确命中；其子路径如 /etc/ssl 仍可点名）。
-_SYSTEM_SENSITIVE_ROOTS = ("/", "/etc", "/root", "/home", "/proc",
-                           "/sys", "/dev")
-#: 路径任一段命中即敏感分区（.ssh 本身及其内部都拒绝）。
-_SENSITIVE_COMPONENTS = {".ssh", ".gnupg", ".aws", ".kube"}
-
-
-def _path_reject_reason(resolved: Path, *, secret_files: bool = False,
-                        ) -> str | None:
-    """resolve 后的命名路径是否拆最小可见；None=可挂。
-
-    拒绝：宿主根/系统敏感根、宿主 HOME 本身（HOME 下子树如
-    ~/.hermes、profile、仓库仍可点名）、密钥分区本身及其内部
-    （config/private、.ssh/.gnupg/.aws/.kube、config.private_dir）。
-    `secret_files=True`（overlay 直接点名）额外拒绝 .env 类文件本身；
-    wrap_quad 的 profile 只读文件含 .env 是既有设计，不在此拦。
-    仓库树内含 config/private 不拒绝——那是 overlay+hide 的职责，
-    拒绝祖先会把合法仓库挂载一并打死。
-    """
-    s = str(resolved)
-    if s in _SYSTEM_SENSITIVE_ROOTS:
-        return "根目录被拒绝" if s == "/" else f"系统敏感根被拒绝（{s}）"
-    if resolved.parent == resolved:
-        # Windows 盘符根（C:\\ / D:\\）没有父级，与 POSIX "/" 同罪：
-        # 只比对字面 "/" 会让 Windows 上 cwd=根目录绕过拒绝。
-        return f"根目录被拒绝（{s}）"
-    if resolved in _home_roots():
-        return "宿主 HOME 本身被拒绝"
-    parts = resolved.parts
-    if any(part in _SENSITIVE_COMPONENTS for part in parts):
-        return "密钥分区被拒绝"
-    if any(parts[i:i + 2] == ("config", "private")
-           for i in range(len(parts) - 1)):
-        return "密钥分区被拒绝（config/private）"
-    try:
-        from .. import config as _config
-        private = _config.private_dir().expanduser().resolve()
-    except Exception:  # noqa: swallow（配置读不到时上面模式仍拦 config/private）
-        private = None
-    if private is not None and (resolved == private
-                                or private in resolved.parents):
-        return "密钥分区被拒绝（private_dir）"
-    if secret_files and resolved.name in (".env", "stack.env",
-                                          "secrets.env"):
-        return "密钥文件被拒绝"
-    return None
 
 # 这些词出现在验证命令里就判不通过。
 # 覆盖三类：提权（sudo/su/doas/pkexec）、越界（docker/systemctl/mount/
@@ -829,155 +753,6 @@ def require_quad_sandbox() -> None:
             "Quad 隔离不可用：内核拒绝 bwrap user/PID namespace："
             + (probe.stderr or "").strip()[:240])
     _USERNS_OK = True
-
-
-def _covered_by_system_ro(path: str) -> bool:
-    return any(path == sp or path.startswith(sp + "/")
-               for sp in _SYSTEM_RO_PATHS)
-
-
-def _closure_dirs(exe: Path) -> list[tuple[Path, Path]]:
-    """一个可执行文件的工具链闭包目录（只读挂载候选，(dst, src) 对）。
-
-    - 二进制所在目录（按调用路径与符号链接目标各一份：`~/.local/bin/
-      hermes` → 真身在别处时两边都要在，链接才解析得了）；
-    - venv 根：目标在 `<venv>/bin/` 且 `<venv>/pyvenv.cfg` 存在时挂
-      整个 venv（只挂 bin 会让解释器找不到 lib）；
-    - Node 布局：`<prefix>/bin/node` 旁有 `<prefix>/lib/node_modules`
-      时补挂 lib；
-    - shebang 解释器目录：脚本首行 `#!/path/to/interp`（`/usr/bin/env`
-      形式靠 PATH 里的系统路径，不额外挂）。
-    系统必需路径已覆盖的目录不重复挂；根目录、宿主 HOME 本身、
-    密钥分区永不挂（agent 直接放在 ~/ 下时只挂其真身所在子目录，
-    不把整个 HOME 只读放进来）。src 为 resolve 后路径，dst 保持
-    调用路径形状，符号链接在沙箱内仍解析得通。
-    """
-    out: list[tuple[Path, Path]] = []
-
-    def _add(p: Path) -> None:
-        try:
-            src = p.expanduser().resolve()
-        except OSError:  # noqa: swallow（解析失败按字面判定）
-            src = p
-        if _covered_by_system_ro(str(src)) \
-                or _path_reject_reason(src) is not None:
-            return
-        pair = (p, src)
-        if pair not in out and all(dst != p for dst, _ in out):
-            out.append(pair)
-
-    candidates = [exe]
-    try:
-        resolved = exe.resolve()
-    except OSError:  # noqa: swallow（解析失败只用调用路径本身的目录）
-        resolved = exe
-    if resolved != exe:
-        candidates.append(resolved)
-    for cand in candidates:
-        _add(cand.parent)
-        prefix = cand.parent.parent
-        if cand.parent.name in ("bin", "sbin"):
-            if (prefix / "pyvenv.cfg").is_file():
-                _add(prefix)
-            if (prefix / "lib" / "node_modules").is_dir():
-                _add(prefix / "lib")
-    try:
-        with open(resolved, "rb") as fh:
-            head = fh.readline(256).decode("utf-8", "replace")
-    except OSError:  # noqa: swallow（二进制读不了就没有 shebang 可解析）
-        head = ""
-    if head.startswith("#!"):
-        interp = head[2:].strip().split()
-        if interp and interp[0].startswith("/") \
-                and Path(interp[0]).name != "env":
-            _add(Path(interp[0]).parent)
-    return out
-
-
-def _resolve_toolchain_exe(raw0: str, wd: Path):
-    """把 argv[0] 解析成可执行 Path；不存在/不在 PATH 时返回警告文案。
-
-    返回 `(exe, warning)`，exe 为 None 且 warning 为 "" 表示未给 argv[0]。
-    """
-    if "/" in raw0:
-        cand = Path(raw0).expanduser()
-        if not cand.is_absolute():
-            cand = wd / cand
-        if cand.exists():
-            return cand, ""
-        return None, f"agent 可执行文件不存在：{raw0}，未挂其工具链目录"
-    if raw0:
-        found = shutil.which(raw0)
-        if found:
-            return Path(found), ""
-        return None, f"agent 可执行文件不在 PATH：{raw0}，未挂其工具链目录"
-    return None, ""
-
-
-def _toolchain_env_mounts(warnings: list[str]
-                          ) -> list[tuple[Path, Path]]:
-    """解析 TOOLCHAIN_RO_ENV 点名的只读路径；非法/不存在项只记警告跳过。"""
-    mounts: list[tuple[Path, Path]] = []
-    for entry in (os.environ.get(TOOLCHAIN_RO_ENV) or "").split(os.pathsep):
-        entry = entry.strip()
-        if not entry:
-            continue
-        p = Path(entry).expanduser()
-        if not p.exists():
-            warnings.append(f"{TOOLCHAIN_RO_ENV} 点名路径不存在：{entry}")
-            continue
-        try:
-            src = p.resolve()
-        except OSError:  # noqa: swallow（解析失败按字面判定）
-            src = p
-        reason = _path_reject_reason(src)
-        if reason is not None:
-            warnings.append(f"{TOOLCHAIN_RO_ENV} 点名{reason}：{entry}")
-        elif not _covered_by_system_ro(str(src)):
-            mounts.append((p, src))
-    return mounts
-
-
-def _dedupe_covered_mounts(paths: list[tuple[Path, Path]]
-                           ) -> list[tuple[Path, Path]]:
-    """去重并剔除已被先挂目录覆盖的目标（后挂覆盖先挂，同内容无意义）。"""
-    deduped: list[tuple[Path, Path]] = []
-    for dst, src in paths:
-        s = str(dst)
-        if any(s == str(q) or s.startswith(str(q) + "/")
-               for q, _ in deduped):
-            continue
-        deduped.append((dst, src))
-    return deduped
-
-
-def _toolchain_closure(argv: list[str], wd: Path,
-                       ) -> tuple[list[tuple[Path, Path]], list[str]]:
-    """strict 路径的工具链闭包 + 降级警告。
-
-    闭包 = argv[0] 的二进制目录闭包（见 `_closure_dirs`）+
-    `TOOLCHAIN_RO_ENV` 显式点名的只读路径。解析不了/不存在/点名
-    根目录都不放宽可见性：跳过该项并记一条降级警告，由调用方
-    进 note 与 obslog 事件——agent 可能因此起不来，但失败是显式
-    的，绝不静默回退全盘只读。
-    """
-    warnings: list[str] = []
-    paths: list[tuple[Path, Path]] = []
-    raw0 = str(argv[0]) if argv else ""
-    exe, exe_warning = _resolve_toolchain_exe(raw0, wd)
-    if exe_warning:
-        warnings.append(exe_warning)
-    if exe is not None:
-        closure = _closure_dirs(exe)
-        if not closure and not _covered_by_system_ro(
-                str(exe.parent)):
-            # 闭包为空且不在系统路径：多半是 agent 直接放在 HOME
-            # 本身/敏感根下被硬边界挡下——明示降级，不静默裸奔。
-            warnings.append(
-                f"agent 工具链目录被沙箱硬边界拒绝，未挂载：{exe.parent}")
-        paths += closure
-    paths += _toolchain_env_mounts(warnings)
-    return _dedupe_covered_mounts(paths), warnings
 
 
 def _emit_strict_degraded(warnings: list[str]) -> None:

@@ -49,9 +49,9 @@ check("except 体里有 log() → 放行", not kinds(
     "try:\n    a()\nexcept Exception:\n    log('失败')\n"))
 check("except 体里有 print() → 放行", not kinds(
     "try:\n    a()\nexcept OSError:\n    print('x')\n"))
-check("except 体做实事（不是 pass/continue）→ 不在管辖范围", not kinds(
-    "try:\n    a()\nexcept ValueError:\n    return None\n"
-    "try:\n    b()\nexcept ValueError:\n    c = 1\n"))
+check("except 体做实事（回退变量/调函数）→ 不在管辖范围", not kinds(
+    "try:\n    a()\nexcept ValueError:\n    return fallback\n"
+    "try:\n    b()\nexcept ValueError:\n    c = compute_default()\n"))
 check("诚实的理由 → 放行", not kinds(
     "try:\n    a()\n"
     "except OSError:  # noqa: swallow（缓存读不到就走远程，只慢一次）\n    pass\n"))
@@ -244,6 +244,102 @@ with tempfile.TemporaryDirectory() as td:
     fs2.write_text(tiny, encoding="utf-8")
     check("小函数重复 → 不报（低于节点下限）",
           L.check_duplicates([fs1, fs2]) == [])
+
+# ── 6. 管辖对齐（2026-12-30）：回退常量 / 全标记查理由 / AST log ──
+# 审计实测：1381 处标记只有约 616 处在旧管辖内；return 常量与
+# 赋值默认值 381 处站点完全漏检（return None 的 value 是
+# ast.Constant，旧判定 `x.value is None` 只认裸 return）。
+for name, src in [
+    ("宽异常 return None 未标记", "try:\n    a()\nexcept Exception:\n    return None\n"),
+    ("宽异常 return {} 未标记", "try:\n    a()\nexcept Exception:\n    return {}\n"),
+    ("裸 except return False 未标记", "try:\n    a()\nexcept:\n    return False\n"),
+    ("窄异常 return None 未标记（仓外文件无基线）",
+     "try:\n    a()\nexcept ValueError:\n    return None\n"),
+    ("赋值默认值 x = {} 未标记", "try:\n    a()\nexcept OSError:\n    x = {}\n"),
+    ("注解赋值默认值未标记", "try:\n    a()\nexcept OSError:\n    x: dict = {}\n"),
+    ("回退常量元组未标记", "try:\n    a()\nexcept Exception:\n    return -1, ''\n"),
+    ("注释里写 log( 冒充留痕", "try:\n    a()\nexcept Exception:  # log(失败)\n    pass\n"),
+    ("字符串里写 log( 冒充留痕",
+     "try:\n    a()\nexcept Exception:\n    x = 'log(失败)'\n"),
+]:
+    got = kinds(src)
+    check(f"{name} → swallowed", got == ["swallowed"], str(got))
+
+for name, src in [
+    ("log() + return None → 已留痕放行",
+     "try:\n    a()\nexcept Exception:\n    log('失败')\n    return None\n"),
+    ("logger.warning() + return {} → 放行",
+     "try:\n    a()\nexcept Exception:\n    logger.warning('失败')\n    return {}\n"),
+    ("ctx.log() + pass → 放行",
+     "try:\n    a()\nexcept Exception:\n    ctx.log('失败')\n"),
+    ("诚实理由 + return 常量 → 放行",
+     "try:\n    a()\nexcept Exception:  # noqa: swallow（缓存读不到走远程，只慢一次）\n"
+     "    return None\n"),
+]:
+    check(name, not kinds(src), str(kinds(src)))
+
+# 贴了标记就全部查理由——体里做实事/有 log 也不免检
+for name, src, want in [
+    ("非 trivial 体 + 套话理由",
+     "try:\n    a()\nexcept Exception:  # noqa: swallow（失败可忽略）\n    c = 1\n",
+     "swallow_generic"),
+    ("有 log 但标记没写理由",
+     "try:\n    a()\nexcept Exception:  # noqa: swallow\n    log('x')\n",
+     "swallow_no_reason"),
+    ("非 trivial 体 + 同上理由",
+     "try:\n    a()\nexcept Exception:  # noqa: swallow（同上）\n    c = 1\n",
+     "swallow_pointer"),
+]:
+    got = kinds(src)
+    check(f"{name} → {want}", got == [want], str(got))
+
+# 复用闸同样覆盖非 trivial 体的标记
+with tempfile.TemporaryDirectory() as td:
+    files = []
+    for i in range(5):
+        f = Path(td) / f"m{i}.py"
+        f.write_text("try:\n    a()\nexcept Exception:  # noqa: swallow"
+                     "（这一处丢的是它自己的东西，换掉就不成立了）\n    c = 1\n",
+                     encoding="utf-8")
+        files.append(f)
+    check("非 trivial 体同一句理由贴 5 处 → swallow_blanket",
+          [p["kind"] for p in L.check_reason_reuse(files)] == ["swallow_blanket"])
+
+# 嵌套函数里定义的 log 不算留痕（AST 判定不进嵌套作用域）
+tree = ast.parse("try:\n    a()\nexcept Exception:\n"
+                 "    def f():\n        log('x')\n    pass\n")
+handler = [n for n in ast.walk(tree) if isinstance(n, ast.ExceptHandler)][0]
+check("嵌套函数里的 log() 不算已留痕", not L._has_log_call(handler.body))
+tree = ast.parse("try:\n    a()\nexcept Exception:\n    catalog('x')\n")
+handler = [n for n in ast.walk(tree) if isinstance(n, ast.ExceptHandler)][0]
+check("catalog() 含 log( 字样但不是日志调用", not L._has_log_call(handler.body))
+
+# 棘轮基线：基线内放行、超基线红、登记多于实际红、总量超天花板红
+with tempfile.TemporaryDirectory() as td:
+    f = Path(td) / "x.py"
+    one = "try:\n    a()\nexcept ValueError:\n    return None\n"
+    old_stack, old_base, old_total = L.STACK, L.SWALLOW_BASELINE, L.SWALLOW_BASELINE_TOTAL
+    try:
+        L.STACK = Path(td)
+        L.SWALLOW_BASELINE = {"x.py": {"ValueError|return None": 1}}
+        L.SWALLOW_BASELINE_TOTAL = 1
+        f.write_text(one, encoding="utf-8")
+        check("窄异常回退常量在基线内 → 放行",
+              L.check_swallowed(f) == [], str(L.check_swallowed(f)))
+        f.write_text(one + one.replace("a()", "b()"), encoding="utf-8")
+        got = [p["kind"] for p in L.check_swallowed(f)]
+        check("同指纹站点超基线 → swallowed", got == ["swallowed"], str(got))
+        f.write_text("x = 1\n", encoding="utf-8")
+        got = [p["kind"] for p in L.check_swallowed(f)]
+        check("基线登记多于实际 → swallow_baseline_stale",
+              got == ["swallow_baseline_stale"], str(got))
+        L.SWALLOW_BASELINE_TOTAL = 0
+        got = [p["kind"] for p in L.check_baseline_total()]
+        check("基线总量超天花板 → swallow_baseline_grew",
+              got == ["swallow_baseline_grew"], str(got))
+    finally:
+        L.STACK, L.SWALLOW_BASELINE, L.SWALLOW_BASELINE_TOTAL = (
+            old_stack, old_base, old_total)
 
 print("\n" + "=" * 50)
 print(f"通过 {P} / 失败 {F}")

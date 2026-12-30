@@ -53,7 +53,7 @@ STALE_S = 2 * 3600
 def cfg() -> dict:
     try:
         return json.loads(CONFIG.read_text(encoding="utf-8"))
-    except Exception:  # noqa: BLE001
+    except Exception:  # noqa: BLE001  # noqa: swallow（分配器配置读坏返回空task_types与agents，分配走无配置分支）
         return {"task_types": {}, "agents": {}}
 
 
@@ -67,7 +67,7 @@ def _alive(pid: int) -> bool:
 def _read_lease(path: Path) -> dict:
     try:
         d = json.loads(path.read_text(encoding="utf-8"))
-    except Exception:  # noqa: BLE001
+    except Exception:  # noqa: BLE001  # noqa: swallow（租约文件读坏按无租约处理，过期判定不依赖坏文件）
         return {}
     if time.time() - float(d.get("ts", 0)) > STALE_S:
         return {}
@@ -113,7 +113,7 @@ HEALTH_TTL = 300          # 5 分钟：429 的冷却期通常在这个量级
 def _load_health() -> dict:
     try:
         return json.loads(HEALTH.read_text(encoding="utf-8"))
-    except Exception:  # noqa: BLE001
+    except Exception:  # noqa: BLE001  # noqa: swallow（模型健康缓存读坏按空缓存，健康判定重新探活）
         return {}
 
 

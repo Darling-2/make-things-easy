@@ -73,7 +73,7 @@ def _scale() -> float:
         from agent_stack import limits as _L
         v = float(_L.overlay_due())
         return v if 0.05 <= v <= 10.0 else 1.0
-    except Exception:  # noqa: BLE001  面板坏了按原节律跑，不能把维护全停掉
+    except Exception:  # noqa: BLE001  面板坏了按原节律跑，不能把维护全停掉  # noqa: swallow（due节律面板坏了按1.0倍原节律跑，维护任务不停摆）
         return 1.0
 
 # 顺序 = 优先级。同一天同时到期时，先做便宜的、影响面小的。

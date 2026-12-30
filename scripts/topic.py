@@ -369,7 +369,7 @@ def idle_optimize(name: str) -> bool:
     try:
         return bool(json.loads((topic_dir(name) / "meta.json").read_text(
             encoding="utf-8")).get("idle_optimize"))
-    except Exception:  # noqa: BLE001
+    except Exception:  # noqa: BLE001  # noqa: swallow（topic meta读不到按不允许闲时优化处理，默认不被触碰）
         return False
 
 

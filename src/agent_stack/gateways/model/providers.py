@@ -110,7 +110,7 @@ class Provider:
                 p = Path(str(kf["path"])).expanduser()
                 d = json.loads(p.read_text(encoding="utf-8"))
                 return str(d.get(str(kf.get("field") or "access_token")) or "")
-            except Exception:  # noqa: BLE001  # noqa: swallow（读不到就当没有）
+            except Exception:  # noqa: BLE001  # noqa: swallow（key_file读不到返回空串，上层按无密钥走其它provider）
                 return ""
         return _secret(str(self.spec.get("key_env") or ""))
 

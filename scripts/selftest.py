@@ -83,7 +83,7 @@ def get_models() -> list[str]:
         with urllib.request.urlopen(req, timeout=10) as r:
             d = json.loads(r.read().decode())
         return [m.get("id", "") for m in d.get("data", []) if m.get("id")]
-    except Exception:  # noqa: BLE001
+    except Exception:  # noqa: BLE001  # noqa: swallow（网关模型列表探不到返回空列表，自检把该项报为无模型）
         return []
 
 

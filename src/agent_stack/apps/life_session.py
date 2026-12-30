@@ -290,7 +290,7 @@ def _salvage_cap() -> int:
     try:
         from agent_stack import limits as _L
         return max(0, min(2, int(_L.overlay_pipeline().get("max_rework") or 2) - 1))
-    except Exception:  # noqa: BLE001
+    except Exception:  # noqa: BLE001  # noqa: swallow（max_rework面板读不到退回1次返工，预设语义不被放大）
         return 1
 
 

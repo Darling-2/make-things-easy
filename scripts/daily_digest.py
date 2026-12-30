@@ -93,7 +93,7 @@ def _gather_topics(d: dict) -> None:
         d["_topic_why"] = f"（{type(exc).__name__}）"
     try:
         d["needs_human"] = CONSOLE._needs_human(limit=1).get("count")
-    except Exception as exc:  # noqa: swallow（同上）
+    except Exception as exc:  # noqa: swallow（待人工计数读不到记None并附异常类型，日报不报假的0）
         d["needs_human"] = None
         d["_nh_why"] = f"（{type(exc).__name__}）"
     from agent_stack.store.outbox import Outbox
@@ -176,7 +176,7 @@ def _gather_offsite(d: dict) -> None:
                 OFFSITE_LOG.read_text(encoding="utf-8", errors="replace"))
         else:
             d["offsite"] = "无日志（脚本从未跑成或未配置）"
-    except OSError as exc:  # noqa: swallow（同上）
+    except OSError as exc:  # noqa: swallow（异地备份日志读不到把异常类型写进日报该行，不假装已备份）
         d["offsite"] = f"读不到（{type(exc).__name__}）"
 
 

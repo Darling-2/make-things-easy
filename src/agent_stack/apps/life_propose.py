@@ -37,7 +37,7 @@ def mission() -> str:
     try:
         t = _H().MISSION.read_text(encoding="utf-8").strip()
         return t[:3500]
-    except Exception:  # noqa: BLE001
+    except Exception:  # noqa: BLE001  # noqa: swallow（常驻使命文件读不到返回空串，本轮提案少一份使命注入）
         return ""
 
 
@@ -151,7 +151,7 @@ def last_failure_note(max_age_h: float = 6.0) -> str:
         at = datetime.fromisoformat(str(d.get("at") or ""))
         if (datetime.now() - at).total_seconds() > max_age_h * 3600:
             return ""
-    except Exception:  # noqa: BLE001  # noqa: swallow（读不出就当没有）
+    except Exception:  # noqa: BLE001  # noqa: swallow（校验缓存读坏或过期都返回空串，提案不引用旧校验结果）
         return ""
     checks = "\n".join(f"  {c}" for c in (d.get("checks") or [])) or "  （无）"
     return (
@@ -203,7 +203,7 @@ def alloc_model(task_type: str, agent: str, priority: str = "background",
         )
         out = (r.stdout or "").strip()
         return out.splitlines()[-1].strip() if out else ""
-    except Exception:  # noqa: BLE001
+    except Exception:  # noqa: BLE001  # noqa: swallow（模型分配器调用失败返回空串，提案走默认模型选择）
         return ""
 
 
@@ -229,7 +229,7 @@ def review_model(exclude: str = "") -> str:
     try:
         c = json.loads(_H().MODELS_CFG.read_text(encoding="utf-8"))
         chain = ((c.get("task_types") or {}).get("review") or {}).get("chain") or []
-    except Exception:  # noqa: BLE001
+    except Exception:  # noqa: BLE001  # noqa: swallow（review链配置读不到按空链处理，不拿同模型给自己打分）
         chain = []
     for m in chain:
         if m and m != exclude:

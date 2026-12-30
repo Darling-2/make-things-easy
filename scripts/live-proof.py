@@ -551,7 +551,7 @@ def _bwrap_version(binary: str) -> tuple[tuple[int, ...] | None, str, bool]:
         _, ver_out, ver_err = _run_capture([binary, "--version"],
                                            timeout=10)
         _, help_text, _ = _run_capture([binary, "--help"], timeout=10)
-    except (OSError, subprocess.SubprocessError):
+    except (OSError, subprocess.SubprocessError):  # noqa: swallow（bwrap 不可执行丢弃版本信息，overlay 证明判不可用）
         return None, "", False
     raw = (ver_out or ver_err or "").strip().splitlines()
     m = re.search(r"(\d+)\.(\d+)(?:\.(\d+))?", raw[0] if raw else "")

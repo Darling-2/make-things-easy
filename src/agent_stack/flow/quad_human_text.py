@@ -71,7 +71,7 @@ def _human_text(ctx: QuadContext, surface: str = "") -> str:
     try:
         root = ctx.store.load(ctx.root_id)
         history = list((root.inherit_context or {}).get("human_interventions") or [])
-    except Exception:  # noqa: BLE001（根上下文读不到：仍返回台账里已有的人工指令）
+    except Exception:  # noqa: BLE001  # noqa: swallow（根上下文读不到：仍返回台账里已有的人工指令）
         history = []
     for item in history[-8:]:
         if not isinstance(item, dict):

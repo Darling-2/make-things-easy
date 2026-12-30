@@ -73,7 +73,7 @@ def acquire_lock():
     try:
         _H().LIFE.mkdir(parents=True, exist_ok=True)
         fh = (_H().LIFE / ".lock").open("a+")
-    except Exception:  # noqa: BLE001
+    except Exception:  # noqa: BLE001  # noqa: swallow（life锁文件建不起来返回degraded，本轮不与服务轮次抢跑）
         return "degraded"
     try:
         _H().FILELOCK.lock(fh, exclusive=True, blocking=False)

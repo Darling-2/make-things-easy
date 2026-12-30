@@ -208,7 +208,7 @@ def _ledger_id_generator(sdk):
 def _hex_id(value, bits: int) -> int:
     try:
         parsed = int(str(value or ""), 16)
-    except ValueError:
+    except ValueError:  # noqa: swallow（非十六进制 id 丢弃为 0=无父级，观测面不挡主流程）
         return 0
     return parsed if 0 < parsed < (1 << bits) else 0
 

@@ -2,43 +2,12 @@
 
 from __future__ import annotations
 
-import csv
-import io
-import ipaddress
 import json
 import os
-import re
-import shutil
-import sqlite3
-import subprocess
 import sys
-import time
-from datetime import datetime, timezone
-from importlib.util import find_spec
-from pathlib import Path
-from urllib.parse import urlsplit
 
-from agent_stack.runtime.paths import config_dir as _paths_config_dir
-from agent_stack.store.session_items import (
-    DEFAULT_MAX_BYTES, DEFAULT_MAX_ITEMS, DEFAULT_MAX_SESSIONS,
-    SESSION_COUNTER_KEYS)
-from agent_stack.store.topic import TopicStore
-from agent_stack.apps.swarm.doctor_support import (
-    _warnings_switch_config, _warnings_otel, _warnings_orca_hermes,
-    _warnings_misc_switches, _warnings_a2a, _warnings_trigger_sources,
-    _warnings_ledger_error_tail, _endpoint_desc, _credential_desc,
-    _dep_otel_desc, _render_a2a, _render_trigger_row,
-    _render_trigger_ledger_line, _ledger_rotation_desc, _dist_text,
-    _ledger_decision_extra, _ledger_denial_trend_extra, _ledger_arch_desc,
-    _render_session_items, _render_performance, _render_history_lines,
-    _render_trend_header, _render_trend_level_lines,
-    _render_trend_warnings_lines, _render_trend_slow_lines,
-    _render_trend_alert_lines, _export_number, _export_csv_cell,
-)
+from agent_stack.apps.swarm.doctor_support import _render_history_lines
 
-from agent_stack.apps.swarm.doctor_shared import (
-    _TRUTHY, _PANEL_MODES, _MAX_TOPICS_SCAN, LEDGER_SCAN_WINDOW, LEDGER_WARN_BYTES, LEDGER_WARN_LINES, PERF_WARN_MS, _PERF_WARN_MS_MAX, SNAPSHOT_SCHEMA_VERSION, _BUILTIN_ARCHIVE_SUFFIX, _ARCHIVE_SUFFIX, _raw, _truthy, _config_path,
-)
 
 from agent_stack.apps.swarm.doctor_diff import (
     DIFF_SCHEMA_VERSION, diff_snapshots, render_diff_text,
@@ -50,19 +19,22 @@ from agent_stack.apps.swarm.doctor_history import (
 )
 from agent_stack.apps.swarm.doctor_trend import (
     TREND_ALERT_DEFAULT_ERROR_STREAK,
-    TREND_ALERT_DEFAULT_WORSENED_STEPS, TREND_DEFAULT_LIMIT,
-    TREND_SCHEMA_VERSION, history_trend, render_trend_text,
+    TREND_ALERT_DEFAULT_WORSENED_STEPS,
+    TREND_DEFAULT_LIMIT,
+    history_trend,
+    render_trend_text,
 )
 from agent_stack.apps.swarm.doctor_export import (
-    EXPORT_DIR_ENV, EXPORT_KEEP_DEFAULT, EXPORT_KEEP_ENV,
-    TREND_EXPORT_FORMATS, TREND_EXPORT_SCHEMA_VERSION,
-    list_trend_exports, render_trend_export, rotate_trend_export,
+    EXPORT_DIR_ENV,
+    EXPORT_KEEP_DEFAULT,
+    EXPORT_KEEP_ENV,
+    TREND_EXPORT_FORMATS,
+    render_trend_export,
+    rotate_trend_export,
     write_trend_export_file,
 )
 from agent_stack.apps.swarm.doctor_render import render_text
-from agent_stack.apps.swarm.doctor_snapshot import (
-    schema_compatibility, snapshot, validate_snapshot,
-)
+from agent_stack.apps.swarm.doctor_snapshot import snapshot, validate_snapshot
 
 
 # CLI 参数表单一事实源（第六十四批）：薄入口

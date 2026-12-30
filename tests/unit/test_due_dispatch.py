@@ -290,7 +290,8 @@ finally:
     DUE.TASKS.pop("fixture", None)
 
 print("\n[4] 接线证明：推进器得问这张表（上次就是抄漏了这一句）")
-_flow = (ROOT / "scripts" / "flow.py").read_text(encoding="utf-8")
+_flow = ((ROOT / "scripts" / "flow.py").read_text(encoding="utf-8")
+         + (ROOT / "scripts" / "flow_loop.py").read_text(encoding="utf-8"))  # loop 段迁 flow_loop，锚点查拼接
 
 
 def _bodies(src: str) -> dict:

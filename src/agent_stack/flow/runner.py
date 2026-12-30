@@ -404,7 +404,7 @@ def _reconcile_startup_deliveries(store: TopicStore, ctx: "Context") -> None:
         backfilled = run_startup_delivery_reconcile(store, log=ctx.log)
         if backfilled:
             ctx.log(f"  ✉ 启动交付对账：补收 {backfilled} 个缺清单的 closed Topic")
-    except Exception as exc:  # noqa: BLE001  # noqa: swallow
+    except Exception as exc:  # noqa: BLE001  # noqa: swallow（启动交付对账失败已写ctx.log，首个tick的推进不被旁路补偿拖死）
         ctx.log(f"  ! 交付启动对账异常：{type(exc).__name__}: {exc}")
 
 

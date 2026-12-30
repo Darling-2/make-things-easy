@@ -264,7 +264,7 @@ def current(hermes: Path | None = None) -> list[dict]:
         try:
             last_at = (datetime.fromtimestamp(last_ts).strftime("%m-%d %H:%M:%S")
                        if last_ts else "—")
-        except (OSError, ValueError, OverflowError):  # noqa: swallow（同上：坏时间戳显示成"—"，不参与排序）
+        except (OSError, ValueError, OverflowError):  # noqa: swallow（坏时间戳显示成破折号且不参与排序，活动行其余字段照常）
             last_at = "—"
         out.append({
             "agent": prof,

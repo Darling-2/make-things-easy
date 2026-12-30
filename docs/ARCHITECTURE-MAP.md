@@ -58,7 +58,7 @@ contracts → ports → runtime → gateways → agents → flow → apps
 | `flow/quad_contracts.py`、`flow/quad_governance.py` | 跨分支契约协商/导出；树外 Topic Manager 干预队列 |
 | `flow/recovery_policy.py`、`flow/progress_ledger.py`、`flow/context_allocation.py` | 恢复策略、进展账本、上下文分配 |
 | `flow/checker_panel.py`、`flow/holdout_quality.py` | 检查者面板（opt-in）、留出验收质量 |
-| `flow/decision_gate.py` / `decision_gate_approval.py` | 决策 gate 状态机、超时/裁决/工具审批；审批超时、字段、文案与 claim 原语拆在 approval helper |
+| `flow/decision_gate.py` / `decision_gate_approval.py` / `decision_gate_store.py` / `decision_gate_orca.py` | 决策 gate 状态机、超时/裁决/工具审批；审批原语拆在 approval helper，账本段 IO 拆在 store，Orca 接入/回推拆在 orca，主文件再导出保面 |
 | `flow/plan_check.py` / `plan_check_verify.py` | 计划验收命令/占位符/shell 片段质量检查；正则与 shell 解析 helper 拆在 verify 模块 |
 | `contracts/unit_spec.py、contracts/port.py` | typed Unit spec 归一化（deliverable/acceptance/interface/budget/risk/ports） |
 | `flow/unit_tasks.py` | Unit 内 task DAG、wave、write-set 冲突分组 |
@@ -143,7 +143,7 @@ contracts → ports → runtime → gateways → agents → flow → apps
 | `plugins/agent_stack/__init__.py` | 9 个 `stack_*` 工具 |
 | `scripts/agent-gateway.py` | 面向任意系统/agent 的 HTTP 接口（:9300） |
 | `scripts/agent-inbox.py` | 系统外 agent 的信箱命令行（取任务/写结果） |
-| `gateways/external/triggers.py`、`trigger_ledger.py`、`a2a_push.py`、`a2a_client.py`、`a2a_wire.py`、`a2a_guard.py`、`a2a_server.py` | 多触发源 intake、触发账本、A2A 双向推送/客户端、线形状与方言辅助、服务端 JSON-RPC 协议翻译与 URL/SSRF 守卫 |
+| `gateways/external/triggers.py`、`trigger_ledger.py`、`a2a_push.py`、`a2a_client.py`、`a2a_card.py`、`a2a_oauth.py`、`a2a_wire.py`、`a2a_guard.py`、`a2a_server.py` | 多触发源 intake、触发账本、A2A 双向推送/客户端、线形状与方言辅助、服务端 JSON-RPC 协议翻译与 URL/SSRF 守卫 |
 | `apps/a2a_endpoint.py` | A2A 服务端回调接线（外部提交/任务视图/取消/ListTasks、Agent Card 接口地址派生） |
 | `gateways/mcp.py` | MCP 客户端/工具注入（声明式沙箱字段） |
 

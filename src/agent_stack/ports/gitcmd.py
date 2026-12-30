@@ -98,7 +98,7 @@ def config_path(cwd: Path) -> Path | None:
                                    errors="replace").strip()
             base = Path(raw) if os.path.isabs(raw) else gitdir / raw
             return base / "config"
-        except OSError:  # noqa: swallow（同上，git 本身会报错）
+        except OSError:  # noqa: swallow（commondir文件读不到退回gitdir/config，git本身会对坏路径报错）
             return gitdir / "config"
     return gitdir / "config"
 

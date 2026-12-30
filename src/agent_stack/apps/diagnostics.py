@@ -852,7 +852,7 @@ def _dead_letter_evidence(OUT) -> list:
         rows = []
     try:
         dead_metrics = OUT.dead_letter_metrics()
-    except Exception:  # noqa: BLE001（指标读取失败不影响死信告警本身）
+    except Exception:  # noqa: BLE001  # noqa: swallow（指标读取失败不影响死信告警本身）
         dead_metrics = {}
     evidence = [
         _ev(r.get("topic") or "?", r.get("last_error") or "无错误信息")

@@ -217,7 +217,7 @@ def _obs_read_json(path: Path) -> dict:
         # 不再各自写一份 try/except + json.loads。
         obj = PSTATE.JsonState(path.parent).read(path.name, None)
         return obj if isinstance(obj, dict) else {}
-    except Exception:  # noqa: BLE001
+    except Exception:  # noqa: BLE001  # noqa: swallow（观测快照状态文件读坏返回空对象，该数据源本轮缺席）
         return {}
 
 
@@ -320,7 +320,7 @@ def _obs_local_job_entry(topic_dir: Path, tid: str, task: dict,
 def _obs_live_window_hours() -> float:
     try:
         return float(os.environ.get("AGENT_STACK_OBS_WINDOW_H", "6"))
-    except (TypeError, ValueError):  # noqa: swallow（配错就用默认值）
+    except (TypeError, ValueError):  # noqa: swallow（观测窗口环境变量配错退回6小时缺省，快照范围不被坏值放大）
         return 6.0
 
 
@@ -824,7 +824,7 @@ def _obs_db_today_tokens(db: Path, start: float) -> dict:
             rows = conn.execute(
                 "select started_at, input_tokens, output_tokens "
                 "from sessions").fetchmany(5000)
-    except Exception:  # noqa: BLE001
+    except Exception:  # noqa: BLE001  # noqa: swallow（sessions表两种列形都查不到时行集为空，快照其余区块照常）
         rows = []
     finally:
         try:
@@ -858,7 +858,7 @@ def _obs_bridge_tail(home_root: Path, n: int = 40) -> list[str]:
         return []
     try:
         return p.read_text(encoding="utf-8", errors="replace").splitlines()[-n:]
-    except Exception:  # noqa: BLE001
+    except Exception:  # noqa: BLE001  # noqa: swallow（桥日志尾部读不到返回空列表，观测快照少一段日志）
         return []
 
 

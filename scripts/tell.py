@@ -76,7 +76,7 @@ def _running_children() -> int:
         r = PEXEC.run(["ps", "-eo", "args="], timeout=5)
         return sum(1 for ln in (r.out or "").splitlines()
                    if "hermes" in ln and " -z " in ln)
-    except Exception:  # noqa: BLE001  # noqa: swallow（数不出来就不拦）
+    except Exception:  # noqa: BLE001  # noqa: swallow（hermes子进程数数不出来返回0，tell本轮不拦发送）
         return 0
 
 

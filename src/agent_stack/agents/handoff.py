@@ -408,7 +408,7 @@ def summarize(*, role: str, task_id: str, topic: str = "",
     if not via_self and llm is None:
         try:
             from agent_stack.gateways import model as llm  # type: ignore[no-redef]
-        except Exception:
+        except Exception:  # noqa: swallow（模型网关导入失败就走无总结的降级交接，事实包仍在）
             llm = None
     if not via_self and llm is not None:
         obj = _llm_summary(
@@ -447,7 +447,7 @@ def handoff_count(store, topic: str, key: str) -> int:
     st = PSESSION.as_session_store(store)
     try:
         hist = st.history(topic, key)
-    except Exception:  # noqa: BLE001（账本读不到按 0 算：闸不住好过闸死一切）
+    except Exception:  # noqa: BLE001  # noqa: swallow（账本读不到按 0 算：闸不住好过闸死一切）
         return 0
     return sum(1 for h in hist if isinstance(h, dict)
                and h.get("note") == "handoff")

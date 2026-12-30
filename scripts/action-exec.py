@@ -77,7 +77,7 @@ def _loads(text: str, default=None):
 def load_rules() -> dict:
     try:
         return (_loads(RULES.read_text(encoding="utf-8"), {}) or {}).get("actions") or {}
-    except Exception:  # noqa: BLE001
+    except Exception:  # noqa: BLE001  # noqa: swallow（动作规则文件读坏返回空规则集，未声明动作一律不执行）
         return {}
 
 
@@ -339,7 +339,7 @@ def main() -> int:
 
     try:
         plan = _loads(Path(args.plan).read_text(encoding="utf-8"))
-    except Exception as exc:  # noqa: BLE001
+    except Exception as exc:  # noqa: BLE001  # noqa: swallow（计划文件读不出记None，紧接着按非JSON对象报错退出）
         plan = None
     if not isinstance(plan, dict):
         return _fail("计划文件读不出来或不是 JSON 对象")

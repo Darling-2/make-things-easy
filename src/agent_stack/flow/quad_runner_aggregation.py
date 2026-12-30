@@ -6,85 +6,30 @@
 """
 from __future__ import annotations
 
-import hashlib
 import json
-import os
-import sys
-import re
-import time
-import uuid
 from pathlib import Path
 
-from agent_stack.contracts import (
-    TERMINAL_PHASES, FlowAction, InterventionMode, InterventionScope, PausedBy,
-)
-from agent_stack.contracts.unit import QuadPhase, QuadUnit, ScheduleState
-from agent_stack.flow import intake as INTAKE
+from agent_stack.contracts import FlowAction
+from agent_stack.contracts.unit import QuadPhase, QuadUnit
 from agent_stack.flow import quad_decomposition as QD
 from agent_stack.flow import quad_delegation as QDL
-from agent_stack.flow import quad_escalation as QE
 from agent_stack.flow import quad_handoff as QH
-from agent_stack.flow import quad_intervention as QI
 from agent_stack.flow import budget_envelope as BE
-from agent_stack.flow import critical_path as CP
-from agent_stack.flow import planner_evidence as PE
-from agent_stack.flow import planner_investigation as PI
-from agent_stack.flow import evidence_ledger as EL
-from agent_stack.flow import attempt_strategy as AS
-from agent_stack.flow import feedback_render as FR
-from agent_stack.limits import as_bool
-from agent_stack.ports import gitcmd as GITCMD
-from agent_stack.ports import obslog as OBS
-from agent_stack.store.jsonio import atomic_json, atomic_text, read_json
-from agent_stack.store.quad import QuadStore
-from agent_stack.store.topic import TopicPhase, TopicStore, now
 from agent_stack.flow.quad_context import (  # noqa: F401  再导出：既有引用面不变
-    QuadBudgetExceeded, QuadContext, QuadInfra, QuadPauseRequested,
-    _AGG_RESERVED, _DEFAULT_TOPIC_MAX_ACTIVE_WALL_H,
-    _DEFAULT_TOPIC_MAX_CALLS, _DEFAULT_TOPIC_MAX_TOKENS,
-    _EST_LLM_TOKENS, _EST_LLM_WALL_S, _EST_SESSION_TOKENS,
-    _EST_SESSION_WALL_S, _SESSION_ROLES,
-    _budgets, _call_llm, _ensure_running, _extract_usage,
-    _global_budgets, _hard_budget_reason, _limits_unit, _metered,
-    _pause_for_budget, _pause_for_infra, _record_usage, _reserve_call,
-    _remaining_unit_budget, _settle_reservation, _unit_budget_from,
-    _unit_limits, _unit_total_budget, _valid_cap,
+    QuadContext,
+    QuadInfra,
+    QuadPauseRequested,
+    _budgets,
+    _ensure_running,
 )
-from agent_stack.flow.quad_schedule import (  # noqa: F401  再导出：既有引用面不变
-    _preorder, _project_paused, _project_topic, _ready_priority,
-    _refresh_schedule, _safe_refresh,
-)
-from agent_stack.flow.quad_verify_view import (  # noqa: F401  再导出：既有引用面不变（F1 拆分）
-    _cap, _cumulative_diff_text, _phase2_verify, _stage_view, _task_diff_text,
-    _verify_output,
-)
-from agent_stack.flow.quad_human_text import (  # noqa: F401  再导出：既有引用面不变（F1 拆分 2）
-    _HUMAN_BLOCK_CHARS, _HUMAN_BLOCKS_MAX, _HUMAN_SCOPE_SURFACES,
-    _HUMAN_TEXT_CHARS, _governance_text, _human_key_scope,
-    _human_scopes_for_surface, _human_text,
-)
-from agent_stack.flow.quad_verdict_rules import (  # noqa: F401  再导出：既有引用面不变（拆分 4）
-    _annotate_check_verdict,
-    _downgrade_inconsistent_pass,
-    _downgrade_low_scores,
-)
+from agent_stack.flow.quad_human_text import _human_text  # noqa: F401  再导出：既有引用面不变（F1 拆分 2）
 from agent_stack.flow.quad_plan_views import (  # noqa: F401  再导出：既有引用面不变（拆分 3）
-    _brief_text, _ensure_brief, _evidence_entries, _macro_material,
-    _node_dir, _planner_brief_block, _planner_evidence_text, _read_json,
-    _workspace_listing, _write_json, _write_text,
-    _producer_families,
-)
-from agent_stack.flow.quad_delegation_flow import (
-    _build_delegation_specs, _check_delegation_budget,
-    _check_delegation_replacements, _collect_delegation_requests,
-    _commit_delegation_wave, _delegation_wave_payload,
-    _flatten_delegation_children, _record_delegation_created,
-    _recover_delegation_wait, _reject_dynamic_delegation,
-)
-from agent_stack.flow.quad_children_flow import (
-    _attach_child_deliverables, _collect_child_results,
-    _integrate_child_results, _promote_failed_children,
-    _record_partial_delivery,
+    _brief_text,
+    _node_dir,
+    _planner_evidence_text,
+    _read_json,
+    _write_json,
+    _write_text,
 )
 from agent_stack.flow.quad_aggregation_flow import (
     _build_assembler_prompt, _collect_aggregation_manifest,
@@ -92,24 +37,7 @@ from agent_stack.flow.quad_aggregation_flow import (
     _finalize_aggregation_report, _finish_simple_aggregation,
     _verify_aggregation_c3,
 )
-from agent_stack.flow.quad_step_flow import (
-    _execute_ready_wave, _handle_fatal_outcome, _step_apply_pending,
-    _step_prepare_wave, _step_recover_pending, _step_select_ready,
-    _step_terminal_check,
-)
-from agent_stack.flow.quad_rebuttal import (  # noqa: F401  再导出：既有引用面不变（拆分 4）
-    _RESERVED_CONSTRAINT_KEYS, _consume_rebuttal_rulings,
-    _pending_rebuttals, _rebuttal_material_section, _rebuttals_path,
-    _record_rebuttals, _sanitize_child_constraints, _save_pending_rebuttals,
-)
-from agent_stack.flow.quad_checker_material import (  # noqa: F401  再导出：既有引用面不变（拆分 5）
-    _checker_contract_text, _checker_unit_goal, _compact_unit_spec,
-    _context_text,
-)
-from agent_stack.flow.holdout_arbitration import (  # noqa: F401  再导出：既有引用面不变（F1 拆分 3）
-    HOLDOUT_ARBITRATION_JSON, _degrade_holdout, _failed_holdout_indices,
-    _maybe_arbitrate_holdout,
-)
+from agent_stack.flow.quad_checker_material import _context_text  # noqa: F401  再导出：既有引用面不变（拆分 5）
 
 from agent_stack.flow.quad_flow_bridge import QR as _QR
 

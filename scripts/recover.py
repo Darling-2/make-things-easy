@@ -197,7 +197,7 @@ def heal_configs(dry: bool) -> list[str]:
 def _load_counter() -> dict:
     try:
         return json.loads(COUNTER.read_text(encoding="utf-8"))
-    except Exception:  # noqa: BLE001
+    except Exception:  # noqa: BLE001  # noqa: swallow（恢复计数文件读坏按空计数起步，重启恢复流程照常走）
         return {}
 
 

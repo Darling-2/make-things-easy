@@ -55,7 +55,7 @@ def _upstream_usage(hours: int = 24) -> list[dict]:
         ).fetchall()
         c.close()
         return [{"platform": r[0], "label": r[1], "calls": r[2], "ok": r[3] or 0} for r in rows]
-    except Exception:  # noqa: BLE001
+    except Exception:  # noqa: BLE001  # noqa: swallow（api_keys用量查询失败返回空表，观测页该区块留空）
         return []
 
 
@@ -78,7 +78,7 @@ def _read_temperature():
     """读热区温度；平台不支持/读不出返回 None。"""
     try:
         return round(int(Path("/sys/class/thermal/thermal_zone0/temp").read_text()) / 1000, 1)
-    except Exception:  # noqa: BLE001
+    except Exception:  # noqa: BLE001  # noqa: swallow（热区温度读不出返回None，平台不支持时不编造温度）
         return None
 
 
@@ -299,7 +299,7 @@ def _finding_unreliable_impl() -> dict | None:
         sig = ""
         try:
             sig = _H().last_impl_error_signature() or ""
-        except Exception:  # noqa: BLE001
+        except Exception:  # noqa: BLE001  # noqa: swallow（实现错误签名取不到记空串，告警条目本身仍发出）
             sig = ""
         return {
             "id": "implement-unreliable",

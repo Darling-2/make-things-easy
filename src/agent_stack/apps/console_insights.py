@@ -5,15 +5,8 @@
 """
 from __future__ import annotations
 
-import ast
 import json
-import os
-import re
-import threading
 import time
-from concurrent.futures import Future
-from datetime import datetime
-from pathlib import Path
 
 from agent_stack.apps.console_core import (
     _cached,
@@ -31,12 +24,10 @@ from agent_stack.apps.console_delivery import (
     topics,
 )
 from agent_stack import __version__ as _VERSION
-from agent_stack.contracts import PausedBy, TopicPhase
-from agent_stack.runtime.paths import hermes_dir, home, life_dir, stack_root
+from agent_stack.runtime.paths import home, life_dir
 from agent_stack.store.jsonio import read_json
 from agent_stack.store.topic import TopicStore
 from agent_stack.apps.needs_human import needs_human as _needs_human
-from agent_stack.apps.console_blackboard import blackboard_state
 
 
 #: 事件人话标题（2026-11-22 网页端适配）：容器链新增机制的账本事件在
@@ -609,7 +600,7 @@ def metrics() -> str:
     try:
         emit("agent_stack_needs_human", "entries waiting for a human",
              [({}, _needs_human(limit=1).get("count"))])
-    except Exception as exc:  # noqa: swallow（同上）
+    except Exception as exc:  # noqa: swallow（待人工计数读不到时指标行写unreadable，不报假的0）
         out.append(f"# needs_human unreadable: {type(exc).__name__}")
 
     # ④ 设备（来源：平台资源遥测、shutil.disk_usage）

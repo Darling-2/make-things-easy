@@ -127,7 +127,7 @@ def unit_checks() -> None:
               name="plain", kind="webhook",
               slack_slash_commands=("/agent",))))
     check("非 slack 源不声明不误伤",
-          TR.TriggerConfig(name="plain", kind="webhook")
+          TR.TriggerConfig(name="plain", kind="webhook", allow_unsigned=True)
           .slack_slash_commands == ())
     check("命令名缺斜杠拒绝",
           _raises(lambda: _cfg(slack_slash_commands=("agent",))))
@@ -289,7 +289,7 @@ def gateway_checks() -> None:
         cfg_path.write_text(json.dumps({"triggers": [
             _slack_row(slack_slash_commands=["/agent"]),
             _slack_row(name="slack-off"),
-            {"name": "plain-hook", "kind": "webhook"},
+            {"name": "plain-hook", "kind": "webhook", "allow_unsigned": True},
         ]}), encoding="utf-8")
         gw = _load_gateway()
         server = gw.create_server("127.0.0.1", 0, "tkn", verbose=False,

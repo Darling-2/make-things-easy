@@ -395,8 +395,7 @@ class OrcaDriver:
                       false 时状态明示 disabled）
       decision_gate   escalation/question 自动建 decision gate；
                       缺省读环境变量 AGENT_STACK_DECISION_GATE，
-                      默认开（显式 off 才关，与 decision_gate 一致）。
-                      建 gate 只阻塞后续派发等裁决，
+                      默认开（显式 off 关）。建 gate 只阻塞后续派发等裁决，
                       本驱动仍不擅自 approve Orca 侧权限提示。
     """
 

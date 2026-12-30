@@ -39,6 +39,12 @@ otel = ["opentelemetry-sdk", "opentelemetry-exporter-otlp-proto-http"]
 # AGENT_STACK_TOKENIZER=tiktoken 才启用；缺失/未开时字符口径，
 # 核心运行期仍零依赖。
 tokenizer = ["tiktoken"]
+# OpenAI Agents SDK driver（agents/drivers/openai_agents.py）：可选，
+# 显式配置 openai_agents driver 才 import；缺失明确失败不静默换
+# driver。真包 0.30.0 已实测五面形状 + 本地兼容端点真跑
+# （2026-12-30，opt-in tests/unit/test_agents_sdk_real.py）；
+# 旧版形状未验，driver 运行时兼容矩阵兜底明确失败。
+agents = ["openai-agents>=0.30"]
 
 # console entry point 只放 bootstrap，且不叫 agent-stack——
 # 真入口 bin/agent-stack 是 bash，同名会冲突。pip/pipx 装完先跑
@@ -79,6 +85,8 @@ agent_stack = ["README.md"]
   "config/a2a-delegates.example.json",
   "config/hermes-profiles.example.json",
   "config/tool-approval.example.json", "config/triggers.example.json",
+  "config/webhook-proxy.nginx.example.conf",
+  "config/webhook-proxy.caddy.example",
 ]
 "share/agent-stack/config/schemas" = ["config/schemas/runtime.schema.json"]
 "share/agent-stack/roles" = ["roles/*.md"]

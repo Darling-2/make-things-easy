@@ -2,8 +2,17 @@
 
 从 a2a_client 拆出的基础层：统一错误形状 A2AClientError、SSRF/凭据
 重定向硬线（_validate_url / _require_same_origin /
-_require_credential_transport / _validate_push_url）以及不跟随重定向的
-_urlopen。a2a_client 原样 re-export 这些名字，既有调用方与测试不受影响。
+_require_token_origin / _require_credential_transport /
+_validate_push_url）以及不跟随重定向的 _urlopen。a2a_client 原样
+re-export 这些名字，既有调用方与测试不受影响。
+
+OAuth tokenUrl 异 origin（真实 IdP 独立域名，如 Keycloak）默认拒绝；
+只有用户显式把该 origin 列入
+``AGENT_STACK_A2A_OAUTH_TOKEN_ORIGIN_ALLOWLIST``（逗号/空白分隔的
+origin 列表，如 ``https://idp.example.com``，只写 origin 不写路径）
+才放行，且仍须 https（回环 http 除外，供本机联调）。与私网 push
+URL 放宽同先例：安全放宽走显式环境变量，不由远端 card 自报决定
+凭据去向；未列名的 origin 永远收不到 client_secret。
 """
 from __future__ import annotations
 
@@ -19,6 +28,13 @@ PUSH_PRIVATE_URL_ALIASES = (
     "AGENT_STACK_A2A_PUSH_URL_ALLOW_PRIVATE",
     "AGENT_STACK_A2A_ALLOW_LOCAL_PUSH_URLS",
 )
+
+#: OAuth tokenUrl 异 origin allowlist（显式配置才放宽，默认空=只认
+#: 同 origin）。值是逗号/空白分隔的 origin 列表，只接受
+#: scheme://host[:port] 形状（无路径/查询/userinfo、无通配符）；
+#: 条目形状非法 = fail-closed 报错，不静默忽略拼错的放行意图。
+OAUTH_TOKEN_ORIGIN_ALLOWLIST_ENV = \
+    "AGENT_STACK_A2A_OAUTH_TOKEN_ORIGIN_ALLOWLIST"
 
 #: 云元数据端点：任何来源声明指向它都拒绝（SSRF 硬线，用户配置
 #: 的 base_url 也不例外——把凭据/请求发给元数据服务没有合法用途）。
@@ -136,6 +152,74 @@ def _require_same_origin(url: str, reference_url: str, what: str) -> None:
             "自报的异地端点；跨 origin 请改配置 card_url 重新拉卡")
     # 同 origin 但私网：origin 本身是用户配置的 card_url，属显式
     # 本地/LAN 部署，放行；元数据已在 _validate_url 硬拒。
+
+
+def _parse_origin_allowlist(raw: str) -> set[tuple[str, str, int]]:
+    """allowlist 文本 → origin 三元组集合；条目非法 fail-closed。
+
+    只认 origin 形状：https（或回环 http）://host[:port]，路径至多
+    一个 "/"，无 userinfo/查询/片段/通配符。http 非回环条目直接
+    拒绝——列了名也不许明文发 client_secret。
+    """
+    origins: set[tuple[str, str, int]] = set()
+    for entry in raw.replace(",", " ").split():
+        parts = urllib.parse.urlsplit(entry)
+        host = _host_of(parts)
+        try:
+            port = parts.port
+        except ValueError:
+            port = -1
+        bad = (
+            parts.scheme not in ("http", "https") or not host
+            or "*" in host or parts.username or parts.password
+            or parts.path not in ("", "/") or parts.query
+            or parts.fragment or port == -1
+            or (parts.scheme == "http" and not _is_loopback_host(host))
+            or host in _METADATA_HOSTS)
+        if bad:
+            raise A2AClientError(
+                "bad_url",
+                f"{OAUTH_TOKEN_ORIGIN_ALLOWLIST_ENV} 条目非法："
+                f"{entry[:120]!r}（只接受 https://host[:port] origin，"
+                "回环可 http；不写路径/通配符），拒绝按放宽口径发送凭据")
+        origins.add(_origin(entry))
+    return origins
+
+
+def _token_origin_allowlist(env: dict | None = None) -> set:
+    values = os.environ if env is None else env
+    raw = str(values.get(OAUTH_TOKEN_ORIGIN_ALLOWLIST_ENV, "") or "")
+    return _parse_origin_allowlist(raw) if raw.strip() else set()
+
+
+def _require_token_origin(url: str, reference_url: str, what: str,
+                          *, env: dict | None = None) -> None:
+    """OAuth tokenUrl 的 origin 硬线：同 origin，或显式 allowlist。
+
+    默认与 _require_same_origin 一致（异 origin 拒绝，凭据不发往
+    远端自报的异地端点）。放宽只有一条路：用户把 token origin
+    显式列入 AGENT_STACK_A2A_OAUTH_TOKEN_ORIGIN_ALLOWLIST，且该
+    origin 是 https（回环 http 除外）。allowlist 只认精确 origin
+    （scheme+host+port），无通配符；http 非回环列了名也拒绝。
+    reference 为空（手工构造 card）时不做 origin 判定，凭据面
+    另有 https 硬线（_require_credential_transport）。
+    """
+    if not reference_url:
+        return
+    if _origin(url) == _origin(reference_url):
+        return
+    if _origin(url) in _token_origin_allowlist(env):
+        # allowlist 条目本身已保证 https/回环 http；再过一遍凭据
+        # 传输硬线，口径不分叉。
+        _require_credential_transport(url, what)
+        return
+    raise A2AClientError(
+        "bad_url",
+        f"{what} 与 card 来源不同 origin（{url[:120]!r} vs "
+        f"{reference_url[:120]!r}），且其 origin 未列入 "
+        f"{OAUTH_TOKEN_ORIGIN_ALLOWLIST_ENV}，拒绝把凭据发往远端"
+        "自报的异地端点；真实 IdP 独立域名请把 IdP origin "
+        "（https://host[:port]）显式列入该环境变量")
 
 
 def _require_credential_transport(url: str, what: str) -> None:

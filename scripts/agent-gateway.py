@@ -470,7 +470,7 @@ class Handler(BaseHTTPRequestHandler):
         挂公网。description/url 须由部署方经环境变量
         AGENT_STACK_CARD_DESCRIPTION / AGENT_STACK_CARD_URL 提供，
         缺了回 503 明说缺什么，不编造介绍或地址冒充已接入 A2A
-        （任务协议本体未实现，见 agent_card.py docstring）。
+        （任务协议本体 POST /v1/a2a 已挂载，见 a2a_server.py）。
 
         鉴权声明（AGENT_STACK_CARD_SECURITY=bearer/oauth2）只在
         显式配置时发射 securitySchemes+security；声明与本服务

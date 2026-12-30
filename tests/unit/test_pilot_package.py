@@ -23,6 +23,9 @@ def _tasks(n=10):
 
 def _rows(q_pass=8, s_pass=5, n=10, k=3, fake=False, usage_unknown=False,
           q_tok=100000, s_tok=100000):
+    """真实 Q1/S1 行形状：同预算帽、隐藏验收齐全、控制面用量来源、
+    同一 supply_snapshot；Q1 model 是 planner+producer 多值拼接、
+    S1 单值（供给快照一致才是同供给池证据）。"""
     rows = []
     for i in range(n):
         for arm, passed_n, tok in (("Q1", q_pass, q_tok), ("S1", s_pass, s_tok)):
@@ -35,7 +38,18 @@ def _rows(q_pass=8, s_pass=5, n=10, k=3, fake=False, usage_unknown=False,
                     "cache_read": 0, "calls": 5, "censored": False,
                     "fake": fake, "mode": "fake" if fake else "live",
                     "usage_unknown": usage_unknown,
-                    "config_sha": "abc", "family": "parallel_breadth",
+                    "budget_tokens": 300000,
+                    "budget": {"tokens": 300000, "wall_s": 1800.0,
+                               "tool_calls": 200},
+                    "hidden_acceptance_passed": passed,
+                    "model": ("fake-quad" if fake and arm == "Q1" else
+                              "fake-single" if fake else
+                              "plan-m,prod-m" if arm == "Q1" else "prod-m"),
+                    "usage_source": ("fake" if fake else
+                                     "control_plane_meter" if arm == "Q1"
+                                     else "session_meter"),
+                    "supply_snapshot": "fake" if fake else "snap-abc",
+                    "config_sha": "snap-abc", "family": "parallel_breadth",
                     "defects": [], "run_ts": "2026-12-22 00:00:00"})
     return rows
 
@@ -218,6 +232,179 @@ class SuperiorityTests(unittest.TestCase):
         v = EP.pilot_verdict(_rows(q_pass=10, s_pass=1, fake=True))
         self.assertFalse(v["superiority_claim"])
         self.assertTrue(any("口径不满足" in r for r in v["superiority_blockers"]))
+
+
+class AuditUnionTests(unittest.TestCase):
+    """verdict 与 equal_budget_audit 取严合一：审计 withheld 时
+    verdict 不许 go、superiority 不许 true，原因逐条带出。"""
+
+    def test_model_inconsistent_without_snapshot_not_claimable(self):
+        rows = _rows(q_pass=10, s_pass=1)
+        for r in rows:
+            r.pop("supply_snapshot")
+        v = EP.pilot_verdict(rows)
+        self.assertEqual(v["verdict"], "not_claimable", v)
+        self.assertFalse(v["capability_claim"])
+        self.assertFalse(v["superiority_claim"])
+        self.assertTrue(any("model_inconsistent" in b
+                            for b in v["claim_blockers"]), v["claim_blockers"])
+
+    def test_snapshot_drift_not_claimable(self):
+        rows = _rows(q_pass=10, s_pass=1)
+        for r in rows:
+            if r["arm"] == "S1":
+                r["supply_snapshot"] = "snap-other"
+        v = EP.pilot_verdict(rows)
+        self.assertEqual(v["verdict"], "not_claimable", v)
+        self.assertFalse(v["superiority_claim"])
+        self.assertTrue(any("supply_snapshot_inconsistent" in b
+                            for b in v["claim_blockers"]), v["claim_blockers"])
+
+    def test_unknown_model_not_claimable_despite_snapshot(self):
+        rows = _rows(q_pass=10, s_pass=1)
+        for r in rows:
+            if r["arm"] == "S1":
+                r["model"] = "unknown"
+        v = EP.pilot_verdict(rows)
+        self.assertEqual(v["verdict"], "not_claimable", v)
+        self.assertTrue(any("model_unknown" in b
+                            for b in v["claim_blockers"]), v["claim_blockers"])
+
+    def test_self_reported_usage_not_claimable(self):
+        rows = _rows(q_pass=10, s_pass=1)
+        for r in rows:
+            r["usage_source"] = "self_reported"
+        v = EP.pilot_verdict(rows)
+        self.assertEqual(v["verdict"], "not_claimable", v)
+        self.assertFalse(v["superiority_claim"])
+        self.assertTrue(any("usage_source_non_control" in b
+                            for b in v["claim_blockers"]), v["claim_blockers"])
+
+    def test_snapshot_consistent_multimodel_claimable(self):
+        v = EP.pilot_verdict(_rows(q_pass=10, s_pass=1))
+        self.assertTrue(v["capability_claim"], v["claim_blockers"])
+        self.assertTrue(v["equal_budget_audit"]["model_consistent"])
+        self.assertEqual(v["equal_budget_audit"]["supply_snapshots"],
+                         ["snap-abc"])
+
+
+class LivePathWiringTests(unittest.TestCase):
+    """一键 live 路径接线：顶层 budget 保留、双臂矩阵 preflight、
+    S1 预算解析、嵌套 preflight 臂匹配（注入探针，不烧额度）。"""
+
+    def _live_tasks(self, n=2):
+        return [{"id": f"t{i}", "family": "parallel_breadth",
+                 "goal": f"goal {i}",
+                 "hidden_acceptance": "python3 -c 'assert True'",
+                 "setup_files": {}, "budget_tokens": 300000,
+                 "budget_wall_s": 1800, "budget_tool_calls": 200}
+                for i in range(n)]
+
+    def _probes(self):
+        return {
+            "backend_status": lambda role: {"ok": True, "backend": "cli",
+                                            "why": "", "hint": ""},
+            "pick_model": lambda kind: "prod-m",
+            "probe_model": lambda model: True,
+            "token_usage_seam": lambda: {"ok": True, "missing": []},
+        }
+
+    def test_load_tasks_top_level_budget_defaults(self):
+        doc = {"budget": {"tokens": 300000, "wall_s": 1800,
+                          "tool_calls": 200},
+               "tasks": [{"id": "a", "goal": "g"},
+                         {"id": "b", "goal": "g", "budget_wall_s": 60}]}
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "tasks.json"
+            p.write_text(json.dumps(doc), encoding="utf-8")
+            tasks = EP.load_tasks(str(p))
+        self.assertEqual(tasks[0]["budget_tokens"], 300000)
+        self.assertEqual(tasks[0]["budget_wall_s"], 1800)
+        self.assertEqual(tasks[0]["budget_tool_calls"], 200)
+        self.assertEqual(tasks[1]["budget_wall_s"], 60)  # 逐题优先
+
+    def test_run_matrix_live_two_arms_preflight_per_arm(self):
+        specs = []
+
+        def one_fn(spec):
+            specs.append(spec)
+            return {"run_id": f"{spec['task']['id']}-{spec['arm']}",
+                    "task": spec["task"]["id"], "arm": spec["arm"],
+                    "k": spec["k"], "phase": "closed",
+                    "in_tok": 1, "out_tok": 1}
+
+        with tempfile.TemporaryDirectory() as td:
+            out = str(Path(td) / "r.jsonl")
+            summary = EP.run_matrix(
+                self._live_tasks(), ["Q1", "S1"], 1, budget_tokens=None,
+                executor="live", out=out, one_fn=one_fn,
+                log=lambda m: None, preflight_probes=self._probes())
+        self.assertEqual(summary["ran"], 4)
+        self.assertEqual(summary["failed"], 0)
+        self.assertEqual({s["arm"] for s in specs}, {"Q1", "S1"})
+        for s in specs:
+            self.assertEqual(s["preflight"]["arm"], s["arm"])
+            self.assertTrue(s["preflight"]["ok"])
+        # ABBA：同题两臂相邻、逐题翻转
+        self.assertEqual([(s["task"]["id"], s["arm"]) for s in specs],
+                         [("t0", "Q1"), ("t0", "S1"),
+                          ("t1", "S1"), ("t1", "Q1")])
+        self.assertEqual(set(summary["preflight"]), {"Q1", "S1"})
+        self.assertTrue(summary["preflight"]["Q1"]["supply_snapshot"])
+
+    def test_run_matrix_live_rejects_other_arms(self):
+        with tempfile.TemporaryDirectory() as td:
+            with self.assertRaises(EP.LivePreflightError):
+                EP.run_matrix(
+                    self._live_tasks(), ["Q1", "R1"], 1,
+                    budget_tokens=None, executor="live",
+                    out=str(Path(td) / "r.jsonl"),
+                    one_fn=lambda spec: None, log=lambda m: None,
+                    preflight_probes=self._probes())
+
+    def test_pilot_preflight_live_missing_wall_tool_named(self):
+        tasks = self._live_tasks()
+        for t in tasks:
+            t.pop("budget_wall_s")
+            t.pop("budget_tool_calls")
+        with tempfile.TemporaryDirectory() as td:
+            pf = EP.pilot_preflight(
+                tasks, ["Q1", "S1"], 1, budget_tokens=None,
+                executor="live", out=str(Path(td) / "r.jsonl"),
+                repo_root=Path(td), probe=False)
+        self.assertFalse(pf["ok"])
+        self.assertTrue(any("wall_s" in e and "tool_calls" in e
+                            for e in pf["errors"]), pf["errors"])
+
+    def test_gate_live_spec_arm_mismatch_refused(self):
+        from agent_stack.flow.eval_paper_preflight import _gate_live_spec
+        task = self._live_tasks(1)[0]
+        pf = EP.live_preflight([task], arm="Q1", executor="live",
+                               probes=self._probes())
+        self.assertTrue(pf["ok"], pf["problems"])
+        spec = {"task": task, "arm": "S1", "preflight": pf,
+                "budget_wall_s": None, "budget_tool_calls": None}
+        with self.assertRaises(EP.LivePreflightError):
+            _gate_live_spec(spec, task, budget_tokens=None, arm="S1")
+
+    def test_single_fake_row_keeps_task_budget_caps(self):
+        """spec budget_wall_s=None 不得吞掉 task 自带帽（S1 旧 bug）。"""
+        task = {"id": "s1t", "goal": "写报告",
+                "hidden_acceptance": "test -s report.md",
+                "setup_files": {}, "budget_tokens": 300000,
+                "budget_wall_s": 1800, "budget_tool_calls": 200,
+                "acceptance": {"verify_commands": ["test -s report.md"]}}
+        row = EP.run_one({"task": task, "arm": "S1", "k": 1,
+                          "budget_tokens": 300000,
+                          "budget_wall_s": None,
+                          "budget_tool_calls": None,
+                          "executor": "fake",
+                          "repo_root": str(ROOT)})
+        self.assertEqual(row["budget"]["wall_s"], 1800.0)
+        self.assertEqual(row["budget"]["tool_calls"], 200)
+        self.assertEqual(row["budget_tokens"], 300000)
+        self.assertTrue(row["fake"])
+        self.assertFalse(row["capability_claim"])
 
 
 if __name__ == "__main__":

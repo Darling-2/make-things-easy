@@ -510,6 +510,33 @@ def _stop_reason() -> str:
     return str(SHUTDOWN.reason() or "停止")
 
 
+#: Magpie 供给失败后允许直连重试一次的 HTTP 码：鉴权被拒（key 轮换/
+#: 网关开鉴权而本地 key 不对）与网关侧 5xx。429 不在此列——Magpie
+#: 的职责就是 429 休息/退避，错误串带 cool= 交上层候选链换人，
+#: 直连重试会绕开休息语义（既有钉住行为）。400/404 等参数/模型类
+#: 错误直连同模型大概率同错，不重试。EMPTY/TRUNCATED/BAD_BODY 是
+#: 已产生 usage 的响应，重试等于重复花额度，绝不重试。
+_MAGPIE_FAILOVER_HTTP = frozenset({401, 403, 500, 502, 503, 504})
+#: 连接类失败（请求根本没到网关，无 usage）：URLError/连接被拒/DNS。
+#: TimeoutError 不在此列——超时可能上游已处理并计费，重试有重复
+#: 消费风险，交上层候选链处置。
+_MAGPIE_FAILOVER_EXC = ("URLError", "ConnectionError",
+                        "ConnectionRefusedError", "ConnectionResetError",
+                        "gaierror")
+
+
+def _magpie_failover_worthy(out: str) -> bool:
+    """Magpie 这次失败是否值得直连重试一次（白名单，其余一律不）。"""
+    if not isinstance(out, str) or not out.startswith(ERR + " "):
+        return False
+    rest = out[len(ERR) + 1:]
+    m = re.match(r"HTTP (\d{3})\b", rest)
+    if m:
+        return int(m.group(1)) in _MAGPIE_FAILOVER_HTTP
+    return any(rest.startswith(name + ":") or rest.startswith(name + " ")
+               for name in _MAGPIE_FAILOVER_EXC)
+
+
 class Gateway:
     """门面。上层只调 `chat()` / `health()`，不关心供应商是谁。"""
 
@@ -595,9 +622,67 @@ class Gateway:
             timeout or self.default_timeout, temperature, allow_empty,
             agent, kind, probe, session_id=sid, meta=meta,
             via_magpie=via_magpie)
+        if (via_magpie and not probe
+                and supply.get("mode") == "prefer_external"
+                and _magpie_failover_worthy(out)):
+            # 供给 failover 第二档：探活时选了 external、请求时网关
+            # 鉴权被拒/5xx/连不上 → 直连重试一次（prefer_external 的
+            # builtin 本就是保底；external_only 绝不回退——那正是
+            # 「密钥不许落本机」的语义）。结算口径：重试是**新的一次
+            # attempt**，走 direct post 的全部闸（付费/rateplan/
+            # attempt 预算 take()），账本两行（magpie 失败行 +
+            # direct 行）各自结算一次，不重复结算同一次尝试；预算
+            # 已耗尽/到时限则不重试、原样返回 Magpie 错误，不拿
+            # ATTEMPT_BUDGET 盖掉真实故障。直连端点与 Magpie 同
+            # base_url（provider 本身就是 magpie）时不重试同一个
+            # 死端点。429/超时/已产生 usage 的失败不在白名单。
+            out = self._magpie_failover_direct(
+                out, model=model, provider=provider, msgs=msgs,
+                max_tokens=max_tokens,
+                timeout=timeout or self.default_timeout,
+                temperature=temperature, allow_empty=allow_empty,
+                agent=agent, kind=kind, magpie_base=client.base_url)
         if masker is not None and isinstance(out, str):
             # 回包里的占位符还原成原值（tool call 参数/正文都在这里回流）。
             out = masker.unmask_text(out)
+        return out
+
+    def _magpie_failover_direct(self, first_out: str, *, model: str,
+                                provider: str, msgs: list[dict],
+                                max_tokens: int, timeout: int,
+                                temperature: float, allow_empty: bool,
+                                agent: str, kind: str,
+                                magpie_base: str) -> str:
+        """Magpie 供给失败 → 直连重试一次；不满足任一条件原样返回首错。"""
+        if _stop_reason():
+            return first_out
+        try:
+            from .attempts import current as _attempt_current
+            budget = _attempt_current.get()
+        except Exception:  # noqa: BLE001  # noqa: swallow（读不到预算面不拦，direct post 内仍有 take 闸）
+            budget = None
+        if budget is not None and budget.deny_message():
+            return first_out
+        try:
+            direct = client_for(model, provider)
+        except Exception:  # noqa: BLE001  # noqa: swallow（直连解析失败 = 无保底，原样返回首错）
+            return first_out
+        if (str(getattr(direct, "base_url", "") or "").rstrip("/")
+                == str(magpie_base or "").rstrip("/")):
+            return first_out
+        print("magpie supply failed "
+              f"({first_out.splitlines()[0][:120]}); "
+              f"failover direct via {getattr(direct, 'name', '') or 'direct'}",
+              file=sys.stderr)
+        out = direct.post(
+            model, msgs, max_tokens, timeout, temperature, allow_empty,
+            agent, kind, False, session_id="", meta=None,
+            via_magpie=False)
+        if isinstance(out, str) and out.startswith(ERR):
+            # 直连也失败：直连错误在前（上层 _is_down/cool 解析认
+            # 第一个 HTTP 码），Magpie 首错附后留痕，不静默吞。
+            return (f"{out}（magpie 先行失败："
+                    f"{first_out.splitlines()[0][:160]}）")
         return out
 
     def models(self, provider: str = "", timeout: int = 20) -> list[str]:

@@ -119,6 +119,15 @@ def _reverse_refs(root: Path, listed: set[str]) -> list[str]:
         sources += sorted(launchd.glob("*.plist*"))
     for src in sources:
         body = src.read_text(encoding="utf-8", errors="replace")
+        for module in sorted(set(re.findall(
+                r"-m\s+(agent_stack(?:\.[A-Za-z_][A-Za-z0-9_]*)+)", body))):
+            rel = "src/" + module.replace(".", "/") + ".py"
+            if not (root / rel).is_file():
+                problems.append(
+                    f"{src.name} 引用的模块入口不存在：{module}（{rel}）")
+            elif rel not in listed:
+                problems.append(
+                    f"{src.name} 引用未登记模块入口：{module}（{rel}）")
         for rel in sorted(set(_REF_PATH.findall(body))):
             rel = rel.rstrip(".")
             if rel in LOCAL_ONLY_REFS:

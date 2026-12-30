@@ -79,6 +79,9 @@ is_file、`bin/agent-stack` 与 `launchd/` plist、`systemd/` 单元的反向引
 | `scripts/topic.py` | Topic 隔离/任务账本/事件日志 |
 | `scripts/user-activity.py` | 判断人是否在用这台机器 |
 | `scripts/wake.py` | 叫醒空闲推进器（事件驱动） |
+| `src/agent_stack/apps/config_cli.py` | 配置面收口（`agent-stack config`，bin 以 `-m` 调用） |
+| `src/agent_stack/apps/discovery.py` | 本机能力发现矩阵（bin 以 `-m` 调用） |
+| `src/agent_stack/flow/human_actions.py` | 人工干预闭环处置（bin 以 `-m` 调用） |
 
 ## 手动入口（无自动调用方，登记保命）
 

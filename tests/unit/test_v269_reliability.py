@@ -371,6 +371,25 @@ class DrainAndManifestTests(unittest.TestCase):
             self.assertTrue(any("ghost.py" in p and "不存在" in p
                                 for p in problems), problems)
 
+    def test_entrypoint_reverse_module_refs(self):
+        # 负向：bin 以 -m 调用的模块入口未登记/不存在必须红。
+        check = load_script("entrypoint_check", "scripts/entrypoint-check.py")
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            self._entrypoint_fixture(root, ["scripts/ok.py"], {})
+            (root / "bin").mkdir()
+            (root / "src" / "agent_stack" / "apps").mkdir(parents=True)
+            (root / "src" / "agent_stack" / "apps" / "real.py").write_text(
+                "", encoding="utf-8")
+            (root / "bin" / "agent-stack").write_text(
+                "python3 -m agent_stack.apps.real\n"
+                "python3 -m agent_stack.apps.ghost\n", encoding="utf-8")
+            problems = check.check(root)
+            self.assertTrue(any("apps.real" in p and "未登记" in p
+                                for p in problems), problems)
+            self.assertTrue(any("apps.ghost" in p and "不存在" in p
+                                for p in problems), problems)
+
     def test_entrypoint_reverse_launchd_and_manifest_dir(self):
         check = load_script("entrypoint_check", "scripts/entrypoint-check.py")
         with tempfile.TemporaryDirectory() as td:

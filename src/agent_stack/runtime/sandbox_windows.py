@@ -420,7 +420,11 @@ def build_path_plan(
     def add_read(raw: str, what: str, *, is_file: bool = False,
                  required: bool = False, explicit_read: bool = False) -> None:
         path = validate_named_path(raw, wd, what)
-        if any(is_within_path(path, root) for root in protected_roots):
+        # 显式 read_only_paths 即使位于受保护系统根下（例如 CI 的
+        # C:\Windows\Temp 临时脚本目录）也必须落精确 ACE；只有默认
+        # 系统/工具链目录才跳过，避免 C:\Windows / Program Files 整树传播。
+        if (not explicit_read
+                and any(is_within_path(path, root) for root in protected_roots)):
             return
         _add_ancestor_traverse(grants, path)
         if is_file:

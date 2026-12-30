@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import ctypes
 from contextlib import contextmanager
+import hashlib
 import json
 import os
 import re
@@ -686,10 +687,7 @@ def apply_acl(
     for entry in deny_entries:
         path = entry["path"]
         if not Path(path).exists():
-            print(
-                f"[agent-stack-windows] 跳过不存在路径的 ACL：{path}",
-                file=sys.stderr,
-            )
+            _debug(f"跳过不存在路径的 ACL：{path}")
             continue
         try:
             is_dir = Path(path).is_dir()
@@ -697,7 +695,7 @@ def apply_acl(
             is_dir = entry.get("expected_kind") == "dir"
         mask = int(entry.get("mask", WRITE_DENY_MASK))
         hide = bool(mask & FILE_READ_DATA)
-        with _acl_path_lock():
+        with _acl_path_lock(path):
             _debug(f"acl start protected {'hide' if hide else 'readonly'} {path}")
             raw, was_protected = _snapshot_dacl(path)
             _apply_protected_dacl(
@@ -710,10 +708,7 @@ def apply_acl(
     for entry in sorted(grant_entries, key=lambda e: e["path"].lower()):
         path = entry["path"]
         if not Path(path).exists():
-            print(
-                f"[agent-stack-windows] 跳过不存在路径的 ACL：{path}",
-                file=sys.stderr,
-            )
+            _debug(f"跳过不存在路径的 ACL：{path}")
             continue
         try:
             is_dir = Path(path).is_dir()
@@ -730,10 +725,9 @@ def apply_acl(
         if (readonly_grant and not entry.get("required")
                 and is_dir and entry.get("inherit", True)
                 and not _tree_within_limit(path)):
-            print(
-                f"[agent-stack-windows] 跳过超大只读 PATH 树的 ACL 改写"
-                f"（fail-closed，不递归传播）：{path}",
-                file=sys.stderr,
+            _debug(
+                f"跳过超大只读 PATH 树的 ACL 改写"
+                f"（fail-closed，不递归传播）：{path}"
             )
             continue
         inheritance = (
@@ -741,7 +735,7 @@ def apply_acl(
             if is_dir and entry.get("inherit", True)
             else 0
         )
-        with _acl_path_lock():
+        with _acl_path_lock(path):
             access = _explicit_access(sid, mask, GRANT_ACCESS, inheritance)
             _debug(f"acl start grant {path}")
             old_acl, sd = _get_dacl(path)
@@ -776,10 +770,7 @@ def apply_acl(
             )
             if rc != 0:
                 if rc == 5 and readonly_grant:
-                    print(
-                        f"[agent-stack-windows] 跳过无权修改 ACL 的只读路径：{path}",
-                        file=sys.stderr,
-                    )
+                    _debug(f"跳过无权修改 ACL 的只读路径：{path}")
                     continue
                 _raise_win32(rc, f"SetNamedSecurityInfoW({path})")
             applied.append(path)
@@ -1140,13 +1131,15 @@ def _inheritable_std_handle(handle: HANDLE) -> HANDLE:
     return duplicated
 
 
-def _acquire_acl_mutex() -> HANDLE | None:
-    """跨进程串行化 ACL 读-改-写。
+def _acquire_acl_mutex(path: str = "") -> HANDLE | None:
+    """按路径串行化同一条 DACL 的读-改-写。
 
     多个沙箱会话（run-local -j4 / 并行 Unit）会同时修改同一个祖先目录的
     DACL；不加锁时后写者会覆盖先写者刚加的 SID ACE，导致子进程突然
-    Access denied（退出码 0xFFFFFFFF）。锁只包住 ACL 变更段，不包住子进程
-    执行——不同沙箱仍可并行。拿不到锁时告警后继续，不让清理卡死。
+    Access denied（退出码 0xFFFFFFFF）。锁只包住**单条路径**的 ACL 变更段，
+    不同路径可并行；若全局共用一个 mutex，一个慢的继承传播（例如大型
+    只读仓库）会让所有其它沙箱清理排队超过 45s 超时。拿不到锁时告警后
+    继续，不让清理卡死。
     """
     try:
         kernel32 = _api()[2]
@@ -1158,7 +1151,9 @@ def _acquire_acl_mutex() -> HANDLE | None:
         kernel32.ReleaseMutex.argtypes = [HANDLE]
         kernel32.CloseHandle.restype = BOOL
         kernel32.CloseHandle.argtypes = [HANDLE]
-        handle = kernel32.CreateMutexW(None, False, "Local\\agent-stack-acl-mutation-v1")
+        digest = hashlib.sha256(path_key(path).encode("utf-8")).hexdigest()[:32]
+        name = f"Local\\agent-stack-acl-{digest}"
+        handle = kernel32.CreateMutexW(None, False, name)
         if not handle:
             return None
         waited = kernel32.WaitForSingleObject(handle, 180000)
@@ -1186,9 +1181,9 @@ def _release_acl_mutex(handle: HANDLE | None) -> None:
 
 
 @contextmanager
-def _acl_path_lock():
+def _acl_path_lock(path: str = ""):
     """只锁一条路径的 DACL 读-改-写（毫秒级），不锁整轮 apply/树遍历。"""
-    handle = _acquire_acl_mutex()
+    handle = _acquire_acl_mutex(path)
     try:
         yield
     finally:
@@ -1441,7 +1436,7 @@ def run(spec: dict[str, Any], inner: list[str]) -> int:
             restored_paths = set()
             for path, raw, was_protected in protected_restores:
                 try:
-                    with _acl_path_lock():
+                    with _acl_path_lock(path):
                         _restore_dacl(path, raw, was_protected)
                     restored_paths.add(path)
                 except Exception as exc:  # noqa: BLE001（清理失败只告警）
@@ -1453,7 +1448,7 @@ def run(spec: dict[str, Any], inner: list[str]) -> int:
             no_propagate_set = set(no_propagate_paths)
             for path in original_paths:
                 if path in applied_paths and path not in restored_paths:
-                    with _acl_path_lock():
+                    with _acl_path_lock(path):
                         revoke_sid_aces(
                             path, sid,
                             no_propagate=path in no_propagate_set,

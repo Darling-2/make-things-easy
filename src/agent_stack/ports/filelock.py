@@ -14,8 +14,9 @@
 
 Windows 注意
 ------------
-1. 锁区域固定为文件 1 MiB 偏移起的 1 字节（``OVERLAPPED`` 偏移 1 MiB、长度 1）。
-   Windows 允许锁定超出 EOF 的区间，因此**绝不预写任何字节**：早先实现在
+1. 锁区域固定为文件第 0 字节起的 1 字节（``OVERLAPPED`` 偏移 0、长度 1）。
+   实测 Windows 对 EOF 之外的 LockFileEx 区域（如 1 MiB）不与其他进程的
+   同区域锁互斥，故锁偏移必须落在文件内；**绝不预写任何字节**：早先实现在
    空文件上 ``ftruncate`` 补 1 字节 0x00，会让追加式 JSONL（首个 append 打开
    时 size=0）的首行变成 ``\x00{...}``，Windows 上第一条事件/记录被静默
    损坏（demo 的 INIT→MICRO_PLANNING 事件就是这样丢的）。
@@ -42,9 +43,8 @@ _LOCKFILE_EXCLUSIVE_LOCK = 0x00000002
 _LOCKFILE_FAIL_IMMEDIATELY = 0x00000001
 #: 锁区域长度：1 字节。
 _LOCK_REGION_LEN = 1
-#: 锁区域偏移：放在 1 MiB 处（远高于租约/事件文件内容），避免 Windows
-#: 强制字节锁挡住其它句柄读取文件正文（engine.holder 要在持锁期间读 owner）。
-_LOCK_REGION_OFFSET = 1 << 20
+#: 锁区域偏移：固定为 0。Windows LockFileEx 对超出 EOF 的区间不保证互斥。
+_LOCK_REGION_OFFSET = 0
 
 try:  # POSIX
     import fcntl

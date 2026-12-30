@@ -302,13 +302,32 @@ def claim(loop: str, path: Path | None = None, run=_sh):
         return None
     # 先截断再写：上一任司机可能留了更长的内容，直接覆盖会留下尾巴，
     # 而 `holder()` 读到的是"半新半旧"的一行 JSON——那比读不到更糟。
+    payload = json.dumps({"loop": loop, "pid": os.getpid(),
+                          "at": time.strftime("%Y-%m-%d %H:%M:%S")},
+                         ensure_ascii=False)
     fh.truncate(0)
     fh.seek(0)
-    fh.write(json.dumps({"loop": loop, "pid": os.getpid(),
-                         "at": time.strftime("%Y-%m-%d %H:%M:%S")},
-                        ensure_ascii=False))
+    fh.write(payload)
     fh.flush()
+    if os.name == "nt":
+        # Windows 字节锁是强制锁：锁住第 0 字节后，其他句柄读 lease 会
+        # PermissionError。锁仍留在 lease 上（互斥），owner 另写旁路供
+        # holder() 在持锁期间读；未持锁时 holder 仍以 lease 正文为准。
+        try:
+            _lease_owner_path(Path(path) if path else lease_path()).write_text(
+                payload, encoding="utf-8")
+        except OSError:  # noqa: swallow（旁路写失败不改变已经拿到的锁）
+            pass
     return fh
+
+
+def _lease_owner_path(p: Path) -> Path:
+    return p.with_name(p.name + ".owner")
+
+
+def _read_owner(p: Path) -> dict:
+    d = json.loads(p.read_text(encoding="utf-8") or "{}")
+    return d if isinstance(d, dict) else {}
 
 
 def holder(path: Path | None = None) -> dict:
@@ -318,12 +337,16 @@ def holder(path: Path | None = None) -> dict:
     只能把此值作为诊断线索，不能据此判断正在运行的 owner 或安全启动。
     是否拿到锁只以 `claim()` 的结果为准。
     """
+    p = Path(path) if path else lease_path()
     try:
-        p = Path(path) if path else lease_path()
-        d = json.loads(p.read_text(encoding="utf-8") or "{}")
-        return d if isinstance(d, dict) else {}
-    except Exception:  # noqa: BLE001  # noqa: swallow（没有文件/半个 JSON 都算"没人"）
-        return {}
+        return _read_owner(p)
+    except Exception:  # noqa: BLE001
+        if os.name == "nt":
+            try:
+                return _read_owner(_lease_owner_path(p))
+            except Exception:  # noqa: BLE001  # noqa: swallow（旁路也没有=没人）
+                return {}
+        return {}  # noqa: swallow（没有文件/半个 JSON 都算"没人"）
 
 
 #: 看门狗。它自己也"知道该谁开车"（盯推进器的 pidfd、退出就拉），

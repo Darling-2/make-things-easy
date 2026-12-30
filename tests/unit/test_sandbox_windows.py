@@ -195,6 +195,21 @@ class SpecPureTests(unittest.TestCase):
         self.assertEqual(env["TEMP"], r"C:\sandbox-home")
         self.assertEqual(env["USERPROFILE"], r"C:\sandbox-home")
 
+    def test_explicit_read_only_path_under_system_root_is_not_skipped(self):
+        # CI 的 tempfile 可能位于 C:\Windows\Temp；显式 read_only_paths
+        # 不能因祖先在 protected SystemRoot 下被静默丢弃（MCP 脚本会 Errno 13）。
+        env = {"SystemRoot": r"C:\Windows", "windir": r"C:\Windows"}
+        with mock.patch.dict(os.environ, env, clear=False):
+            plan = SW.build_path_plan(
+                wd=r"C:\work", writable_wd=True,
+                read_only_paths=(r"C:\Windows\Temp\mcp-test-abc",),
+                path_dirs=(), toolchain_paths=())
+        by_path = {e["path"].lower(): e for e in plan["grants"]}
+        self.assertIn(r"c:\windows\temp\mcp-test-abc", by_path)
+        entry = by_path[r"c:\windows\temp\mcp-test-abc"]
+        self.assertTrue(entry.get("explicit_read"))
+        self.assertTrue(entry.get("required"))
+
     def test_path_plan_is_precise_and_has_no_wide_trustee(self):
         plan = SW.build_path_plan(
             wd=r"C:\workspace",

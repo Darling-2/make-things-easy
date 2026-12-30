@@ -12,7 +12,7 @@
 **已落地（以代码与闸门为准）**：
 - **引擎**：递归 Quad Unit 树，Unit 九态状态机、C1/C2/E1/C3/C4/F1 独立闸门、自适应委派与探索后重规划、typed spec/handoff/port、子树预算信封与硬预算闸、合并前验绿与失败局部化。
 - **legacy 收口**：legacy unit 引擎与经典 pipeline 的退役模块已物理删除（清单 `scripts/arch-map.py::RETIRED_LEGACY_MODULES` 共 10 项：`unit_runner` / `decompose` / `microfix` / `turnaround` / `budget` / `assembly` / `delivery_gate` / `escalation` / `slots` / `workstream`，其中 v6.86 删除 6 个共 2461 行），arch-map 退役闸防复活；`flow/runner.py` 是推进器入口、`flow/final_review.py` 是现役 F1 终审实现，均非 legacy 模块；legacy Topic 由 intake 显式拒绝，`scripts/legacy-drain.py` 只读观测遗留记录。
-- **安全与外部接入**：三平台原生默认拒绝最小可见沙箱（Linux bwrap / macOS Seatbelt / Windows AppContainer + Job Object；verify 默认无网络；`sandbox: auto` 缺后端即 fail-closed）、冻结区 fail-closed、工具执行审批、决策闸门、护栏裁决、账本轮转、A2A 客户端/服务端与 Agent Card、多触发源（GitHub/Slack/Linear）、MCP client 与工具面审计、OTel 导出/metrics。
+- **安全与外部接入**：三平台原生默认拒绝最小可见沙箱（Linux bwrap / macOS Seatbelt / Windows AppContainer + Job Object；verify 默认无网络；`sandbox: auto` 缺后端即 fail-closed）、冻结区 fail-closed、工具执行审批、决策闸门、护栏裁决、账本轮转、A2A 客户端/服务端与 Agent Card、多触发源（GitHub/Slack/Linear）、MCP client 与工具面审计、OTel traces/metrics/logs 导出。
 - **信任边界批（2026-12-30）**：脱敏单源、非沙箱会话 env 白名单、MCP 分级只升不降、permission gate 禁超时自动批准、坏 limits restrictive、decision gate 默认开、webhook 无签名拒绝、verify 硬黑名单+env 白名单、交付包密钥闸、push 专用凭据+A2A 归属主体化、SSRF 编码拒绝、出站禁重定向、账本 0600（`test_trust_boundary.py` 127 checks）。未证明：通信矩阵/工具审批默认关、sender 凭证化、Windows ACL/.bat。
 - **交互协议（6.87.0）**：QUESTION 提问建 decision gate 且推进默认咨询、裁决答案回注 prompt；route_to 先遣侦察真消费；返工指纹内容键跨轮收敛、objective 反馈合并、checker 跨轮缺陷记忆与 convergence 指标、申辩内容键摘除；子 Unit 层级状态不下沉、动态委派契约 finalize 合并、READY 载荷注入；compact_context 字段级装配；CI 五平台为绿证据。
 - **三平台原生能力（2026-12-30）**：macOS Seatbelt 沙箱、Windows AppContainer + Job Object 沙箱与每会话 overlay 副本、`ops/services.py` 统一用户服务（systemd / launchd / Task Scheduler）、Windows `LockFileEx` 文件锁 / 原生判活与进程树终止 / 真实资源读数、Windows 原生入口 `bin/agent-stack.{py,cmd,ps1}`；`run-local` 不再按平台整文件跳过（仅剩仓库外 Hermes 外部依赖跳过），CI 三平台矩阵 + cross-platform-smoke 实跑；诚实边界见 AGENTS §9。
@@ -76,7 +76,7 @@ contracts → ports → runtime → gateways → agents → flow → apps
 | `gateways/` | 模型供给、消息队列+通信矩阵、外部接入（A2A/triggers/账本轮转）、MCP client 与工具面 |
 | `agents/` | 角色适配、执行壳、驱动（CLI/HTTP/mailbox/API/Orca/Agents SDK）、guardrails、工具审批、注册表发现 |
 | `flow/` | 控制面主体：Quad 引擎、委派、预算、自治双角色、校准、人工干预、decision gate、A2A 委派、交付 |
-| `apps/` | 控制台只读数据层、Swarm 视图投影、swarm doctor、OTel 导出/metrics、发现、config CLI |
+| `apps/` | 控制台只读数据层、Swarm 视图投影、swarm doctor、OTel traces/metrics/logs 导出、发现、config CLI |
 | `store/` | Topic/Quad 持久化（CAS、原子写）、outbox 回执、transcripts、session items |
 | `ops/` | 引擎判定、租约、审计、docscheck、privacy |
 | `core/` + `llm/` + `config.py` + `limits.py` | 执行模板、配置、限额合法域（`config/limits.json` 为值） |
@@ -283,6 +283,15 @@ fetcher/runner 测试）；真实运行数据积累前，提议质量未经检�
   失败计数可见；Prometheus 指标经 `/api/metrics` 导出；阶段转移/
   判定/隔离/intake/autonomy 已接线。OTel gen_ai span 导出
   （`apps/otel_export.py`，确定性 trace/span ID，缺失数据不编造）。
+- OTel logs 导出面（`apps/otel_logs.py`）：把 llm calls、topic attempt/
+  事件、`transcripts/*.jsonl` 审计派生为 OTLP JSON `logRecords`；
+  真实事件时间缺失时省略 `timeUnixNano`，不补当前时间。attempt/事件
+  可复用既有确定性 trace/span；llm calls 仅在 `attempt_id` 能匹配当前
+  topic span 时带 `span_id`，审计仅在能匹配 attempt 或真实 unit 容器
+  span 时带 `span_id`，否则只保留可确定的 topic `trace_id` 或留空。
+  日志面使用纯 stdlib HTTP/JSON，独立 endpoint/headers/超时/重试/
+  ack 与关闭 marker，默认关闭；`AGENT_STACK_OTEL_LOGS_ENDPOINT`、
+  `OTEL_EXPORTER_OTLP_LOGS_ENDPOINT` 或标准通用 endpoint 显式配置才发。
 - 证据环：attempt 账本 → 校准建议/自动调阈；进展账本停滞评估；
   管理者内省指标；探索者外部提议。反馈环已接线（不再是只写账本）。
 - 自进化边界：提议必须经检查者审查才立项；冻结区不可自动落地；
@@ -372,6 +381,15 @@ driver/extras，缺失明确失败不伪造、不静默回退）。逐项：
   `otel_pipeline.py`）：可选 extras 真管线、endpoint 显式配置
   才发、缺 SDK 降级 JSONL；metrics 独立开关、关闭 hook 账本
   派生、marker 分面去重。真 collector 已联调（§8.8）。
+- **OTel logs 导出面**（`apps/otel_logs.py`）：与 traces/metrics 共用
+  认证头解析、超时、有界重试、2xx/partialSuccess ack 与失败语义；
+  collector 宕机、非 2xx 或 OTLP partialSuccess 明确拒绝时返回
+  `failed` 且不写成功 marker，恢复后下次收口重试。关闭 hook 新增
+  `logs_status`/`logs_records` marker 分面；也可用
+  `python -m agent_stack.apps.otel_logs <topic-dir>` 显式导出/
+  `--dry-run` 检查 payload。本地 fake HTTP server 已覆盖 payload
+  形状、trace/span 关联、severity/attributes、真实时间、认证头、
+  失败重试恢复、未启用不发送、配置校验与 marker 去重。
 - **session 上限与真空**（`store/session_items.py`、
   `scripts/session-vacuum.py`）：条数/字节/session 数三上限
   裁剪 + LRU 淘汰留痕；存量库 auto_vacuum 显式 opt-in
@@ -475,7 +493,18 @@ driver/extras，缺失明确失败不伪造、不静默回退）。逐项：
 ## 7. 验证证据
 
 - 测试清单：`tests/unit/` **304** 个 `test_*.py` + `tests/` **75** 个顶层 `test*.py`
-  （2026-12-30 实测，与 [TESTING-INVENTORY.md](TESTING-INVENTORY.md) 及 docscheck 计数闸一致）。
+  （2026-12-30 OTel logs 增量后实测，与 [TESTING-INVENTORY.md](TESTING-INVENTORY.md) 及 docscheck 计数闸一致）。
+- 2026-12-30 OTel logs 增量验证：新增 `tests/unit/test_otel_logs.py`
+  10 项本地 fake HTTP/账本/marker 测试全绿；相关 `test_swarm_otel_pipeline`、
+  `test_swarm_otel_metrics`、`test_swarm_otel_topology`、
+  `test_swarm_otel_console`、`test_swarm_console_deps`、
+  `test_swarm_doctor`、`test_swarm_doctor_deps` 全绿；`lint` 518 文件、
+  `arch-map --check`、`test-architecture`、docscheck、privacy-scan 与
+  entrypoint-check 通过。已跑一次完整 `tests/run-local.py`：379 个测试
+  文件中 377 通过、2 失败、4 跳过；失败为未修改文件
+  `test_sandbox_windows.py`（macOS 临时 POSIX 路径进入 Windows 路径归一化）
+  与 `test_demo.py`（子进程 unittest 输出文案断言），与 OTel logs 改动无
+  文件交集，需主集成方在干净基线/对应平台复核。
 - 深度合并基线（2026-12-30：origin/main #13..#30 + 三平台原生能力 `feat/cross-platform` +
   本地桌面工作台/子智能体式简报/实时会话线）本地 macOS 全量回归：`run-local`
   **378 通过 / 0 失败 / 4 跳过（EXIT=0）**；静态闸：`lint`（519 文件）、
@@ -578,7 +607,9 @@ driver/extras，缺失明确失败不伪造、不静默回退）。逐项：
    （2026-12-30 本机 macOS 实测 80.42%，基线 80.0%，见 TESTING-INVENTORY）；
    仍缺真实 agent pilot 联调。
 6. **观测深度**：事件已落持久化文件跨进程聚合、关键事件默认
-   可见、attempt 带时间戳 OTel 可算真实 start；但 OTel 仍是导出
+   可见、attempt 带时间戳 OTel 可算真实 start；traces/metrics/logs
+   均为显式启用的导出面（logs 从 llm calls、topic 事件与审计派生，
+   缺失真实时间或可验证 trace/span 关联时不补造），但 OTel 仍是导出
    不是实时管线，哈希链无外部锚定（同 uid 整表重算防不住）。
 7. **校准信号单一**：只有成功率差+返工率两路；真实数据积累前
    自动调阈基本不触发。
@@ -620,7 +651,9 @@ driver/extras，缺失明确失败不伪造、不静默回退）。逐项：
    （2026-12-30 otelcol-contrib 0.142.0：traces/metrics
    真到达、账本 trace/span/parent id 与 start/end 保真、
    collector 宕机判 failed 不假报 sent 且不写 marker、恢复
-   重发成功，opt-in `test_otel_real.py`；logs 面未做）。
+   重发成功，opt-in `test_otel_real.py`；logs 面已在本次增量实现
+   纯 stdlib `/v1/logs` 导出与本地 fake collector 测试，但尚未用真实
+   otelcol/外部 collector 联调）。
    其余契约由假 CLI/假模块/本地假服务器/真 HMAC 测试钉
    形状；magpie 探活已带绑定 `key_env` 的 Bearer 鉴权（经
    `config.secret()` 读 env/secrets.env，magpie 未声明时默认

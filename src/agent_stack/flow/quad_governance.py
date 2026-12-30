@@ -120,6 +120,7 @@ def _needs_human(store, topic: str, unit_id: str, reason: str,
              "reason": record["reason"]},
             ensure_ascii=False, sort_keys=True).encode("utf-8")
         ).hexdigest()[:16]
+        from agent_stack.flow.human_decision import build_decision
         js = PSTATE.JsonState(life_dir())
         existing = js.read_lines("needs-human.jsonl", limit=400)
         if not any(str(r.get("sig") or "") == sig and not r.get("resolved")
@@ -133,6 +134,21 @@ def _needs_human(store, topic: str, unit_id: str, reason: str,
                 "needs": "查看 topic 治理请求后处置（恢复/剪枝/归档），"
                          "处理完点已处理",
                 "blocked_by": "quad-governance",
+                "decision": build_decision(
+                    question=f"任务 {topic} 已治理停机，怎么处置？",
+                    options=[
+                        {"id": "recover", "label": "恢复推进",
+                         "effect": "记录你的处置决定；恢复动作在驾驶舱/"
+                                   "控制台对该任务执行，系统不自动重启"},
+                        {"id": "archive", "label": "归档放弃",
+                         "effect": "记录放弃决定并关闭提醒；任务保持"
+                                   "停机状态，不再推进"},
+                        {"id": "keep_stopped", "label": "保持停机",
+                         "effect": "关闭本次提醒，任务维持停机，"
+                                   "之后可再处置"},
+                    ],
+                    default_if_no_decision="任务保持治理停机，"
+                                           "不会自行恢复或推进"),
             })
         record["sig"] = sig
     except Exception:  # noqa: BLE001  # noqa: swallow（全局清单写失败留痕于事件，不伪造已上报）

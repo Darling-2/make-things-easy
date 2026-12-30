@@ -17,10 +17,10 @@
 
 | 文件 | 路由 | 用途 |
 |---|---|---|
-| `console.html` | `/console` | 主控制台（唯一入口）：12 个页签（总览 / 项目 / 交付物 / 全部主题 / 事件 / 诊断 / 执行者 / Swarm 面 / 运行逻辑 / 运行时架构 / 代码分层 / 设置）、真实拓扑、会话介入、交付物、诊断（体检 + 深度追踪）、执行者（现在能不能跑的默认后端/上手判定、内建角色名册与可派性、本机 CLI agent 与声明的后端、可接入的后端类型目录、角色路由、沙箱、MCP 声明、近 24h 调用画像，数据来自 `/api/console/agents`）；只留标记与防闪烁主题引导 |
+| `console.html` | `/console` | 主控制台（唯一入口）：13 个页签（总览 / 项目 / 交付物 / 回执 / 全部主题 / 事件 / 诊断 / 执行者 / Swarm 面 / 运行逻辑 / 运行时架构 / 代码分层 / 设置）、真实拓扑、会话介入、交付物、诊断（体检 + 深度追踪）、执行者（现在能不能跑的默认后端/上手判定、内建角色名册与可派性、本机 CLI agent 与声明的后端、可接入的后端类型目录、角色路由、沙箱、MCP 声明、近 24h 调用画像，数据来自 `/api/console/agents`）；只留标记与防闪烁主题引导 |
 | `console.css`、`console.js` | `/console.css`、`/console.js` | 控制台专属样式/脚本（从 `console.html` 抽出，同源静态文件、零外链；不是三页共享层） |
 | `flow.html` | `/flow` | 子视图：agent 消息拓扑 + 消息流 + 活动流（`/api/flow`、`/api/activity`） |
-| `cockpit.html` | `/cockpit` | 任务驾驶舱（产品线）：待我决定队列 + 任务卡，只消费 `/api/console/cockpit` 投影；与「唯一入口」约定的关系见下 |
+| `cockpit.html` | `/cockpit` | 任务驾驶舱（产品线）：提交目标 + 待我决定队列 + 任务卡 + 最近完成验收，只消费 `/api/console/cockpit` 投影；与「唯一入口」约定的关系见下 |
 | `obs.html` | `/obs` | 子视图：观测台 jobs/对话/工作树 + 限额抽屉（`/api/obs`、`/api/limits`）；`scripts/dash-shot.py` 的单文件快照直接读此文件，勿改名 |
 | `manifest.webmanifest`、`icon-*.png` | 同名路径 | PWA 图标与清单（`start_url=/console`） |
 | `vendor/light-ui/` | `/vendor/light-ui/*` | 本地 vendored UI 组件（含 LICENSE/NOTICE） |
@@ -30,10 +30,13 @@
 已删除，不要恢复成「共享」名义的死文件。新增静态资产先登记进服务脚本
 `STATIC_ROUTES` 白名单（精确路由，不给目录遍历），再同步本表。
 
-`/cockpit` 已接入控制台导航（「观察」组）与总览 `ov-human` 待办卡，
-不再隐形；它仍消费 `TaskCockpit v1` 投影，页面独立存在。**是否升为默认入口**
-（`/` 与 PWA `start_url` 改指它，console 降为运维下钻）或折进 console 总览，
-仍待后续产品拍板。
+`/cockpit` 已接入控制台导航（「观察」组）与总览待办卡，不再隐形；
+2026-12-30 产品四批后它已是完整产品面（提交/暂停/恢复/补要求/
+验收打回/决策裁决齐全），console 总览 hero 与待办卡改渲染同一份
+cockpit 投影摘要（同源，不再两套口径）。**是否升为默认入口**
+（`/` 与 PWA `start_url` 改指它，console 降为运维下钻）或折进
+console 总览，仍待用户拍板——两边完整度对比见
+docs/PRODUCT_UX_ZH.md「未完成」段。
 
 ## 服务方式
 

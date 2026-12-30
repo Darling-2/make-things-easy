@@ -1,24 +1,15 @@
-"""结构化决策请求 —— needs-human 从自由文本升级为决策 schema。
+"""结构化决策请求 —— 人工 ask 入口（形状在 flow.human_decision）。
 
-现状问题（2026-12-22 产品审计）：needs-human 条目是自由文本
-problem/reason/needs，人看到的是「有问题」而不是「请决定」：
-没有明确问题、没有选项与后果、没有不决定的默认结果、没有
-截止。驾驶舱只能事后翻译，翻译质量取决于原文怎么写。
+schema 与校验的单一事实源在 ``flow/human_decision.py``：
+系统写者（discovery/quad_governance/decision_gate 镜像等）
+在 flow 层，不能 import apps，形状必须下沉。本模块只留
+人工入口：``decision_row`` 构造整行、``ask`` 落账。
 
-schema（行内 ``decision`` 字段，旧行无此字段照常兼容）::
-
-    decision: {
-      question: str,                 # 请人决定的那一句话
-      options: [{label, effect}],    # 每个选项选了会发生什么
-      default_if_no_decision: str,   # 不决定时系统保持什么状态
-      deadline: str | null,          # 未知写 null，不编
-    }
-
-写者纪律：``decision_row`` 是唯一推荐构造入口——question 与
-至少一个带 effect 的 option 必填，缺失构造即抛（与 UserError
-next_cmd 同纪律）。``ask`` 把结构化行写进 needs-human 账本，
-sig 由内容确定性生成，重复 ask 同一问题幂等不重复刷屏。
-驾驶舱投影优先用结构化字段，旧自由文本行走翻译兜底。
+落账纪律（批3 加固）：走 JsonState.update_lines 的 flock
+读改写事务——此前直接 open append，与 human_actions 的
+整表重写并发时会被 replace 覆盖、静默丢待办；行带
+first_seen（等待时长有据）；topic 给定时校验存在，
+不存在直接 UserError，不给不存在的任务挂待决。
 """
 
 from __future__ import annotations
@@ -29,27 +20,9 @@ from datetime import datetime
 from pathlib import Path
 
 from agent_stack.apps.user_error import UserError
+from agent_stack.flow.human_decision import build_decision, validate_decision
 
-
-def validate_decision(decision: object) -> list[str]:
-    """返回违规清单（空=合法）。读者宽容、写者从严。"""
-    if not isinstance(decision, dict):
-        return ["decision 不是对象"]
-    problems = []
-    if not str(decision.get("question") or "").strip():
-        problems.append("decision.question 为空")
-    options = decision.get("options")
-    if not isinstance(options, list) or not options:
-        problems.append("decision.options 为空")
-    else:
-        for i, opt in enumerate(options):
-            if not isinstance(opt, dict) \
-                    or not str(opt.get("label") or "").strip() \
-                    or not str(opt.get("effect") or "").strip():
-                problems.append(f"decision.options[{i}] 缺 label/effect")
-    if not str(decision.get("default_if_no_decision") or "").strip():
-        problems.append("decision.default_if_no_decision 为空")
-    return problems
+__all__ = ["validate_decision", "decision_row", "ask"]
 
 
 def decision_row(*, question: str, options: list[dict],
@@ -57,52 +30,63 @@ def decision_row(*, question: str, options: list[dict],
                  problem: str = "", deadline: str | None = None,
                  who: str = "system") -> dict:
     """构造一条结构化 needs-human 行；不合法直接抛，不落坏账。"""
-    decision = {
-        "question": str(question or "").strip(),
-        "options": [{"label": str(o.get("label") or "").strip(),
-                     "effect": str(o.get("effect") or "").strip()}
-                    for o in options or []],
-        "default_if_no_decision": str(default_if_no_decision or "").strip(),
-        "deadline": deadline,
-    }
-    problems = validate_decision(decision)
-    if problems:
+    try:
+        decision = build_decision(
+            question=question, options=options,
+            default_if_no_decision=default_if_no_decision,
+            deadline=deadline)
+    except ValueError as exc:
         raise UserError(
             code="usage", what="决策请求不完整，未写入",
-            why="; ".join(problems),
+            why=str(exc),
             next_cmd='python3 scripts/flow.py ask <任务> '
                      '--question "<请决定的问题>" '
-                     '--option "<选项>:<后果>"')
+                     '--option "<选项>:<后果>"') from exc
     sig = hashlib.sha256(json.dumps(
         {"topic": topic, "question": decision["question"]},
         ensure_ascii=False, sort_keys=True).encode("utf-8")).hexdigest()[:16]
+    at = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     return {
         "sig": sig, "topic": topic, "kind": "decision",
         "problem": str(problem or decision["question"])[:500],
         "needs": decision["question"][:500],
-        "by": who, "at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+        "by": who, "at": at, "first_seen": at,
         "decision": decision,
     }
 
 
-def ask(life: Path, **kwargs) -> dict:
-    """把结构化决策请求写入 needs-human 账本（同 sig 幂等）。"""
+def ask(life: Path, *, store=None, **kwargs) -> dict:
+    """把结构化决策请求写入 needs-human 账本（同 sig 幂等）。
+
+    topic 非空时校验任务存在（store 可注入供测试）；不存在
+    抛 UserError not_found，不落账。
+    """
     row = decision_row(**kwargs)
+    topic = str(row.get("topic") or "").strip()
+    if topic:
+        if store is None:
+            from agent_stack.store.topic import TopicStore
+            store = TopicStore()
+        if not store.exists(topic):
+            raise UserError(
+                code="not_found", what=f"任务 {topic} 不存在",
+                why="决策请求挂在不存在的任务上，人点了也无处生效",
+                next_cmd="python3 scripts/flow.py cockpit")
+    from agent_stack.ports import state as PSTATE
     life = Path(life)
     life.mkdir(parents=True, exist_ok=True)
-    path = life / "needs-human.jsonl"
-    existing = []
-    try:
-        existing = [json.loads(ln) for ln in
-                    path.read_text(encoding="utf-8").splitlines()
-                    if ln.strip()]
-    except (OSError, ValueError):  # noqa: swallow（账本不存在/坏行时按空账处理，ask 仍可写）
-        existing = []
-    if any(isinstance(r, dict) and r.get("sig") == row["sig"]
-           and not r.get("resolved") for r in existing):
+    outcome = {"result": "asked"}
+
+    def mut(rows):
+        if any(isinstance(r, dict) and r.get("sig") == row["sig"]
+               and not r.get("resolved") for r in rows):
+            outcome["result"] = "already"
+            return None  # 不写：同问题已在队列，不重复刷屏
+        return [*rows, row]
+
+    PSTATE.JsonState(life).update_lines("needs-human.jsonl", mut)
+    if outcome["result"] == "already":
         return {"ok": True, "result": "already", "sig": row["sig"],
                 "note": "同一决策请求已在待决定队列，不重复刷屏"}
-    with open(path, "a", encoding="utf-8") as fh:
-        fh.write(json.dumps(row, ensure_ascii=False) + "\n")
     return {"ok": True, "result": "asked", "sig": row["sig"],
             "question": row["decision"]["question"]}

@@ -652,7 +652,7 @@ try:
     _pulse304_code, _pulse304_h, _pulse304_body = req(f"/api/console/pulse?t={TOKEN}",
                                                       {"If-None-Match": _pulse_etag or ""})
     check("轻量心跳形状与 304", _pulse_code == 200
-          and set(_pulse) == {"engine", "services"}
+          and set(_pulse) == {"engine", "services", "labels"}
           and _pulse304_code == 304 and _pulse304_body == b""
           and _pulse304_h.get("ETag") == _pulse_etag, str(_pulse_code))
     c400, _h400, _b400 = post(f"/api/console/action?t={TOKEN}", [])

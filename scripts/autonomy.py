@@ -36,6 +36,10 @@ def _print_evolution(as_json: bool) -> int:
         print(json.dumps(s, ensure_ascii=False, indent=1))
     else:
         print(f"进化账本：共 {s['total']} 条提案 {s['counts']}")
+        diag0 = s.get("diagnostics") or {}
+        if diag0.get("verification") or diag0.get("verification_due"):
+            print(f"兑现验证：{diag0.get('verification')}，"
+                  f"窗满待判 {diag0.get('verification_due')} 条")
         diag = s.get("diagnostics") or {}
         for stalled in diag.get("stalled_in_flight") or []:
             print(f"在飞停滞：{stalled['id']} → {stalled['topic']}"

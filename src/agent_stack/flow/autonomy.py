@@ -733,6 +733,25 @@ def _seed_list_line(label: str, value) -> str:
     return f"\n{label}：{'；'.join(value or [])}"
 
 
+def _experiment_seed_text(p: dict) -> str:
+    exp = p.get("experiment") or {}
+    if not exp.get("metric"):
+        return ""
+    return (f"假设「{exp.get('hypothesis') or '见预期收益'}」；"
+            f"主指标 {exp['metric']}（{exp.get('direction')}），"
+            f"观察窗 {exp.get('window_days') or 7} 天后系统自动"
+            "判定兑现——验收标准必须与该指标对齐，不许用"
+            "无关指标冒充收益")
+
+
+def _risk_seed_text(p: dict) -> str:
+    grade = p.get("risk_grade") or ""
+    if grade == "guarded":
+        return ("guarded（触及 src/scripts/config 或路径不明）："
+                "验收必须含负向测试与回滚路径，改坏了要能自恢复")
+    return grade
+
+
 def _proposal_seed(p: dict) -> tuple[str, str, str, str]:
     src = str(p.get("source") or "explorer")
     srcs = "；".join(str(x.get("url") or "") for x in
@@ -758,6 +777,11 @@ def _proposal_seed(p: dict) -> tuple[str, str, str, str]:
         + _seed_list_line("备选方案", p.get("alternatives"))
         + _seed_list_line("预计触及路径", p.get("touched_paths"))
         + _seed_list_line("新维度", p.get("new_dimensions"))
+        + _seed_line("实验契约", _experiment_seed_text(p))
+        + _seed_line("风险分级", _risk_seed_text(p))
+        + _seed_line("谱系", (f"父提案 {p.get('parent_id')} 的变体："
+                              f"{p.get('variant_note')}"
+                              if p.get("parent_id") else ""))
         + completeness
         + "\n请核实这条提议：它是否真的成立、有没有更简单的做法、"
           "会不会弄坏现有系统。落地统一经 Quad intake；"
@@ -966,6 +990,15 @@ def _discover_personal(store: TopicStore, DISC,
     # needs-human 请示。账读 autonomy.jsonl，不新增 state 键。
     if not _personal_due():
         return None
+    # 个人探索不限频是用户口径，但不能饿死提案队列：有合格
+    # 待选提案时本轮先消费队列，personal 下轮再跑。
+    try:
+        backlog = int((_evolution().summary().get("diagnostics")
+                       or {}).get("eligible_pending") or 0)
+    except Exception:  # noqa: BLE001  # noqa: swallow（账本读不到不挡 personal）
+        backlog = 0
+    if backlog:
+        return None
     pseed = DISC.personal_seed(log=log)
     if not pseed:
         return None
@@ -1012,7 +1045,8 @@ def _proposal_feedback(r) -> str:
     return ""
 
 
-def _record_proposal_outcome(r, pid: str, ok: bool, topic: str) -> None:
+def _record_proposal_outcome(r, pid: str, ok: bool, topic: str,
+                             store=None) -> None:
     if not pid:
         return
     # 进化账本：discovery 审查结论落账（通过→selected，
@@ -1020,7 +1054,21 @@ def _record_proposal_outcome(r, pid: str, ok: bool, topic: str) -> None:
     # 半程账且会被截尾挤掉，结局更无人回写（见 evolution.py）。
     EV = _evolution()
     if ok and topic:
-        EV.mark_selected(pid, topic)
+        # 立项即钉实验契约：基线以此刻内部指标实测为准，
+        # 落地后观察窗满由 verify_landed 对照判定兑现。
+        experiment = None
+        try:
+            from agent_stack.flow import autonomy_roles as _AR
+            from agent_stack.flow.evolution_experiment import (
+                derive_experiment)
+            row = next((p for p in EV.proposals()
+                        if p["id"] == pid), {})
+            metrics = _AR.collect_internal_metrics(
+                store, stack_root=_stack()) if store else {}
+            experiment = derive_experiment(row, metrics)
+        except Exception:  # noqa: BLE001  # noqa: swallow（实验派生失败不挡立项，fitness 按未验证封顶）
+            experiment = None
+        EV.mark_selected(pid, topic, experiment=experiment)
         return
     # 否决理由全文回流：r.note 常为空/一句话，检查者结构化
     # 反馈在 loop.verdict 里——只记 note 等于把理由丢掉，
@@ -1073,8 +1121,17 @@ def discover_tick(store: TopicStore, *, log=None) -> dict:
         # 立项时把"这条 topic 来自哪个种子来源"记进 state：
         # 交付时 note_integrated 靠它做来源归因（哪条线真的在产出）。
         st = _remember_topic_source(topic, source)
-    _mark_proposal_used(st, pid, topic, ok)
-    _record_proposal_outcome(r, pid, ok, topic)
+    # INFRA/STOPPED 不是提案被否：上游 429/重启把好提案写成
+    # evaluation_failed + 30 天冷却，等于一次故障钉死一个月
+    # 还污染战绩。提案保持 proposed，下轮重试；只记流水。
+    outcome = str(getattr(getattr(r, "loop", None), "outcome", "") or "")
+    if pid and not ok and outcome in ("infra", "stopped"):
+        log(f"  · 探索未判（{outcome}）：提案 {pid} 保持待选，下轮重试")
+        _log_row({"kind": "discover_infra", "source": source,
+                  "proposal": pid, "outcome": outcome})
+    else:
+        _mark_proposal_used(st, pid, topic, ok)
+        _record_proposal_outcome(r, pid, ok, topic, store=store)
     if pid and ok and topic:
         _mark_lineage_selected(pid, topic, source, log)
     if tried_topic:
@@ -1181,13 +1238,51 @@ def reconcile_evolution(store: TopicStore, *, log=None) -> dict:
             origin = (Origin.MANAGER.value if src == "manager"
                       else Origin.AUTONOMOUS.value)
             note_integrated(store, row["topic"], origin=origin)
-    if out["count"] or expired:
+    # 兑现验证清扫：landed 观察窗满 → 对照当前指标判
+    # confirmed/regressed/inconclusive。regressed 不只记账：
+    # 自动生成回滚/修复提案入队（带验证证据），经同一条
+    # discovery 检查链立项——自进化搞坏了自己，自己收拾。
+    verified = {"judged": [], "regressed": [], "count": 0}
+    try:
+        if EV.verification_due():
+            from agent_stack.flow import autonomy_roles as _AR
+            metrics = _AR.collect_internal_metrics(
+                store, stack_root=_stack())
+            verified = EV.verify_landed(metrics, log=log)
+            for bad in verified["regressed"]:
+                ver = bad.get("verification") or {}
+                rollback = {
+                    "id": f"rollback-{bad['id']}",
+                    "source": "manager", "author": "manager",
+                    "origin_kind": "internal",
+                    "problem": (f"已落地提案「{str(bad.get('problem') or '')[:80]}」"
+                                f"兑现验证 regressed：{ver.get('detail')}"),
+                    "proposal": ("复盘该变更的实际影响，回滚或修复引入的"
+                                 "退化，并补负向测试防止同类回归"),
+                    "evidence": [f"verification={ver}",
+                                 f"topic={bad.get('topic')}"],
+                    "root_cause": "落地变更未兑现预期收益且指标显著恶化",
+                    "expected_benefit": "指标回到落地前基线或更好",
+                    "cost": "medium",
+                    "risks": ["指标恶化可能含任务结构变化，需分 gate 核对"],
+                    "theme": bad.get("theme") or "reliability",
+                    "analyzer": "deterministic",
+                    "experiment": bad.get("experiment") or {},
+                    "parent_id": bad["id"],
+                    "variant_note": "兑现验证 regressed 后的回滚/修复变体",
+                }
+                EV.record_proposals([rollback])
+                log(f"  · 回归提案入队：rollback-{bad['id']}")
+    except Exception as exc:  # noqa: BLE001  # noqa: swallow（验证清扫失败下一轮再来，不挡对账）
+        log(f"  ! 兑现验证失败：{type(exc).__name__}: {exc}")
+    if out["count"] or expired or verified["count"]:
         st = load_state()
         _sync_proposals(st)
         _save(st)
         _log_row({"kind": "evolution_reconcile",
-                  "reconciled": out["reconciled"], "expired": expired})
-    return {**out, "expired": expired}
+                  "reconciled": out["reconciled"], "expired": expired,
+                  "verified": verified["judged"]})
+    return {**out, "expired": expired, "verified": verified["judged"]}
 
 
 # ── 主入口 ──────────────────────────────────────────────────
@@ -1296,15 +1391,36 @@ def _tick_quota(cfg: dict, st: dict, count_key: str, cap_key: str) -> bool:
     return not cap or int(st.get(count_key) or 0) < cap
 
 
-def _tick_pick_kind(cfg: dict, st: dict) -> str:
-    if _tick_due(cfg, st, "last_manager_at", "manager_every_s") and \
-            _tick_quota(cfg, st, "manager_count_today",
-                        "manager_max_per_day"):
+def _tick_pick_kind(cfg: dict, st: dict, *, backlog: int = 0) -> str:
+    """选本轮角色。backlog = 进化账本里合格待选提案数。
+
+    此前顺序 manager > explorer > discover，而默认节律
+    interval_s == explorer_every_s == 3600、explorer 配额与
+    每日总配额同为 12：每轮 tick explorer 必然到期且配额
+    必然够，discover（唯一消费提案立项的轮次）结构性永不
+    发生——闭环只产提案、不落地，调度饿死。
+
+    现在 backlog 感知：有合格提案待消费时 discover 优先于
+    explorer（先消费再生产，队列不堆积）；backlog 堆积
+    （>=3）时 discover 甚至优先于 manager（manager 也产
+    提案，堆积时先排水；其 calibration 随下轮 manager 补）。
+    无 backlog 时保持 manager > explorer > discover 轮换。
+    """
+    manager_due = _tick_due(cfg, st, "last_manager_at",
+                            "manager_every_s") and \
+        _tick_quota(cfg, st, "manager_count_today",
+                    "manager_max_per_day")
+    explorer_due = "explorer_every_s" in cfg and \
+        _tick_due(cfg, st, "last_explorer_at", "explorer_every_s") and \
+        _tick_quota(cfg, st, "explorer_count_today",
+                    "explorer_max_per_day")
+    if backlog >= 3:
+        return "discover"
+    if manager_due:
         return "manager"
-    if "explorer_every_s" in cfg and \
-            _tick_due(cfg, st, "last_explorer_at", "explorer_every_s") and \
-            _tick_quota(cfg, st, "explorer_count_today",
-                        "explorer_max_per_day"):
+    if backlog >= 1:
+        return "discover"
+    if explorer_due:
         return "explorer"
     return "discover"
 
@@ -1420,10 +1536,15 @@ def tick(*, store: TopicStore | None = None, force: bool = False,
         if skip is not None:
             return skip
 
-        # 双角色各自节奏与每日配额：管理者向内（稀疏）、探索者向外
-        # （高强度）、discover 立项消费提议队列。到期且未超配额者先跑；
-        # 都不到期时跑 discover 消费已有提议。
-        kind = _tick_pick_kind(cfg, st)
+        # 双角色各自节奏与每日配额 + backlog 感知（见
+        # _tick_pick_kind：有合格提案待消费时先立项再生产，
+        # 否则默认节律下 discover 结构性饿死）。
+        try:
+            backlog = int((_evolution().summary().get("diagnostics")
+                           or {}).get("eligible_pending") or 0)
+        except Exception:  # noqa: BLE001  # noqa: swallow（账本读不到按无 backlog 调度，不挡自主线）
+            backlog = 0
+        kind = _tick_pick_kind(cfg, st, backlog=backlog)
         out = _tick_run_kind(kind, store, log)
         _tick_record_result(store, kind, out)
         _tick_emit_events(kind, out)

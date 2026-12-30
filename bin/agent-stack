@@ -1468,173 +1468,7 @@ cmd_tiers() {
 }
 
 # ─────────────────────────── tasks ───────────────────────────
-cmd_tasks() {
-  hdr "任务与 Unit"
-  # 同时读 legacy ~/topics/*/ledger.json 与 Quad topic（meta.json +
-  # nodes/*/unit.json）：Quad 没有 ledger.json，旧读法把真实完成/失败的
-  # Quad topic 全过滤掉，只剩空账本提示。
-  python3 - <<'PY'
-import json
-import pathlib
-from datetime import datetime
-
-from agent_stack.runtime.paths import topics_dir
-
-root = topics_dir()
-if not root.is_dir():
-    print("  （还没有任何 topic）")
-    raise SystemExit(0)
-
-rows = []
-for d in sorted(root.iterdir()):
-    if not d.is_dir():
-        continue
-    meta_path = d / "meta.json"
-    meta = {}
-    if meta_path.is_file():
-        try:
-            meta = json.loads(meta_path.read_text(encoding="utf-8")) or {}
-        except Exception:  # noqa: BLE001
-            meta = {}
-    if str(meta.get("engine_version") or "") == "quad_step_v1":
-        units = []
-        for p in sorted((d / "nodes").glob("*/unit.json")):
-            try:
-                u = json.loads(p.read_text(encoding="utf-8"))
-            except Exception:  # noqa: BLE001
-                continue
-            if isinstance(u, dict):
-                units.append(u)
-        active = [u for u in units
-                  if str(u.get("control_state") or "") != "retired"
-                  and not str(u.get("superseded_by") or "")]
-        done = sum(1 for u in active
-                   if str(u.get("phase") or "") == "COMPLETED")
-        fail = sum(1 for u in active if str(u.get("phase") or "") == "FAILED")
-        pend = max(0, len(active) - done - fail)
-        root_id = str(meta.get("unit_id") or meta.get("root_topic_id") or "")
-        root_unit = next((u for u in units
-                          if str(u.get("unit_id") or "") == root_id), None)
-        phase = str(meta.get("phase") or "?")
-        outcome = str(meta.get("terminal_outcome") or "")
-        root_phase = str((root_unit or {}).get("phase") or "")
-        paused = (bool(meta.get("paused")) or phase in ("paused", "pausing")
-                  or bool(meta.get("paused_by")))
-        if paused:
-            state = "paused"
-        elif phase in ("closed", "failed"):
-            state = f"{phase}/{outcome or root_phase or '?'}"
-        else:
-            state = f"{phase}/{root_phase or '?'}"
-        mtimes = []
-        for p in [meta_path, *((d / "nodes").glob("*/unit.json")),
-                  *((d / "nodes").glob("*/events.jsonl"))]:
-            try:
-                mtimes.append(p.stat().st_mtime)
-            except OSError:
-                pass
-        last = (datetime.fromtimestamp(max(mtimes)).strftime("%Y-%m-%d %H:%M")
-                if mtimes else "—")
-        rows.append(f"  {d.name:<22} Quad {state:<22} Unit 共 {len(active)}"
-                    f" / 完成 {done} / 进行中 {pend} / 失败 {fail}   最近 {last}")
-        continue
-    led = d / "ledger.json"
-    if not led.is_file():
-        continue
-    try:
-        tasks = (json.loads(led.read_text(encoding="utf-8")) or {}).get("tasks") or {}
-    except Exception:  # noqa: BLE001
-        continue
-    states = [str(v.get("state") or "") for v in tasks.values()]
-    pend = sum(1 for s in states if s == "pending")
-    run = sum(1 for s in states if s == "running")
-    done = sum(1 for s in states if s == "succeeded")
-    fail = sum(1 for s in states if s.startswith("failed"))
-    last = max([str(v.get("updated_at") or "") for v in tasks.values()] or [""])
-    rows.append(f"  {d.name:<22} 待办 {pend} / 进行中 {run} / 已完成 {done}"
-                f" / 失败 {fail}   最近 {last[:16] or '—'}")
-
-if not rows:
-    print("  （还没有任何 topic 账本）")
-    raise SystemExit(0)
-
-for row in rows:
-    print(row)
-PY
-  echo
-  echo "  某个项目的详情: agent-stack topic status <topic>"
-  echo "  Quad 交付结果:  agent-stack result <topic>"
-  echo "  自主推进器:     agent-stack loop status（司机是谁由 systemd/launchd 状态决定）"
-}
-
 # ─────────────────────────── keys ───────────────────────────
-cmd_keys() {
-  case "${1:-list}" in
-    list|"")
-      AGENT_STACK_KEYS_TEMPLATE="$STACK_NATIVE/config/stack.env.example" python3 - <<'PY'
-import os
-import re
-from pathlib import Path
-
-from agent_stack import config as C
-
-names: list[str] = []
-template = Path(os.environ.get("AGENT_STACK_KEYS_TEMPLATE", ""))
-if template.is_file():
-    for line in template.read_text(encoding="utf-8", errors="replace").splitlines():
-        m = re.match(r"^\s*([A-Z][A-Z0-9_]*)\s*=", line)
-        if m and m.group(1) not in names:
-            names.append(m.group(1))
-# 模型供应商声明的 key_env 可能不在模板里：补进来，避免“有密钥却列表看不见”。
-try:
-    import json
-    providers = json.loads((C.CONFIG / "providers.json").read_text(encoding="utf-8"))
-    for row in (providers.get("providers") or {}).values():
-        key_env = str((row or {}).get("key_env") or "").strip()
-        if key_env and key_env not in names:
-            names.append(key_env)
-except Exception:
-    pass
-
-print("上游/平台密钥（只报是否已配置，不打印密钥值）")
-configured = 0
-for name in names:
-    if C.secret(name):
-        configured += 1
-        print(f"  ✓ {name:<24} 已配置")
-    else:
-        print(f"  · {name:<24} 未配置")
-print(f"\n已配置 {configured}/{len(names)} 项")
-files = C.secret_files()
-for path in files:
-    print(f"  {path}: {'存在' if path.is_file() else '缺失'}")
-issues = C.secret_permission_issues()
-if issues:
-    print("  ! 敏感文件权限过宽：")
-    for issue in issues:
-        print(f"    - {issue}")
-PY
-      ;;
-    test)
-      # 真实连通性探测（会调用模型网关；不打印密钥）。
-      python3 "$STACK/scripts/selftest.py" models
-      ;;
-    login)
-      local plat="${2:-}"
-      if [ "$plat" = "wecom" ] || [ "$plat" = "telegram" ]; then
-        warn "消息平台直接配置用：agent-stack platform $plat ...（上游模型密钥写入 config/private/secrets.env）"
-        return 2
-      fi
-      bad "用法: agent-stack keys login <wecom|telegram>（上游模型密钥请写入 config/private/secrets.env）"
-      return 2
-      ;;
-    *)
-      bad "用法: agent-stack keys [list|test|login <平台>]"
-      return 2
-      ;;
-  esac
-}
-
 # ─────────────────────────── 消息 ───────────────────────────
 cmd_tell() {
   if [ $# -lt 2 ]; then
@@ -1649,15 +1483,6 @@ cmd_tell() {
     return 0
   fi
   python3 "$STACK/scripts/tell.py" send "$1" "$2" "${@:3}"
-}
-
-cmd_inbox()  { python3 "$STACK/scripts/tell.py" inbox "${1:?用法: agent-stack inbox <agent> [--unread] [--mark-read]}" "${@:2}"; }
-cmd_agents() {
-  python3 "$STACK/scripts/tell.py" agents
-  echo
-  # 本机能力发现：已装 agent（registry.discover）+ magpie/LiteLLM 网关健康
-  # （external_gateway.probe）。只读探测，网关没起如实报未响应。
-  PYTHONPATH="$STACK/src${PYTHONPATH:+:$PYTHONPATH}" python3 -m agent_stack.apps.discovery
 }
 
 cmd_bridge() {
@@ -1822,6 +1647,11 @@ cmd_help() {
   cat <<EOF
 
 agent-stack — 多智能体系统
+
+  第一批共享 Python 实现（Windows 原生入口与本 bash 入口同输出/退出码）：
+    version / tasks / keys / unit / tools / inbox / agents / task
+  这些命令的实现位于 src/agent_stack/apps/stack_cli.py；其余命令仍由本
+  bash 脚本、scripts/ 或平台服务后端承载，未迁移边界不夸大。
 
   不知道从哪开始？
     agent-stack demo       30 秒零密钥跑通真实控制面（推荐第一步）
@@ -2077,35 +1907,6 @@ cmd_resume() {
 }
 
 
-cmd_unit() {
-  hdr "递归三角单元闸"
-  # unit.* 语义一致性（B4+ 登记债清偿）：load() 的 fail-closed 闸管"能不能
-  # 跑"，doctor 管"配置说话算不算数"。
-  if python3 - <<'PY' 2>/dev/null
-import json, os, pathlib, sys
-from agent_stack import limits
-p = pathlib.Path(os.environ["AGENT_STACK_ROOT"]) / "config" / "limits.json"
-try:
-    d = json.loads(p.read_text(encoding="utf-8"))
-except Exception as e:
-    print(f"      unit 限额面板读不动：{type(e).__name__}")
-    sys.exit(1)
-problems = limits.unit_panel_problems(d)
-if problems:
-    for x in problems:
-        print(f"      ✗ {x}")
-    sys.exit(1)
-u = d.get("unit") or {}
-print(f"      cutover={bool(u.get('intake_cutover'))} max_depth="
-      f"{u.get('max_depth', 1)} wave_size={u.get('wave_size')} "
-      f"dynamic_budget={bool(u.get('dynamic_budget'))} "
-      f"adapt_promotion={bool(u.get('adapt_promotion'))} "
-      f"b3_gate_passed={bool(u.get('b3_gate_passed'))}")
-PY
-  then ok "unit.* 语义一致（容器入口/波次/提升触发/深度三条件）"
-  else bad "unit.* 配置语义问题（明细见上）→ 改 config/limits.json"; fail=1; fi
-}
-
 
 cmd_supervisor() {
   hdr "监督者"
@@ -2145,64 +1946,15 @@ cmd_needs_human() {
   python3 -m agent_stack.flow.human_actions "$@"
 }
 
+cmd_unit() {
+  # doctor 聚合需要全局 fail；直接执行时保持原 bash 退出码 0（输出仍标明语义失败）。
+  AGENT_STACK_UNIT_PROBE=1 python3 -m agent_stack.apps.stack_cli unit || fail=1
+}
+
 # ─────────────────────────── task ───────────────────────────
-cmd_task() {
-  # 旧命令兼容别名：所有新任务统一进入 Quad-Step Unit 树。
-  local goal="" name=""
-  while [ $# -gt 0 ]; do
-    case "$1" in
-      --topic|--name)
-        [ $# -ge 2 ] || { bad "$1 需要一个名称"; return 2; }
-        name="$2"; shift 2 ;;
-      --tier|--parallel|--workers|--dry-run)
-        bad "$1 属于已退役的经典 Pipeline；任务现由 Quad-Step 调度，请移除此参数"
-        return 2 ;;
-      -h|--help)
-        hdr "用法"
-        echo "  agent-stack task \"目标\" [--topic 名字]"
-        echo "  等价于 agent-stack submit \"目标\" [--name 名字]"
-        echo "  新任务进入 Quad-Step Unit 树；由唯一推进服务处理。"
-        return 0 ;;
-      --*) bad "未知参数：$1"; return 2 ;;
-      *)
-        if [ -z "$goal" ]; then goal="$1"; else goal="$goal $1"; fi
-        shift ;;
-    esac
-  done
-  if [ -z "$goal" ]; then
-    bad "缺少目标"; echo "  agent-stack submit \"你想让系统做什么\""; return 2
-  fi
-  local args=(submit "$goal" --origin human)
-  [ -n "$name" ] && args+=(--name "$name")
-  python3 "$STACK/scripts/flow.py" "${args[@]}"
-}
-
-cmd_tools() {
-  hdr "人工工具（不常驻，按需手动跑）"
-  cat <<EOF
-  这些脚本没有自动调用方，是给人用的。用法一律 python3 scripts/<名字> --help。
-
-  配置类
-    refresh-models.py       重排模型优先链（平时由 due.py 的 model_refresh 到期跑）
-    build-model-catalog.py  重建 config/model-catalog.json
-
-  探活类
-
-  改代码用
-    safe_edit.py            脚本化修改的唯一入口：命中必须恰好一次
-    lint.py                 静态检查（未定义名字 / 吞异常 / 语法）
-
-  测试桩
-    fake-hermes.py          假模型桩：零 token 跑端到端
-
-  留档（已应用过的一次性补丁）
-    patch-rsi.py            给 rsi_loop.py 加事件驱动入口
-EOF
-}
-
 case "${1:-enter}" in
   enter|"") cmd_enter ;;
-  version)  grep -m1 '^version' "$STACK/pyproject.toml" | sed 's/version = /agent-stack /' ;;
+  version)  python3 -m agent_stack.apps.stack_cli version ;;
   status)   cmd_status ;;
   health)   shift; cmd_health "$@" ;;
   report)   shift; cmd_report "$@" ;;
@@ -2216,10 +1968,10 @@ case "${1:-enter}" in
     fi
     ;;
   install)  shift; cmd_install "$@" ;;
-  tasks) cmd_tasks ;;
+  tasks)    python3 -m agent_stack.apps.stack_cli tasks ;;
   tell)     shift; cmd_tell "$@" ;;
-  inbox)    shift; cmd_inbox "$@" ;;
-  agents)   cmd_agents ;;
+  inbox)    shift; python3 -m agent_stack.apps.stack_cli inbox "$@" ;;
+  agents)   python3 -m agent_stack.apps.stack_cli agents ;;
   mcp)      shift; python3 "$STACK/scripts/mcp-tools.py" "$@" ;;
   config)   shift; python3 -m agent_stack.apps.config_cli "$@" ;;
   demo)
@@ -2341,19 +2093,19 @@ PY
   console)  shift; cmd_console "$@" ;;
   arch)     shift; python3 "$STACK/scripts/arch-map.py" "$@" ;;
   maintenance) shift; python3 "$STACK/scripts/maintenance.py" "$@" ;;
-  unit)        cmd_unit ;;
+  unit)     cmd_unit ;;
   supervisor)  cmd_supervisor ;;
   due)      shift; python3 "$STACK/scripts/due.py" "${@:-status}" ;;
   selftest|test) shift; python3 "$STACK/scripts/selftest.py" "$@" ;;
   platform) shift; python3 "$STACK/scripts/messaging-platform.py" "$@" ;;
   topic)   shift; python3 "$STACK/scripts/topic.py" "$@" ;;
-  task)    shift; cmd_task "$@" ;;
+  task)     shift; python3 -m agent_stack.apps.stack_cli task "$@" ;;
   tiers)    shift; cmd_tiers "$@" ;;
-  keys)     shift; cmd_keys "$@" ;;
+  keys)     shift; python3 -m agent_stack.apps.stack_cli keys "$@" ;;
   halt)     shift; cmd_halt "${1:-soft}" ;;
   resume)   cmd_resume ;;
   needs-human|human) shift; cmd_needs_human "$@" ;;
-  tools)    cmd_tools ;;
+  tools)    python3 -m agent_stack.apps.stack_cli tools ;;
   help|-h|--help) cmd_help ;;
   *) bad "未知命令: $1"; echo; cmd_help; exit 1 ;;
 esac

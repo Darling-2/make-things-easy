@@ -4,9 +4,9 @@
 
 ## 规模
 
-- `tests/unit/`：**303 个** `test_*.py` 单元/集成脚本（含 1 个在无 Node.js 时明确跳过的前端 JS 行为测试；2026-12-30 深度合并后新增本地开发线 `test_agent_brief.py`、`test_console_session_cards.py`、`test_session_live.py`，上游/Alma/证明线/跨平台线 `test_console_outbox_view.py`、`test_packaging_smoke.py`、`test_acp_driver.py`、`test_live_proof_a2a_v1.py`/`test_live_proof_webhook_proxy.py`/`test_live_proof_script.py`、opt-in 真机 `test_mcp_real.py`/`test_otel_real.py`/`test_a2a_official_real.py`/`test_agents_sdk_real.py`（缺条件 skip 不假绿）、`test_sandbox_macos.py`、`test_sandbox_policy.py` 及 Windows/跨平台适配若干；2026-12-29 新增 `test_prompt_eval.py`、`test_benchmark_contracts.py`、`test_trajectory_annotation.py`；2026-12-28/29 新增 `test_prompt_pack.py`、`test_proposal_fidelity.py`、`test_security_interaction_closure.py`，批F 删除 5 个纯 legacy 单测）
+- `tests/unit/`：**304 个** `test_*.py` 单元/集成脚本（含 1 个在无 Node.js 时明确跳过的前端 JS 行为测试；2026-12-30 Python CLI 收敛第一批新增 `test_stack_cli_parity.py`，覆盖 `version/tasks/keys/unit/tools/inbox/agents/task` 的 bash/Python 双路径、隔离 home、Windows 路径安全与不一致负向断言；2026-12-30 深度合并后新增本地开发线 `test_agent_brief.py`、`test_console_session_cards.py`、`test_session_live.py`，上游/Alma/证明线/跨平台线 `test_console_outbox_view.py`、`test_packaging_smoke.py`、`test_acp_driver.py`、`test_live_proof_a2a_v1.py`/`test_live_proof_webhook_proxy.py`/`test_live_proof_script.py`、opt-in 真机 `test_mcp_real.py`/`test_otel_real.py`/`test_a2a_official_real.py`/`test_agents_sdk_real.py`（缺条件 skip 不假绿）、`test_sandbox_macos.py`、`test_sandbox_policy.py` 及 Windows/跨平台适配若干；2026-12-29 新增 `test_prompt_eval.py`、`test_benchmark_contracts.py`、`test_trajectory_annotation.py`；2026-12-28/29 新增 `test_prompt_pack.py`、`test_proposal_fidelity.py`、`test_security_interaction_closure.py`，批F 删除 5 个纯 legacy 单测）
 - `tests/`：**75 个**顶层 `test*.py` 回归脚本
-- lint 覆盖：**517 个文件**（`scripts/lint.py` 默认路径实测口径；与跟踪文件数、unit 数一起由 `scripts/docscheck.py` 计数闸核对，漂移即红）
+- lint 覆盖：**518 个文件**（`scripts/lint.py` 默认路径实测口径；与跟踪文件数、unit 数一起由 `scripts/docscheck.py` 计数闸核对，漂移即红）
 - 离线跨组件联调 harness：`scripts/integration-harness.py`（标准库起临时 gateway + 假 A2A 对端，覆盖 Agent Card v1.0.1、Slack/GitHub 验签与重放、A2A 拉卡→send→get→push 与 v1 push 回调归属/SSRF、gateway A2A 服务端 JSON-RPC 入口（SendMessage/GetTask/CancelTask/ListTasks）自环、MCP 2026-07-28 stateless 协商、outbox 幂等/退避/死信/错误分类与时钟跳变，43 项断言；离线、无外网、不写仓库文件）
 - 另有 `tests/run-local.py` 汇总器、`tests/functest.sh`、`tests/_fixtures.py`
 - 单测文件名与磁盘的逐一对应由 `tests/test-architecture.py` A14 核对；
@@ -38,7 +38,7 @@
 | 模型供给 | `test_supply.py`、`tests/test-providers.py`、`tests/test-rateplan.py`、`test_session_failover.py`、`test_model_resilience.py`、`test_concurrent_supply.py`、`test_magpie_supply.py` | 选模、免费池、限速/额度、会话故障转移、动态稳定供应（单一失败→动作矩阵、三态熔断、候选池亲和非锁、能力探活冷却）、多路并发（事件级判活/ConcurrentPool/当轮改派/空闲早停）、Magpie 外部供给 |
 | 状态契约 | `test_quad_unit.py::StateMatrixTests`、`test_unit_state.py` | 三轴状态合法性矩阵全枚举（9×4×6=216 组合：`validate_state()` 与 `LEGAL_STATES` 正向/负向对照）、旧记录巡检只报告不改（`audit_unit_states`）、Topic/Workstream 状态转移 CAS |
 | 运行时/存储 | `test_engine.py`、`test_store_handoff.py`、`test_message_queue.py`、`test_event_envelope.py` | 引擎租约、交接包、agent 消息、F3 事件信封双写/投影读 |
-| 跨平台与敏感分区 | `test_process_port.py`、`test_secrets_partition.py`、`test_platform_resources.py` | 进程原语判活/终止跨平台、密钥分区优先级/权限体检/沙箱遮罩、资源遥测 |
+| 跨平台与敏感分区 | `test_process_port.py`、`test_secrets_partition.py`、`test_platform_resources.py`、`test_stack_cli_parity.py`、`test_entrypoint_cross_platform.py` | 进程原语判活/终止跨平台、密钥分区优先级/权限体检/沙箱遮罩、资源遥测；第一批共享 CLI 的 bash/Python 输出与退出码 parity、隔离 home、空格/Windows 路径安全和不一致检测 |
 | 运维/发布 | `test_daily_digest.py`、`test_due_dispatch.py`、`test_version_single_source.py`、`test_metrics.py` | 维护、树深闸、版本单一事实源、指标 |
 | 可观测/诊断 | `test_diagnostics.py`、`test_console_api.py`、`test_cockpit.py` | 体检四态与证据、坏账本/依赖环/交付哈希、深度追踪合并、只读约束 |
 

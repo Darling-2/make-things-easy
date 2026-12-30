@@ -38,7 +38,7 @@
   - 6.81：overlay/ApiAgent 沙箱默认拒绝、控制台入口统一。
   - 6.84：七线整合（一致性/能力上限/可移植/Swarm 复用/自进化/产品 UX/可靠性安全）。
   - 6.85：Swarm 批次 13–70 全量纳入（工具审批、A2A、多触发源 intake、decision gate、guardrail 闭环、账本轮转、控制台十五面、OTel metrics 等）；核心运行期仍零第三方依赖。
-  - 当前跟踪文件总数：**1139**（2026-12-30 深度合并 origin/main（#13..#30：自进化二期/交互协议 6.87.0/真实证明线/产品可观测四批/Alma 复用/信任边界/结构收敛）、`origin/feat/cross-platform` 三平台原生能力批与本地开发线（桌面 Electron 工作台 `desktop/` 32 文件、`apps/console_sessions.py`、`flow/agent_brief.py`、`store/session_live.py`、`ops/agent_hooks.py`、`hooks/agent-session-hook.py`、`scripts/agent-hooks.py`、`agents/session_guardrails.py`、`tests/unit/test_agent_brief.py`、`test_console_session_cards.py`、`test_session_live.py`）后 `git add` 实测 `git ls-files`；此前口径 1097 / 1082 / 1076 / 1064 / 1046 / 1035 … 见 git 历史）。
+  - 当前跟踪文件总数：**1141**（2026-12-30 Python CLI 收敛第一批新增 `src/agent_stack/apps/stack_cli.py` 与 `tests/unit/test_stack_cli_parity.py`，`git add` 后实测；此前 2026-12-30 深度合并 origin/main（#13..#30：自进化二期/交互协议 6.87.0/真实证明线/产品可观测四批/Alma 复用/信任边界/结构收敛）、`origin/feat/cross-platform` 三平台原生能力批与本地开发线（桌面 Electron 工作台 `desktop/` 32 文件、`apps/console_sessions.py`、`flow/agent_brief.py`、`store/session_live.py`、`ops/agent_hooks.py`、`hooks/agent-session-hook.py`、`scripts/agent-hooks.py`、`agents/session_guardrails.py`、`tests/unit/test_agent_brief.py`、`test_console_session_cards.py`、`test_session_live.py`）后为 1139；此前口径 1097 / 1082 / 1076 / 1064 / 1046 / 1035 … 见 git 历史）。
   - 2026-12-28 整理：移除内部 `analysis/` 工作分析、v7 设计草稿 `DESIGN-SPEC.md` / `DESIGN-PREVIEW.html`、内部清理计划文档；重写运行手册并同步全部文档与测试口径（`tests/unit` 275 个、`run-local` 325 通过 / 0 失败 / 31 跳过）。
 
 ## 排除

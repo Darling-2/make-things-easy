@@ -23,8 +23,9 @@ POSIX 入口 ``bin/agent-stack`` 是一个 2000+ 行的 bash 脚本（选 Python
 由 bash 函数与 systemd/launchd 驱动，尚未全部移植到 Windows 原生。这些命令
 在本启动器上会明确报错并建议使用 Git Bash/WSL，**不会假装成功**。
 已移植的核心：``--help``、``flow`` 全家（``submit/brief/result/status/delivery``
-等）、``setup``、``config``、以及任何存在对应 ``scripts/<name>.py`` 的脚本
-入口（``skills/search/memory/topic/autonomy/arch/...``）。
+等）、``setup``、``config``、第一批共享轻量命令
+（``version/tasks/keys/unit/tools/inbox/agents/task``），以及任何存在对应
+``scripts/<name>.py`` 的脚本入口（``skills/search/memory/topic/autonomy/arch/...``）。
 
 源码运行：``python bin/agent-stack.py <cmd>``（或经 ``agent-stack.cmd`` /
 ``agent-stack.ps1``）。pip 安装形态：见文件末尾与 docs/ENTRYPOINTS.md——
@@ -75,6 +76,11 @@ MODULE_COMMANDS = {
     "config": "agent_stack.apps.config_cli",
 }
 
+# 第一批与 POSIX bash 共享 src/agent_stack/apps/stack_cli.py 的轻量命令。
+STACK_CLI_COMMANDS = {
+    "version", "tasks", "keys", "unit", "tools", "inbox", "agents", "task",
+}
+
 HELP_TEXT = """
 agent-stack — 多智能体系统（跨平台 Python 启动器）
 
@@ -87,20 +93,30 @@ agent-stack — 多智能体系统（跨平台 Python 启动器）
     delivery [topic|--all] 交付物集中
     setup                  首次上手快速体检（便携版；完整 doctor 见下）
 
+  已共享 Python 实现的轻量命令（POSIX bash 与本入口输出/退出码一致）：
+    version                打印版本
+    tasks                  任务与 Unit 账本概览
+    keys [list|test|login] 密钥配置状态（只报有无）
+    unit                   unit.* 面板语义自检
+    tools                  人工工具清单
+    inbox <agent>           查看消息收件箱
+    agents                 消息队列视角与本机能力发现
+    task "<目标>"          submit 的兼容别名
+
   脚本入口（存在对应 scripts/<name>.py 时直接转发）：
     skills / search / memory / topic / autonomy / due / arch / lint /
     entrypoint-check / manager / ...
 
   其他：
     config validate|show   配置校验/生效配置（python -m agent_stack.apps.config_cli）
-    version                打印版本
     --help                 本帮助
 
-  说明：完整的 `doctor` 配置/profile 体检、`install`、服务与 `loop/halt/resume`
-  等由 POSIX bash 入口和 systemd/launchd 承载的命令，在 Windows 原生 cmd/PowerShell
-  下尚未移植；请在 Git Bash 或 WSL 中运行 `bin/agent-stack <cmd>`。
-  Windows 原生入口与 POSIX 入口共享同一套 Python 业务模块，不会因 shell 不同
-  而改变 flow/result/brief 的结果。
+  仍主要由 POSIX bash、scripts/ 或平台服务后端承载的命令包括 doctor、
+  install、loop/halt/resume、supervisor、tiers、dash/console open、
+  platform、needs-human 等；Windows 原生 cmd/PowerShell 尚未迁移的命令
+  会明确报错并建议使用 Git Bash/WSL，不会假装成功。
+  Windows 原生入口与 POSIX 入口共享同一套 Python 业务模块，不会因 shell
+  不同而改变已迁移命令或 flow/result/brief 的结果。
 """
 
 
@@ -190,21 +206,6 @@ def _run(prefix: list[str], argv: list[str], root: Path,
     return completed.returncode
 
 
-def _version(root: Path) -> int:
-    try:
-        text = (root / "pyproject.toml").read_text(encoding="utf-8")
-    except OSError:
-        print("agent-stack (version unknown)")
-        return 0
-    for line in text.splitlines():
-        if line.startswith("version") and "=" in line:
-            value = line.split("=", 1)[1].strip().strip('"').strip("'")
-            print(f"agent-stack {value}")
-            return 0
-    print("agent-stack (version unknown)")
-    return 0
-
-
 def _script_path(root: Path, cmd: str) -> Path | None:
     name = SCRIPT_ALIASES.get(cmd, f"{cmd}.py")
     path = root / "scripts" / name
@@ -238,8 +239,14 @@ def main(argv: list[str] | None = None) -> int:
 
     cmd, rest = args[0], args[1:]
 
-    if cmd == "version":
-        return _version(root)
+    # 第一批 POSIX/Python 共享轻量命令。
+    if cmd in STACK_CLI_COMMANDS:
+        return _run(
+            prefix,
+            ["-m", "agent_stack.apps.stack_cli", cmd, *rest],
+            root,
+            env,
+        )
 
     # doctor：完整配置体检是 bash 函数（S3/配置段），Windows 原生先委托
     # 可移植的 setup 体检；--quick 仅用于 POSIX 兼容（被消费，不向下传）。

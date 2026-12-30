@@ -477,7 +477,7 @@ preload 窄 IPC 代理调用同一组 `/api/console/*` 只读数据层与既有�
 
 ## 附：独立测试与拼接
 
-### 14.1 单测清单（303 个，[A14] 会核对这张表）
+### 14.1 单测清单（304 个，[A14] 会核对这张表）
 
 | 文件 | 钉住什么 |
 |---|---|
@@ -563,6 +563,7 @@ preload 窄 IPC 代理调用同一组 `/api/console/*` 只读数据层与既有�
 | `test_skill_curator.py` | 技能生命周期：草稿校验/provenance、独立审查与指纹绑定、发布归档/回滚逐字节还原、pinned 保护、归档不删、坏文件隔离、策展提案须独立审查、发布不越界不碰 Topic |
 | `test_global_index.py` | 跨 Topic FTS5 只读检索（仅定型产物/增量/删除同步/unknown 不写 0）与有界用户记忆（超限报错不淘汰、冻结注入默认关、Agent.act 接线） |
 | `test_cli_parity.py` | CLI parity：skills/search/memory 的 `--json` 契约与 `error: <code>: <message>`、混合存根 `skills get` 按版本取、bin 分发/帮助/bash 语法、docscheck 存根闸正负向 |
+| `test_stack_cli_parity.py` | Python CLI 收敛第一批：`version/tasks/keys/unit/tools/inbox/agents/task` 的 bash/Python 双路径输出、stderr 与退出码一致；隔离 `AGENT_STACK_HOME`/`AGENT_STACK_ROOT`、密钥不泄漏、空格路径、Windows 安全拼接与不一致负向检测 |
 | `test_magpie_real.py` | 真 Magpie 联调（默认跳过，`AGENT_STACK_TEST_REAL_MAGPIE=1`）：隔离 serve + fake 上游，显式模型/route 证据/429 内部消化/持续 429 KeyRest 经 web Cookie 被 rests() 读到 |
 | `test_mcp_real.py` | 真 MCP 联调（默认跳过，`AGENT_STACK_TEST_REAL_MCP=1`）：官方 server-filesystem 真包 stdio+bwrap 沙箱，协商/tools/list/allowed 外拒读/write 默认拒绝/审计账 |
 | `test_otel_real.py` | 真 OTel 联调（默认跳过，`AGENT_STACK_TEST_REAL_OTEL=1`）：真 SDK+otelcol-contrib，traces/metrics 到达与 id/时间/父子保真、collector 宕机不假报 sent、恢复重发 |

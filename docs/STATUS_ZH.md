@@ -19,17 +19,19 @@
 - **交付与观测**：任务书 `BRIEF.md`、转录与脱敏捕获、attempt 账本与策略阶梯、交付评分卡/RESULT.md、交付 outbox 幂等回执、控制台 `/console`（13 页签含 delivery-outbox 回执页）与任务驾驶舱 `/cockpit`（提交/介入/验收/决策全通）；2026-12-30 产品四批：驾驶舱闭环、上手一条龙（setup --init 接 bootstrap 发现）、决策写者结构化迁移、console 总览与驾驶舱同源收敛（hero/待办卡/标签表单一事实源）。默认入口仍 `/console`，是否升驾驶舱待用户决定。
 
 - **工程收口（2026-12-30 续）**：src 裸 `Path.home()` 全量分类并由 `test_v682_closure.py` [I] 白名单闸锁定，修掉 `agents/context.py` CodeBuddy 遥测跨隔离读宿主 `~/.codebuddy`；`docscheck.version_drift` 扩面到 README 中英/AGENTS/desktop 包清单与说明（ACP `clientInfo.version` 改走 `__version__`）；`scripts/live-proof.py::cmd_magpie` 拆为参数/探活/请求/证据/结局 helpers（并补编排单测）后 hygiene 复杂度热点（≥40）归零。
+- **Python CLI 收敛第一批（2026-12-30）**：新增 `src/agent_stack/apps/stack_cli.py`，把 `version/tasks/keys/unit/tools/inbox/agents/task` 的 POSIX bash 内联实现改为共享 Python 模块；`bin/agent-stack` 仅保留 `-m` 薄壳，Windows `bin/agent-stack.py` 复用同一模块。`unit` 直接执行仍保持原 bash 退出码 0，doctor 聚合通过 `AGENT_STACK_UNIT_PROBE=1` 获得非零失败信号；`--help` 明确剩余命令仍在 bash/scripts/平台服务后端。新增 `tests/unit/test_stack_cli_parity.py`，用隔离 `AGENT_STACK_HOME/AGENT_STACK_ROOT` 做双路径 parity、密钥不泄漏、空格/Windows 路径安全与不一致负向检测。
 
 **验证口径**：
-- 测试清单：`tests/unit/` **303** 个 `test_*.py` + `tests/` **75** 个顶层 `test*.py`（2026-12-30 实测，与 [TESTING-INVENTORY.md](TESTING-INVENTORY.md) 及 docscheck 计数闸一致）。
-- 最新深度合并基线（2026-12-30：origin/main #13..#30 + 三平台原生能力 `feat/cross-platform` + 本地桌面工作台/子智能体式简报/实时会话线）本地 macOS 全量回归：**378 通过 / 0 失败 / 4 跳过**；PR/CI 以 GitHub Actions 实际结果为准。
-- 本轮（2026-12-30）复跑静态闸：`lint` 517 文件、`docscheck`、`privacy-scan` 1139 文件 0 命中、`arch-map.py --check` 0 失败、`entrypoint-check`、`test-architecture` 64/0 全绿、`hygiene --summary`（死代码 0 / 复杂度热点 0 / 上帝模块 0）全绿（证据见 §7）。
+- 测试清单：`tests/unit/` **304** 个 `test_*.py` + `tests/` **75** 个顶层 `test*.py`（2026-12-30 Python CLI 收敛第一批实测，与 [TESTING-INVENTORY.md](TESTING-INVENTORY.md) 及 docscheck 计数闸一致）。
+- 最新深度合并基线（2026-12-30：origin/main #13..#30 + 三平台原生能力 `feat/cross-platform` + 本地桌面工作台/子智能体式简报/实时会话线）本地 macOS 全量回归：**378 通过 / 0 失败 / 4 跳过**；PR/CI 以 GitHub Actions 实际结果为准。本批未重复跑完整 `tests/run-local.py`，仅运行新增 parity 测试与相关入口/架构闸；完整回归以整合分支为准。
+- Python CLI 收敛第一批（2026-12-30）实测：`tests.unit.test_stack_cli_parity` 11/11 通过；`scripts/lint.py` 518 文件通过、`scripts/arch-map.py --check` 0 失败、`scripts/privacy-scan.py` 1141 个 Git 跟踪文件 0 命中、`scripts/entrypoint-check.py` 一致、`scripts/docscheck.py` 计数一致、`tests/test-architecture.py` 全绿。
+- 本轮（2026-12-30）复跑静态闸：`lint` 518 文件、`docscheck`、`privacy-scan`（1141 个 Git 跟踪文件）0 命中、`arch-map.py --check` 0 失败、`entrypoint-check`、`test-architecture` 全绿、`hygiene --summary`（死代码 0 / 复杂度热点 0 / 上帝模块 0）全绿（证据见 §7）。
 
 **未做项（摘要，详见 §8 / §9）**：
 - 真实 equal-budget 单 agent 对照 pilot 尚未运行（Quad 优于单 agent **未证明**；目前只有 fake executor harness 证据）。live 一键路径接线阻塞已修（见 §8.1），但真实 pilot 仍未跑。
 - 真网关 HTTP（真账号供给）/ 真 Orca 桌面端 / 公网真远端 A2A / 真 OAuth IdP / 真 GitHub/Slack/Linear webhook 公网联调未完成（反代形态样例+威胁模型+本地真 HTTP 模拟已落地，见 [WEBHOOK_REVERSE_PROXY_ZH.md](WEBHOOK_REVERSE_PROXY_ZH.md)；出站 webhook 未实现）；需用户设备/密钥的四件（pilot k=1 smoke/Orca 真派/magpie 429 消化/overlay bwrap≥0.10）一键脚本 `scripts/live-proof.py` 与判读标准 [LIVE_PROOF_RUNBOOK_ZH.md](LIVE_PROOF_RUNBOOK_ZH.md) 已落地，四件本身待真机真账号跑；MCP 真包、官方 A2A SDK 本地服务、真 OTel collector 已联调（§8.2/§8.8）。
 - Linux / Pi 真机全量验收本轮不做；三平台 CI 绿证据以 Actions 为准。
-- 覆盖率门槛未建立；产品面收敛（Python CLI 替代 bash、dashboard 体量、配置合并、生成模型数据出 git）未完成。
+- 覆盖率门槛未建立；产品面收敛仍在进行：Python CLI 替代 bash 第一批已完成（`version/tasks/keys/unit/tools/inbox/agents/task`），doctor/install/服务循环/supervisor/tiers 等重运维与平台专属命令、dashboard 体量、配置合并、生成模型数据出 git 尚未完成。
 - 真实运行数据积累前，委派/调度/校准阈值未经实证校准；探索者/管理者提议质量未实证。
 
 ---

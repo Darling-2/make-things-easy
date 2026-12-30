@@ -962,6 +962,18 @@ class ConvergenceFingerprintTest(unittest.TestCase):
         self.assertFalse(hasattr(C, "Integration"))
         self.assertTrue(hasattr(C, "Finding"))
 
+    def test_shrink_list_fair_share_keeps_all_children(self):
+        unit = _unit(inherit_context={"child_deliverables": [
+            {"goal": "frontend", "summary": "长" * 2000},
+            {"goal": "backend", "summary": "长" * 2000},
+        ]})
+        text = PP.compact_context(unit, field_limit=1200,
+                                  total_limit=4000)
+        data = json.loads(text)
+        goals = [c.get("goal") for c in data["child_deliverables"]
+                 if isinstance(c, dict)]
+        self.assertEqual(goals, ["frontend", "backend"])
+
     def test_verify_excerpt_keeps_head_and_tail(self):
         from agent_stack.flow.workspace import _verify_excerpt
         body = "HEAD-MARKER\n" + ("x" * 5000) + "\nTAIL file.py:42 Error"

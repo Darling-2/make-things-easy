@@ -260,21 +260,20 @@ def _shrink_value(value, limit: int):
             out["_omitted_keys"] = omitted
         return out
     if isinstance(value, list):
+        # 公平份额：每项先按剩余预算/剩余项数收缩，首项不能吃光
+        # 预算把后续子 Unit 整个挤掉（child_deliverables 第二个
+        # 子级在 Windows 长路径下被整项省略的根因）。
         out_list: list = []
         budget = limit - 40
         omitted_count = 0
-        for item in value:
-            cost = _encoded_len(item) + 4
+        for idx, item in enumerate(value):
+            remaining_items = len(value) - idx
+            share = max(120, budget // max(1, remaining_items))
+            shrunk = _shrink_value(item, share)
+            cost = _encoded_len(shrunk) + 4
             if cost <= budget:
-                out_list.append(item)
+                out_list.append(shrunk)
                 budget -= cost
-            elif budget > 200:
-                shrunk = _shrink_value(item, budget - 4)
-                if _encoded_len(shrunk) + 4 <= budget:
-                    out_list.append(shrunk)
-                    budget -= _encoded_len(shrunk) + 4
-                else:
-                    omitted_count += 1
             else:
                 omitted_count += 1
         if omitted_count:

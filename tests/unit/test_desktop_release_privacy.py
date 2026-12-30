@@ -481,7 +481,11 @@ def runtime_files() -> list[Path]:
         for path in sorted(base.rglob("*")):
             if path.is_file() and not path.name.startswith("."):
                 files.append(path)
-    files.extend(DESKTOP / asset for asset in RUNTIME_ASSETS)
+    for asset in RUNTIME_ASSETS:
+        path = DESKTOP / asset
+        # icon.icns 是打包时生成的 gitignored 产物；干净 checkout/CI 中不存在，按实际存在文件扫描。
+        if path.is_file():
+            files.append(path)
     return files
 
 

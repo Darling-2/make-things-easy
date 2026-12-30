@@ -37,7 +37,7 @@ from ...ports import JsonState
 from ...core import token_budget as _TB
 from ...ports import filelock as FILELOCK
 
-from . import probe_state as _health
+import agent_stack.gateways.model.probe_state as _health
 from .probe_state import (
     BUSY,
     BUSY_TTL,
@@ -151,7 +151,7 @@ def _norm(items) -> list[tuple[str, str]]:
 
 def _provider_map() -> dict[str, str]:
     """模型名 → 排序表里的供应商（第一个出现的算）。"""
-    from . import policy
+    import agent_stack.gateways.model.policy as policy
     out: dict[str, str] = {}
     for e in policy.entries():
         m = str(e.get("model") or "")
@@ -215,7 +215,7 @@ def _known_pairs() -> list[tuple[str, str]]:
     必须带供应商：同一个模型名可能同时挂在网关和反代上，
     它们是两个接入点，要分别探。
     """
-    from . import policy
+    import agent_stack.gateways.model.policy as policy
     seen: list[tuple[str, str]] = []
     for e in policy.entries():
         m = str(e.get("model") or "")
@@ -347,7 +347,7 @@ def apply_to_rank(results: dict | None = None) -> dict:
     results = results if results is not None else (load().get("results") or {})
     if not results:
         return {"updated": 0}
-    from . import policy as _pol
+    import agent_stack.gateways.model.policy as _pol
     rp = _pol._rank_path()      # 与 policy 读的必须是同一个文件，见 catalog.register
     store = JsonState(rp.parent)
     doc = store.read(rp.name, {}) or {}
@@ -369,7 +369,7 @@ def apply_to_rank(results: dict | None = None) -> dict:
     doc["_stats"] = stats
     store.write(rp.name, doc)
     # 排序表按 mtime 失效，所以下一次 entries() 就会重新读
-    from . import policy
+    import agent_stack.gateways.model.policy as policy
     policy._rank_cache = None
     return {"updated": n, "states": counts}
 

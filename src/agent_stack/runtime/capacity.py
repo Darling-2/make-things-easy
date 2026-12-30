@@ -394,15 +394,6 @@ def hardware_allowance_mb(avail_mb: int | None = None) -> int:
     return max(0, int((avail - MEM_RESERVE_MB) * HW_HEADROOM_RATIO))
 
 
-def _cpu_times() -> tuple[int, int]:
-    """旧测试兼容口：(idle, total)；失败为 (0,0)，详情走 cpu_percent。"""
-    try:
-        current = PR.cpu_times()
-        return current.idle, current.total
-    except Exception:  # noqa: BLE001（旧接口无 reason；cpu_percent 会重新采样并记录）
-        return 0, 0
-
-
 def _cpu_unknown(reason: str, source: str = "capacity") -> PR.CpuReading:
     return PR.CpuReading(None, source, reason)
 

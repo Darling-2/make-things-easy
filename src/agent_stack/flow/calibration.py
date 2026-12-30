@@ -171,19 +171,6 @@ def _is_success(row: dict) -> bool:
             or row.get("verdict") in ("pass", "accept"))
 
 
-def _shape_group(row: dict) -> str | None:
-    """把一行归入 solo/split；非 dict、对账汇总行、未知形状返回 None。"""
-    if not isinstance(row, dict) \
-            or row.get("record_kind") == "reconciliation":
-        return None  # 对账汇总行计入会与 attempt 行双计
-    shape = str(row.get("shape") or "")
-    if shape in ("solo", "scout_solo"):
-        return "solo"
-    if shape in _SPLIT_SHAPES:
-        return "split"
-    return None
-
-
 def _shape_group_stats(items: list[dict]) -> dict:
     """单形状组的成功率/成本统计；无成本或无成功时对应指标记 None。"""
     n = len(items)

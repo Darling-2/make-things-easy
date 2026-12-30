@@ -19,7 +19,7 @@ from __future__ import annotations
 import time
 
 from ... import config
-from . import providers
+import agent_stack.gateways.model.providers as providers
 
 # 兜底用的"不同家族"候选（当链上全是同一家族时）。
 FALLBACK_OTHER = {"qwen": "openai/gpt-oss-120b",

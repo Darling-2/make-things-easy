@@ -1,0 +1,11 @@
+{
+  "schema": 1,
+  "scope": "src/agent_stack",
+  "metric": "line_percent",
+  "percent": 80.0,
+  "covered_lines": 69071,
+  "num_statements": 85883,
+  "files": 391,
+  "updated": "2026-12-30",
+  "note": "初始基线：2026-12-30 本机 macOS（Python 3.12.16，coverage 7.18.1）跑完整 tests/run-local.py（379 通过 / 0 失败 / 4 跳过）实测 80.42%（69071/85883 行，391 文件），保守向下取整到 80.0% 作为跨平台余量。CI coverage-ratchet job（ubuntu/Python 3.12）首次采集后用 `python3 scripts/coverage-gate.py --update-baseline --from-json <artifact>/coverage.json` 刷新；棘轮只增不减，默认拒绝下调。"
+}

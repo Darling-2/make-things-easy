@@ -104,6 +104,46 @@ jobs:
           path: run-local.log
           if-no-files-found: ignore
 
+  # 覆盖率报告与只增不减棘轮：单独一条 ubuntu 腿采集 src/agent_stack 行覆盖，
+  # 不拖慢既有 5 路测试矩阵；coverage 只是 CI 测试工具（运行期零依赖不变）。
+  # 步骤失败（低于 tests/coverage-baseline.json 基线 / 测试未全绿 / 采样链路坏）
+  # 只让本 job 红，不影响矩阵口径；报告作为 artifact 上传。
+  coverage-ratchet:
+    name: 覆盖率报告与棘轮（ubuntu · src/agent_stack）
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      PYTHONIOENCODING: utf-8
+      PYTHONUTF8: "1"
+      AGENT_STACK_TEST_JOBS: "4"
+      AGENT_STACK_TEST_TIMEOUT_S: "900"
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - name: 配置测试用 Git 身份
+        run: |
+          git config --global user.name "ci"
+          git config --global user.email "ci@example.invalid"
+      - name: 安装测试依赖（PyYAML + coverage，仅测试工具）
+        run: python -m pip install --disable-pip-version-check pyyaml coverage
+      - name: 覆盖率采集 + 棘轮闸
+        shell: bash
+        run: set -o pipefail && python scripts/coverage-gate.py 2>&1 | tee coverage-gate.log
+      - name: 上传覆盖率报告
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: coverage-report
+          path: |
+            .localtest/coverage/coverage.json
+            .localtest/coverage/coverage-summary.json
+            coverage-gate.log
+          if-no-files-found: ignore
+
   # 真实构建 + 干净 venv 安装 + 入口自检。清单漂移的秒级断言在
   # tests/unit/test_packaging_smoke.py；本 job 验证"从源码构建的产物"
   # 确实带齐 dashboard/roles/config 资产、不混本机运行态文件，且装完

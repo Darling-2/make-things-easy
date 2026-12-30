@@ -4,9 +4,9 @@
 
 ## 规模
 
-- `tests/unit/`：**303 个** `test_*.py` 单元/集成脚本（含 1 个在无 Node.js 时明确跳过的前端 JS 行为测试；2026-12-30 深度合并后新增本地开发线 `test_agent_brief.py`、`test_console_session_cards.py`、`test_session_live.py`，上游/Alma/证明线/跨平台线 `test_console_outbox_view.py`、`test_packaging_smoke.py`、`test_acp_driver.py`、`test_live_proof_a2a_v1.py`/`test_live_proof_webhook_proxy.py`/`test_live_proof_script.py`、opt-in 真机 `test_mcp_real.py`/`test_otel_real.py`/`test_a2a_official_real.py`/`test_agents_sdk_real.py`（缺条件 skip 不假绿）、`test_sandbox_macos.py`、`test_sandbox_policy.py` 及 Windows/跨平台适配若干；2026-12-29 新增 `test_prompt_eval.py`、`test_benchmark_contracts.py`、`test_trajectory_annotation.py`；2026-12-28/29 新增 `test_prompt_pack.py`、`test_proposal_fidelity.py`、`test_security_interaction_closure.py`，批F 删除 5 个纯 legacy 单测）
+- `tests/unit/`：**304 个** `test_*.py` 单元/集成脚本（含 1 个在无 Node.js 时明确跳过的前端 JS 行为测试；2026-12-30 深度合并后新增本地开发线 `test_agent_brief.py`、`test_console_session_cards.py`、`test_session_live.py`，上游/Alma/证明线/跨平台线 `test_console_outbox_view.py`、`test_packaging_smoke.py`、`test_acp_driver.py`、`test_live_proof_a2a_v1.py`/`test_live_proof_webhook_proxy.py`/`test_live_proof_script.py`、opt-in 真机 `test_mcp_real.py`/`test_otel_real.py`/`test_a2a_official_real.py`/`test_agents_sdk_real.py`（缺条件 skip 不假绿）、`test_sandbox_macos.py`、`test_sandbox_policy.py` 及 Windows/跨平台适配若干；2026-12-29 新增 `test_prompt_eval.py`、`test_benchmark_contracts.py`、`test_trajectory_annotation.py`；2026-12-28/29 新增 `test_prompt_pack.py`、`test_proposal_fidelity.py`、`test_security_interaction_closure.py`，批F 删除 5 个纯 legacy 单测；2026-12-30 新增覆盖率棘轮 `test_coverage_gate.py`）
 - `tests/`：**75 个**顶层 `test*.py` 回归脚本
-- lint 覆盖：**517 个文件**（`scripts/lint.py` 默认路径实测口径；与跟踪文件数、unit 数一起由 `scripts/docscheck.py` 计数闸核对，漂移即红）
+- lint 覆盖：**519 个文件**（`scripts/lint.py` 默认路径实测口径；与跟踪文件数、unit 数一起由 `scripts/docscheck.py` 计数闸核对，漂移即红）
 - 离线跨组件联调 harness：`scripts/integration-harness.py`（标准库起临时 gateway + 假 A2A 对端，覆盖 Agent Card v1.0.1、Slack/GitHub 验签与重放、A2A 拉卡→send→get→push 与 v1 push 回调归属/SSRF、gateway A2A 服务端 JSON-RPC 入口（SendMessage/GetTask/CancelTask/ListTasks）自环、MCP 2026-07-28 stateless 协商、outbox 幂等/退避/死信/错误分类与时钟跳变，43 项断言；离线、无外网、不写仓库文件）
 - 另有 `tests/run-local.py` 汇总器、`tests/functest.sh`、`tests/_fixtures.py`
 - 单测文件名与磁盘的逐一对应由 `tests/test-architecture.py` A14 核对；
@@ -70,6 +70,55 @@ python3 scripts/arch-map.py --check
 `run-local.py` 会在运行前后快照本机配置（`config/limits.json`、`runtime.json`、
 `agents.json`、`life.json`、`stack.env`、`config/private/secrets.env`）：任何测试改写或新建这些文件，都会
 恢复/删除并让回归变红。
+
+## 覆盖率测量与棘轮（2026-12-30）
+
+`tests/run-local.py` 的 370+ 子进程测试现在可以量化对 `src/agent_stack` 的行覆盖，
+并设只增不减的基线棘轮。**运行期仍零第三方依赖**：`coverage` 只在 CI 测试步骤
+临时安装（`pyproject.toml dependencies = []` 不变），项目/conda 环境不装。
+
+```bash
+# 采集 + 棘轮（需要当前 Python 可 import coverage；CI 的 coverage-ratchet job 这样跑）
+python3 scripts/coverage-gate.py
+# 不跑测试，离线评估已有 coverage JSON（零依赖，可在任意机器/本机 conda 跑）
+python3 scripts/coverage-gate.py --from-json .localtest/coverage/coverage.json
+# 显式建立/更新基线（向下取整到 2 位小数；默认拒绝下调，确需下调加 --allow-decrease）
+python3 scripts/coverage-gate.py --update-baseline --from-json coverage.json
+```
+
+- **脚本**：`scripts/coverage-gate.py` 薄壳 + 核心 `src/agent_stack/apps/coverage_gate.py`（纯标准库，子进程走 ExecPort 端口）。
+  - 采集接线：临时目录写 `coveragerc`（`parallel = True` + 绝对 `data_file` +
+    `source = src/agent_stack`）与 `sitecustomize.py`（仅 `import coverage;
+    coverage.process_startup()`），设置 `COVERAGE_PROCESS_START` /
+    `COVERAGE_RCFILE` / `COVERAGE_FILE` / `AGENT_STACK_COVERAGE_BOOT_DIR` 启动
+    `tests/run-local.py`；`run-local.py` **只在** `AGENT_STACK_COVERAGE_BOOT_DIR`
+    显式存在时把这些变量透传给测试子进程并把引导目录前置到 `PYTHONPATH`
+    （常规回归零开销、不引入依赖）；每个子进程写并行 `.coverage.*`，随后
+    `coverage combine` + `coverage json` 汇总。
+  - 口径：只统计 `src/agent_stack/` 的行覆盖（`branch = False`），逐文件
+    `covered_lines / num_statements` 自行求和（不信任报告的 `totals`）；空 scope、
+    坏 JSON、缺字段一律 fail-closed 退出 2。
+  - 裁决：测量 < 基线 → 退出 1；基线 `percent = null`（未建立）→ 仅报告退出 0；
+    基线缺失/坏 schema/越界 → 退出 2。`--update-baseline` 是唯一写基线途径。
+  - 输出：`--json` 给机器可读摘要；报告落 `.localtest/coverage/coverage.json`
+    与 `coverage-summary.json`（gitignore 忽略，CI 作为 artifact 上传）。
+- **基线**：`tests/coverage-baseline.json`（schema 1，`scope=src/agent_stack`，
+  `metric=line_percent`，记录 `percent / covered_lines / num_statements / files / updated`）。
+  2026-12-30 本机 macOS（Python 3.12.16 + coverage 7.18.1，wheel 解包到临时目录
+  经 `PYTHONPATH` 注入、未装进项目/conda）实跑完整 `run-local`（379 通过 / 0 失败 /
+  4 跳过）实测 **80.42%（69071/85883 行，391 文件）**，基线保守取整为 **80.0%**；
+  `--from-json .localtest/coverage/coverage.json` 复算通过（+0.42 个百分点）。
+  本地单测 `tests/unit/test_coverage_gate.py` 另含迷你仓库 + 最小 coverage 协议
+  替身的端到端透传断言（不依赖真实 coverage 包，三平台可跑）。
+- **CI**：`.github/workflows/ci.yml` 新增独立单条 `coverage-ratchet` job
+  （ubuntu-latest / Python 3.12，`pip install coverage pyyaml`），跑
+  `python scripts/coverage-gate.py` 并上传报告 artifact；采集中该 job 只跑一份
+  全量回归，不拖慢既有 5 路矩阵（矩阵各腿不装、不采样）。
+- **诚实边界**：只测行覆盖、以 `src/agent_stack` 为范围；采样依赖测试子进程继承
+  环境变量（显式清 env 的测试采不到）；初始基线 80.0% 为本机 macOS 实测的保守整数
+  下界（CI ubuntu 首次采集若有平台差异，用 artifact 里的 `coverage.json` 执行
+  `--update-baseline --from-json` 刷新，默认拒绝下调）；基线与 CI job 首次跑通前
+  不把「覆盖率门槛已绿」当成已验证事实。
 
 ## 平台边界
 

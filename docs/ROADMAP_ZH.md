@@ -13,13 +13,13 @@
 | 3 上下文与工件 | 已落地 | `src/agent_stack/flow/context_budget.py`、`src/agent_stack/flow/quad_artifacts.py`、FTS5 `search_archive`、typed handoff/port | 预算按任务类型更细估算仍待校准（AGENTS §9） |
 | 4 审核 / 返工闭环 | 已落地 | C1/C2/E1/C3/C4/F1（`src/agent_stack/flow/quad_runner_check.py`、`src/agent_stack/flow/quad_verdict_rules.py`）、`src/agent_stack/flow/feedback_render.py`、`src/agent_stack/flow/quad_escalation.py`、`src/agent_stack/flow/decision_gate.py`、`src/agent_stack/flow/human_actions.py` | 真实模型检查者分歧/误报率无数据；跨家族盲审待配置恢复 |
 | 5 复杂大型任务证明 | **进行中 / 未证明** | 基准 harness：`scripts/quad-bench.py`、`scripts/eval_paper.py`、`src/agent_stack/flow/pilot_stats.py`（fake 行标 `capability_claim=false`） | 真实 equal-budget pilot 未跑，Quad 优于单 agent **未证明** |
-| 6 安装 / 运维 / 公开维护 | 部分完成 | `scripts/bootstrap.py`、`install.sh`、`scripts/backup.py`、`scripts/recover.py`、`scripts/checkpoint.py`、`scripts/privacy-scan.py`、三平台原生沙箱/服务/原语与入口、三平台 CI 矩阵 + `cross-platform-smoke` | Python CLI、dashboard 收敛、配置合并、生成模型数据出 git、覆盖率棘轮未完成（src 裸 `Path.home()` 收尾已完成） |
+| 6 安装 / 运维 / 公开维护 | 部分完成 | `scripts/bootstrap.py`、`install.sh`、`scripts/backup.py`、`scripts/recover.py`、`scripts/checkpoint.py`、`scripts/privacy-scan.py`、三平台原生沙箱/服务/原语与入口、三平台 CI 矩阵 + `cross-platform-smoke` | Python CLI、dashboard 收敛、配置合并、生成模型数据出 git 未完成（覆盖率棘轮 2026-12-30 已落地：`scripts/coverage-gate.py` + CI `coverage-ratchet` job + `tests/coverage-baseline.json`；src 裸 `Path.home()` 收尾已完成） |
 
 ## 当前优先事项（按证据价值排序）
 
 1. **真实 equal-budget pilot**：Q1 live adapter vs 单 agent 基线（隐藏验收），并实机核对真实模型 usage 字段形状与估算精度；当前只有 fake harness 证据。
 2. **真实联调**：允许额度下跑 worker-start 真 agent/真模型；真网关 HTTP / LiteLLM / Orca 桌面端 / 真远端 A2A / 真 OAuth IdP / 真 GitHub·Slack·Linear webhook / 真 OTel collector。
-3. **CI 与平台**：三平台原生能力已落地（Linux bwrap/systemd、macOS Seatbelt/launchd、Windows AppContainer+Job Object/Task Scheduler），以 GitHub Actions 三平台矩阵 + `cross-platform-smoke` 实跑结果为准；补 Pi 真机联调；引入覆盖率报告并设只增不减棘轮。
+3. **CI 与平台**：三平台原生能力已落地（Linux bwrap/systemd、macOS Seatbelt/launchd、Windows AppContainer+Job Object/Task Scheduler），以 GitHub Actions 三平台矩阵 + `cross-platform-smoke` 实跑结果为准；补 Pi 真机联调；覆盖率报告与只增不减棘轮已接入（`scripts/coverage-gate.py`、`tests/coverage-baseline.json`、CI `coverage-ratchet` job，本机 macOS 实测 80.42% / 基线 80.0%）。
 4. **产品面收敛**：Python CLI 替代 bash、dashboard 大文件收敛、配置合并/校验深化、生成数据出 git。
 5. **真实运行数据积累后**：复核校准阈值、探索者/管理者提议质量与观测阈值标定。
 6. **文档持续维护**：深度文档补齐英文；新状态同步 `STATUS_ZH.md` / `CHANGELOG.md`，历史流水归档到 `docs/archive/`。

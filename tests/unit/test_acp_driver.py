@@ -39,8 +39,18 @@ for line in sys.stdin:
             "protocolVersion": 1, "agentCapabilities": caps,
             "agentInfo": {"name": "fake-acp", "version": "0.1"}}})
     elif method == "session/new":
-        send({"jsonrpc": "2.0", "id": msg["id"],
-              "result": {"sessionId": "sess-1"}})
+        result = {"sessionId": "sess-1"}
+        if mode == "config_model":
+            result["configOptions"] = [
+                {"id": "model", "category": "model", "type": "select",
+                 "currentValue": "m0",
+                 "options": [{"value": "m1", "name": "M1"}]}]
+        send({"jsonrpc": "2.0", "id": msg["id"], "result": result})
+    elif method == "session/set_config_option":
+        assert mode == "config_model", mode
+        assert msg["params"]["configId"] == "model", msg
+        assert msg["params"]["value"] == "m1", msg
+        send({"jsonrpc": "2.0", "id": msg["id"], "result": {}})
     elif method == "session/load":
         if mode == "load_fail":
             send({"jsonrpc": "2.0", "id": msg["id"], "error": {
@@ -95,6 +105,11 @@ for line in sys.stdin:
                                        or outcome["outcome"])
         else:
             text = "DONE acp"
+        if mode == "many_chunks":
+            for i in range(300):
+                update({"sessionUpdate": "agent_message_chunk",
+                        "content": {"type": "text", "text": f"c{i};"}})
+            text = ""
         update({"sessionUpdate": "agent_message_chunk",
                 "content": {"type": "text", "text": text}})
         update({"sessionUpdate": "usage_update", "used": 1234,
@@ -195,6 +210,19 @@ def main() -> int:
             res = _run(tmp, "no_load", resume="sess-1")
             check("无 loadSession 拒绝假续跑", res.rc == 1
                   and "loadSession" in res.error, res.error)
+
+            # 输出 chunk 不受诊断事件上限截断（>200 chunk 全保留）
+            res = _run(tmp, "many_chunks")
+            check("300 chunk 输出完整", res.rc == 0
+                  and res.out.startswith("c0;c1;")
+                  and res.out.endswith("c299;"), res.out[-40:])
+
+            # 模型优先走 set_config_option(category=model)，不碰 legacy
+            res = _run(tmp, "config_model", model="m1")
+            check("config_option 设模型", res.rc == 0
+                  and res.meta.get("model_set") == "m1"
+                  and res.meta.get("model_set_via") == "config_option",
+                  str(res.meta))
 
             # 模型没设上显形，不假装用了指定模型
             res = _run(tmp, "model_fail", model="nope-1")

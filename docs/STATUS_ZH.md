@@ -21,7 +21,7 @@
 - **工程收口（2026-12-30 续）**：src 裸 `Path.home()` 全量分类并由 `test_v682_closure.py` [I] 白名单闸锁定，修掉 `agents/context.py` CodeBuddy 遥测跨隔离读宿主 `~/.codebuddy`；`docscheck.version_drift` 扩面到 README 中英/AGENTS/desktop 包清单与说明（ACP `clientInfo.version` 改走 `__version__`）；`scripts/live-proof.py::cmd_magpie` 拆为参数/探活/请求/证据/结局 helpers（并补编排单测）后 hygiene 复杂度热点（≥40）归零。
 
 **验证口径**：
-- 测试清单：`tests/unit/` **303** 个 `test_*.py` + `tests/` **75** 个顶层 `test*.py`（2026-12-30 实测，与 [TESTING-INVENTORY.md](TESTING-INVENTORY.md) 及 docscheck 计数闸一致）。
+- 测试清单：`tests/unit/` **304** 个 `test_*.py` + `tests/` **75** 个顶层 `test*.py`（2026-12-30 实测，与 [TESTING-INVENTORY.md](TESTING-INVENTORY.md) 及 docscheck 计数闸一致）。
 - 最新深度合并基线（2026-12-30：origin/main #13..#30 + 三平台原生能力 `feat/cross-platform` + 本地桌面工作台/子智能体式简报/实时会话线）本地 macOS 全量回归：**378 通过 / 0 失败 / 4 跳过**；PR/CI 以 GitHub Actions 实际结果为准。
 - 本轮（2026-12-30）复跑静态闸：`lint` 517 文件、`docscheck`、`privacy-scan` 1139 文件 0 命中、`arch-map.py --check` 0 失败、`entrypoint-check`、`test-architecture` 64/0 全绿、`hygiene --summary`（死代码 0 / 复杂度热点 0 / 上帝模块 0）全绿（证据见 §7）。
 
@@ -29,7 +29,7 @@
 - 真实 equal-budget 单 agent 对照 pilot 尚未运行（Quad 优于单 agent **未证明**；目前只有 fake executor harness 证据）。live 一键路径接线阻塞已修（见 §8.1），但真实 pilot 仍未跑。
 - 真网关 HTTP（真账号供给）/ 真 Orca 桌面端 / 公网真远端 A2A / 真 OAuth IdP / 真 GitHub/Slack/Linear webhook 公网联调未完成（反代形态样例+威胁模型+本地真 HTTP 模拟已落地，见 [WEBHOOK_REVERSE_PROXY_ZH.md](WEBHOOK_REVERSE_PROXY_ZH.md)；出站 webhook 未实现）；需用户设备/密钥的四件（pilot k=1 smoke/Orca 真派/magpie 429 消化/overlay bwrap≥0.10）一键脚本 `scripts/live-proof.py` 与判读标准 [LIVE_PROOF_RUNBOOK_ZH.md](LIVE_PROOF_RUNBOOK_ZH.md) 已落地，四件本身待真机真账号跑；MCP 真包、官方 A2A SDK 本地服务、真 OTel collector 已联调（§8.2/§8.8）。
 - Linux / Pi 真机全量验收本轮不做；三平台 CI 绿证据以 Actions 为准。
-- 覆盖率门槛未建立；产品面收敛（Python CLI 替代 bash、dashboard 体量、配置合并、生成模型数据出 git）未完成。
+- **覆盖率棘轮已落地（2026-12-30）**：`scripts/coverage-gate.py`（核心 `src/agent_stack/apps/coverage_gate.py`，纯 stdlib、执行走 ExecPort）为 `tests/run-local.py` 子进程链采集 `src/agent_stack` 行覆盖（`coverage` 仅 CI 测试工具，运行期零依赖不变），CI 单条 ubuntu `coverage-ratchet` job 报告+拦截；基线 `tests/coverage-baseline.json`（本机 macOS Python 3.12 实测 80.42% → 保守基线 80.0%），低于基线退出 1、`--update-baseline` 显式更新且默认拒绝下调。产品面收敛（Python CLI 替代 bash、dashboard 体量、配置合并、生成模型数据出 git）未完成。
 - 真实运行数据积累前，委派/调度/校准阈值未经实证校准；探索者/管理者提议质量未实证。
 
 ---
@@ -382,7 +382,7 @@ driver/extras，缺失明确失败不伪造、不静默回退）。逐项：
 - **可靠性 attempt 账本缓存**（`b5c7ed2`）：账本读缓存消除
   O(n²) 重读（Windows CI 超时根因），`test_v273_calibration`
   增回归断言；与 Swarm 合并同批纳入。
-- 测试面：`tests/unit/test_swarm_*.py` 覆盖 Swarm 面；全仓 `tests/unit/` 303 个 + 顶层 75 个（§7）。
+- 测试面：`tests/unit/test_swarm_*.py` 覆盖 Swarm 面；全仓 `tests/unit/` 304 个 + 顶层 75 个（§7）。
 
 结构债如实标注：Swarm 视图与 doctor 已按模块拆分（入口为
 `apps/swarm_doctor.py` / `apps/swarm_views.py`，核心逻辑在 `apps/swarm/` 子模块），
@@ -474,12 +474,12 @@ driver/extras，缺失明确失败不伪造、不静默回退）。逐项：
 
 ## 7. 验证证据
 
-- 测试清单：`tests/unit/` **303** 个 `test_*.py` + `tests/` **75** 个顶层 `test*.py`
+- 测试清单：`tests/unit/` **304** 个 `test_*.py` + `tests/` **75** 个顶层 `test*.py`
   （2026-12-30 实测，与 [TESTING-INVENTORY.md](TESTING-INVENTORY.md) 及 docscheck 计数闸一致）。
 - 深度合并基线（2026-12-30：origin/main #13..#30 + 三平台原生能力 `feat/cross-platform` +
   本地桌面工作台/子智能体式简报/实时会话线）本地 macOS 全量回归：`run-local`
-  **378 通过 / 0 失败 / 4 跳过（EXIT=0）**；静态闸：`lint`（517 文件）、
-  `docscheck`、`privacy-scan`（Git 跟踪口径 **1139** 文件 0 命中）、
+  **378 通过 / 0 失败 / 4 跳过（EXIT=0）**；静态闸：`lint`（519 文件）、
+  `docscheck`、`privacy-scan`（Git 跟踪口径 **1143** 文件 0 命中）、
   `arch-map.py --check`（0 失败）、`entrypoint-check`、`test-architecture`（64/0）、
   `hygiene --summary`（死代码 0 / 复杂度热点 0 / 上帝模块 0）全部通过。
 - 跨平台批次（2026-12-30，branch `feat/cross-platform`）本地 macOS 全量回归：`run-local`
@@ -511,6 +511,12 @@ driver/extras，缺失明确失败不伪造、不静默回退）。逐项：
   `cross-platform-smoke`（windows/macos 真跑 锁/进程/资源/入口/服务/沙箱 family）；
   `.github/workflows/security.yml` 跑 CodeQL 与咨询式 pip-audit；
   绿证据以 GitHub Actions 实际运行结果为准。
+- 覆盖率棘轮批次（2026-12-30，branch `feat/coverage-ratchet`）：`scripts/coverage-gate.py`
+  （核心 `src/agent_stack/apps/coverage_gate.py`）为 `tests/run-local.py` 子进程链采集
+  `src/agent_stack` 行覆盖并做只增不减棘轮；本机 macOS（Python 3.12.16 + coverage 7.18.1
+  临时解包注入，未装进项目/conda）全量实跑 **379 通过 / 0 失败 / 4 跳过**，
+  `src/agent_stack` 行覆盖 **80.42%（69071/85883 行，391 文件）**，基线 80.0%；
+  `tests/unit/test_coverage_gate.py` 63 检查覆盖解析/棘轮/CLI/接线（含负向）。
 - 新闸门带负向测试：沙箱最小可见、checker 独立降级、硬预算并行拒绝、
   校准门槛/封顶/回滚、提议无来源拒绝、人工动作 fail-closed、
   config validate 负向、docscheck 计数闸、retired 防复活等均有专门用例。
@@ -567,8 +573,10 @@ driver/extras，缺失明确失败不伪造、不静默回退）。逐项：
    （展示脱敏、宿主二进制/外置库、端口层零依赖兜底等），由 `test_v682_closure.py`
    AST 白名单闸逐一登记理由并锁定（新增未登记即红，修好未删也红）。
 5. **CI 覆盖面**：`.github/workflows/ci.yml` 已补 Python 3.10/3.11/3.12
-   矩阵及 hygiene/entrypoint/可执行位闸门；仍缺覆盖率门槛与真实
-   agent pilot 联调。
+   矩阵及 hygiene/entrypoint/可执行位闸门，并新增独立 `coverage-ratchet`
+   job（ubuntu/Python 3.12）采集 `src/agent_stack` 行覆盖与只增不减棘轮
+   （2026-12-30 本机 macOS 实测 80.42%，基线 80.0%，见 TESTING-INVENTORY）；
+   仍缺真实 agent pilot 联调。
 6. **观测深度**：事件已落持久化文件跨进程聚合、关键事件默认
    可见、attempt 带时间戳 OTel 可算真实 start；但 OTel 仍是导出
    不是实时管线，哈希链无外部锚定（同 uid 整表重算防不住）。
@@ -639,7 +647,9 @@ driver/extras，缺失明确失败不伪造、不静默回退）。逐项：
    真 GitHub/Slack/Linear webhook / 真 OTel collector 联调；
    契约与未证明项清单见 §8。
 3. **CI 与平台**：核实三平台 CI（含 Windows 账本缓存与新增测试）绿证据；
-   引入覆盖率报告并设只增不减棘轮；Linux/Pi 真机全量回归按平台条件补。
+   覆盖率报告与只增不减棘轮已接入 CI（`scripts/coverage-gate.py` /
+   `tests/coverage-baseline.json`，首次 CI 采集后用 artifact 的
+   `coverage.json` 校准基线）；Linux/Pi 真机全量回归按平台条件补。
    （src 裸 `Path.home()` 隔离收口已完成，见 §8.4。）
 4. **产品面收敛**：Python CLI 替代 bash、dashboard 大文件收敛、
    配置合并/校验深化、生成模型数据出 git。

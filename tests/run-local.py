@@ -285,6 +285,26 @@ def main(argv: list[str]) -> int:
         "PYTHONIOENCODING": "utf-8",
         "PYTHONUTF8": "1",
     }
+    # 覆盖率采样引导：只在显式的外层采样器（scripts/coverage-gate.py）设置了
+    # boot 目录时透传/前置，常规回归既不带 coverage 依赖也不改 PYTHONPATH 顺序。
+    # 子进程 Python 启动时会从 PYTHONPATH 导入 sitecustomize 并写入并行数据。
+    _cov_boot = os.environ.get("AGENT_STACK_COVERAGE_BOOT_DIR", "").strip()
+    if _cov_boot:
+        env["AGENT_STACK_COVERAGE_BOOT_DIR"] = _cov_boot
+        _cov_path = [_cov_boot]
+        # coverage 装在解释器 site-packages 时不需注入；本地临时解包目录
+        # 才由 coverage-gate 显式给出 lib 目录。
+        _cov_lib = os.environ.get("AGENT_STACK_COVERAGE_LIB_DIR", "").strip()
+        if _cov_lib:
+            env["AGENT_STACK_COVERAGE_LIB_DIR"] = _cov_lib
+            _cov_path.append(_cov_lib)
+        _cov_path.append(env["PYTHONPATH"])
+        env["PYTHONPATH"] = os.pathsep.join(_cov_path)
+        for _cov_key in ("COVERAGE_PROCESS_START", "COVERAGE_RCFILE",
+                         "COVERAGE_FILE"):
+            _cov_val = os.environ.get(_cov_key, "").strip()
+            if _cov_val:
+                env[_cov_key] = _cov_val
     total = len(files)
     # status: ("pass", None) / ("skip", why) / ("fail", (rc, detail))
     # skip 仅用于仓库外运行时依赖（见 EXTERNAL_DEPS）。

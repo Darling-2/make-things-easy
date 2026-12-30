@@ -477,7 +477,7 @@ preload 窄 IPC 代理调用同一组 `/api/console/*` 只读数据层与既有�
 
 ## 附：独立测试与拼接
 
-### 14.1 单测清单（303 个，[A14] 会核对这张表）
+### 14.1 单测清单（304 个，[A14] 会核对这张表）
 
 | 文件 | 钉住什么 |
 |---|---|
@@ -785,3 +785,4 @@ preload 窄 IPC 代理调用同一组 `/api/console/*` 只读数据层与既有�
 | `test_services_migration.py` | S3b 服务调用面迁移回归 |
 
 | `test_session_live.py` | 会话实时状态层：账本折叠/token 隔离/终态防复活/心跳判活、语义状态优先与截断耗时反推、流式活跃度上报与停滞看门狗、整组杀进程树、标准 hook 上报器、hook 安装保留他人条目、会话级看门狗与重试换 token 隔离、外部驱动账本/异常收口、控制台 live_agents 实时/心跳超时状态覆盖 |
+| `test_coverage_gate.py` | 覆盖率棘轮闸门 `scripts/coverage-gate.py`：coverage JSON 只汇总 `src/agent_stack` / 路径归一 / 坏输入 fail-closed；棘轮低于基线必红（含临界边界）、基线 null 仅报告、`--update-baseline` 向下取整且默认拒绝下调（`--allow-decrease` 才允许）；coveragerc/sitecustomize 生成、缺 coverage 退出 2、`--from-json` CLI 契约；迷你仓库 + coverage 协议替身端到端验证 run-local 仅在显式采样时透传 `COVERAGE_PROCESS_START`/引导目录、combine 失败 fail-closed |

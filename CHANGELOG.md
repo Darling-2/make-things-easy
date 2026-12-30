@@ -6,6 +6,17 @@
 
 格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)。
 
+## [Unreleased] — 2026-12-30（覆盖率测量与只增不减棘轮）
+
+### Added
+- **覆盖率采集与棘轮**：新增 `scripts/coverage-gate.py` 薄壳 + 核心 `src/agent_stack/apps/coverage_gate.py`（纯 stdlib、子进程走 ExecPort）：临时目录生成 `coveragerc`（`parallel=True`/`source=src/agent_stack`）与 `sitecustomize.py`，经 `COVERAGE_PROCESS_START` / `COVERAGE_RCFILE` / `COVERAGE_FILE` / `AGENT_STACK_COVERAGE_BOOT_DIR` 启动 `tests/run-local.py`；`run-local.py` 仅在显式采样引导存在时透传给测试子进程并前置 `PYTHONPATH`（常规回归零依赖零开销）。`coverage combine`+`coverage json` 后按文件自行汇总行覆盖（不信 `totals`），空 scope/坏 JSON fail-closed 退出 2。
+- **基线棘轮**：新增 `tests/coverage-baseline.json`（`schema=1`/`scope=src/agent_stack`/`metric=line_percent`）；低于基线退出 1，基线缺失/损坏退出 2，`percent=null` 仅报告；`--update-baseline` 是唯一写基线途径（向下取整、默认拒绝下调，确需下调须 `--allow-decrease`）；`--from-json` 可零依赖离线评估报告，`--json` 输出机器可读摘要。
+- **CI 接入**：`.github/workflows/ci.yml` 新增独立 `coverage-ratchet` job（ubuntu-latest / Python 3.12，`pip install pyyaml coverage`），测量并上传 `.localtest/coverage/coverage.json` + `coverage-summary.json` + 日志 artifact；不拖慢既有 5 路矩阵（矩阵其余腿不装 coverage、不采样）。运行期仍零第三方依赖（`dependencies = []`）。
+- **测试与文档**：`tests/unit/test_coverage_gate.py`（63 项检查：解析/路径归一/坏输入 fail-closed、棘轮边界、基线校验与更新语义、引导生成、缺 coverage 退出 2、`--from-json` CLI 契约、迷你仓库 + 最小 coverage 协议替身端到端验证 ENV 透传与 combine 失败 fail-closed）；同步 `docs/TESTING-INVENTORY.md`（覆盖率章节）、`docs/STATUS_ZH.md`（§7/§8/§9 与速览）、`docs/ROADMAP_ZH.md`、`docs/ARCHITECTURE_ZH.md` §14.1 单测清单与计数闸（304 单测 / 519 lint 文件 / 1143 跟踪文件）。
+
+### Verification
+- 本地 macOS（Python 3.12.16，coverage 7.18.1 wheel 解包到临时目录经 PYTHONPATH 注入、未装进项目/conda）全量 `scripts/coverage-gate.py`：`run-local` **379 通过 / 0 失败 / 4 跳过**，`src/agent_stack` 行覆盖 **80.42%（69071/85883 行，391 文件）**；基线保守取 80.0%，`--from-json .localtest/coverage/coverage.json` 复算通过（+0.42pt）；`tests/unit/test_coverage_gate.py` 63/0；`lint`（519 文件）、`docscheck`、`arch-map.py --check`、`entrypoint-check`、`test-architecture`（64/0）、`test-layering`、`privacy-scan`（1143 文件 0 命中）全绿。诚实边界：CI ubuntu 首次采集若有平台差异，需用 artifact 的 coverage.json 执行 `--update-baseline --from-json` 校准基线。
+
 ## [Unreleased] — 2026-12-30（工程收口：路径隔离闸、版本单一事实源扩面、live-proof 复杂度归零）
 
 ### Changed

@@ -106,6 +106,14 @@ _env, _runner = _build_session_env(
     manifest={"env_passthrough": ["MY_PASSTHROUGH"]},
     sandbox=False, log=lambda m: None)
 check("env_passthrough explicit", _runner.get("MY_PASSTHROUGH") == "explicit-1")
+# Windows env 键大小写（Path/SystemRoot）不得被白名单误挡
+os.environ["Path"] = os.environ.get("PATH", "")
+os.environ["SystemRoot"] = "C:\\Windows"
+_env, _runner = _build_session_env(
+    role="executor", topic_k="t", skey="s", session=None,
+    manifest_local=True, manifest={}, sandbox=False, log=lambda m: None)
+check("runner env keeps Path variant", "Path" in _runner)
+check("runner env keeps SystemRoot", "SystemRoot" in _runner)
 check("env_passthrough not blanket", "DASH_TOKEN" not in _runner)
 
 from agent_stack.agents.drivers.local import run_process  # noqa: E402

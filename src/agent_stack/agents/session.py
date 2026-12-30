@@ -706,13 +706,18 @@ def _build_session_env(*, role: str, topic_k: str, skey: str,
         "SystemRoot", "WINDIR", "COMSPEC", "PATHEXT", "APPDATA",
         "LOCALAPPDATA", "USERPROFILE", "PROGRAMFILES", "PROGRAMDATA",
         "NUMBER_OF_PROCESSORS", "PROCESSOR_ARCHITECTURE",
-        "AGENT_STACK_HOME", "AGENT_STACK_DEPTH", "AGENT_STACK_SELF",
+        "AGENT_STACK_HOME", "AGENT_STACK_TOPICS",
+        "AGENT_STACK_DEPTH", "AGENT_STACK_SELF",
         "AGENT_STACK_TOOL_APPROVAL",
         "AGENT_STACK_TOOL_APPROVAL_CONFIG", "AGENT_STACK_TOPIC",
         "AGENT_STACK_SESSION_KEY", "AGENT_STACK_SESSION_STALL_S",
         *provider_env, *passthrough,
     }
-    runner_env = {k: v for k, v in env.items() if k in allowed}
+    # Windows env 键大小写不一（Path/SystemRoot）：按小写匹配，
+    # 保留原键名。旧版精确匹配把 Path 挡在白名单外，子进程起不来。
+    _allowed_lower = {k.lower() for k in allowed}
+    runner_env = {k: v for k, v in env.items()
+                  if k.lower() in _allowed_lower}
     if sandbox:
         from agent_stack.runtime import sandbox as SANDBOX
         runner_env[SANDBOX.SANDBOXED_ENV] = "1"

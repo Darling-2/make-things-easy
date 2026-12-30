@@ -698,7 +698,8 @@ def verify_env() -> dict[str, str]:
     bwrap 内有 --clearenv 兜底，但非 Linux 裸跑时旧版继承全量
     os.environ，一条 ``env`` 验收命令即可读走全部密钥。
     """
-    out = {k: os.environ[k] for k in _VERIFY_ENV_KEYS if k in os.environ}
+    _keys = {k.lower() for k in _VERIFY_ENV_KEYS}
+    out = {k: v for k, v in os.environ.items() if k.lower() in _keys}
     out["PYTHONUNBUFFERED"] = "1"
     out["PYTHONDONTWRITEBYTECODE"] = "1"
     return out

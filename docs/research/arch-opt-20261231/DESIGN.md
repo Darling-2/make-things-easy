@@ -3,7 +3,7 @@
 - 日期：2026-12-31
 - 输入报告：`.archify/archify-delivery-20261231/04-code-analysis.html`（Archify Code Analysis，语言 py，543 个源文件）
 - 基线版本：HEAD `407d8e8669460a90be230e0ae2fc3c5c6d9c439f`（含上一轮修复：error 1→0、循环 4 组→1 组、warning 46→39）
-- 本批状态：**仅设计与出图，未改任何代码**（下文所有"预期"均为设计目标，非已验证结果）
+- 实施状态：**已实现并验证**（见 §7 实测结果；提交 `63fcad6` 与其后两个增量，未 push）
 - 图证据：`05-target-architecture.html`（目标架构）、`06-optimization-plan.html`（实施波次），均通过 finalize 全部闸门（validate / deliver / check / browser-check）
 
 ---
@@ -116,3 +116,32 @@ P0 断环 → 静态闸门(循环=0) → P1 执行链路 → 单测闸门 → P2
 - 候选与收据：`.archify/arch-opt-target-20261231-2051/`、`.archify/arch-opt-plan-20261231-2051/`
 
 > 边界说明：本设计与图均为静态分析结论，不证明运行时行为；图上标注的行号以 HEAD `407d8e8` 工作树为准。
+
+---
+
+## 7. 实测结果（已实现 / 已验证，2026-12-31 实施批次）
+
+| 指标 | 实施前（04 报告，HEAD 407d8e8） | 实施后（07 报告） | 变化 |
+|---|---|---|---|
+| 总发现 | 677（0 error / 39 warning / 638 info） | 668（0 error / 4 warning / 664 info） | warning −35 |
+| import-cycle | 1 组（sandbox_windows ↔ launch） | **0** | P0 完成 |
+| 复杂度 warning | 37 | 3（全部来自并发会话未提交代码） | §3 计划内 34 处全部清零 |
+| 集中度 | 80%（401 文件/177k 行） | 80%（有意设计，accept-with-reason） | 按报告第二条 supportedFixes 留档 |
+
+提交（本地，未 push）：`refactor: 架构优化 P0-P3`（29 文件 +2063/−1312）→ `Windows 沙箱复杂度收尾`（+407/−301）→ `schedule_next 前置闸/覆盖闸抽 helper`。
+
+**验证闸门输出**：lint 538 文件 0 命中；`arch-map --check` 0 项失败（循环=0）；test-architecture 64/0；docscheck / privacy-scan / entrypoint-check 过；`run-local.py -j8` **364 通过 / 21 失败 / 4 跳过，失败集合与本机基线完全一致**（21 项均为 Seatbelt 宿主限制等既有环境因素）。
+
+**实施中的两处契约调整**（闸门驱动的偏离，均有闸门输出作证）：
+
+1. 驾驶舱动作层没有留在 dashboard 脚本内拆 helper，而是整体上收为 `apps/cockpit_web.py`——`scripts/agent-dashboard.py` 已在 1498/1500 行上帝文件闸边缘，原地拆分必然越闸；上收后 dashboard 1418 行，且动作语义进入 apps 层（比设计稿更符合分层）。
+2. `improvement.schedule_next` 的目标复杂度被并发的 RSI 会话新增「验证覆盖回退闸」顶回 cc40；在保留其语义与事件口径的前提下拆 `_schedule_skip_reason` / `_max_iter_result` / `_verification_regression_guard` 后清零。
+
+**有意保留 / 遗留**：
+
+- 集中度 warning：共享内核设计，见 §2。
+- 并发会话未提交代码引入的 3 条复杂度 warning（`scripts/flow_methods.cmd_verify_skill`、`flow/lessons._validate`、`flow/verify_skill.prove_skill`）：非本批范围，留给对应批次收敛。
+
+**新增/改动模块**：`runtime/sandbox_winapi.py`（新，Win 常量/共享纯函数叶）、`apps/cockpit_web.py`（新，驾驶舱动作层）、`runtime/sandbox_windows{,_launch}.py`、`agents/{session,session_dispatch}.py`、`agents/drivers/{acp,local}.py`、`apps/{cockpit,console_core,console_sessions,needs_human,otel_pipeline,stack_cli}.py`、`flow/{agent_brief,field_guide,prompt_pack,feedback_render,evolution_experiment,improvement,quad_contracts,quad_rebuttal}.py`、`gateways/external/outbound_webhook.py`、`store/session_live.py`、`scripts/{agent-dashboard,arch-map,live-proof}.py`、`tests/unit/test_cockpit.py`（契约随实现迁移）。
+
+**交接快照（2026-12-31 21:58，当前工作树）**：本批提交范围内 warning=0、循环=0 维持不变；当前树复跑 671 条（0 error / 6 warning）——新增的复杂度 warning 全部落在另一会话**未提交的在途文件**（`flow/arena.py select`、`flow/quad_runner._run_arena_phase_task`、`flow/verify_skill.prove_skill`、`flow/lessons._validate`、`scripts/flow_methods.cmd_verify_skill`），随其批次收敛，本批不动在途代码。`.archify/archify-delivery-20261231/07-code-analysis-after.html` 已刷新为该交接快照。

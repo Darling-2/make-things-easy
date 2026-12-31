@@ -232,3 +232,16 @@ P0 断环 → 静态闸门(循环=0) → P1 执行链路 → 单测闸门 → P2
 `tests/test-architecture.py` 64/0、`lint`（539 文件）、`docscheck`、`arch-map --check` 0 失败、`entrypoint-check` 通过；
 全量 `run-local.py -j 8`（`/tmp/runlocal11.out`）**365 通过 / 21 失败 / 4 跳过**，失败集合与基线 21 项环境失败一致、无新增。
 状态：**已实现并验证（静态）**；`archify code-analysis prepare` 复跑与 `07-code-analysis-after.html` 刷新待有 CLI 的环境补做。
+
+## 9. 终态（2026-12-31 22:58，全部收敛完成）
+
+并发批次整树落库（`1ad7792`，407+16 文件，含其 22:22 前的自收敛）后复跑 Code Analysis：
+
+| 指标 | 本任务起点（04 报告） | **终态** |
+|---|---|---|
+| 总发现 | 677（1 error / 46 warning） | **667（0 error / 1 warning / 666 info）** |
+| import-cycle | 5 组（1 error + 4 warning） | **0** |
+| 复杂度 warning | 42 | **0** |
+| 集中度 | 1（80%） | 1（设计接受，§2） |
+
+§8 规格被并发会话 22:22 的自收敛**先行完成**（五处热点均已拆 helper），无需执行；本规格留档作为设计依据。任务闭环：warning 46→1（唯一保留项为设计接受的集中度），error 1→0，循环清零。

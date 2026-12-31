@@ -665,6 +665,93 @@ class DeliverySecurityTests(unittest.TestCase):
         paths = [x["path"] for x in data["files"]]
         self.assertIn("present.txt", paths)
 
+    def test_project_layout_parallel_unit_folders_with_own_files(self) -> None:
+        name = "layout-proj"
+        agg = self.quad(name)
+        body = b"root deliverable\n"
+        (agg / "a.txt").write_bytes(body)
+        write_manifest(self.store, name, [{
+            "path": "a.txt", "bytes": len(body),
+            "sha256": hashlib.sha256(body).hexdigest()}])
+        qs = QuadStore(self.store, name)
+        qs.create_children("root", [{
+            "unit_id": "child1", "goal": "子目标",
+            "constraints": {"child_contract": {
+                "kind": "build", "deliverable": "b.txt",
+                "acceptance": "ok", "interface": "", "independence": ""}}}])
+        manifest = self.collect(name)
+        self.assertEqual(manifest["completeness"]["status"], "complete",
+                         manifest["completeness"])
+        pdir = self.store.dir(name)
+        root_unit = pdir / "units" / "root"
+        child_unit = pdir / "units" / "child1"
+        self.assertTrue((root_unit / "README.md").is_file())
+        self.assertTrue((root_unit / "manifest.json").is_file())
+        self.assertEqual((root_unit / "files" / "a.txt").read_bytes(), body)
+        self.assertTrue((child_unit / "README.md").is_file())
+        self.assertTrue((pdir / "PROJECT.md").is_file())
+        # 布局决策：并行兄弟，不把子 Unit 文件夹塞进父 Unit 文件夹。
+        self.assertFalse((root_unit / "child1").exists())
+        tree = json.loads((pdir / "units" / "tree.json").read_text(encoding="utf-8"))
+        self.assertEqual(tree["layout"], "parallel")
+        by_id = {x["unit_id"]: x for x in tree["units"]}
+        self.assertIn("root", by_id)
+        self.assertIn("child1", by_id)
+        self.assertEqual(by_id["child1"]["parent_id"], "root")
+        self.assertIn("units/child1", by_id["child1"]["folder"])
+        project_md = (pdir / "PROJECT.md").read_text(encoding="utf-8")
+        self.assertIn("child1", project_md)
+        self.assertIn("| v1 |", project_md)
+
+    def test_improvement_tag_schedules_next_version_with_baseline(self) -> None:
+        from agent_stack.flow import improvement as IMP
+
+        name = "rsi-proj"
+        agg = self.quad(name)
+        body = b"v1\n"
+        (agg / "a.txt").write_bytes(body)
+        write_manifest(self.store, name, [{
+            "path": "a.txt", "bytes": len(body),
+            "sha256": hashlib.sha256(body).hexdigest()}])
+        ws = self.store.dir(name) / "workspace"
+        (ws / "src").mkdir(parents=True, exist_ok=True)
+        (ws / "src" / "game.py").write_text("print('demo')\n", encoding="utf-8")
+        self.collect(name)  # 生成 v1 交付包与 README
+        data = IMP.configure_project(
+            self.store, name, tags=["rsi"],
+            target="从可玩 demo 逐渐提升到 AAA 成熟项目",
+            max_iterations=2)
+        self.assertTrue(data["enabled"])
+        res = IMP.on_topic_finalized(self.store, name)
+        self.assertTrue(res.get("scheduled"), res)
+        v2 = res["topic"]
+        self.assertEqual(v2, f"{name}-v2")
+        self.assertTrue(self.store.exists(v2))
+        link = json.loads((self.store.dir(v2) / "project-link.json")
+                          .read_text(encoding="utf-8"))
+        self.assertEqual(link["project"], name)
+        self.assertEqual(link["iteration"], 2)
+        self.assertIn("AAA", self.store.load(v2).goal)
+        self.assertTrue((self.store.dir(v2) / "workspace" / "src" / "game.py").is_file())
+        self.assertTrue((self.store.dir(v2) / "workspace" / "previous_delivery"
+                         / "README.md").is_file())
+        # 幂等：同一版重复收口不再派新版本；达到上限也不派
+        again = IMP.on_topic_finalized(self.store, name)
+        self.assertFalse(again.get("scheduled"))
+        self.assertFalse(self.store.exists(f"{name}-v3"))
+        self.store.set_phase(v2, TopicPhase.CLOSED.value,
+                             terminal_outcome="succeeded")
+        self.assertEqual(IMP.tick(self.store), [])
+        self.assertFalse(self.store.exists(f"{name}-v3"))
+        # 用户调高上限后可继续迭代
+        IMP.configure_project(self.store, name, max_iterations=3)
+        ticked = IMP.tick(self.store)
+        self.assertTrue(ticked and ticked[0].get("scheduled"), ticked)
+        self.assertTrue(self.store.exists(f"{name}-v3"))
+        # 关闭标签后不再自动续版
+        IMP.configure_project(self.store, name, enabled=False)
+        self.assertFalse(IMP.load_project(self.store, name)["enabled"])
+
     def test_readme_is_summarized_for_large_file_lists(self) -> None:
         files = []
         for i in range(150):

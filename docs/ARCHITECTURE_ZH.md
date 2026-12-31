@@ -475,6 +475,34 @@ preload 窄 IPC 代理调用同一组 `/api/console/*` 只读数据层与既有�
   `error: <code>: <message>`（如 `self_review`/`pinned`/`memory_limit`/
   `index_missing`/`not_found`）。
 
+## 项目文件夹布局与持续改进循环（RSI）
+
+- **一个项目一个文件夹**：`<topics>/<project>/` 是项目根；项目级交付可读视图由
+  `flow/project_layout.py` 在每次交付收口后同步（失败只留痕不阻断交付）：
+  - `units/<unit_id>/`：每个 Unit 自己的文件夹（`README.md` + `manifest.json` +
+    `files/` 硬链接快照）——**并行兄弟布局，不嵌套在父 Unit 下**。理由：Unit id
+    稳定、父级可退役/替换/重挂、并行同级路径深度固定避免 Windows 长路径，控制面
+    与交付包本就按 unit_id 平铺；父子层级由 `parent_id/children` 与 `PROJECT.md`
+    / `units/tree.json` 表达。
+  - `PROJECT.md`：项目目标/标签/版本表/Unit 树（缩进展示层级 + 文件夹路径）；
+  - `versions/vN/`：每版交付摘要（README/RESULT/report/scorecard/BRIEF）；
+  - `nodes/<unit_id>/` 仍是控制面内部状态/审计（保留既有格式）；`workspace/` 为
+    项目共享工作区；`~/deliverables/<topic>/` 为外部交付镜像。
+- **持续改进 / 自主 RSI（`flow/improvement.py`）**：给项目设置标签（`rsi` /
+  `improve` / `continuous` / `持续优化` / `持续提升`）并给提升目标/版本上限后，
+  一版成功 `closed` 并完成交付收口会自动派下一版 Topic（`<project>-vN`），
+  把上一版 workspace 复制为新版基线（提交 baseline commit）、把上一版交付包与
+  report 摘要放进新版 `previous_delivery/` 供参考；每版保留独立 Topic/交付包不覆盖，
+  项目 `PROJECT.md` 记录全部版本；收口 hook 由 `scripts/flow.py` 主入口注册到
+  `delivery_dispatch.register_topic_closed_hook`（避免 gateway 闭包膨胀），
+  `autonomy.tick()` 每轮兜底补派（幂等键 `rsi:<project>:vN`），同项目同一时刻
+  只允许一个在飞版本；FAILED 不自动续版。
+  - 用法：`python3 scripts/flow.py submit "<目标>" --tag rsi --target "从可玩 demo 逐渐提升到 AAA 成熟项目" --max-iterations 5`
+    或对已有项目 `python3 scripts/flow.py improve <topic> --tag rsi --target ... --max-iterations 5`
+    （`--status` 查看，`--advance` 手动推进/补派，`--off` 停止）。
+  - 停机：关闭标签/`--off`、达到 `max_iterations`（可调高继续）；「是否达到 AAA」
+    不由程序伪判，靠标签/目标与上限控制。新版由 `agent-flow` 引擎正常调度执行。
+
 ## 附：独立测试与拼接
 
 ### 14.1 单测清单（308 个，[A14] 会核对这张表）

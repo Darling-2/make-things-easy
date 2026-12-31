@@ -1204,6 +1204,11 @@ def tick(*, store: TopicStore | None = None, force: bool = False,
             reconcile_evolution(store, log=log)
         except Exception as exc:  # noqa: BLE001  # noqa: swallow（对账失败下一轮再来，不挡自主线）
             log(f"  ! 进化对账失败：{type(exc).__name__}: {exc}")
+        try:
+            from agent_stack.flow import improvement as _IMP
+            _IMP.tick(store, log=log)
+        except Exception as exc:  # noqa: BLE001  # noqa: swallow（RSI 补派失败不挡自主线）
+            log(f"  ! 持续改进补派失败：{type(exc).__name__}: {exc}")
         if not cfg["enabled"] and not force:
             return {"skipped": "自主探索已关闭（面板 autonomy.enabled）"}
 

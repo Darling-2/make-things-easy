@@ -6,6 +6,18 @@
 
 格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)。
 
+## [Unreleased] — 2026-12-31（项目文件夹 Unit 视图 + 持续改进/自主 RSI 循环）
+
+### Added
+- **项目文件夹布局（并行 Unit 文件夹）**（`flow/project_layout.py`、`deliverables.collect` 收口钩子）：每个项目仍是 `<topics>/<project>/` 一个文件夹；每次交付收口同步可读视图 `units/<unit_id>/{README.md,manifest.json,files/}`（硬链接优先、跨设备复制）、`units/tree.json`、`PROJECT.md`（目标/标签/版本表/缩进 Unit 树）、`versions/vN/`（README/RESULT/report/scorecard/BRIEF 摘要）。**布局决策：Unit 文件夹并行同级放在 `units/`，不嵌套在父 Unit 下**（稳定 id、重挂/替换不搬家、Windows 路径深度固定、控制面/交付包本就按 unit_id 平铺；父子关系由 `parent_id/children` 与 `PROJECT.md`/`tree.json` 表达）。`nodes/<unit_id>/` 内部状态与 `workspace/` 不变；`~/deliverables/<topic>/` 为外部镜像。
+- **持续改进 / 自主 RSI 循环**（`flow/improvement.py`、`scripts/flow.py` 注册的 topic 关闭 hook、`autonomy.tick` 兜底、CLI `flow improve` / `flow submit --tag/--target/--max-iterations`）：给项目设置启用标签（`rsi`/`improve`/`continuous`/`持续优化`/`持续提升`）与提升目标/`max_iterations` 后，一版成功 `closed` 并完成交付收口会自动创建下一版 Topic `<project>-vN`（幂等键 `rsi:<project>:vN`）；新版把上一版 workspace 复制为基线并提交 baseline commit、把上一版交付包摘要放到 `previous_delivery/`，目标写明上一版交付包/report 路径与提升目标；每版保留独立 Topic/交付包、项目 `PROJECT.md` 记录全部版本；同项目单在飞版本；FAILED 不自动续版；达到上限或关闭标签/`--off` 停止（可调高上限继续）；`flow improve <topic> --status/--advance/--off` 可查看/手动补派/停止。停机上界由用户标签/目标/上限控制，程序不伪判「是否达到 AAA」。
+
+### Tests
+- `tests/unit/test_delivery_completeness.py`：新增项目文件夹布局测试（`units/<uid>` 并行兄弟、`files/` 产物、`PROJECT.md`/`tree.json`、子 Unit 文件夹不在父目录内）与持续改进测试（设 `rsi` 标签后成功收口自动派 `<project>-v2`、基线工作区复制与 `previous_delivery/`、幂等/上限/调高上限继续/关闭标签停止）。
+
+### Verification
+- 本机 macOS、Python 3.14.10：`tests/unit/test_delivery_completeness.py` **21 通过 / 0 失败**；`lint`（527 文件）、`arch-map --check`（0）、`docscheck`（计数同步 527/1159）、`tests/test-architecture.py` 64/0、`tests/test-layering.py` 15/0、`entrypoint-check` 通过（完整全量回归见提交前复跑；与并发未提交工作批次分开提交）。
+
 ## [Unreleased] — 2026-12-31（结构性递归与本地调研：领域分支强制本地调研子 Unit + 能力可见；撤回提示词注入方向）
 
 背景：交付反馈指出上一批把「项目事实/过程质量要求」抽进提示词、用提示词提醒反思是错误方向；要求抽象泛用的核心机制：大任务应自动形成多层 Unit（领域分支→调研/设计→制作），且 Unit 外部搜索能力要可见。记录见 `REAL_RUN_INTRO_VIDEO_2026-12-31.md §7`。

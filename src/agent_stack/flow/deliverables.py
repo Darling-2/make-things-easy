@@ -975,7 +975,19 @@ def collect(store: TopicStore, topic: str, *, audit: dict | None = None,
     if audit is None:
         audit = _audit_from_events(tdir)
     c.collect_verification()
-    return c.finalize(audit)
+    manifest = c.finalize(audit)
+    # 同步项目文件夹可读视图（units/<uid>/ 并行兄弟 + PROJECT.md/versions）；
+    # 视图失败只留痕，不影响已校验的交付包。
+    try:
+        from agent_stack.flow import project_layout as PL
+        link = read_json_object(tdir / PL.LINK_FILE)
+        PL.sync_topic_layout(
+            store, topic,
+            project=str((link or {}).get("project") or ""),
+            version=str((link or {}).get("version") or ""), log=log)
+    except Exception as exc:  # noqa: BLE001  # noqa: swallow（布局视图失败不阻断交付）
+        log(f"  ! 项目 Unit 文件夹同步失败：{type(exc).__name__}: {exc}")
+    return manifest
 
 # ── 人读说明与索引 ──────────────────────────────────────────
 def _cell(v, limit: int = 60) -> str:

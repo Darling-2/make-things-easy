@@ -291,6 +291,15 @@ def cmd_submit(args) -> int:
     r = intake.submit(args.goal, origin=origin, skip_complexity_gate=args.force,
                       submitted_by=args.by or os.environ.get("USER", "cli"),
                       channel="cli", name=args.name or "", store=store)
+    tags = getattr(args, "tag", None)
+    target = getattr(args, "target", None)
+    max_iter = getattr(args, "max_iterations", None)
+    if tags or target is not None or max_iter is not None:
+        from agent_stack.flow import improvement as IMP
+        IMP.configure_project(
+            store, r.topic.name, tags=tags, target=target,
+            max_iterations=max_iter,
+            enabled=True if tags and IMP._enable_tag(tags) else None)
     brief = TB.summary(store, r.topic.name)
     brief_path = str(store.dir(r.topic.name) / TB.BRIEF_MD)
     # 首次使用闭环：受理 ≠ 在跑。明确给出推进路径（单次 run / 常驻
@@ -307,6 +316,43 @@ def cmd_submit(args) -> int:
         print(json.dumps(payload, ensure_ascii=False))
         return 0 if backend["ok"] else 1
     return _print_submit_human(payload, args, brief, brief_path, advance)
+
+
+def cmd_improve(args) -> int:
+    """设置/查看项目持续改进（RSI）标签与目标，或手动推进下一版。"""
+    from agent_stack.flow import improvement as IMP
+    store = _store()
+    if not store.exists(args.topic):
+        return _topic_not_found(args.topic)
+    changed = bool(
+        args.tag is not None or args.target is not None
+        or args.max_iterations is not None or args.off or args.on)
+    if changed:
+        enabled = False if args.off else (True if args.on else None)
+        IMP.configure_project(
+            store, args.topic, tags=args.tag, target=args.target,
+            max_iterations=args.max_iterations, enabled=enabled)
+    advanced = None
+    if args.advance:
+        advanced = IMP.on_topic_finalized(store, args.topic)
+    info = IMP.status(store, args.topic)
+    if advanced:
+        info["advance"] = advanced
+    if args.json:
+        print(json.dumps(info, ensure_ascii=False, indent=1))
+        return 0
+    print(f"项目：{info['project']} ｜ 持续改进："
+          f"{'开' if info['enabled'] else '关'}")
+    print(f"  标签：{'、'.join(info['tags']) or '（无）'}")
+    print(f"  目标：{info['target'] or '—'}")
+    print(f"  版本上限：{info['max_iterations']} ｜ 在飞："
+          f"{info['active_topic'] or '—'}")
+    for it in info["iterations"]:
+        print(f"  - {it.get('version')} {it.get('topic')} "
+              f"[{it.get('status')}] -> {it.get('delivery_dir')}")
+    if advanced:
+        print(f"  推进结果：{json.dumps(advanced, ensure_ascii=False)}")
+    return 0
 
 
 def cmd_brief(args) -> int:
@@ -936,7 +982,25 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--origin", default="human")
     p.add_argument("--by", default="")
     p.add_argument("--name", default="")
+    p.add_argument("--tag", action="append", default=None,
+                   help="项目标签（可多次；rsi/improve 开启持续改进循环）")
+    p.add_argument("--target", default=None,
+                   help="持续改进目标（如：从可玩 demo 提升到 AAA 成熟项目）")
+    p.add_argument("--max-iterations", type=int, default=None,
+                   help="持续改进最多版本数")
     p.set_defaults(fn=cmd_submit)
+
+    p = sub.add_parser("improve", help="设置项目持续改进标签/目标或推进下一版")
+    p.add_argument("topic")
+    p.add_argument("--tag", action="append", default=None, help="项目标签")
+    p.add_argument("--target", default=None, help="提升目标描述")
+    p.add_argument("--max-iterations", type=int, default=None)
+    p.add_argument("--on", action="store_true", help="启用持续改进")
+    p.add_argument("--off", action="store_true", help="关闭持续改进")
+    p.add_argument("--advance", action="store_true",
+                   help="按当前进度手动推进/补派下一版")
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(fn=cmd_improve)
 
     p = sub.add_parser("result", help="查看 topic 的交付结果卡（人读；--json 机器读）")
     p.add_argument("name")
@@ -1170,6 +1234,13 @@ def main(argv: list[str] | None = None) -> int:
             _OTEL.register_export_hook()
         except Exception as exc:  # noqa: BLE001（观测接线失败不挡主流程）
             print(f"! OTel 导出 hook 注册失败：{exc}", file=sys.stderr)
+    # 持续改进/RSI：一版成功收口后自动派下一版（未配置标签的项目 no-op）。
+    try:
+        from agent_stack.flow import delivery_dispatch as _DD
+        from agent_stack.flow import improvement as _IMP
+        _DD.register_topic_closed_hook(_IMP.on_topic_finalized)
+    except Exception as exc:  # noqa: BLE001（持续改进接线失败不挡主流程）
+        print(f"! 持续改进 hook 注册失败：{exc}", file=sys.stderr)
     try:
         return args.fn(args)
     except BrokenPipeError:  # noqa: swallow（下游管道关闭丢弃剩余输出，退出码 1 告知调用方）

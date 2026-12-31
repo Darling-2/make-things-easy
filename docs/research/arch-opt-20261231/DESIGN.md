@@ -145,3 +145,68 @@ P0 断环 → 静态闸门(循环=0) → P1 执行链路 → 单测闸门 → P2
 **新增/改动模块**：`runtime/sandbox_winapi.py`（新，Win 常量/共享纯函数叶）、`apps/cockpit_web.py`（新，驾驶舱动作层）、`runtime/sandbox_windows{,_launch}.py`、`agents/{session,session_dispatch}.py`、`agents/drivers/{acp,local}.py`、`apps/{cockpit,console_core,console_sessions,needs_human,otel_pipeline,stack_cli}.py`、`flow/{agent_brief,field_guide,prompt_pack,feedback_render,evolution_experiment,improvement,quad_contracts,quad_rebuttal}.py`、`gateways/external/outbound_webhook.py`、`store/session_live.py`、`scripts/{agent-dashboard,arch-map,live-proof}.py`、`tests/unit/test_cockpit.py`（契约随实现迁移）。
 
 **交接快照（2026-12-31 21:58，当前工作树）**：本批提交范围内 warning=0、循环=0 维持不变；当前树复跑 671 条（0 error / 6 warning）——新增的复杂度 warning 全部落在另一会话**未提交的在途文件**（`flow/arena.py select`、`flow/quad_runner._run_arena_phase_task`、`flow/verify_skill.prove_skill`、`flow/lessons._validate`、`scripts/flow_methods.cmd_verify_skill`），随其批次收敛，本批不动在途代码。`.archify/archify-delivery-20261231/07-code-analysis-after.html` 已刷新为该交接快照。
+
+---
+
+## 8. 遗留 5 处复杂度热点的实施规格（交接收敛批次，可直接照做）
+
+> 基准：22:00–22:07 工作树快照（`code-analysis-handoff-20261231-2158`）。这些文件属并发批次在途代码，落地前提不变：其提交或文件稳定。全部改动为机械抽 helper，**行为逐字节等价**；原 `# noqa: swallow（理由）` 注释随代码搬移、原文保留；每处完成后跑「验证命令」列。目标：warning 6→1（仅剩集中度，设计接受）。
+
+### 8.1 `scripts/flow_methods.py::cmd_verify_skill`（cc36 → 目标 ≤10）
+
+按 `args.action` 三分支拆成 4 个模块级函数：
+
+| 新函数 | 搬移块（现 L 行号） | 要点 |
+|---|---|---|
+| `_verify_skill_init(args, ws, VS) -> int` | L92-107（init 分支） | name 空校验、`VS.scaffold` try/except、json/plain 双输出 |
+| `_verify_skill_resolve_dir(args, ws, VS) -> tuple[Path\|None, int\|None]` | L110-121（prove 的目录解析段） | 有 name → `VS.skill_dir`；无 name → 唯一子目录扫描；返回 `(sdir, fail_rc)` |
+| `_verify_skill_prove(args, ws, VS) -> int` | L109-146（prove 分支） | 用 resolver 拿目录；`VS.prove_skill` + `write_proof_receipt`（OSError swallow 原注释保留）+ json/plain 输出 |
+| `_verify_skill_list(args, ws, VS) -> int` | L147-153+（默认分支） | `VS.validate_workspace` 渲染 |
+
+父函数体只剩 dispatch（if action == "init"/"prove"/else，cc≈3）。验证：`python3 scripts/flow.py verify-skill --help` + 新增分支单测 + `scripts/lint.py`。
+
+### 8.2 `src/agent_stack/flow/arena.py::select`（cc26 → 目标 ≤10）
+
+| 新函数 | 搬移块（现 L 行号） | 要点 |
+|---|---|---|
+| `_arena_rank(survivors) -> list` | L118-119 | `sorted(key=(_changed_count, label))` 原样上提 |
+| `_judge_pick(judge, survivors, seed) -> tuple[dict\|None, bool]` | L121-135 | anonymous_view + display_to_label 映射（chr/X26 分支）+ judge try/except（swallow 原注释保留）+ 命中改判；返回 (改判 winner 或 None, judge_used) |
+
+父函数：rows/survivors/rejected 过滤（comprehension 保留）→ 无幸存 early return → `_arena_rank` → judge 改判 → 组装。验证：`tests/unit/test_arena.py` 全绿。
+
+### 8.3 `src/agent_stack/flow/lessons.py::_validate`（cc28 → 目标 ≤8）
+
+| 新函数 | 搬移块（现 L 行号） | 要点 |
+|---|---|---|
+| `_lesson_gate(cat, principle, action, applies) -> str\|None` | L123-133 六道拒因 | 依序返回拒因或 None；原文案逐字保留 |
+| `_lesson_check_spec(obj) -> tuple[dict, str\|None]` | L136-146（action=="check" 块） | kind/target/description 校验，返回 (check, 拒因) |
+
+父函数：字段归一化 → 两道 helper → 组装 dict（截断规则原样）。验证：lessons 相关单测（同错成闸链路）。
+
+### 8.4 `src/agent_stack/flow/quad_runner.py::_run_arena_phase_task`（cc39 → 目标 ≤10）
+
+| 新函数 | 搬移块（现 L 行号） | 要点 |
+|---|---|---|
+| `_arena_prepare_candidates(ctx, u, wt, tid, k, lens_list) -> tuple[str, list]` | L585-598 | 读 HEAD + 建 k 个隔离树；失败清理后 re-raise（原语义） |
+| `_arena_run_candidates(ctx, u, role, task, base_ref, feedback_root, created, verify_timeout_s, lens_list) -> list[dict]` | L600-621 | `_one` 闭包 + ThreadPoolExecutor（max_workers 逻辑原样）+ outcomes→candidates 映射 |
+| `_arena_judge_fn(ctx, u, task, candidates) -> callable\|None` | L625-637 | judge_enabled 且幸存 ≥2 才返回闭包（LLM 裁判逻辑整体搬移） |
+| `_arena_record(ctx, u, tid, k, sel, candidates) -> None` | L642-662 | `_write_json(node/arena-*.json)` + `append_event(unit.arena.scored)` |
+| `_arena_fail_result(...)` | L666-669+ | 全败时清理隔离树并组装失败 payload |
+
+父函数按序 orchestrate（cc≈8）。验证：`tests/unit/test_arena.py` + quad_runner 相关单测 + `tests/unit/test_quad_unit.py`。
+
+### 8.5 `src/agent_stack/flow/verify_skill.py::prove_skill`（cc30 → 目标 ≤10）
+
+| 新函数 | 搬移块（现 L 行号） | 要点 |
+|---|---|---|
+| `_proof_fail(issues, feat, steps, evidence=(0, 0)) -> dict` | 三处重复的失败返回形状（L420-421、L428-430、L434-436） | 先消重，父函数三处改调用 |
+| `_proof_env(path, cfg) -> tuple[Path, list]` | L415-424 | cfg `_bad` + evidence_dir 越界校验，返回 (ev_dir, issues 增量) |
+| `_proof_mutation_phase(cfg, step, feat, strict, issues) -> str` | L459-479 整个 mutation 块 | break/drive/restore/strict 分支整体搬移，返回 mutation 状态、就地 append issues |
+
+父函数：validate → feat 归一 → env → doctor/drive 两道闸（失败走 `_proof_fail`）→ 证据快照对 → cleanup → `_proof_mutation_phase` → 组装（cc≈10）。验证：verify_skill 单测 + `python3 scripts/flow.py verify-skill prove <name> --json` 冒烟（若有真实技能）。
+
+### 8.6 通用纪律
+
+- 每个 helper 用原代码文本搬移，不改判断顺序、不改文案；`# noqa: swallow（理由）` 与设计注释随迁。
+- lint 注释/docstring 棘轮：新 helper docstring 首行免费，正文尽量一行；超基线即删饰词。
+- 每处完成即跑该表验证命令；全部完成后 `archify code-analysis prepare` 复跑确认 warning 6→1，刷新 `07-code-analysis-after.html`，一批次一增量提交（不 push）。

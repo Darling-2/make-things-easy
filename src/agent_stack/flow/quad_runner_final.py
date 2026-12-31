@@ -363,9 +363,9 @@ def _final_material(u: QuadUnit, *, human: str, brief_block: str,
         + (brief_block or "(none)")
         + "\n\n## 交付标准评分卡（控制面确定性检查）\n" + scorecard_text
         + "\n\n## 干净快照复验（控制面重跑判据）\n" + final_verify_text
-        + "\n\n## 终审判据补充：必须逐条核对任务书的交付物、用户给定事实、"
-          "用户期望与质量 rubric；任一必需交付物无证据、rubric 未达标、"
-          "或评分卡有必需项未过，一律 reject（存疑不放行）。"
+        + "\n\n## 终审判据补充：必须逐条核对任务书的交付物与质量 rubric；"
+          "任一必需交付物无证据、rubric 未达标、或评分卡有必需项未过，"
+          "一律 reject（存疑不放行）。"
         + "\n\n## Root Report\n"
         + PP.compact_document(
             report_text, 2200,

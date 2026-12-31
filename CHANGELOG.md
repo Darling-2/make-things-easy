@@ -6,6 +6,24 @@
 
 格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)。
 
+## [Unreleased] — 2026-12-31（结构性递归与本地调研：领域分支强制本地调研子 Unit + 能力可见；撤回提示词注入方向）
+
+背景：交付反馈指出上一批把「项目事实/过程质量要求」抽进提示词、用提示词提醒反思是错误方向；要求抽象泛用的核心机制：大任务应自动形成多层 Unit（领域分支→调研/设计→制作），且 Unit 外部搜索能力要可见。记录见 `REAL_RUN_INTRO_VIDEO_2026-12-31.md §7`。
+
+### Changed
+- **撤回提示词注入**：`contracts/brief.py` 移除上一批新增的 `facts`/`user_expectations` 抽取/注入、关键词 `experience` rubric 及对应提示词权重逻辑；只保留「用户显式写【交付物】分区 → 覆盖类型模板交付物」与既有通用合同（objective/约束/通用 rubric）；`ops/checker_gate_prompts.py` 恢复原版；`quad_runner_micro.py`/`quad_runner_macro.py`/`quad_runner_final.py`/`quad_runner_planning.py` 删除上一批追加的事实/期望/质量 rubric 对齐话术与流程提示句。事实与质量基准改由分支 Unit 调研产出。
+- **领域分支本地调研依据**（`flow/quad_decomposition.py`、`flow/quad_runner_macro.py`、`flow/quad_runner_micro.py`）：新增 `INQUIRY_CHILD_KINDS`/`PRODUCTION_CHILD_KINDS`/`scope_surface`/`is_domain_branch`（根直接子、build/integrate、写集/交付物≥2 或预估 tokens≥20 万/calls≥20）与 `grounding_split_problem`；领域分支 C1 `direct` 被强制改 `standard` 并记 `unit.mode.grounded_required`；C4 进入制作前必须有本地 explorer 调研证据或拆出至少一个 discover/reference/design 调研设计子 Unit + 一个 build/integrate 交付子 Unit，且每个交付子 Unit 沿 `depends_on` 传递依赖调研子 Unit；不满足时 `_grounding_reject` 写反馈退回重规划（不烧产品失败轮，最多 3 次后转常规 C4 拒绝），不先付 C4 模型费。
+- **调研/设计叶子快车道**：`_inquiry_leaf_ready` 让只有 explorer 任务且已完成的 discover/reference/design 子 Unit 跳过 Macro-Planner/C4 模型直接完成；`_commit_staged_if_pending` 对仅探索任务计划跳过 assembler/C3 叙述复审（确定性事实报告进入宏观规划）。
+- **拆分接管父级预排 executor**（`flow/quad_runner_planning._supersede_pending_executors`，`_macro_spawn_children` 调用）：C4 拆分时，父级 executor 写集与 children 写集重叠的（或领域分支被调研+交付子 Unit 替代时的父 executor）从 plan/task_runs 移除，父级只保留独有整合任务或由 `_ensure_reverse_plan` 生成反向整合——修掉根 t2–t6 与子 Unit 重复劳动的根因，同时保留父级基于子交付做系统集成的合法 executor（原有四层协作测试回归通过）。
+- **外部搜索能力可见可审计**（`core/capabilities.session_capabilities`、`flow/quad_runner_session._record_session_capabilities`）：每 Unit 每角色首跑写 `unit.session.capabilities` 事件（toolsets/web_search/terminal/external_driver/agent）；调研/交付角色默认工具集含 `web,search`，调研子 Unit 的探索能力在审计中明确可见。
+
+### Tests
+- `tests/unit/test_quad_unit.py`：新增 `test_domain_branch_grounds_locally_with_research_child_units`（mock 全链路：领域拆分→direct 阻断→调研闸门退回→discover+build 子 Unit→调研叶子收口→父级反向整合→根完成；断言树深≥2、调研子 Unit 存在、父 executor 被接管、`unit.session.capabilities` 中 explorer `web_search=true`）；原有 107 项四层/父子协作/拒绝有界测试全部保持通过。
+- `tests/unit/test_task_brief_delivery.py`：改为验证只抽显式交付物、不再产生 `facts`/`user_expectations`/`experience` 提示词注入；复用既有测试文件，不新增/删除跟踪文件。
+
+### Verification
+- 本机 macOS、Python 3.14.10：`tests/unit/test_quad_unit.py` **108 通过 / 0 失败**（含新增领域分支本地调研全链路用例与四层/父子协作/拒绝有界回归）；`tests/unit/test_task_brief_delivery.py` **14 通过**；`tests/unit/test_prompt_pack.py` 通过；`tests/run-local.py` 382 通过 / 4 跳过，唯一瞬态失败为 `test-architecture.py` 的 arch-map「未用 import」检查（随后代码稳定后复跑：`arch-map --check`、`test-architecture.py` 64/0、`lint`、`docscheck`、`entrypoint-check`、`test-layering` 15/0、`privacy-scan`、`hygiene --summary` 复杂度热点 0 全部通过）。
+
 ## [Unreleased] — 2026-12-31（真实任务反馈驱动的通用优化：brief 对齐/质量 rubric、checker 材料保真、交付去噪、收尾去重）
 
 背景：对真实 Topic `mte-intro-video` 的交付反馈（报告乱且不完整/文件多、prompt 过长读不全、成片与音质一般、Unit 树仅 1 层、闸门重复烧 token、内容偏题且 AI 味/防御性重）做根因剖析与泛化修复；完整证据与逐条分析见 `REAL_RUN_INTRO_VIDEO_2026-12-31.md §6`。全部机制通用，不对视频/单任务特判。

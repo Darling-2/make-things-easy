@@ -135,6 +135,22 @@ def role_toolsets(role: str) -> str:
     return FULL_TOOLSETS
 
 
+def session_capabilities(role: str, toolsets: str | None = None) -> dict:
+    """本次会话的能力画像（审计可见）：工具集 + 是否具备外部检索。
+
+    统一从角色能力表派生，不靠角色提示词自述；具体驱动是否支持由
+    运行时兜底，但控制面/审计能明确看到该 Unit 的探索者有没有 web/search。
+    """
+    ts = str(role_toolsets(role) if toolsets is None else toolsets)
+    names = {x.strip() for x in ts.split(",") if x.strip()}
+    return {
+        "role": str(role),
+        "toolsets": ts,
+        "web_search": bool(names & {"web", "search"}),
+        "terminal": "terminal" in names,
+    }
+
+
 def role_prompt(role: str, stack: Path | str) -> str:
     """读角色提示词。没有登记或文件缺失 → 空串（调用方拼接时自然跳过）。
 

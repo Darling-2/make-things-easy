@@ -761,6 +761,73 @@ def _load_task_runs(ctx: QuadContext, u: QuadUnit) -> dict:
     return data if isinstance(data, dict) and isinstance(data.get("tasks"), dict) else {"tasks": {}}
 
 
+def _child_covers_task(task: dict, children: list) -> bool:
+    """父 executor 写集与任一子 Unit 写集重叠 → 该任务由子 Unit 接管。"""
+    from agent_stack.core import workspace_paths as WP
+    parent_ws = [str(x) for x in (task.get("write_set") or []) if str(x)]
+    for child in children or []:
+        if not isinstance(child, dict):
+            continue
+        child_ws = [str(x) for x in (child.get("write_set") or []) if str(x)]
+        for a in parent_ws:
+            for b in child_ws:
+                try:
+                    if WP.paths_overlap(a, b):
+                        return True
+                except ValueError:  # noqa: swallow（非法路径跳过，不阻断其他匹配）
+                    continue
+    return False
+
+
+def _supersede_pending_executors(ctx: QuadContext, u: QuadUnit,
+                                 children: list | None = None) -> list[str]:
+    """C4 拆分后父级不再执行被 children 接管的 executor 任务。
+
+    旧路径里根/容器 C1 先排了 executor 任务，C4 又拆出子节点；子节点
+    完成后父级把同一批任务重跑一遍（真实任务中根 t2–t6 与子节点重复劳动）。
+    只让位**写集与 children 重叠**的 executor（或领域分支整体让位：
+    调研设计+交付子 Unit 已替代单体制作），父级真正独有的整合任务保留
+    （例如父级基于子交付做系统集成的 executor）；父级随后由
+    `_ensure_reverse_plan` 按需生成反向整合。同步清理未执行 task_runs 条目。
+    """
+    node = _node_dir(ctx, u.unit_id)
+    plan_path = node / "phase1_plan.json"
+    plan = _read_json(plan_path, {})
+    if not isinstance(plan, dict):
+        return []
+    try:
+        tasks = _tasks(plan)
+    except Exception:  # noqa: BLE001 # noqa: swallow（计划坏了交给既有失败路径）
+        return []
+    try:
+        force = QD.is_domain_branch(u.spec, _depth(ctx, u))
+    except Exception:  # noqa: BLE001 # noqa: swallow（深度读失败按不强制）
+        force = False
+    dropped = []
+    for t in tasks:
+        tid = str(t.get("id") or "")
+        if str(t.get("kind") or "") != "executor" or not tid:
+            continue
+        if force or _child_covers_task(t, children or []):
+            dropped.append(tid)
+    if not dropped:
+        return []
+    drop_set = set(dropped)
+    plan["tasks"] = [t for t in (plan.get("tasks") or [])
+                     if str((t or {}).get("id") or "") not in drop_set]
+    _write_json(plan_path, plan)
+    runs_path = _task_state_path(ctx, u)
+    runs = _load_task_runs(ctx, u)
+    for tid in dropped:
+        runs.get("tasks", {}).pop(tid, None)
+    _write_json(runs_path, runs)
+    ctx.store.append_event(u.unit_id, {
+        "event": "unit.children.superseded_parent_tasks",
+        "dropped": dropped,
+        "note": "C4 已拆分子 Unit 接管交付；父级预排 executor 让位给反向整合"})
+    return dropped
+
+
 
 
 def _task_upstream(node: Path, task: dict) -> list[dict]:
@@ -996,11 +1063,6 @@ def _brief_alignment(brief: dict | None) -> str:
             if isinstance(d, dict)]
     if not rows:
         return ""
-    for key, label in (("facts", "用户给定事实"), ("user_expectations", "用户期望")):
-        items = [str(x).strip() for x in (brief.get(key) or []) if str(x).strip()]
-        if items:
-            rows.append(f"- {label} {len(items)} 条（逐条落实）：" + "；".join(
-                x[:80] for x in items[:4]))
     return ("\n\n### 任务书交付物对齐（Topic 级合同）\n" + "\n".join(rows))
 
 

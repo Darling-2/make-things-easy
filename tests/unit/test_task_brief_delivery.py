@@ -148,7 +148,7 @@ class BriefContractTests(unittest.TestCase):
         self.assertIn("quality_rubric.empty", problems)
         self.assertTrue(validate_brief("not-a-dict"))
 
-    def test_structured_goal_extracts_deliverables_facts_expectations(self) -> None:
+    def test_structured_goal_extracts_explicit_deliverables_only(self) -> None:
         goal = (
             "做一支 60 秒中文介绍视频，目标是让人一次看懂项目并愿意深入了解。\n\n"
             "【项目事实】\n- 项目名：mte；定位：递归多智能体交付系统。\n"
@@ -166,30 +166,17 @@ class BriefContractTests(unittest.TestCase):
         self.assertTrue(all(d.get("source") == "user_goal"
                             for d in brief["deliverables"]))
         self.assertNotIn("可运行产物", names)
-        self.assertTrue(any("递归多智能体交付系统" in x for x in brief["facts"]))
-        self.assertTrue(any("不要堆功能清单" in x for x in brief["user_expectations"]))
-        self.assertTrue(any("让人一次看懂" in x for x in brief["user_expectations"]))
+        # 事实/流程/质量要求由分支 Unit 自己调研，不预烘焙进 brief 提示词。
+        self.assertNotIn("facts", brief)
+        self.assertNotIn("user_expectations", brief)
         dims = {r["dimension"] for r in brief["quality_rubric"]}
-        self.assertIn("experience", dims)
-        honesty = next(r for r in brief["quality_rubric"]
-                       if r["dimension"] == "honesty")
-        self.assertIn("交付报告", honesty["bar"])
+        self.assertNotIn("experience", dims)
         prompt = brief_prompt_text(brief, limit=2600)
         self.assertLessEqual(len(prompt), 2600)
         self.assertIn("主成片", prompt)
         self.assertIn("intro.mp4", prompt)
-        self.assertIn("用户给定事实", prompt)
-        self.assertIn("用户期望", prompt)
-
-    def test_brief_keeps_fact_and_quality_bar_when_objective_truncated(self) -> None:
-        goal = ("目标" * 400 + "\n\n【项目事实】\n- 关键数字：仅 30 秒免密钥 demo。\n\n"
-                "【过程与质量要求】\n- 不要使用版权不明素材。\n")
-        brief = build_brief(goal, now="2026-12-31 00:00:00")
-        text = brief_prompt_text(brief, limit=1400)
-        self.assertLessEqual(len(text), 1400)
-        self.assertIn("objective 截断", text)
-        self.assertIn("30 秒免密钥 demo", text)
-        self.assertIn("不要使用版权不明素材", text)
+        self.assertNotIn("用户给定事实", prompt)
+        self.assertNotIn("用户期望", prompt)
 
 
 class BriefLifecycleTests(unittest.TestCase):

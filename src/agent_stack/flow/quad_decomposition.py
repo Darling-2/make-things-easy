@@ -66,6 +66,96 @@ ASPECT_STATUSES = frozenset({
 BUILD_CHILD_KINDS = frozenset({"build", "integrate", "deliver"})
 CONTEXT_ASPECTS = frozenset({"situation", "environment", "toolchain", "reference"})
 
+#: 递归树的两类子节点（与领域词无关，只看工作性质）：
+#:   inquiry  —— 本地调研 / 参照 / 设计（外部案例、规律、成熟工具、方案）
+#:   production —— 实际产出交付物
+#: 生产型领域分支在进入制作前必须有本地 inquiry 依据（调研任务或子 Unit），
+#: 不能仅凭父级摘要/模型记忆直接开工。
+INQUIRY_CHILD_KINDS = frozenset({"discover", "reference", "design"})
+PRODUCTION_CHILD_KINDS = frozenset({"build", "integrate"})
+#: 写集条目/交付物条数至少这么多才算「多产物领域分支」；单产物小任务不强制。
+DOMAIN_BRANCH_MIN_SURFACE = 2
+
+
+def scope_surface(spec: dict | None) -> int:
+    """粗略衡量一个 Unit 的交付面大小（写集路径数 / 交付物条目数取大）。"""
+    spec = spec if isinstance(spec, dict) else {}
+    paths = {str(x).strip() for x in (spec.get("write_set") or [])
+             if str(x).strip()}
+    deliverable = str(spec.get("deliverable") or "")
+    parts = [x for x in re.split(r"[、；;\n]", deliverable) if x.strip()]
+    return max(len(paths), len(parts))
+
+
+def is_domain_branch(spec: dict | None, depth: int) -> bool:
+    """是否是「生产型领域分支」：根的直接子 Unit、制作类、交付面大。
+
+    交付面大 = 多写集/多交付物条目，或预算预估本身是大任务量级
+    （tokens≥20 万 或 calls≥20；来自 C4 规模预估）。单产物小任务不触发。
+    """
+    if int(depth or 0) != 1:
+        return False
+    spec = spec if isinstance(spec, dict) else {}
+    kind = str(spec.get("kind") or "").strip().lower()
+    if kind not in PRODUCTION_CHILD_KINDS:
+        return False
+    if scope_surface(spec) >= DOMAIN_BRANCH_MIN_SURFACE:
+        return True
+    est = spec.get("estimates") if isinstance(spec.get("estimates"), dict) else {}
+    try:
+        return (float(est.get("tokens") or 0) >= 200_000
+                or float(est.get("calls") or 0) >= 20)
+    except (TypeError, ValueError):  # noqa: swallow（脏预估按非大任务）
+        return False
+
+
+def _depends_inquiry(name: str, deps_by: dict[str, list[str]],
+                     inquiry: set[str], seen: set[str]) -> bool:
+    """沿 sibling depends_on 传递判断是否依赖某个 inquiry 子 Unit。"""
+    for dep in deps_by.get(name) or []:
+        dep = str(dep or "").strip()
+        if not dep or dep in seen:
+            continue
+        if dep in inquiry:
+            return True
+        seen.add(dep)
+        if _depends_inquiry(dep, deps_by, inquiry, seen):
+            return True
+    return False
+
+
+def grounding_split_problem(decision: dict) -> str:
+    """领域分支拆分的本地调研/设计依据契约；返回问题文本或空串。
+
+    要求：
+      1. 至少一个 inquiry 子 Unit（discover/reference/design）；
+      2. 至少一个 production 子 Unit（build/integrate）；
+      3. 每个 production 子 Unit 沿 depends_on 传递依赖至少一个 inquiry 子 Unit
+         （先调研设计、后制作；否则调研白做/制作凭空猜）。
+    """
+    children = [c for c in (decision.get("children") or [])
+                if isinstance(c, dict)]
+    if len(children) < 2:
+        return "领域分支至少需要 2 个子 Unit（调研/设计 + 交付）"
+    kinds = {str(c.get("name") or ""): str(c.get("kind") or "").lower()
+             for c in children}
+    inquiry = {n for n, k in kinds.items() if k in INQUIRY_CHILD_KINDS}
+    production = {n for n, k in kinds.items() if k in PRODUCTION_CHILD_KINDS}
+    if not inquiry or not production:
+        return ("生产型领域分支缺少本地调研/设计依据：children 需至少包含一个 "
+                "discover/reference/design 子 Unit（调研外部案例、规律、成熟工具"
+                "与可行方案）和一个 build/integrate 交付子 Unit")
+    deps_by = {
+        str(c.get("name") or ""): [
+            str(d) for d in (c.get("depends_on") or []) if str(d).strip()]
+        for c in children}
+    missing = sorted(n for n in production
+                     if not _depends_inquiry(n, deps_by, inquiry, set()))
+    if missing:
+        return (f"生产子 Unit {missing} 未依赖调研/设计子 Unit："
+                "请用 depends_on 让制作基于本地调研结论（先调研设计、后制作）")
+    return ""
+
 TASK_PURPOSES = frozenset({
     "discover", "environment", "reference", "design",
     "build", "verify", "integrate", "deliver",

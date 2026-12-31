@@ -90,6 +90,7 @@
 ## 6. 第二轮：交付反馈驱动的根因剖析与通用优化（2026-12-31）
 
 > 触发：收到对首轮交付的六点反馈——① 程序报告"不完整且乱、文件多"；② 单 agent prompt 过长/读不全导致结果不准；③ 成片效果一般、声音效果差；④ Unit 树只递归 1 层；⑤ C1/C2 等闸门是否该合并省 token；⑥ 介绍偏题、AI 味与防御性过重。以下均按「通用机制」修复，不对视频/本任务做特判。
+> **方向纠正（见 §7）**：其中「把项目事实/过程质量要求抽成 facts/user_expectations 注入提示词、按关键词追加 experience rubric、在闸门提示里写对齐话术」这批做法已被第三轮撤回，改为结构性递归 + 本地调研分支 Unit + 能力审计事件；交付材料压缩、交付报告去噪、收尾去重等通用修复保留。
 
 ### 6.1 逐条根因与通用修复
 
@@ -111,3 +112,30 @@
 
 - 全量回归与静态闸门结果见 `CHANGELOG.md` 对应条目（`tests/run-local.py`、`lint`、`docscheck`、`arch-map --check`、`entrypoint-check`、`test-architecture`、`test-layering`、`privacy-scan`）。
 - 诚实边界：① 本轮没有重新生成视频/旁白，成片内容与声效保持首轮结果；"偏题/AI 味/音质"通过 brief 抽取、质量 rubric、闸门提示与验收纪律做系统性改善，是否产出更好作品需下一次真实任务验证；② 树深不强制增加（按需递归是既有设计不变量），本轮消除 direct/收尾的重复模型调用并纠正 C1 对单 task 的偏好；③ C1/C2 不合并（时间点与职责不同），避免把判断合并成自审或延迟计划反馈；④ 现有 Topic 的 `brief.json` 按不可变合同保持不变（新抽取只对新 Topic 生效），报告"重打包变完整"来自交付收集/声明口径修复；⑤ 严格沙箱对第三方 CLI 运行期足迹、超时丢工作树、单家族 checker 降级等 §3 未解项仍在，不在本轮宣告解决。
+
+## 7. 第三轮：结构性递归与本地调研（纠正提示词注入方向，2026-12-31）
+
+### 7.1 反馈与方向纠正
+
+反馈要点（原意）：①「项目事实、过程与质量要求」不该写进提示词或 agent 间会话，应由系统自己探索；② 这种大任务应自动拆成多层 Unit——先按交付领域（视频/音频/文稿…）分，再在各领域下拆出「调研优秀案例 → 总结规律/成熟工具 → 设计方案 → 规划使用 → 动手开发」等分支；③「反思/思考」不是靠提示词提醒，而是引擎能分出调研分支 Unit；④ 看不到 Unit 是否有外部搜索能力；⑤ 要抽象、泛用的核心，不要逐条打补丁。
+
+据此**撤回** §6 中「把目标里的【项目事实】【过程与质量要求】抽成 `facts`/`user_expectations` 注入提示词」「按关键词自动追加 `experience` rubric」「在 C1/E1/F1/assembler 提示里加入事实/质量 rubric 对齐话术」等做法（`contracts/brief.py` 恢复为：仅识别显式 `【交付物】` 分区覆盖类型模板，保留 objective/约束/通用 rubric，不再抽取或注入事实/流程/质量条目；`ops/checker_gate_prompts.py` 恢复原提示词；`quad_runner_micro.py`/`quad_runner_macro.py` 删掉上一轮追加的提示句）。事实与质量基准改由**分支 Unit 现场调研产出**，不再预烘焙进所有提示词。
+
+### 7.2 通用机制（与领域词无关）
+
+1. **领域分支（生产型大分支）判定**（`flow/quad_decomposition.py`）：深度=1（根的直接子 Unit）且 `kind ∈ {build, integrate}`，并且交付面大——`write_set`/交付物条目 ≥2，或 C4 规模预估 `tokens≥200000 / calls≥20`。真实首轮产物验证：`render`/`script-audio` 命中（surface 5），`verify-docs`(deliver) 不命中；测试里的小假子单元（无 write_set、无大预估）不触发，避免破坏单产物小任务。
+2. **生产型大分支不能走 direct 快车道**（`flow/quad_runner_micro.py`）：C1 选 `direct` 且未规划 explorer 时强制改 `standard` 并记 `unit.mode.grounded_required` 事件；这样它必须进入阶段汇总→C4 宏观规划，接受本地调研依据闸门（不会一步单会话把视频/音频/脚本压扁）。
+3. **C4 本地调研依据闸门**（`flow/quad_runner_macro.py` + `quad_decomposition.grounding_split_problem`）：领域分支进入制作前必须满足以下之一——
+   - 本 Unit 自己完成过 `explorer` 调研任务（控制面 task_runs 为准）；或
+   - 通过 C4 拆出至少一个 `discover/reference/design` 调研设计子 Unit + 至少一个 `build/integrate` 交付子 Unit，且**每个交付子 Unit 沿 `depends_on` 传递依赖调研子 Unit**（先调研后制作，防止调研白做/制作凭空猜）。
+   不满足时 `_grounding_reject` 写反馈退回重规划，**不消耗产品失败轮**（最多 3 次，之后转常规 C4 reject/失败保护），不调 C4 模型先省一次费；反馈只陈述「缺本地调研/设计依据」这一结构约束，不指定具体调研内容或步骤。
+4. **调研/设计叶子确定性收口**（`quad_runner_macro._inquiry_leaf_ready` + `_macro_finish_unit`）：`discover/reference/design` 子 Unit 只有 explorer 任务且调研已完成时，跳过 Macro-Planner/C4 模型并直接完成；`quad_aggregation_flow._commit_staged_if_pending` 对「仅探索任务」的计划也跳过 assembler/C3 叙述复审，用确定性事实报告进入宏观规划（省掉调研分支的冗余会话与检查费）。
+5. **拆分真正接管父级执行任务**（`quad_runner_planning._supersede_pending_executors`）：C4 拆分成立时，父级预排 executor 中**写集与任一子 Unit 重叠**的任务（或领域分支被调研+交付子 Unit 替代时的全部父 executor）从计划/task_runs 移除，父级只保留自己的整合任务或由 `_ensure_reverse_plan` 生成反向整合。修掉首轮「根 t2–t6 与 3 个子 Unit 重复劳动」的根因；写集不重叠的父级独有 executor（如基于子交付做系统集成）保留（5 个既有四层/父子协作测试回归验证）。
+6. **外部搜索能力可见、可审计**（`core/capabilities.session_capabilities` + `quad_runner_session._record_session_capabilities`）：每 Unit 每角色首跑写 `unit.session.capabilities` 事件（`toolsets` / `web_search` / `terminal` / `external_driver` / `agent`）；角色工具集来自统一能力表（`explorer/executor/assembler` 默认含 `web,search`），调研分支的发现/交付任务因此能明确在审计里看到外部检索可用；配合调研子 Unit 的产出（来源、规律、工具、方案）形成可检查证据链。
+
+### 7.3 测试与验证
+
+- 新增 `test_quad_unit.py::test_domain_branch_grounds_locally_with_research_child_units`：真实跑通一条 mock 全链路——root C4 按领域拆出 2 个多产物 build 子 Unit → 子 Unit direct 被强制 standard → 首次 C4 `subdivide:false` 被本地调研闸门退回（不烧产品轮）→ 第二次拆出 `discover` 调研子 Unit + 依赖它的 `build` 交付子 Unit → 调研子 Unit 走 explorer/能力事件/确定性收口 → 交付子 Unit 完成 → 领域父级反向整合 → 根终审完成；断言树深≥2、每个领域都有调研子 Unit、父 executor 被接管、以及 `unit.session.capabilities` 中 explorer `web_search=true`。
+- `test_task_brief_delivery.py` 改为验证「结构化目标只抽显式交付物，不再产生 `facts`/`user_expectations`/`experience` 提示词注入」；`test_prompt_pack.py`、`test_quad_unit.py` 其余 107 项在改动后全绿。
+- 静态闸门与全量回归结果见本轮 `CHANGELOG.md` 条目。
+- 诚实边界：本轮仍未重跑真实 doubao 任务，新机制经 mock 全链路 + 真实首轮 Unit spec 判定 + 静态/单测验证；调研分支的深度/数量由模型在结构约束下自主决定，不强制每个小产物都再拆；现有已运行 Topic 的状态/历史不被改写；严格沙箱对第三方 CLI 足迹、超时丢工作树、单家族 checker 降级等 §3 未解项仍在。

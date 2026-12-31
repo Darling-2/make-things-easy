@@ -2866,6 +2866,140 @@ class QuadStepTests(unittest.TestCase):
         self.assertTrue(any("corrupt" in p.name for p in qs.root.glob(
             ".batch-transaction.corrupt.*.json")))
 
+    def test_domain_branch_grounds_locally_with_research_child_units(self):
+        from agent_stack.flow import quad_decomposition as QD
+        from agent_stack.flow.quad_runner import run_once
+
+        bad = {"subdivide": True, "children": [
+            {"name": "a", "kind": "build"},
+            {"name": "b", "kind": "build", "depends_on": ["a"]}]}
+        self.assertIn("调研", QD.grounding_split_problem(bad))
+        good = {"subdivide": True, "children": [
+            {"name": "r", "kind": "discover"},
+            {"name": "b", "kind": "build", "depends_on": ["r"]}]}
+        self.assertEqual(QD.grounding_split_problem(good), "")
+        no_dep = {"subdivide": True, "children": [
+            {"name": "r", "kind": "discover"},
+            {"name": "b", "kind": "build"}]}
+        self.assertIn("依赖", QD.grounding_split_problem(no_dep))
+
+        name = self.topic()
+        surfaces = {
+            "video-domain": ["video.mp4", "video-notes.md"],
+            "audio-domain": ["audio.wav", "audio-notes.md"],
+        }
+        macro_calls: dict[str, int] = {}
+
+        def llm(prompt, *, kind="", **kw):
+            m = re.search(r"目标：([^\n]+)", prompt)
+            goal = m.group(1).strip() if m else ""
+            if kind == "plan":
+                if goal == "root":
+                    return {"mode": "exploring", "tasks": [
+                        {"id": "discover", "kind": "explorer",
+                         "purpose": "discover", "goal": "root-research",
+                         "deliverable": "root-research.md",
+                         "write_set": ["root-research.md"],
+                         "verify_commands": []}]}
+                if goal.endswith("-domain-research"):
+                    return {"mode": "exploring", "tasks": [
+                        {"id": "explore", "kind": "explorer",
+                         "purpose": "discover", "goal": goal,
+                         "deliverable": goal + ".md",
+                         "write_set": [goal + ".md"],
+                         "verify_commands": []}]}
+                writes = surfaces.get(goal)
+                if writes is None:
+                    domain = goal.split("-domain", 1)[0]
+                    writes = surfaces[domain + "-domain"]
+                return {"execution_mode": "direct", "mode": "executing",
+                        "tasks": [{
+                            "id": "make", "kind": "executor",
+                            "purpose": "build", "goal": goal,
+                            "deliverable": "、".join(writes),
+                            "write_set": list(writes),
+                            "verify_commands": ["test -s " + writes[0]]}]}
+            if kind == "macro":
+                macro_calls[goal] = macro_calls.get(goal, 0) + 1
+                if goal == "root":
+                    return _tree([
+                        {"name": "video", "goal": "video-domain",
+                         "kind": "build",
+                         "deliverable": "video.mp4、video-notes.md",
+                         "acceptance": "video done",
+                         "write_set": surfaces["video-domain"]},
+                        {"name": "audio", "goal": "audio-domain",
+                         "kind": "build",
+                         "deliverable": "audio.wav、audio-notes.md",
+                         "acceptance": "audio done",
+                         "write_set": surfaces["audio-domain"]},
+                    ], reason="domain split")
+                if macro_calls[goal] == 1:
+                    return {"subdivide": False, "reason": "clear",
+                            "children": []}
+                prefix = goal.split("-domain", 1)[0]
+                writes = surfaces[prefix + "-domain"]
+                return _tree([
+                    {"name": prefix + "-research",
+                     "goal": goal + "-research", "kind": "discover",
+                     "deliverable": goal + "-research.md",
+                     "acceptance": "local research grounded",
+                     "write_set": [goal + "-research.md"]},
+                    {"name": prefix + "-build",
+                     "goal": goal + "-build", "kind": "build",
+                     "deliverable": "、".join(writes),
+                     "acceptance": "domain delivered",
+                     "write_set": list(writes),
+                     "depends_on": [prefix + "-research"]},
+                ], reason="local grounding")
+            raise AssertionError(kind)
+
+        def session(role, prompt, cwd, **kw):
+            cwd = Path(cwd)
+            match = re.search(r"写集（软建议）：\[(.*?)\]", prompt)
+            paths = re.findall(r"'([^']+)'", match.group(1)) if match else []
+            if role in {"executor", "explorer"}:
+                for rel in paths:
+                    p = cwd / rel
+                    p.parent.mkdir(parents=True, exist_ok=True)
+                    p.write_text(role + "\n", encoding="utf-8")
+            elif role == "assembler":
+                (cwd / "report.md").write_text("summary\n", encoding="utf-8")
+            return 0, "DONE"
+
+        ctx = self.context(name, max_depth=4)
+        ctx.llm = llm
+        ctx.session = session
+        result = run_once(name, topics=self.store, ctx=ctx, max_steps=120)
+        self.assertEqual(result["outcome"], "COMPLETED", result)
+        units = {u.unit_id: u for u in self.QuadStore(self.store, name).list()}
+        root = units["root"]
+        self.assertEqual(len(root.children_ids), 2)
+        for cid in root.children_ids:
+            dom = units[cid]
+            kids = [units[k] for k in dom.children_ids]
+            self.assertTrue(any(
+                str((u.spec or {}).get("kind") or "") == "discover"
+                for u in kids),
+                [u.spec for u in kids])
+            self.assertTrue(any(
+                str((u.spec or {}).get("kind") or "") == "build"
+                for u in kids), [u.spec for u in kids])
+            dom_events = (self.store.dir(name) / "nodes" / cid /
+                          "events.jsonl").read_text(encoding="utf-8")
+            self.assertIn("unit.mode.grounded_required", dom_events)
+            self.assertIn("unit.grounding.rejected", dom_events)
+            self.assertIn("unit.children.superseded_parent_tasks", dom_events)
+        # 外部检索能力对发现型 Unit 可见（能力审计事件，web_search=True）。
+        caps = []
+        for path in (self.store.dir(name) / "nodes").glob("*/events.jsonl"):
+            for line in path.read_text(encoding="utf-8").splitlines():
+                if '"unit.session.capabilities"' in line:
+                    caps.append(json.loads(line))
+        self.assertTrue(any(c.get("role") == "explorer"
+                            and c.get("web_search") is True for c in caps),
+                        caps)
+
 
 class StateMatrixTests(unittest.TestCase):
     """F2/ADR-0009：三轴状态合法性矩阵全枚举（正向 + 负向）+ 旧记录巡检。

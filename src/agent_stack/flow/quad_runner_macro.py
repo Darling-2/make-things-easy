@@ -15,6 +15,7 @@ from agent_stack.contracts.unit import QuadPhase, QuadUnit
 from agent_stack.flow import quad_decomposition as QD
 from agent_stack.flow import quad_delegation as QDL
 from agent_stack.flow import quad_intervention as QI
+from agent_stack.flow.quad_runner_planning import _supersede_pending_executors
 from agent_stack.flow import budget_envelope as BE
 from agent_stack.flow import evidence_ledger as EL
 from agent_stack.flow.quad_context import (  # noqa: F401  再导出：既有引用面不变
@@ -83,9 +84,7 @@ def _macro_prompt(ctx: QuadContext, u: QuadUnit, node: Path,
         "进入执行阶段后宏观层不再事后改树；执行者在工作中发现可隔离子问题时走动态委派，"
         "父级等待后恢复整合。\n"
         "2) 细分时按可独立交付的产物切分，不要按角色或电线级碎片切；子目标互不重叠、"
-        "合起来覆盖父目标。不要把复杂度过度集中：某个子目标若仍包含多个可独立验收的成果面，"
-        "可在它自己的 C1/C4 继续按需细分（递归按收益，不强制拆到底）。"
-        "每个 child 给 name、goal、kind（discover|environment|design|"
+        "合起来覆盖父目标。每个 child 给 name、goal、kind（discover|environment|design|"
         "build|verify|integrate|deliver）、deliverable（可检查的产物）、acceptance"
         "（可观察的验收）、interface（输入/输出/边界）、independence（为何可独立推进）、"
         "write_set、depends_on（只写真实先后，只能引用已有 Unit ID 或本批子节点 name）；"
@@ -217,9 +216,120 @@ def _macro_review_material(ctx: QuadContext, u: QuadUnit, node: Path,
 
 
 
+def _unit_kind(u: QuadUnit) -> str:
+    return str((u.spec or {}).get("kind") or "").strip().lower()
+
+
+def _plan_tasks(ctx: QuadContext, u: QuadUnit) -> list[dict]:
+    plan = _read_json(_node_dir(ctx, u.unit_id) / "phase1_plan.json", {})
+    return [t for t in (plan.get("tasks") or []) if isinstance(t, dict)]
+
+
+def _local_research_evidence(ctx: QuadContext, u: QuadUnit) -> bool:
+    """本 Unit 是否已完成本地 explorer 调研任务（控制面任务账本为准）。"""
+    tasks = _plan_tasks(ctx, u)
+    explorer_ids = {str(t.get("id") or "") for t in tasks
+                    if str(t.get("kind") or "") == "explorer"
+                    and str(t.get("id") or "")}
+    if not explorer_ids:
+        return False
+    runs = (_QR._load_task_runs(ctx, u).get("tasks") or {})
+    done = {"completed", "passed", "succeeded", "done"}
+    return any(str((runs.get(tid) or {}).get("status") or "").lower() in done
+               for tid in explorer_ids)
+
+
+def _domain_branch_needs_grounding(ctx: QuadContext, u: QuadUnit) -> bool:
+    """是否是根的直接生产型领域分支且交付面≥2（需本地调研/设计依据）。"""
+    if not u.parent_id:
+        return False
+    try:
+        depth = _QR._depth(ctx, u)
+    except Exception:  # noqa: BLE001 # noqa: swallow（读父链失败按非领域分支）
+        return False
+    return QD.is_domain_branch(u.spec, depth)
+
+
+def _has_inquiry_child(ctx: QuadContext, u: QuadUnit) -> bool:
+    for cid in u.children_ids or []:
+        try:
+            child = ctx.store.load(cid)
+        except Exception:  # noqa: BLE001 # noqa: swallow（单子读失败按未满足）
+            continue
+        if _unit_kind(child) in QD.INQUIRY_CHILD_KINDS:
+            return True
+    return False
+
+
+def _domain_grounding_problem(ctx: QuadContext, u: QuadUnit,
+                              decision: dict) -> str:
+    """生产型领域分支进入执行/拆分前的本地调研依据契约；空串=通过。"""
+    if not _domain_branch_needs_grounding(ctx, u):
+        return ""
+    if decision.get("subdivide"):
+        return QD.grounding_split_problem(decision)
+    if _local_research_evidence(ctx, u) or _has_inquiry_child(ctx, u):
+        return ""
+    return ("生产型领域分支尚未完成本地调研/设计：不能直接进入制作。请先通过 C4 拆出"
+            "至少一个 discover/reference/design 调研设计子 Unit（探索现有优秀案例、"
+            "规律、成熟工具与可行方案）与 build/integrate 交付子 Unit，并让交付子 Unit "
+            "依赖调研子 Unit；或先在本 Unit 计划内完成 explorer 调研任务")
+
+
+def _grounding_reject(ctx: QuadContext, u: QuadUnit, feedback: Path,
+                      problem: str) -> tuple[str, str]:
+    """本地调研依据不足：退回重规划（不计产品失败轮），累计 3 次后走常规拒绝。"""
+    node = _node_dir(ctx, u.unit_id)
+    count = 0
+    try:
+        for line in (node / "events.jsonl").read_text(
+                encoding="utf-8", errors="replace").splitlines():
+            if '"unit.grounding.rejected"' in line:
+                count += 1
+    except OSError:  # noqa: swallow（事件文件不可读按 0 次重试）
+        count = 0
+    if count >= 3:
+        return _QR._macro_contract_reject(ctx, u, feedback, problem)
+    try:
+        feedback.write_text(problem, encoding="utf-8")
+    except OSError:  # noqa: swallow（反馈落盘失败仍可凭事件状态重试）
+        pass
+    ctx.store.append_event(u.unit_id, {
+        "event": "unit.grounding.rejected", "gate": "C4",
+        "attempt": count + 1, "why": problem[:300]})
+    return FlowAction.STAY.value, f"领域分支缺本地调研/设计依据，退回重规划：{problem[:140]}"
+
+
+def _inquiry_leaf_ready(ctx: QuadContext, u: QuadUnit) -> bool:
+    """调研/设计叶子：仅有 explorer 任务且已完成本地调研，无需再宏观规划。"""
+    if u.unit_id == ctx.root_id:
+        return False
+    if _unit_kind(u) not in QD.INQUIRY_CHILD_KINDS:
+        return False
+    tasks = _plan_tasks(ctx, u)
+    if not tasks or any(str(t.get("kind") or "") == "executor" for t in tasks):
+        return False
+    return _local_research_evidence(ctx, u)
+
+
 def _macro_finish_unit(ctx: QuadContext, u: QuadUnit) -> tuple[str, str]:
     """C4 通过且不细分：叶子转执行，或根节点终审后完成 Unit。"""
     if u.mode != QuadPhase.EXECUTING.value:
+        tasks = _plan_tasks(ctx, u)
+        if (u.unit_id != ctx.root_id
+                and _unit_kind(u) in QD.INQUIRY_CHILD_KINDS
+                and tasks
+                and not any(str(t.get("kind") or "") == "executor"
+                            for t in tasks)):
+            fresh = _ensure_running(ctx, u)
+            _QR._settle_human(ctx, _human_scopes_for_surface("plan"))
+            try:
+                done = ctx.store.complete_unit(fresh.unit_id,
+                                               expected_rev=fresh.rev)
+            except RuntimeError:
+                return FlowAction.STAY.value, "完成前控制态已变化，等下一个安全点重试"
+            ctx.store.append_event(done.unit_id, {"event": "unit.completed"})
+            return FlowAction.DONE.value, "调研/设计叶子交付完成，Unit 完成"
         _QR._maybe_replan_after_exploration(ctx, ctx.store.load(u.unit_id))
         _ensure_running(ctx, u)
         u = ctx.store.transition(u.unit_id, QuadPhase.EXECUTING.value,
@@ -311,6 +421,22 @@ def _macro_planning(ctx: QuadContext, u: QuadUnit) -> tuple[str, str]:
             "reason": "post_execution_finish_deterministic",
             "note": "已执行完成；跳过 Macro-Planner 与 C4 模型复审，直接收尾"})
         return _QR._macro_finish_unit(ctx, ctx.store.load(u.unit_id))
+    if _inquiry_leaf_ready(ctx, u):
+        decision = {
+            "schema": QD.TREE_SCHEMA, "subdivide": False,
+            "reason": "调研/设计叶子：本地 explorer 调研已完成并通过阶段验证，"
+                      "无需宏观拆分或模型复审",
+        }
+        try:
+            _write_json(decision_path, decision)
+        except OSError:  # noqa: swallow（决策落盘失败不阻断收尾）
+            pass
+        _QR._record_decision_shape(ctx, u, decision)
+        ctx.store.append_event(u.unit_id, {
+            "event": "unit.check.skipped", "gate": "C4",
+            "reason": "inquiry_leaf_deterministic",
+            "note": "调研/设计叶子已完成本地调研，跳过 Macro-Planner 与 C4 模型"})
+        return _QR._macro_finish_unit(ctx, ctx.store.load(u.unit_id))
     if u.macro_subdivision_used:
         decision = {"subdivide": False, "reason": "本轮已使用细分预算"}
     else:
@@ -333,6 +459,9 @@ def _macro_planning(ctx: QuadContext, u: QuadUnit) -> tuple[str, str]:
             _write_json(decision_path, decision)
         except OSError:  # noqa: swallow（决策落盘失败不阻断审查，内存决策仍有效）
             pass
+    grounding = _domain_grounding_problem(ctx, u, decision)
+    if grounding:
+        return _grounding_reject(ctx, u, feedback, grounding)
     producer_models = [ctx.planner_model, *(u.producer_models or [])]
     verdict, passed, infra = _QR._check(
         ctx, u, "C4", "macro", material, _QR._primary_producer(producer_models),
@@ -344,6 +473,7 @@ def _macro_planning(ctx: QuadContext, u: QuadUnit) -> tuple[str, str]:
         return _QR._macro_check_reject(ctx, u, decision, verdict)
     _QR._record_decision_shape(ctx, u, decision)
     if decision.get("subdivide") and not u.macro_subdivision_used:
+        _supersede_pending_executors(ctx, u, decision.get("children") or [])
         return _QR._macro_spawn_children(ctx, u, decision)
     return _QR._macro_finish_unit(ctx, u)
 

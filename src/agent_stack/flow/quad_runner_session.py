@@ -643,6 +643,27 @@ def _record_agent_questions(ctx: QuadContext, u: QuadUnit, role: str,
                 "why": f"{type(exc).__name__}: {exc}"[:240]})
 
 
+def _record_session_capabilities(ctx: QuadContext, u: QuadUnit, role: str,
+                                 toolsets: str | None, external: bool) -> None:
+    """每 Unit 每角色首跑留一条能力事件：明确 web/search 是否可用（审计可见）。"""
+    try:
+        from agent_stack.core import capabilities as CAP
+        events = _node_dir(ctx, u.unit_id) / "events.jsonl"
+        if events.exists():
+            for line in events.read_text(encoding="utf-8",
+                                         errors="replace").splitlines():
+                if ('"unit.session.capabilities"' in line
+                        and f'"role": "{role}"' in line):
+                    return
+        profile = CAP.session_capabilities(role, toolsets)
+        profile.update({"event": "unit.session.capabilities",
+                        "external_driver": bool(external),
+                        "agent": str((u.spec or {}).get("agent") or "default")})
+        ctx.store.append_event(u.unit_id, profile)
+    except Exception:  # noqa: BLE001 # noqa: swallow（能力审计失败不影响会话）
+        pass
+
+
 def _run_session(ctx: QuadContext, u: QuadUnit, role: str, prompt: str, cwd: Path,
                  model: str = "", *, fresh: bool = False,
                  toolsets: str | None = None,
@@ -662,6 +683,7 @@ def _run_session(ctx: QuadContext, u: QuadUnit, role: str, prompt: str, cwd: Pat
             SANDBOX.require_quad_sandbox()
         except SANDBOX.SandboxUnavailable as exc:
             raise QuadInfra(f"Quad 沙箱不可用：{exc}") from exc
+    _record_session_capabilities(ctx, u, role, toolsets, external)
     store = _QR._session_store(ctx)
     task_id = str((task or {}).get("id") or "")
     session = _QR._session_key(ctx, u, role, task_id)

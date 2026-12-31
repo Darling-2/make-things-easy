@@ -412,13 +412,6 @@ _MICRO_PLAN_SPEC = (
     "探索完成后系统会基于证据 confirm 或 revise。目标清晰紧凑、一个 agent 能连贯完成时用 direct"
     "（需有可失败的 verify_commands；rubric-only 会被系统升为 standard）；"
     "目标模糊、跨模块、需要先探索或验证成本高时用 standard/full，不要让默认字段替你做决定。\n"
-    "- 递归按需而不是按层级：如果一个目标包含多个可独立交付、可分别验收的成果面"
-    "（如调研/设计/实现/验证/分发各有独立产物），不要为了省事把全部压进单个 task；"
-    "给出可独立验收的多个 task 并选 standard/full，让系统按证据继续细分或并行。"
-    "direct 只留给真正单一内聚成果；单 task 本身不是优点。\n"
-    "- 若任务书含用户给定事实/用户期望/质量 rubric：计划与验收必须逐条对齐，并按产物类型"
-    "安排可复核的质量自检（不能只安排格式/存在性检查）；成品内容服务用户目标与受众，"
-    "不要把内部边界/免责当主体。\n"
     "- task 按可独立验收的成果切分（explorer 查证，executor 交付），写清 title（给人看的短名，"
     "如「实现 alpha 模块」「修复登录校验」，会显示在会话卡片/任务书标题）、goal、deliverable、"
     "软建议 write_set 和验收；explorer 给一个调查文档路径（如 INVESTIGATION.md）作为 write_set，"
@@ -609,6 +602,16 @@ def _micro_advance(ctx: QuadContext, u: QuadUnit, execution_mode: str,
 
 
 
+def _domain_branch_needs_grounding(ctx: QuadContext, u: QuadUnit) -> bool:
+    if not u.parent_id:
+        return False
+    try:
+        depth = _QR._depth(ctx, u)
+    except Exception:  # noqa: BLE001 # noqa: swallow（读父链失败按非领域分支）
+        return False
+    return QD.is_domain_branch(u.spec, depth)
+
+
 def _micro_planning(ctx: QuadContext, u: QuadUnit) -> tuple[str, str]:
     node = _node_dir(ctx, u.unit_id)
     plan_path = node / "phase1_plan.json"
@@ -667,6 +670,13 @@ def _micro_planning(ctx: QuadContext, u: QuadUnit) -> tuple[str, str]:
     except Exception:  # noqa: BLE001  # noqa: swallow（验收强度事件失败不阻断 C1 推进）
         pass
     execution_mode = _QR._resolve_execution_mode(plan, tasks)
+    if execution_mode == "direct" and _domain_branch_needs_grounding(ctx, u):
+        if not any(str(t.get("kind") or "") == "explorer" for t in tasks):
+            execution_mode = "standard"
+            ctx.store.append_event(u.unit_id, {
+                "event": "unit.mode.grounded_required",
+                "from": "direct", "to": "standard",
+                "note": "生产型领域分支不能跳过本地调研/设计走单会话快车道"})
     u = _QR._micro_apply_mode(ctx, u, execution_mode)
     from agent_stack.flow.unit_tasks import plan_parallelism
     parallel_enabled, max_parallel = plan_parallelism(plan)

@@ -125,23 +125,28 @@ def _commit_staged_if_pending(ctx: QuadContext, u: QuadUnit, agg: Path,
                               scope: dict, evidence: dict,
                               completed_ids: list, pending_labels: list,
                               direct: bool):
-    if not (pending_labels and not direct):
+    has_executor = any(str(t.get("kind") or "") == "executor" for t in tasks)
+    explorer_only = bool(tasks) and not has_executor
+    if direct or not ((pending_labels) or explorer_only):
         return None
-    # 阶段汇总时还有未运行任务：完整任务书的验收合同必然按“任务未完成/
-    # 交付物缺失”拒绝 assembler 草稿。已经确定会被拒的模型审查不再付费
-    # （省一轮 assembler + C3，避免幻觉草稿污染），直接用确定性事实
-    # 报告进入宏观规划；所有任务完成后的最终汇总再走完整 assembler/C3。
+    # 阶段汇总：①还有未运行任务 或 ②本阶段只有探索任务（调研/设计叶子）——
+    # 都不需要 assembler 再写一遍叙述或 C3 复审，直接用确定性事实报告进入
+    # 宏观规划；避免白付会话与检查费，也避免草稿幻觉污染。
+    reason = ("仅探索任务，探索结果使用确定性事实报告，跳过 assembler/C3"
+              if explorer_only and not pending_labels
+              else "尚有未运行任务，阶段汇总使用控制面事实报告，跳过 assembler/C3")
     ctx.store.append_event(u.unit_id, {
         "event": "unit.assembly.staged_deferred",
         "pending": pending_labels, "completed": sorted(completed_ids),
-        "reason": "尚有未运行任务，阶段汇总使用控制面事实报告，跳过 assembler/C3"})
+        "explorer_only": explorer_only, "reason": reason})
     canonical = QR._canonical_report(
         u.goal, scope, manifest, evidence["phase2"],
         brief=QR._ensure_brief(ctx), missing=missing,
         completed_count=len(completed_ids), pending=pending_labels)
     QR._commit_staged_report(ctx, u, agg, manifest, run_rows, evidence, canonical,
-                             reason="尚有未运行任务，阶段汇总使用确定性事实报告并继续推进")
-    return FlowAction.ADVANCE.value, "阶段汇总跳过模型审查，使用确定性报告进入宏观规划"
+                             reason=reason)
+    return (FlowAction.ADVANCE.value,
+            "阶段汇总跳过模型审查，使用确定性报告进入宏观规划")
 
 
 def _build_assembler_prompt(agg: Path, u: QuadUnit, *, human: str,
@@ -163,8 +168,7 @@ def _build_assembler_prompt(agg: Path, u: QuadUnit, *, human: str,
         "并在结论或限制下用三级标题写 ### 决策 / ### 假设 / ### 风险 / "
         "### 未决问题（没有可写“无”）。「限制」诚实写明未完成项或已知边界；其余组织方式由你判断。\n"
         "报告要让人快速看懂：按交付物类别汇总，不要逐行复述几百个文件清单（完整清单引用 "
-        "manifest.json）；任务书有用户期望/质量要求时写清如何落实及证据；结论与限制写在报告可见位置，"
-        "不要把关键限制藏在超长清单末尾。\n"
+        "manifest.json）；结论与限制写在报告可见位置，不要把关键限制藏在超长清单末尾。\n"
         + ("任务书（汇总必须对齐其交付物与验收标准）：\n" + brief_block + "\n"
            if brief_block else "")
         + ("\n人工指令（必须落实进 report.md；与 evidence.json 冲突时"

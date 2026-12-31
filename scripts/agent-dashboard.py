@@ -339,92 +339,12 @@ def _take_rate_limit(hits: dict, ip: str, limit: int) -> bool:
     return False
 
 
-def _cockpit_action(payload: dict) -> dict:
-    """驾驶舱动作白名单：submit/pause/resume/steer/accept/reject/
-    nh_do/nh_recover。
-
-    全部走既有受控机制（intake / quad_intervention / intervention /
-    human_actions / acceptance），页面不发明第二条控制路径；未知
-    动作明确拒绝。who 固定服务端 "web"，不信请求体自报身份
-    （审计身份不可冒充，与 console 动作同纪律）。
-    """
-    try:
-        from agent_stack.store.topic import TopicStore
-        act = str(payload.get("action") or "")
-        task = str(payload.get("task") or "")
-        store = TopicStore()
-        if act == "submit":
-            # 与 console _action_submit 同源：同一 intake、origin
-            # 固定 human，channel 标明来自驾驶舱。
-            from agent_stack.flow import intake
-            goal = str(payload.get("goal") or "").strip()
-            if not goal:
-                return {"ok": False, "why": "目标为空：先写一句要系统"
-                                           "做什么"}
-            r = intake.submit(goal, origin="human",
-                              submitted_by="web",
-                              channel="cockpit", store=store)
-            return {"ok": True, "topic": r.topic.name,
-                    "phase": r.topic.phase,
-                    "priority": r.priority, "preempted": r.preempted}
-        if act == "pause":
-            from agent_stack.apps import cockpit as CK
-            return CK.pause_task(
-                store, task, who="web",
-                instruction=str(payload.get("instruction") or ""))
-        if act == "resume":
-            from agent_stack.apps import cockpit as CK
-            return CK.resume_task(store, task, who="web")
-        if act == "steer":
-            from agent_stack.apps import cockpit as CK
-            return CK.steer_task(
-                store, task, str(payload.get("message") or ""),
-                who="web")
-        if act == "accept":
-            from agent_stack.apps import acceptance as AC
-            return AC.accept(store, task, who="web",
-                             note=str(payload.get("note") or ""))
-        if act == "reject":
-            from agent_stack.apps import acceptance as AC
-            return AC.reject(store, task, who="web",
-                             reason=str(payload.get("reason") or ""))
-        if act == "nh_do":
-            from agent_stack.apps import cockpit as CK
-            from agent_stack.flow import human_actions as HA
-            op = str(payload.get("op") or "")
-            iid = str(payload.get("id") or "")
-            note = str(payload.get("note") or "")
-            if op == "resolve":
-                # choice=结构化业务选项 id，落 resolved.choice
-                # 供消费端读（如个人提案 approve→立项）。
-                return HA.resolve(
-                    iid, note=note, who="web",
-                    choice=str(payload.get("choice") or ""))
-            if op in ("allow", "deny"):
-                # gate 镜像行真裁决：option 直达 decision_gate，
-                # 只打收据不放行是此前 Web 面死路。
-                return HA.resolve(iid, note=note, option=op, who="web")
-            if op == "gate_option":
-                # gate 自定义裁决选项（provided 等）：option id
-                # 由 human_actions 校验（pending gate + 选项集），
-                # 非法明确拒绝，不打假收据。
-                return HA.resolve(
-                    iid, note=note, who="web",
-                    option=str(payload.get("option") or ""))
-            if op == "snooze":
-                return HA.snooze(iid, CK.SNOOZE_DURATION, who="web")
-            if op == "retry":
-                return HA.retry(iid, who="web")
-            return {"ok": False, "why": f"未知待人工动作：{op!r}"}
-        if act == "nh_recover":
-            from agent_stack.flow import human_actions as HA
-            return HA.recover(str(payload.get("id") or ""), who="web")
-        return {"ok": False, "why": f"未知驾驶舱动作：{act!r}"}
-    except Exception as exc:  # noqa: BLE001  # 用户面边界，why 给人看
-        from agent_stack.apps.user_error import UserError
-        if isinstance(exc, UserError):
-            return {"ok": False, "why": f"{exc.what}；下一步：{exc.next_cmd}"}
-        return {"ok": False, "why": f"{type(exc).__name__}: {exc}"}
+#: 驾驶舱动作层已上收 apps（apps.cockpit_web）：dashboard 只做 HTTP
+#: 传输与鉴权面，不内嵌控制逻辑；按原名再导出保面（测试/页面按
+#: dash._cockpit_action 引用）。
+from agent_stack.apps.cockpit_web import (  # noqa: E402,F401  再导出保面（同模块/测试按原名引用）
+    _cockpit_action,
+)
 
 
 class Handler(BaseHTTPRequestHandler):

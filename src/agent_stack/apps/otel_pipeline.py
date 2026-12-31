@@ -543,6 +543,36 @@ def _write_export_marker(marker, key: str, *, trace_ok: bool, result,
         obslog.counter("otel_pipeline_marker_failed")
 
 
+def _export_logs_face(log_sender, logs_done: bool, previous: dict,
+                      topic_dir, topic: str, calls_path, out: dict,
+                      ) -> tuple[str, int]:
+    """logs 面导出：显式 endpoint 才发；已 sent/skipped 沿用上次结果。"""
+    logs_status = ""
+    logs_records = 0
+    if log_sender.configured and not logs_done:
+        effective_calls_path = calls_path
+        if effective_calls_path is None:
+            try:
+                effective_calls_path = otel_logs.default_calls_path()
+            except Exception:  # noqa: swallow（默认账本不可解析不阻断关闭）
+                effective_calls_path = None
+        log_records = otel_logs.logs_from_topic(
+            topic_dir, topic=topic, calls_paths=effective_calls_path)
+        log_result = log_sender.export(log_records)
+        logs_status = log_result.status
+        logs_records = log_result.records
+        out["logs"] = logs_status
+        out["logs_records"] = logs_records
+        if log_result.error:
+            out["logs_error"] = log_result.error
+    elif log_sender.configured:
+        logs_status = previous.get("logs_status") or "skipped"
+        logs_records = int(previous.get("logs_records") or 0)
+        out["logs"] = logs_status
+        out["logs_records"] = logs_records
+    return logs_status, logs_records
+
+
 def export_topic_on_close(store, topic: str, *,
                           pipeline: OtelPipeline | None = None,
                           metrics=None, logs=None,
@@ -581,29 +611,8 @@ def export_topic_on_close(store, topic: str, *,
         met, spans, metrics_done=metrics_done, previous=previous,
         out=out, pipe_enabled=pipe.enabled)
 
-    logs_status = ""
-    logs_records = 0
-    if log_sender.configured and not logs_done:
-        effective_calls_path = calls_path
-        if effective_calls_path is None:
-            try:
-                effective_calls_path = otel_logs.default_calls_path()
-            except Exception:  # noqa: swallow（默认账本不可解析不阻断关闭）
-                effective_calls_path = None
-        log_records = otel_logs.logs_from_topic(
-            topic_dir, topic=topic, calls_paths=effective_calls_path)
-        log_result = log_sender.export(log_records)
-        logs_status = log_result.status
-        logs_records = log_result.records
-        out["logs"] = logs_status
-        out["logs_records"] = logs_records
-        if log_result.error:
-            out["logs_error"] = log_result.error
-    elif log_sender.configured:
-        logs_status = previous.get("logs_status") or "skipped"
-        logs_records = int(previous.get("logs_records") or 0)
-        out["logs"] = logs_status
-        out["logs_records"] = logs_records
+    logs_status, logs_records = _export_logs_face(
+        log_sender, logs_done, previous, topic_dir, topic, calls_path, out)
 
     trace_ok = result.status == "sent" or (
         pipe.enabled and previous.get("status") == "sent")

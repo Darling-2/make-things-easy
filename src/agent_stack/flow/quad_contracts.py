@@ -216,36 +216,44 @@ def _finalize_child_context(qs: QuadStore, parent_id: str, uid: str,
     qs.update(uid, expected_rev=unit.rev, inherit_context=context)
 
 
+def _merge_contract_bundle(qs: QuadStore, parent_id: str,
+                           bundle: dict) -> tuple:
+    """merge=True（动态委派波次）：与既有 bundle 合并而非覆盖——Macro
+    兄弟契约不能被执行期新波次冲掉。契约按三元组、exports 按
+    (provider,key) 去重合并，版本沿用既有 bundle。
+
+    返回 (saved, 合并后的 bundle)。"""
+    existing = qs.read_contract_bundle(parent_id) or {}
+    old_contracts = [c for c in (existing.get("contracts") or [])
+                     if isinstance(c, dict)]
+    triples = {_contract_triple(c) for c in old_contracts}
+    contracts = old_contracts + [
+        c for c in bundle["contracts"]
+        if _contract_triple(c) not in triples]
+    old_exports = [e for e in (existing.get("exports") or [])
+                   if isinstance(e, dict)]
+    export_keys = {(str(e.get("provider_id") or ""),
+                    str(e.get("key") or "")) for e in old_exports}
+    exports = old_exports + [
+        e for e in bundle["exports"]
+        if (str(e.get("provider_id") or ""),
+            str(e.get("key") or "")) not in export_keys]
+    version = int(existing.get("version") or 1)
+    saved = qs.write_contract_bundle(
+        parent_id, contracts, version=version, exports=exports)
+    return saved, {**bundle, "contracts": contracts, "exports": exports}
+
+
 def finalize_contracts(qs: QuadStore, parent_id: str, decision: dict,
                        children: list[dict], made: list, *,
                        merge: bool = False) -> dict:
     """写父级 contracts/ 并把兄弟接口/导出承诺挂到各子 Unit inherit_context。
 
-    merge=True（动态委派波次）：与既有 bundle 合并而非覆盖——Macro
-    兄弟契约不能被执行期新波次冲掉。契约按三元组、exports 按
-    (provider,key) 去重合并，版本沿用既有 bundle。
+    merge=True（动态委派波次）：与既有 bundle 合并而非覆盖。
     """
     bundle = build_bundle(decision, children, made)
     if merge:
-        existing = qs.read_contract_bundle(parent_id) or {}
-        old_contracts = [c for c in (existing.get("contracts") or [])
-                         if isinstance(c, dict)]
-        triples = {_contract_triple(c) for c in old_contracts}
-        contracts = old_contracts + [
-            c for c in bundle["contracts"]
-            if _contract_triple(c) not in triples]
-        old_exports = [e for e in (existing.get("exports") or [])
-                       if isinstance(e, dict)]
-        export_keys = {(str(e.get("provider_id") or ""),
-                        str(e.get("key") or "")) for e in old_exports}
-        exports = old_exports + [
-            e for e in bundle["exports"]
-            if (str(e.get("provider_id") or ""),
-                str(e.get("key") or "")) not in export_keys]
-        version = int(existing.get("version") or 1)
-        saved = qs.write_contract_bundle(
-            parent_id, contracts, version=version, exports=exports)
-        bundle = {**bundle, "contracts": contracts, "exports": exports}
+        saved, bundle = _merge_contract_bundle(qs, parent_id, bundle)
     else:
         saved = qs.write_contract_bundle(
             parent_id, bundle["contracts"], version=1,

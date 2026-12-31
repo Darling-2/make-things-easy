@@ -42,7 +42,9 @@ if __package__ in (None, ""):
         sys.path.insert(0, _src_root)
     __package__ = "agent_stack.runtime"
 
-from .sandbox_windows import (
+# 常量与共享纯函数统一取自叶模块 sandbox_winapi：launcher 不再导入
+# sandbox_windows（后端只在 probe 内延迟导入 launcher），模块级导入环消除。
+from .sandbox_winapi import (
     CREATE_SUSPENDED,
     CREATE_UNICODE_ENVIRONMENT,
     EXTENDED_STARTUPINFO_PRESENT,

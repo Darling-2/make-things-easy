@@ -152,6 +152,27 @@ def _unit_inactive(node: Path) -> bool:
             or bool(str(info.get("superseded_by") or "").strip()))
 
 
+def _explorer_task_files(task: dict, workspace: Path,
+                         seen_paths: set) -> list[tuple[str, Path]]:
+    """收集一个 explorer 任务在 workspace 内、未收录且不过大的文件。"""
+    files: list[tuple[str, Path]] = []
+    for rel in _task_files(task):
+        p = _under(workspace, rel)
+        if p is None:
+            continue
+        key = str(p)
+        if key in seen_paths:
+            continue
+        try:
+            if p.stat().st_size > _MAX_READ_CHARS * 4:
+                continue
+        except OSError:  # noqa: swallow（读不到大小按缺失处理）
+            continue
+        seen_paths.add(key)
+        files.append((rel, p))
+    return files
+
+
 def _explorer_sources(topic: Path, workspace: Path) -> list[dict]:
     nodes = topic / "nodes"
     if not nodes.is_dir():
@@ -182,21 +203,7 @@ def _explorer_sources(topic: Path, workspace: Path) -> list[dict]:
             tid = str(task.get("id") or "").strip()
             if not tid or not _run_completed(rows.get(tid) if isinstance(rows, dict) else None):
                 continue
-            files: list[tuple[str, Path]] = []
-            for rel in _task_files(task):
-                p = _under(workspace, rel)
-                if p is None:
-                    continue
-                key = str(p)
-                if key in seen_paths:
-                    continue
-                try:
-                    if p.stat().st_size > _MAX_READ_CHARS * 4:
-                        continue
-                except OSError:  # noqa: swallow（读不到大小按缺失处理）
-                    continue
-                seen_paths.add(key)
-                files.append((rel, p))
+            files = _explorer_task_files(task, workspace, seen_paths)
             if files:
                 sources.append({
                     "unit_id": node.name, "task_id": tid,

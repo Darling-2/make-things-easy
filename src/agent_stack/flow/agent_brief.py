@@ -334,14 +334,9 @@ def _summary_bullets(summary: str, *, limit: int = 4, width: int = 180) -> list[
     return [f"  - 上级结论：{x}" for x in picked]
 
 
-def _parent_brief_lines(raw) -> list[str]:
-    brief = _loads(raw)
-    if not isinstance(brief, dict):
-        text = one_line(raw)
-        return [f"- 上级交接（parent_brief）：{clip_text(text, 400)}"] if text else []
-    out: list[str] = ["- 上级交接（parent_brief）："]
-    out += _summary_bullets(str(brief.get("summary") or ""))
-    handoff = brief.get("handoff") if isinstance(brief.get("handoff"), dict) else {}
+def _handoff_field_lines(handoff: dict) -> list[str]:
+    """handoff 四个语义字段的清单行（每字段最多 4 条，超出给省略行）。"""
+    out: list[str] = []
     for field, label in (("decisions", "已定决策"), ("risks", "风险"),
                          ("open_questions", "未决问题"), ("assumptions", "假设")):
         items = [one_line(x) for x in (handoff.get(field) or []) if one_line(x)]
@@ -351,6 +346,11 @@ def _parent_brief_lines(raw) -> list[str]:
         out += [f"    - {clip_text(x, 160)}" for x in items[:4]]
         if len(items) > 4:
             out.append(f"    - …另有 {len(items) - 4} 条（见上级 handoff.json）")
+    return out
+
+
+def _parent_file_list(brief: dict, handoff: dict) -> list[str]:
+    """brief.files 与 handoff.deliverables 里带 path 的文件名（去重保序）。"""
     files: list[str] = []
     for row in brief.get("files") or []:
         if isinstance(row, dict) and row.get("path"):
@@ -358,6 +358,19 @@ def _parent_brief_lines(raw) -> list[str]:
     for row in handoff.get("deliverables") or []:
         if isinstance(row, dict) and row.get("path"):
             files.append(str(row["path"]))
+    return files
+
+
+def _parent_brief_lines(raw) -> list[str]:
+    brief = _loads(raw)
+    if not isinstance(brief, dict):
+        text = one_line(raw)
+        return [f"- 上级交接（parent_brief）：{clip_text(text, 400)}"] if text else []
+    out: list[str] = ["- 上级交接（parent_brief）："]
+    out += _summary_bullets(str(brief.get("summary") or ""))
+    handoff = brief.get("handoff") if isinstance(brief.get("handoff"), dict) else {}
+    out += _handoff_field_lines(handoff)
+    files = _parent_file_list(brief, handoff)
     if files:
         out.append("  - 上级已交文件：" + "、".join(dict.fromkeys(files[:8])))
     if handoff.get("complete") is False:

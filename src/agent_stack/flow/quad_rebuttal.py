@@ -134,6 +134,46 @@ def _consume_rebuttal_rulings(ctx: QuadContext, u: QuadUnit,
     return verdict
 
 
+def _feedback_defect_map(feedback_obj) -> dict:
+    """feedback JSON 里的 defect_id → 缺陷行映射（供 pending 补上下文）。"""
+    _feedback_defects: dict = {}
+    if isinstance(feedback_obj, dict):
+        for d in feedback_obj.get("defects") or []:
+            if isinstance(d, dict) and d.get("defect_id"):
+                _feedback_defects[str(d["defect_id"])] = d
+    return _feedback_defects
+
+
+def _new_pending_from_records(records: list, task: dict,
+                              feedback_obj) -> list:
+    """待复核申辩补上下文（where/what/fix/category 来自 feedback 缺陷行）。"""
+    _feedback_defects = _feedback_defect_map(feedback_obj)
+    _new_pending = []
+    for r in records:
+        if r["status"] != "pending_checker_review":
+            continue
+        src = _feedback_defects.get(str(r.get("defect_id") or "")) or {}
+        _new_pending.append({
+            **r, "task_id": task.get("id"),
+            "where": str(src.get("where") or ""),
+            "what": str(src.get("what") or ""),
+            "fix": str(src.get("fix") or ""),
+            "category": str(src.get("category") or "")})
+    return _new_pending
+
+
+def _merge_pending_rebuttals(ctx: QuadContext, unit_id: str,
+                             new_pending: list) -> None:
+    """pending 合并去重（defect_id+claim 同键）后持久化到 node/rebuttals.json。"""
+    _existing = _pending_rebuttals(ctx, unit_id)
+    _seen = {(str(r.get("defect_id")), str(r.get("claim") or ""))
+             for r in _existing}
+    _save_pending_rebuttals(ctx, unit_id, _existing + [
+        r for r in new_pending
+        if (str(r.get("defect_id")), str(r.get("claim") or ""))
+        not in _seen])
+
+
 def _record_rebuttals(ctx: QuadContext, u: QuadUnit, task: dict,
                       output: str, feedback_text: str) -> list[dict]:
     """解析并校验 executor 的 REBUTTAL_JSON，落事件留痕。
@@ -154,30 +194,9 @@ def _record_rebuttals(ctx: QuadContext, u: QuadUnit, task: dict,
     records = FR.validate_rebuttals(entries, known, errors)
     # 待复核申辩持久化到 node/rebuttals.json：下一轮 checker 材料
     # 结构化注入并逐条裁决（以前只落事件，checker 无从消费）。
-    _feedback_defects = {}
-    if isinstance(feedback_obj, dict):
-        for d in feedback_obj.get("defects") or []:
-            if isinstance(d, dict) and d.get("defect_id"):
-                _feedback_defects[str(d["defect_id"])] = d
-    _new_pending = []
-    for r in records:
-        if r["status"] != "pending_checker_review":
-            continue
-        src = _feedback_defects.get(str(r.get("defect_id") or "")) or {}
-        _new_pending.append({
-            **r, "task_id": task.get("id"),
-            "where": str(src.get("where") or ""),
-            "what": str(src.get("what") or ""),
-            "fix": str(src.get("fix") or ""),
-            "category": str(src.get("category") or "")})
+    _new_pending = _new_pending_from_records(records, task, feedback_obj)
     if _new_pending:
-        _existing = _pending_rebuttals(ctx, u.unit_id)
-        _seen = {(str(r.get("defect_id")), str(r.get("claim") or ""))
-                 for r in _existing}
-        _save_pending_rebuttals(ctx, u.unit_id, _existing + [
-            r for r in _new_pending
-            if (str(r.get("defect_id")), str(r.get("claim") or ""))
-            not in _seen])
+        _merge_pending_rebuttals(ctx, u.unit_id, _new_pending)
     for record in records:
         pending = record["status"] == "pending_checker_review"
         ctx.store.append_event(u.unit_id, {

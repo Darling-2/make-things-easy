@@ -269,6 +269,31 @@ def route_note(verdict: dict) -> tuple[str, bool, str]:
         "通道提出。")
 
 
+def _feedback_defect_block(lines: list, title: str, items: list) -> None:
+    """一段缺陷清单标题 + 逐条渲染 + 空行收尾。"""
+    lines.append(title)
+    for d in items:
+        lines += _render_defect(d)
+    lines.append("")
+
+
+def _feedback_rulings_lines(verdict: dict) -> list:
+    """申辩裁决段；无裁决返回空。"""
+    rulings = [r for r in (verdict.get("rebuttal_rulings") or [])
+               if isinstance(r, dict)]
+    if not rulings:
+        return []
+    lines = ["申辩裁决（checker 复核结论）："]
+    for r in rulings:
+        lines.append(
+            f"- [{r.get('defect_id')}] {r.get('ruling')}"
+            + (f"：{r.get('reason')}" if r.get("reason") else "")
+            + ("（缺陷撤回，不必再改）" if r.get("ruling") == "withdrawn"
+               else "（缺陷维持，按必修处理，不要重复申辩同一理由）"))
+    lines.append("")
+    return lines
+
+
 def render_feedback(verdict: dict, *, gate: str = "", round_no: int = 0,
                     defects: list[dict] | None = None,
                     extra: str = "", dependency_note: str = "") -> str:
@@ -290,33 +315,20 @@ def render_feedback(verdict: dict, *, gate: str = "", round_no: int = 0,
         lines += [f"- {r}" for r in reasons]
         lines.append("")
     if must:
-        lines.append("必修缺陷（逐条处理；申辩时引用 defect_id）：")
-        for d in must:
-            lines += _render_defect(d)
-        lines.append("")
+        _feedback_defect_block(
+            lines, "必修缺陷（逐条处理；申辩时引用 defect_id）：", must)
     if vague:
-        lines.append(
+        _feedback_defect_block(
+            lines,
             "待补证缺陷（checker 未给出位置或修复建议，不作为必修、"
-            "不烧返工轮次；能定位就顺手修，定位不了在回复中说明缺什么证据）：")
-        for d in vague:
-            lines += _render_defect(d)
-        lines.append("")
+            "不烧返工轮次；能定位就顺手修，定位不了在回复中说明缺什么证据）：",
+            vague)
     suggestions = _str_list(verdict.get("suggestions"))
     if suggestions:
         lines.append("检查者建议（逐条落实后再提交）：")
         lines += [f"- {s}" for s in suggestions]
         lines.append("")
-    rulings = [r for r in (verdict.get("rebuttal_rulings") or [])
-               if isinstance(r, dict)]
-    if rulings:
-        lines.append("申辩裁决（checker 复核结论）：")
-        for r in rulings:
-            lines.append(
-                f"- [{r.get('defect_id')}] {r.get('ruling')}"
-                + (f"：{r.get('reason')}" if r.get("reason") else "")
-                + ("（缺陷撤回，不必再改）" if r.get("ruling") == "withdrawn"
-                   else "（缺陷维持，按必修处理，不要重复申辩同一理由）"))
-        lines.append("")
+    lines += _feedback_rulings_lines(verdict)
     uncertainties = _str_list(
         verdict.get("uncertainties") or verdict.get("unresolved"))
     if uncertainties:

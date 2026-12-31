@@ -414,9 +414,13 @@ def _round_gate(cur: dict | None, event: str, token: str,
     return False, event != "session.start"
 
 
-def _live_info(key: str, rec: dict, event: str, token: str, ts: float | None,
-               state: str, detail: str, prev: dict | None,
-               cur: dict | None) -> dict:
+def _live_semantic_state(event: str, rec: dict, state: str, detail: str,
+                         prev: dict | None) -> tuple[str, str, str, str]:
+    """心跳无输出帧不覆盖语义状态：保留更丰富的 prev 语义，只刷时间；
+    真实输出（streaming/thinking）仍以字节为准。
+
+    返回 (state, detail, event_out, tool_out)。
+    """
     # 本地执行器心跳是没有输出的存活帧：CodeBuddy 的 --output-format json
     # 中途不打印 stdout，若让 waiting 心跳覆盖 hook 刚写下的
     # running/tool/waiting_permission 等语义状态，面板会每隔几秒从
@@ -431,46 +435,67 @@ def _live_info(key: str, rec: dict, event: str, token: str, ts: float | None,
         and prev.get("state") not in TERMINAL_STATES
         and prev.get("state") not in ("starting", "waiting_output"))
     if keep_semantic:
-        state = str(prev.get("state") or state)
-        detail = str(prev.get("detail") or "")
-        event_out = str(prev.get("event") or event)
-        tool_out = str(prev.get("tool") or "")
-    else:
-        event_out = event
-        tool_out = str(rec.get("tool") or "")
+        return (str(prev.get("state") or state),
+                str(prev.get("detail") or ""),
+                str(prev.get("event") or event),
+                str(prev.get("tool") or ""))
+    return state, detail, event, str(rec.get("tool") or "")
+
+
+def _live_started_epoch(event: str, rec: dict, prev: dict | None,
+                        ts: float | None):
+    """session.start 起新纪元；续帧沿用 prev/记录里的 started_epoch。"""
     if event == "session.start":
+        return ts
+    started = (prev or {}).get("started_epoch")
+    if started is None:
+        started = _float(rec.get("started_epoch"))
+    if started is None:
         started = ts
-    else:
-        started = (prev or {}).get("started_epoch")
-        if started is None:
-            started = _float(rec.get("started_epoch"))
-        if started is None:
-            started = ts
-    label, tone = STATUS_TEXT.get(state, (state or "处理中", "muted"))
+    return started
+
+
+def _live_identity(rec: dict, prev: dict | None, cur: dict | None,
+                   ts: float | None) -> dict:
+    """从事件行与上一帧解析身份/归属字段。"""
     p = prev or {}
-    info = {
-        "key": key,
-        "token": token,
-        "role": str(rec.get("role") or (prev or cur or {}).get("role") or ""),
-        "state": state,
-        "label": label,
-        "tone": tone,
-        "detail": detail,
-        "event": event_out,
-        "tool": tool_out,
+    src = prev or cur or {}
+    return {
+        "role": str(rec.get("role") or src.get("role") or ""),
         "session_id": str(rec.get("session_id") or p.get("session_id") or ""),
         "model": str(rec.get("model") or p.get("model") or ""),
         "driver": str(rec.get("driver") or p.get("driver") or ""),
         "pid": rec.get("pid") if isinstance(rec.get("pid"), int)
                else p.get("pid"),
         "error": str(rec.get("error") or "")[:200],
+        "at": str(rec.get("at") or now_iso(ts)),
+    }
+
+
+def _live_info(key: str, rec: dict, event: str, token: str, ts: float | None,
+               state: str, detail: str, prev: dict | None,
+               cur: dict | None) -> dict:
+    state, detail, event_out, tool_out = _live_semantic_state(
+        event, rec, state, detail, prev)
+    started = _live_started_epoch(event, rec, prev, ts)
+    label, tone = STATUS_TEXT.get(state, (state or "处理中", "muted"))
+    p = prev or {}
+    info = {
+        "key": key,
+        "token": token,
+        "state": state,
+        "label": label,
+        "tone": tone,
+        "detail": detail,
+        "event": event_out,
+        "tool": tool_out,
         "started_epoch": started,
         "heartbeat_epoch": p.get("heartbeat_epoch"),
         "heartbeat_s": p.get("heartbeat_s"),
         "ts": ts,
         "epoch": ts,
-        "at": str(rec.get("at") or now_iso(ts)),
     }
+    info.update(_live_identity(rec, prev, cur, ts))
     if event == "session.activity":
         hb = _float(rec.get("heartbeat_s"))
         info["heartbeat_epoch"] = ts

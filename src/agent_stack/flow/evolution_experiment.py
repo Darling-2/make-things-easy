@@ -270,6 +270,32 @@ def experiment_quality(prop: dict) -> float:
     return round(min(q, 1.0), 3)
 
 
+def _evaluate_zero_base(spec, current, out: dict) -> dict:
+    """基线为 0：相对改善无定义。lower 指标保持 0 = 兑现，
+    涨上去 = 回归；higher 指标从 0 涨 = 兑现。"""
+    improved = current > 0 if spec["direction"] == "higher" \
+        else current == 0
+    out["realized_rel"] = 1.0 if improved else -1.0
+    out["verdict"] = "confirmed" if improved else "regressed"
+    out["detail"] = f"基线为 0，现值 {current}"
+    return out
+
+
+def _guardrail_breaches(exp: dict, metrics: dict | None) -> list[dict]:
+    """护栏先判：主指标赢了但把系统别处搞坏，整体算 regressed。"""
+    breaches: list[dict] = []
+    for gname, bound in (exp.get("guardrails") or {}).items():
+        gval, _ = metric_value(gname, metrics)
+        if gval is None:
+            continue
+        gdir = METRICS[gname]["direction"]
+        breached = gval < bound if gdir == "higher" else gval > bound
+        if breached:
+            breaches.append(
+                {"metric": gname, "value": gval, "bound": bound})
+    return breaches
+
+
 def evaluate(exp: dict, metrics: dict | None, *,
              elapsed_days: float) -> dict:
     """观察窗判定。返回 {verdict, metric, baseline, current,
@@ -304,27 +330,11 @@ def evaluate(exp: dict, metrics: dict | None, *,
                          f"{exp.get('min_samples')}）或指标测不到")
         return out
     if base == 0:
-        # 基线为 0：相对改善无定义。lower 指标保持 0 = 兑现，
-        # 涨上去 = 回归；higher 指标从 0 涨 = 兑现。
-        improved = current > 0 if spec["direction"] == "higher" \
-            else current == 0
-        out["realized_rel"] = 1.0 if improved else -1.0
-        out["verdict"] = "confirmed" if improved else "regressed"
-        out["detail"] = f"基线为 0，现值 {current}"
-        return out
+        return _evaluate_zero_base(spec, current, out)
     delta_rel = (current - base) / abs(base)
     realized = delta_rel if spec["direction"] == "higher" else -delta_rel
     out["realized_rel"] = round(realized, 4)
-    # 护栏先判：主指标赢了但把系统别处搞坏，整体算 regressed。
-    for gname, bound in (exp.get("guardrails") or {}).items():
-        gval, _ = metric_value(gname, metrics)
-        if gval is None:
-            continue
-        gdir = METRICS[gname]["direction"]
-        breached = gval < bound if gdir == "higher" else gval > bound
-        if breached:
-            out["guardrail_breaches"].append(
-                {"metric": gname, "value": gval, "bound": bound})
+    out["guardrail_breaches"] = _guardrail_breaches(exp, metrics)
     target = exp.get("target")
     hit = False
     if isinstance(target, (int, float)):

@@ -1083,6 +1083,48 @@ def _send_to_endpoint(endpoint: dict, row: dict, cfg: dict, *,
     raise last_error
 
 
+def _enabled_endpoints(cfg: dict) -> list[dict]:
+    """订阅里显式启用的端点清单（缺省视为启用）。"""
+    return [e for e in cfg.get("endpoints") or []
+            if isinstance(e, dict) and e.get("enabled", True)]
+
+
+def _deliver_endpoints(endpoints: list[dict], row: dict, cfg: dict, *,
+                       now_fn, sleep_fn, opener_fn, resolver) -> tuple:
+    """逐端点投递；失败端点记入 errors 并保留错误摘要行。"""
+    results: list[dict] = []
+    errors: list[WebhookDeliveryError] = []
+    for ep in endpoints:
+        try:
+            results.append(_send_to_endpoint(
+                ep, row, cfg, now=now_fn, sleep=sleep_fn,
+                opener=opener_fn, resolver=resolver))
+        except WebhookDeliveryError as exc:
+            errors.append(exc)
+            results.append({"name": str(ep.get("name") or ""),
+                            "error_category": exc.error_category,
+                            "status_code": exc.status_code})
+    return results, errors
+
+
+def _aggregate_webhook_error(errors: list) -> "WebhookDeliveryError":
+    """任一失败：聚合抛出，分类取最保守（有不可重试即不可重试）。"""
+    categories = {e.error_category for e in errors}
+    category = ("non_retryable" if "non_retryable" in categories
+                else ("delayed" if "delayed" in categories
+                      else "retryable"))
+    status = next((e.status_code for e in errors
+                   if e.status_code is not None), None)
+    retry_after = next((e.retry_after for e in errors
+                        if e.retry_after is not None), None)
+    detail = "；".join(
+        f"{e.endpoint or '?'}: {str(e)[:160]}" for e in errors)
+    return WebhookDeliveryError(
+        f"{len(errors)} 个 webhook 端点投递失败：{detail}",
+        status_code=status, retry_after=retry_after,
+        error_category=category)
+
+
 def dispatch_for_row(row: dict, *, config: dict | None = None,
                      config_path: str | Path | None = None,
                      now=None, sleep=None, opener=None,
@@ -1108,8 +1150,7 @@ def dispatch_for_row(row: dict, *, config: dict | None = None,
     cfg = config if config is not None else load_config(config_path)
     if not cfg.get("enabled"):
         return {"enabled": False, "reason": "disabled", "endpoints": []}
-    endpoints = [e for e in cfg.get("endpoints") or []
-                 if isinstance(e, dict) and e.get("enabled", True)]
+    endpoints = _enabled_endpoints(cfg)
     if not endpoints:
         return {"enabled": True, "reason": "no_endpoints",
                 "endpoints": []}
@@ -1121,32 +1162,9 @@ def dispatch_for_row(row: dict, *, config: dict | None = None,
     opener_fn = opener if opener is not None else _build_pinned_opener(
         socket_factory=connection_factory)
 
-    results: list[dict] = []
-    errors: list[WebhookDeliveryError] = []
-    for ep in endpoints:
-        try:
-            results.append(_send_to_endpoint(
-                ep, row, cfg, now=now_fn, sleep=sleep_fn,
-                opener=opener_fn, resolver=resolver))
-        except WebhookDeliveryError as exc:
-            errors.append(exc)
-            results.append({"name": str(ep.get("name") or ""),
-                            "error_category": exc.error_category,
-                            "status_code": exc.status_code})
+    results, errors = _deliver_endpoints(
+        endpoints, row, cfg, now_fn=now_fn, sleep_fn=sleep_fn,
+        opener_fn=opener_fn, resolver=resolver)
     if errors:
-        # 任一失败：聚合抛出，分类取最保守（有不可重试即不可重试）。
-        categories = {e.error_category for e in errors}
-        category = ("non_retryable" if "non_retryable" in categories
-                    else ("delayed" if "delayed" in categories
-                          else "retryable"))
-        status = next((e.status_code for e in errors
-                       if e.status_code is not None), None)
-        retry_after = next((e.retry_after for e in errors
-                            if e.retry_after is not None), None)
-        detail = "；".join(
-            f"{e.endpoint or '?'}: {str(e)[:160]}" for e in errors)
-        raise WebhookDeliveryError(
-            f"{len(errors)} 个 webhook 端点投递失败：{detail}",
-            status_code=status, retry_after=retry_after,
-            error_category=category)
+        raise _aggregate_webhook_error(errors)
     return {"enabled": True, "endpoints": results}

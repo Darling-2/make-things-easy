@@ -751,51 +751,64 @@ def _compact_extra_fields(out: dict, data: dict, drop_handoff: bool) -> None:
         out[k] = cap_text(v, 400) if isinstance(v, str) else v
 
 
-def _compact_shrink(out: dict, s: str, limit: int) -> str:
-    """按「硬证据优先」顺序压证据视图，始终保持合法 JSON。"""
-    def _dump() -> str:
-        return json.dumps(out, ensure_ascii=False, sort_keys=True)
-
-    if limit <= 0 or len(s) <= limit:
+def _shrink_manifest_stage(out: dict, s: str, limit: int) -> str:
+    """1) 先压 manifest：去 sha、再按条数截断（已按浅层交付物优先排序）。"""
+    if not isinstance(out.get("manifest"), list):
         return s
-    # 1) 先压 manifest：去 sha、再按条数截断（已按浅层交付物优先排序）。
-    if isinstance(out.get("manifest"), list):
-        if not isinstance(out.get("manifest_total"), int):
-            out["manifest_total"] = len(out["manifest"])
-        out["manifest"] = [
-            {"path": row.get("path"),
-             **({"bytes": row["bytes"]} if "bytes" in row else {})}
-            if isinstance(row, dict) else row
-            for row in out["manifest"]]
-        s = _dump()
-    if len(s) > limit and isinstance(out.get("manifest"), list) \
-            and len(out["manifest"]) > 10:
+    if not isinstance(out.get("manifest_total"), int):
+        out["manifest_total"] = len(out["manifest"])
+    out["manifest"] = [
+        {"path": row.get("path"),
+         **({"bytes": row["bytes"]} if "bytes" in row else {})}
+        if isinstance(row, dict) else row
+        for row in out["manifest"]]
+    s = json.dumps(out, ensure_ascii=False, sort_keys=True)
+    if len(s) > limit and len(out["manifest"]) > 10:
         out["manifest_omitted"] = len(out["manifest"]) - 10
         out["manifest"] = out["manifest"][:10]
-        s = _dump()
-    # 2) phase2 叙述段让预算。
+        s = json.dumps(out, ensure_ascii=False, sort_keys=True)
+    return s
+
+
+def _shrink_phase2_stage(out: dict, s: str, limit: int) -> str:
+    """2) phase2 叙述段让预算。"""
     if len(s) > limit and isinstance(out.get("phase2"), str):
         overflow = len(s) - limit
         cur = out["phase2"]
         out["phase2"] = cap_text(cur, max(160, len(cur) - overflow - 40))
-        s = _dump()
-    # 3) task_runs：先压 output，verify 是控制面执行证据留到后面再压。
+        s = json.dumps(out, ensure_ascii=False, sort_keys=True)
+    return s
+
+
+def _shrink_rows_stage(out: dict, s: str, limit: int) -> str:
+    """3) task_runs：先压 output，verify 是控制面执行证据留到后面再压；
+    中途再截一轮 manifest 兜底。"""
     if len(s) > limit and isinstance(out.get("task_runs"), dict):
         for row in out["task_runs"].values():
             if isinstance(row, dict):
                 row["output"] = cap_text(row.get("output"), 160)
-        s = _dump()
+        s = json.dumps(out, ensure_ascii=False, sort_keys=True)
     if len(s) > limit and isinstance(out.get("manifest"), list) \
             and len(out["manifest"]) > 6:
         out["manifest_omitted"] = (int(out.get("manifest_omitted") or 0)
                                    + len(out["manifest"]) - 6)
         out["manifest"] = out["manifest"][:6]
-        s = _dump()
+        s = json.dumps(out, ensure_ascii=False, sort_keys=True)
     if len(s) > limit and isinstance(out.get("task_runs"), dict):
         for row in out["task_runs"].values():
             if isinstance(row, dict):
                 row["verify"] = cap_text(row.get("verify"), 260)
-        s = _dump()
+        s = json.dumps(out, ensure_ascii=False, sort_keys=True)
+    return s
+
+
+def _compact_shrink(out: dict, s: str, limit: int) -> str:
+    """按「硬证据优先」顺序压证据视图，始终保持合法 JSON。"""
+    if limit <= 0 or len(s) <= limit:
+        return s
+    s = _shrink_manifest_stage(out, s, limit)
+    s = _shrink_phase2_stage(out, s, limit)
+    s = _shrink_rows_stage(out, s, limit)
     # 4) 仍超限：结构化收缩到合法 JSON（不腰斩 JSON 文本）。
     if len(s) > limit:
         shrunk = _shrink_value(out, limit)

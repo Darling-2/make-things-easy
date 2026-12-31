@@ -39,8 +39,6 @@ argv 拼对没有、provider 带没带、会话 id 记没记、token 计量读�
 
 from __future__ import annotations
 
-# flow 层注入的用量桥（agents 不 import flow，注入反转依赖）：
-# 会话结束拿到真实 tin/tout 后回调一次——预算账本的写入方。
 USAGE_SINK = None
 
 
@@ -55,8 +53,6 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable
 
-# 会话 IO 边界（会话 id 持久化 / token 计量 / 模型租约协议）已下沉到 ports。
-# agents 层只负责"扮演一个角色起一次会话"的编排，不再自己实现 IO。
 from agent_stack.ports.session import (
     SessionStore,
     is_local_handle,
@@ -67,13 +63,7 @@ from agent_stack.ports.session import (
 )
 from agent_stack.runtime import shutdown as SHUTDOWN
 from agent_stack.store import session_live as SLIVE
-# 根路径推导的唯一出处（原三份逐字重复的 _stack_root 之一，2026-11-15 收编）。
 from agent_stack.runtime.paths import stack_root as _stack_root
-# 外部/壳内驱动分发、失败分类与限流预算、多路供应池、全局会话槽准入，
-# 已按职责迁到 session_dispatch.py。这里显式 re-export 全部既有名字，保持
-# `agent_stack.agents.session.<name>` 的直接导入与 monkeypatch 面不变；
-# 这些函数运行时经 session 模块的延迟代理读取 _log/USAGE_SINK/_run_inner
-# 等状态，故对 session 模块属性的补丁与 flow 注入仍然生效。
 from agent_stack.agents.session_guardrails import (
     _apply_output_guardrail,
     _guardrail_modes,
@@ -124,7 +114,6 @@ from agent_stack.agents.session_dispatch import (
 )
 
 
-# ── 结果 ────────────────────────────────────────────────────
 @dataclass(frozen=True)
 class SessionResult:
     """一次会话调用的完整结论。
@@ -144,15 +133,8 @@ class SessionResult:
     output_tokens: int = 0
     elapsed: float = 0.0
     error: str = ""
-    #: **这一轮是我们自己叫停的**：要么在停止之后被闸门拦下（没起进程），
-    #: 要么子进程被停止信号打死（rc<0 且停止旗已立）。
-    #: 它既不是"产物不合格"也不是"上游挂了"：调用方要靠这一格决定
-    #: 不记账、不写缺陷、不重试、不换模型。见 `runtime/shutdown.py`。
     stopped: bool = False
-    #: API/资源闸暂缓：会话没起，不是停止，也不是产物失败。
     deferred: bool = False
-    #: 多路并发供应：最终承接本轮的供应名；`supply_tried` 是按序尝试过的
-    #: 供应链（含失败后当轮自动改派），让调用方/转录看见"换了哪几路"。
     supply: str = ""
     supply_tried: tuple[str, ...] = ()
 
@@ -161,8 +143,6 @@ class SessionResult:
         return self.rc == 0
 
 
-# ── 可注入的依赖 ─────────────────────────────────────────────
-# LLMPort / ProvidersPort 协议见 ports.session（IO 边界统一定义在那里）。
 Runner = Callable[..., tuple[int, str]]
 """`(cmd, cwd, env, timeout, since, session_id) -> (rc, out)`"""
 
@@ -197,9 +177,6 @@ def _get_runner() -> Runner:
 
 
     def _default(cmd, cwd, env, timeout=0, since=None, session_id=""):
-        # Linux 用会话账本判活（pidfd/inotify/lease）；其他平台没有这些
-        # 内核接口，退回"跑命令 + 超时收尸"的可移植执行器。两条路都返回
-        # `(rc, out)`，上层不需要知道差别。
         if not sys.platform.startswith("linux"):
             from agent_stack.agents.drivers import local as LOCAL
             return LOCAL.run_process(cmd, cwd, env, timeout=timeout)
@@ -223,7 +200,6 @@ def _get_llm():
     return LLM, LLM.providers
 
 
-# ── 转录：每轮都留下"对话 + 产物"，与后端无关 ─────────────────
 def _transcribe(*, root: Path, role: str, driver: str, topic: str, key: str,
                 prompt: str, out: str, rc: int, model: str = "",
                 session_id: str = "", input_tokens: int = 0,
@@ -235,9 +211,6 @@ def _transcribe(*, root: Path, role: str, driver: str, topic: str, key: str,
     log = log or _log
     base = Path(root).expanduser()
     if not base.is_absolute():
-        # 相对根只出现在测试的假存储里（FakeSessionStore 默认 "."）；
-        # 在那里落盘会把转录写进当前工作目录，污染仓库。生产根的
-        # `topics_root()` 一定是绝对路径。
         return
     try:
         from agent_stack.store import transcripts as TR
@@ -254,7 +227,6 @@ def _transcribe(*, root: Path, role: str, driver: str, topic: str, key: str,
         if entry.get("_write_error"):
             log(f"  ! 转录写入失败：{entry['_write_error']}")
     except Exception as exc:  # noqa: BLE001
-        # 转录是旁路：写不进去只丢一段记录，不能把跑完的会话判成失败。
         log(f"  ! 转录写入失败（{type(exc).__name__}: {exc}）")
 
 
@@ -578,6 +550,12 @@ def _acquire_model(role: str, difficulty: str, *,
     magpie_sid = _magpie_session_id(
         topic_k, skey, role, resume_id, inst) if magpie_on else ""
     llm = None
+    if not model:
+        try:
+            from agent_stack.agents import model_tier as _MT
+            model = _MT.role_model(role)
+        except Exception:  # noqa: BLE001  # noqa: swallow（角色分档读不到退回模型策略，不挡会话）
+            model = ""
     if manifest_local:
         model = model or str(manifest.get("model") or "")
     elif model:
@@ -600,25 +578,9 @@ def _acquire_model(role: str, difficulty: str, *,
                        magpie_sid=magpie_sid, llm=llm)
 
 
-def _build_session_env(*, role: str, topic_k: str, skey: str,
-                       session: tuple[str, str] | None,
-                       manifest_local: bool, manifest: dict,
-                       sandbox: bool, log: Callable[[str], None],
-                       live_ledger: str = "", live_token: str = "",
-                       ) -> tuple[dict, dict]:
-    """构造会话环境与沙箱白名单环境；集中处理 provider/审批/看门狗变量。"""
-    env = {**os.environ, "PYTHONUNBUFFERED": "1",
-           "AGENT_STACK_DEPTH": "1", "AGENT_STACK_SELF": role}
-    if session:
-        env["AGENT_STACK_TOPIC"] = str(session[0] or "")
-        env["AGENT_STACK_SESSION_KEY"] = str(session[1] or "")
-    if live_ledger:
-        # 实时状态账本契约：本地执行器写活动快照，CLI 标准 hook 写语义事件；
-        # token 每轮随机，用来区分同槽旧轮次的迟到事件。
-        env[SLIVE.ENV_LEDGER] = str(live_ledger)
-        env[SLIVE.ENV_TOKEN] = str(live_token)
-        env[SLIVE.ENV_KEY] = str(skey or "")
-        env["AGENT_STACK_TOPIC"] = str(topic_k or env.get("AGENT_STACK_TOPIC") or "")
+def _session_provider_env(env: dict, manifest_local: bool,
+                          manifest: dict) -> dict[str, str]:
+    """把 provider 环境变量并入会话 env；返回本次注入的 provider_env。"""
     provider_env: dict[str, str] = {}
     if manifest_local:
         for k, v in (manifest.get("env") or {}).items():
@@ -632,11 +594,12 @@ def _build_session_env(*, role: str, topic_k: str, skey: str,
                 env.update(provider_env)
         except Exception:  # noqa: swallow（供应商环境变量拿不到就用当前环境起会话）
             pass
+    return provider_env
 
-    # runner_env 是信任边界：无论沙箱与否都只给白名单。旧版非沙箱
-    # （macOS/Windows auto 降级）把全量宿主 env 交给 agent CLI，
-    # DASH_TOKEN/云厂商 key 一次 env 即外带。运维确需透传的宿主
-    # 变量在 manifest 里显式声明 env_passthrough（点名才给）。
+
+def _runner_env_whitelist(env: dict, provider_env: dict, manifest: dict,
+                          sandbox: bool) -> dict[str, str]:
+    """按白名单过滤出 runner_env（信任边界）；沙箱态补沙箱标记。"""
     passthrough = {
         str(k) for k in (manifest.get("env_passthrough") or [])
         if isinstance(k, str) and k}
@@ -647,7 +610,6 @@ def _build_session_env(*, role: str, topic_k: str, skey: str,
         "PYTHONIOENCODING", "PYTHONUTF8",
         "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME",
         "CODEX_HOME", "CLAUDE_CONFIG_DIR", "HERMES_HOME",
-        # Windows 进程起动必需（无密钥语义）
         "SystemRoot", "WINDIR", "COMSPEC", "PATHEXT", "APPDATA",
         "LOCALAPPDATA", "USERPROFILE", "PROGRAMFILES", "PROGRAMDATA",
         "NUMBER_OF_PROCESSORS", "PROCESSOR_ARCHITECTURE",
@@ -656,13 +618,10 @@ def _build_session_env(*, role: str, topic_k: str, skey: str,
         "AGENT_STACK_TOOL_APPROVAL",
         "AGENT_STACK_TOOL_APPROVAL_CONFIG", "AGENT_STACK_TOPIC",
         "AGENT_STACK_SESSION_KEY", "AGENT_STACK_SESSION_STALL_S",
-        # 实时状态账本契约（session_live）：沙箱内也要能写活动快照/标准 hook 事件
         SLIVE.ENV_LEDGER, SLIVE.ENV_TOKEN, SLIVE.ENV_KEY,
         SLIVE.ENV_HEARTBEAT_S,
         *provider_env, *passthrough,
     }
-    # Windows env 键大小写不一（Path/SystemRoot）：按小写匹配，
-    # 保留原键名。旧版精确匹配把 Path 挡在白名单外，子进程起不来。
     _allowed_lower = {k.lower() for k in allowed}
     runner_env = {k: v for k, v in env.items()
                   if k.lower() in _allowed_lower}
@@ -671,17 +630,41 @@ def _build_session_env(*, role: str, topic_k: str, skey: str,
         runner_env[SANDBOX.SANDBOXED_ENV] = "1"
         runner_env["AGENT_STACK_SANDBOX_POLICY"] = "quad-v1"
         runner_env["PYTHONDONTWRITEBYTECODE"] = "1"
+    return runner_env
 
+
+def _apply_stall_knob(env: dict, runner_env: dict) -> None:
+    """读看门狗阈值旋钮，同时写进 env 与 runner_env；读不到即关闭。"""
     try:
         from agent_stack.agents import supply_pool as _SP
         _stall = _SP.stall_s()
         if _stall > 0 and "AGENT_STACK_SESSION_STALL_S" not in env:
             env["AGENT_STACK_SESSION_STALL_S"] = str(_stall)
-            # 沙箱内同样要拿到看门狗阈值：runner_env 已经是允许键过滤后的
-            # 副本，白名单里有这个键，但只在拷贝时已存在才会带进去。
             runner_env["AGENT_STACK_SESSION_STALL_S"] = str(_stall)
     except Exception:  # noqa: BLE001  # noqa: swallow（读不到旋钮 = 看门狗关，退回总超时）
         pass
+
+
+def _build_session_env(*, role: str, topic_k: str, skey: str,
+                       session: tuple[str, str] | None,
+                       manifest_local: bool, manifest: dict,
+                       sandbox: bool, log: Callable[[str], None],
+                       live_ledger: str = "", live_token: str = "",
+                       ) -> tuple[dict, dict]:
+    """构造会话环境与沙箱白名单环境；集中处理 provider/审批/看门狗变量。"""
+    env = {**os.environ, "PYTHONUNBUFFERED": "1",
+           "AGENT_STACK_DEPTH": "1", "AGENT_STACK_SELF": role}
+    if session:
+        env["AGENT_STACK_TOPIC"] = str(session[0] or "")
+        env["AGENT_STACK_SESSION_KEY"] = str(session[1] or "")
+    if live_ledger:
+        env[SLIVE.ENV_LEDGER] = str(live_ledger)
+        env[SLIVE.ENV_TOKEN] = str(live_token)
+        env[SLIVE.ENV_KEY] = str(skey or "")
+        env["AGENT_STACK_TOPIC"] = str(topic_k or env.get("AGENT_STACK_TOPIC") or "")
+    provider_env = _session_provider_env(env, manifest_local, manifest)
+    runner_env = _runner_env_whitelist(env, provider_env, manifest, sandbox)
+    _apply_stall_knob(env, runner_env)
     return env, runner_env
 
 
@@ -736,10 +719,6 @@ class _SessionExecutor:
                     argv += ["-m", use_model]
                     if use_provider:
                         argv += ["--provider", use_provider]
-        # 标准 hook 注入（仅本轮，不写用户全局配置）：manifest 声明了
-        # hook_settings_flag（CodeBuddy 的 --settings）且会话有实时账本时，
-        # 追加一份 inline 设置 JSON。hook 脚本自己按环境变量门控，不是
-        # agent-stack 起的会话不受影响。
         flag = str(self.manifest.get("hook_settings_flag") or "").strip()
         if flag and self.env.get(SLIVE.ENV_LEDGER):
             try:
@@ -889,9 +868,6 @@ class _AttemptLoop:
         waits += 1
         self.log(f"  ⏳ 上游限流（{self.model}）：等 {wait_s:g}s 后用同一模型重试"
                  f"（{waits}/{_rate_retries()}，{dec.reason}），不切换供应商")
-        # 退避等待期间没有子进程写心跳：先开启本轮新 token 的 session.start，
-        # 会话级看门狗会在等待窗口里补 waiting_output 心跳，控制台不会误报
-        # 心跳超时，也不会被上一轮 hook 的终态挡住。
         self._begin_live_attempt(str(self.resume_id or ""))
         if wait_s > 0:
             time.sleep(wait_s)
@@ -1139,8 +1115,6 @@ def _wait_session_id(prep: _InnerPrep, attempt: _AttemptLoop, out: str) -> str:
             from agent_stack.core import execution as _exec
             sid = _exec.session_id_from_output(
                 out, str(prep.manifest.get("session_id_regex") or ""))
-        # 标准 hook 在 SessionStart 就递来了 session_id：CLI 输出信封缺字段时
-        # 用它兜底（只在同一轮 token 下取，旧轮次不冒充本轮）。
         if not sid and prep.manifest_local:
             try:
                 env = getattr(getattr(attempt, "executor", None), "env", {}) or {}
@@ -1272,8 +1246,6 @@ def _final_meter(prep: _InnerPrep, sid: str, tout: int) -> None:
         return
     try:
         from agent_stack.agents import context as CTX
-        # 非 Hermes CLI（如 CodeBuddy）的上下文遥测在运行时自己的会话文件里；
-        # 有就读真实 contextTokens 与压缩收缩次数，没有则如实记遥测不可用。
         cb_ctx, cb_comp, cb_known = CTX.codebuddy_context_meter(sid)
         CTX.record_turn_meter(
             session_id=sid, topic=prep.topic_k,
@@ -1313,6 +1285,54 @@ def _finalize_inner(prep: _InnerPrep, lease: _ModelLease,
                          resumed=resumed, input_tokens=tin,
                          output_tokens=tout, stopped=attempt.killed_by_us,
                          elapsed=elapsed, error=guard_error)
+
+
+def _session_live_open(live_writer: "SLIVE.LiveWriter | None",
+                       prep: "_InnerPrep", lease: "_ModelLease",
+                       live_stop: threading.Event) -> threading.Thread | None:
+    """发 session.start 并起会话级看门狗；无账本上下文时返回 None。"""
+    if live_writer is None:
+        return None
+    live_writer.emit(
+        "session.start",
+        session_id=str(prep.resume_id or ""),
+        model=str(lease.model or ""),
+        agent=str(prep.manifest.get("name")
+                  or ("hermes" if not prep.manifest_local else "cli")),
+        driver=("cli" if prep.manifest_local else "hermes"),
+        resumed=bool(prep.resume_id),
+    )
+    return SLIVE.start_watchdog(
+        live_writer, live_stop, float(prep.t_start or time.time()))
+
+
+def _emit_session_end(live_writer: "SLIVE.LiveWriter | None",
+                      res: SessionResult) -> None:
+    if live_writer is not None:
+        live_writer.emit(
+            "session.end", rc=int(res.rc), elapsed=float(res.elapsed or 0),
+            session_id=str(res.session_id or ""),
+            stopped=bool(getattr(res, "stopped", False)),
+            error=str(res.error or "")[:200],
+            model=str(res.model or ""))
+
+
+def _emit_session_fail(live_writer: "SLIVE.LiveWriter | None",
+                       prep: "_InnerPrep", attempt: "_AttemptLoop",
+                       exc: Exception) -> None:
+    if live_writer is None:
+        return
+    live_writer.emit(
+        "session.end", rc=1,
+        elapsed=round(time.time() - prep.t_start, 1),
+        session_id=str(attempt.resume_id or ""),
+        error=f"{type(exc).__name__}: {exc}"[:200])
+
+
+def _forget_live_writer(live_writer: "SLIVE.LiveWriter | None") -> None:
+    """会话终态后从活动槽移除账本，避免陈旧 live 卡片残留。"""
+    if live_writer is not None:
+        SLIVE.forget_emit(live_writer.ledger_path, live_writer.key)
 
 
 def _run_inner(role: str, prompt: str, cwd: Path | str, *,
@@ -1386,49 +1406,23 @@ def _run_inner(role: str, prompt: str, cwd: Path | str, *,
     attempt = _AttemptLoop(prep=prep, lease=lease, executor=executor, log=log,
                            live_writer=live_writer)
     live_stop = threading.Event()
-    live_thread = None
     try:
-        if live_writer is not None:
-            live_writer.emit(
-                "session.start",
-                session_id=str(prep.resume_id or ""),
-                model=str(lease.model or ""),
-                agent=str(prep.manifest.get("name")
-                          or ("hermes" if not prep.manifest_local else "cli")),
-                driver=("cli" if prep.manifest_local else "hermes"),
-                resumed=bool(prep.resume_id),
-            )
-            # 会话级看门狗：本地子进程没在写心跳的窗口（重试退避、
-            # 外部执行器/无本地心跳平台）保持 heartbeat_fresh 为真。
-            live_thread = SLIVE.start_watchdog(
-                live_writer, live_stop, float(prep.t_start or time.time()))
+        live_thread = _session_live_open(live_writer, prep, lease, live_stop)
         attempt.run(timeout=timeout, difficulty=difficulty)
         res = _finalize_inner(prep, lease, attempt, log)
         _stop_live_watchdog(live_stop, live_thread)
-        if live_writer is not None:
-            live_writer.emit(
-                "session.end", rc=int(res.rc), elapsed=float(res.elapsed or 0),
-                session_id=str(res.session_id or ""),
-                stopped=bool(getattr(res, "stopped", False)),
-                error=str(res.error or "")[:200],
-                model=str(res.model or ""))
+        _emit_session_end(live_writer, res)
         return res
     except Exception as exc:  # noqa: BLE001
         _stop_live_watchdog(live_stop, live_thread)
-        if live_writer is not None:
-            live_writer.emit(
-                "session.end", rc=1,
-                elapsed=round(time.time() - prep.t_start, 1),
-                session_id=str(attempt.resume_id or ""),
-                error=f"{type(exc).__name__}: {exc}"[:200])
+        _emit_session_fail(live_writer, prep, attempt, exc)
         return SessionResult(rc=1, out=f"{type(exc).__name__}: {exc}",
                              model=attempt.model, session_id=attempt.resume_id,
                              elapsed=round(time.time() - prep.t_start, 1),
                              error=f"{type(exc).__name__}: {exc}")
     finally:
         _stop_live_watchdog(live_stop, live_thread)
-        if live_writer is not None:
-            SLIVE.forget_emit(live_writer.ledger_path, live_writer.key)
+        _forget_live_writer(live_writer)
         _cleanup_session(role, llm, lease.hold_key, stop_hb)
 
 
@@ -1485,7 +1479,6 @@ def _execution_profile() -> str:
 
 
 def _hermes_bin() -> str:
-    # v6.5：bin 解析进执行引擎适配缝（env > 配置 bin > 出厂路径），见 core/execution
     from agent_stack.core import execution as _exec
     return _exec.engine_bin()
 

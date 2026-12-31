@@ -182,6 +182,10 @@ def _next_goal(data: dict, prev_topic: str, version: str,
         f"上一版 Topic：{prev_topic}",
         f"上一版交付包：{prev_delivery}/README.md、{prev_delivery}/RESULT.md、"
         f"{prev_delivery}/report.md；上一版工作区基线已复制到当前 workspace。",
+        "先运行/核对项目验证技能（工作区 `.agent-stack/verify/` 或 Feature Map），"
+        "确认上一版能力的回归验证通过，再开始本版改动。",
+        "本版新增或改变的行为必须新增/更新 Feature Map 条目与可执行驱动证据；"
+        "验证资产与证据覆盖只增不减；不写解释性注释，约束用命名/断言/测试表达。",
         "请基于上一版成果与报告中的限制/不足，对照提升目标完成下一版实质性改进"
         "与可验收交付；保留并验证已有能力不回归，交付物与验证证据记录在报告中。",
     ]
@@ -250,6 +254,44 @@ def _baseline_commit(ws: Path, *, prev_topic: str = "") -> None:
         pass
 
 
+def _active_in_flight(store: TopicStore, active: str) -> bool:
+    """在飞版本存在且未终态 → 暂不派新版；状态读不到按无在飞继续。"""
+    if not active:
+        return False
+    try:
+        if store.exists(active) and not _is_terminal(store.load(active).phase):
+            return True
+    except Exception:  # noqa: BLE001  # noqa: swallow（读不到在飞版本状态时按无在飞继续，避免永久卡死迭代）
+        pass
+    return False
+
+
+def _gate_candidates_note(log) -> None:
+    """同错成闸：扫重复缺陷并把新闸门候选写档；失败不挡派发。"""
+    try:
+        from agent_stack.flow import gate_candidates as _GC
+        scanned = _GC.scan_repeated_defects(min_count=2)
+        made = sum(1 for row in scanned if row.get("created"))
+        if made:
+            log(f"  ⚙ 同错成闸：新增 {made} 条闸门候选（life/gate-candidates.jsonl）")
+    except Exception as exc:  # noqa: BLE001  # noqa: swallow（缺陷扫描失败不挡 RSI 派下一版）
+        log(f"  ! 重复缺陷扫描失败：{type(exc).__name__}: {exc}")
+
+
+def _candidate_name(store: TopicStore, base: str, version: str,
+                    next_idx: int) -> str:
+    """确定性版本名；同名但不是本项目迭代时换时间戳后缀，不覆盖。"""
+    candidate = f"{base}-{version}"
+    if store.exists(candidate):
+        link = read_json_object(store.dir(candidate) / LINK_FILE) or {}
+        if str(link.get("project") or "") == base and \
+                int(link.get("iteration") or 0) == next_idx:
+            return candidate
+        # 已有同名别的东西：换确定性后缀，不覆盖
+        return f"{base}-{version}-{int(now_ts())}"
+    return candidate
+
+
 def schedule_next(store: TopicStore, project: str, prev_topic: str, *,
                   log=None) -> dict:
     """为项目创建下一个迭代 Topic（幂等）。"""
@@ -264,12 +306,8 @@ def schedule_next(store: TopicStore, project: str, prev_topic: str, *,
     max_iter = int(data.get("max_iterations") or DEFAULT_MAX_ITERATIONS)
     latest_idx = max((int(r.get("index") or 0) for r in its), default=0)
     active = str(data.get("active_topic") or "").strip()
-    if active and active != prev_topic:
-        try:
-            if store.exists(active) and not _is_terminal(store.load(active).phase):
-                return {"skipped": f"已有在飞版本 {active}"}
-        except Exception:  # noqa: BLE001  # noqa: swallow（读不到在飞版本状态时按无在飞继续，避免永久卡死迭代）
-            pass
+    if active and active != prev_topic and _active_in_flight(store, active):
+        return {"skipped": f"已有在飞版本 {active}"}
     if latest_idx >= max_iter:
         store.append_event(project, {
             "event": "project.improvement.complete",
@@ -277,17 +315,13 @@ def schedule_next(store: TopicStore, project: str, prev_topic: str, *,
             "note": "达到版本上限；调高 max_iterations 或关闭标签后停止"})
         return {"complete": True, "versions": latest_idx,
                 "max_iterations": max_iter}
+    _gate_candidates_note(log)
     next_idx = latest_idx + 1
     version = f"v{next_idx}"
     base = project
-    candidate = f"{base}-{version}"
-    if store.exists(candidate):
-        link = read_json_object(store.dir(candidate) / LINK_FILE) or {}
-        if str(link.get("project") or "") == base and \
-                int(link.get("iteration") or 0) == next_idx:
-            return {"skipped": f"版本 {candidate} 已存在", "topic": candidate}
-        # 已有同名别的东西：换确定性后缀，不覆盖
-        candidate = f"{base}-{version}-{int(now_ts())}"
+    candidate = _candidate_name(store, base, version, next_idx)
+    if store.exists(candidate) and candidate == f"{base}-{version}":
+        return {"skipped": f"版本 {candidate} 已存在", "topic": candidate}
     target = str(data.get("target") or "").strip()
     prev_delivery = delivery_dir(prev_topic)
     goal = _next_goal(data, prev_topic, version, prev_delivery, target)
@@ -375,6 +409,39 @@ def on_topic_finalized(store: TopicStore, topic: str, *, log=None) -> dict:
     return {"recorded": True, **schedule_next(store, base, topic, log=log)}
 
 
+def _tick_project(store: TopicStore, project: str, log) -> tuple | None:
+    """单个项目的兜底补派判定；返回 (topic, schedule_next 结果) 或 None。"""
+    data = load_project(store, project)
+    if not data or not data.get("enabled") or \
+            not _enable_tag(list(data.get("tags") or [])):
+        return None
+    its = [r for r in (data.get("iterations") or [])
+           if isinstance(r, dict)]
+    if not its:
+        return None
+    last = max(its, key=lambda r: int(r.get("index") or 0))
+    topic = str(last.get("topic") or "")
+    if not topic or not store.exists(topic):
+        return None
+    phase = str(store.load(topic).phase or "")
+    if phase != TopicPhase.CLOSED.value:
+        return None
+    active = str(data.get("active_topic") or "")
+    if active and active != topic:
+        try:
+            if store.exists(active) and not _is_terminal(
+                    store.load(active).phase):
+                return None
+        except Exception:  # noqa: BLE001  # noqa: swallow（在飞状态读不到按已结束，由幂等键防重）
+            pass
+        data["active_topic"] = ""
+        data = _save(store, project, data)
+    if int(last.get("index") or 0) >= int(
+            data.get("max_iterations") or DEFAULT_MAX_ITERATIONS):
+        return None
+    return topic, schedule_next(store, project, topic, log=log)
+
+
 def tick(store: TopicStore | None = None, *, log=None) -> list[dict]:
     """兜底扫描：项目启用且在飞空、最新版已成功关闭时补派下一版。"""
     store = store or TopicStore()
@@ -387,38 +454,13 @@ def tick(store: TopicStore | None = None, *, log=None) -> list[dict]:
     for path in paths:
         project = path.parent.name
         try:
-            data = load_project(store, project)
-            if not data or not data.get("enabled") or \
-                    not _enable_tag(list(data.get("tags") or [])):
-                continue
-            its = [r for r in (data.get("iterations") or [])
-                   if isinstance(r, dict)]
-            if not its:
-                continue
-            last = max(its, key=lambda r: int(r.get("index") or 0))
-            topic = str(last.get("topic") or "")
-            if not topic or not store.exists(topic):
-                continue
-            phase = str(store.load(topic).phase or "")
-            if phase != TopicPhase.CLOSED.value:
-                continue
-            active = str(data.get("active_topic") or "")
-            if active and active != topic:
-                try:
-                    if store.exists(active) and not _is_terminal(
-                            store.load(active).phase):
-                        continue
-                except Exception:  # noqa: BLE001  # noqa: swallow（在飞状态读不到按已结束，由幂等键防重）
-                    pass
-                data["active_topic"] = ""
-                data = _save(store, project, data)
-            if int(last.get("index") or 0) >= int(
-                    data.get("max_iterations") or DEFAULT_MAX_ITERATIONS):
-                continue
-            res = schedule_next(store, project, topic, log=log)
-            out.append({"project": project, "topic": topic, **res})
+            picked = _tick_project(store, project, log)
         except Exception as exc:  # noqa: BLE001 # noqa: swallow（单项目异常不挡其他）
             log(f"  ! 项目 {project} 持续改进检查失败：{type(exc).__name__}: {exc}")
+            continue
+        if picked is not None:
+            topic, res = picked
+            out.append({"project": project, "topic": topic, **res})
     return out
 
 

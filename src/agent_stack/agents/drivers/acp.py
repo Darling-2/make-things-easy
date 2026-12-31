@@ -265,6 +265,44 @@ class _Connection:
             # 其他 id 的响应/通知：不属于本次请求，忽略不误判。
 
 
+def _classify_acp_updates(conn) -> tuple[list, list, list, list, object,
+                                         "int | None"]:
+    """把连接期间累计的输出流分类为正文/思考/工具调用/文件/计划/用量。"""
+    chunks, thoughts, tool_calls, files = [], [], [], []
+    plan = None
+    context_used = None
+    for update in conn.output_chunks + conn.events:
+        kind = str(update.get("sessionUpdate") or "")
+        if kind == "agent_message_chunk":
+            chunks.append(_text_of(update.get("content")))
+        elif kind == "agent_thought_chunk":
+            thoughts.append(_text_of(update.get("content")))
+        elif kind in ("tool_call", "tool_call_update"):
+            tool_calls.append({
+                "id": str(update.get("toolCallId") or ""),
+                "title": str(update.get("title") or "")[:200],
+                "kind": str(update.get("kind") or ""),
+                "status": str(update.get("status") or "")})
+            for loc in update.get("locations") or []:
+                if isinstance(loc, dict) and loc.get("path"):
+                    files.append(str(loc["path"]))
+        elif kind == "plan":
+            plan = update.get("entries")
+        elif kind == "usage_update":
+            if isinstance(update.get("used"), (int, float)):
+                context_used = int(update["used"])
+    return chunks, thoughts, tool_calls, files, plan, context_used
+
+
+def _acp_usage(result) -> tuple[int, int]:
+    usage = result.get("usage") or {}
+    tin = int(usage.get("inputTokens") or 0) \
+        if isinstance(usage, dict) else 0
+    tout = int(usage.get("outputTokens") or 0) \
+        if isinstance(usage, dict) else 0
+    return tin, tout
+
+
 class AcpDriver:
     """ACP 驱动。构造参数来自 config/agents.json 的驱动条目。"""
 
@@ -401,6 +439,81 @@ class AcpDriver:
                 proc.kill()
             proc.wait(timeout=5)
 
+    # ── 会话生命周期分步（run 的组成部分） ────────────────────────
+    def _authenticate(self, conn, auth_methods) -> None:
+        if auth_methods and self.auth_method:
+            conn.request("authenticate",
+                         {"methodId": self.auth_method})
+
+    def _open_session(self, req, conn, caps, meta) -> tuple[str, bool]:
+        """resume 能力协商 + load/new 二选一；返回 (session_id, resumed)。"""
+        session_params = {"cwd": str(Path(req.cwd).resolve()),
+                          "mcpServers": self.mcp_servers}
+        resumed = False
+        session_id = ""
+        if req.resume and caps.get("loadSession"):
+            try:
+                conn.request("session/load", {
+                    **session_params, "sessionId": req.resume})
+                session_id, resumed = req.resume, True
+            except AcpError:
+                if not self.resume_fallback_new:
+                    raise
+                meta["resume_degraded"] = "load_failed_new_session"
+        elif req.resume:
+            if not self.resume_fallback_new:
+                raise AcpError(
+                    "agent 未声明 loadSession 能力，无法续跑 "
+                    f"{req.resume!r}；拒绝静默新开"
+                    "（显式 resume_fallback_new=true 才降级）")
+            meta["resume_degraded"] = "load_unsupported_new_session"
+        if not session_id:
+            created = conn.request("session/new", session_params)
+            session_id = str(created.get("sessionId") or "")
+            if not session_id:
+                raise AcpError("session/new 未返回 sessionId")
+            meta["session_models"] = created.get("models") or {}
+            meta["session_modes"] = created.get("modes") or {}
+            meta["session_config_options"] = \
+                created.get("configOptions") or []
+        meta["resumed"] = resumed
+        return session_id, resumed
+
+    def _set_session_model(self, conn, session_id, model, meta) -> None:
+        if not model:
+            return
+        # Alma 实证：新 agent 只认 session/set_config_option 的
+        # category=model 选项，session/set_model 是 legacy 不稳定面。
+        # 优先已声明的 config option，其次 legacy set_model。
+        config_id = ""
+        for opt in meta.get("session_config_options") or []:
+            if isinstance(opt, dict) and \
+                    opt.get("category") == "model" and opt.get("id"):
+                config_id = str(opt["id"])
+                break
+        try:
+            if config_id:
+                conn.request("session/set_config_option", {
+                    "sessionId": session_id,
+                    "configId": config_id, "value": model})
+                meta["model_set_via"] = "config_option"
+            else:
+                conn.request("session/set_model", {
+                    "sessionId": session_id, "modelId": model})
+                meta["model_set_via"] = "set_model"
+            meta["model_set"] = model
+        except AcpError as exc:
+            # 模型没设上必须显形，不能假装用了指定模型。
+            meta["model_set_failed"] = str(exc)[:300]
+
+    def _cancel_on_timeout(self, conn, session_id) -> None:
+        if conn is not None and session_id:
+            try:
+                conn.notify("session/cancel",
+                            {"sessionId": session_id})
+            except AcpError:  # noqa: swallow（cancel 通知发不出去也继续收尸，进程终止才是超时收口）
+                pass
+
     # ── 主入口 ────────────────────────────────────────────────────
     def run(self, req: RunRequest) -> RunResult:
         started = time.time()
@@ -432,64 +545,10 @@ class AcpDriver:
             caps = init.get("agentCapabilities") or {}
             meta["agent_capabilities"] = caps
             meta["agent_info"] = init.get("agentInfo") or {}
-            auth_methods = init.get("authMethods") or []
-            if auth_methods and self.auth_method:
-                conn.request("authenticate",
-                             {"methodId": self.auth_method})
-            session_params = {"cwd": str(Path(req.cwd).resolve()),
-                              "mcpServers": self.mcp_servers}
-            resumed = False
-            if req.resume and caps.get("loadSession"):
-                try:
-                    conn.request("session/load", {
-                        **session_params, "sessionId": req.resume})
-                    session_id, resumed = req.resume, True
-                except AcpError:
-                    if not self.resume_fallback_new:
-                        raise
-                    meta["resume_degraded"] = "load_failed_new_session"
-            elif req.resume:
-                if not self.resume_fallback_new:
-                    raise AcpError(
-                        "agent 未声明 loadSession 能力，无法续跑 "
-                        f"{req.resume!r}；拒绝静默新开"
-                        "（显式 resume_fallback_new=true 才降级）")
-                meta["resume_degraded"] = "load_unsupported_new_session"
-            if not session_id:
-                created = conn.request("session/new", session_params)
-                session_id = str(created.get("sessionId") or "")
-                if not session_id:
-                    raise AcpError("session/new 未返回 sessionId")
-                meta["session_models"] = created.get("models") or {}
-                meta["session_modes"] = created.get("modes") or {}
-                meta["session_config_options"] = \
-                    created.get("configOptions") or []
-            meta["resumed"] = resumed
+            self._authenticate(conn, init.get("authMethods") or [])
+            session_id, _resumed = self._open_session(req, conn, caps, meta)
             model = req.model or self.default_model
-            if model:
-                # Alma 实证：新 agent 只认 session/set_config_option 的
-                # category=model 选项，session/set_model 是 legacy 不稳定面。
-                # 优先已声明的 config option，其次 legacy set_model。
-                config_id = ""
-                for opt in meta.get("session_config_options") or []:
-                    if isinstance(opt, dict) and \
-                            opt.get("category") == "model" and opt.get("id"):
-                        config_id = str(opt["id"])
-                        break
-                try:
-                    if config_id:
-                        conn.request("session/set_config_option", {
-                            "sessionId": session_id,
-                            "configId": config_id, "value": model})
-                        meta["model_set_via"] = "config_option"
-                    else:
-                        conn.request("session/set_model", {
-                            "sessionId": session_id, "modelId": model})
-                        meta["model_set_via"] = "set_model"
-                    meta["model_set"] = model
-                except AcpError as exc:
-                    # 模型没设上必须显形，不能假装用了指定模型。
-                    meta["model_set_failed"] = str(exc)[:300]
+            self._set_session_model(conn, session_id, model, meta)
             result = conn.request("session/prompt", {
                 "sessionId": session_id,
                 "prompt": [{"type": "text", "text": req.prompt}]},
@@ -497,12 +556,7 @@ class AcpDriver:
             return self._result(req, conn, result, session_id, model,
                                 meta, started)
         except TimeoutError as exc:
-            if conn is not None and session_id:
-                try:
-                    conn.notify("session/cancel",
-                                {"sessionId": session_id})
-                except AcpError:  # noqa: swallow（cancel 通知发不出去也继续收尸，进程终止才是超时收口）
-                    pass
+            self._cancel_on_timeout(conn, session_id)
             return RunResult(
                 rc=124, session_id=session_id,
                 elapsed=round(time.time() - started, 1),
@@ -518,36 +572,11 @@ class AcpDriver:
 
     def _result(self, req, conn, result, session_id, model, meta,
                 started) -> RunResult:
-        chunks, thoughts, tool_calls, files = [], [], [], []
-        plan = None
-        context_used = None
-        for update in conn.output_chunks + conn.events:
-            kind = str(update.get("sessionUpdate") or "")
-            if kind == "agent_message_chunk":
-                chunks.append(_text_of(update.get("content")))
-            elif kind == "agent_thought_chunk":
-                thoughts.append(_text_of(update.get("content")))
-            elif kind in ("tool_call", "tool_call_update"):
-                tool_calls.append({
-                    "id": str(update.get("toolCallId") or ""),
-                    "title": str(update.get("title") or "")[:200],
-                    "kind": str(update.get("kind") or ""),
-                    "status": str(update.get("status") or "")})
-                for loc in update.get("locations") or []:
-                    if isinstance(loc, dict) and loc.get("path"):
-                        files.append(str(loc["path"]))
-            elif kind == "plan":
-                plan = update.get("entries")
-            elif kind == "usage_update":
-                if isinstance(update.get("used"), (int, float)):
-                    context_used = int(update["used"])
+        chunks, thoughts, tool_calls, files, plan, context_used = \
+            _classify_acp_updates(conn)
+        tin, tout = _acp_usage(result)
         out = "".join(chunks).strip()
         stop = str(result.get("stopReason") or "")
-        usage = result.get("usage") or {}
-        tin = int(usage.get("inputTokens") or 0) \
-            if isinstance(usage, dict) else 0
-        tout = int(usage.get("outputTokens") or 0) \
-            if isinstance(usage, dict) else 0
         meta.update({
             "stop_reason": stop, "tool_calls": tool_calls[:50],
             "permission_decisions": list(self._permission_log),

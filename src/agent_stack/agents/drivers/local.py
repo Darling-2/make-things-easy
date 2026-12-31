@@ -219,6 +219,96 @@ def _live_tuning(cfg_env) -> tuple[float, float, object]:
     return stall_s, heartbeat_s, SLIVE.LiveWriter.from_env(cfg_env)
 
 
+def _spawn_local(argv: list[str], cwd: Path | str,
+                 child_env: dict | None,
+                 ) -> tuple["subprocess.Popen | None", tuple[int, str] | None]:
+    """按平台语义起子进程；失败返回 (None, (rc, 消息))。"""
+    kwargs: dict = {
+        "cwd": str(cwd),
+        "env": child_env,
+        "stdin": subprocess.DEVNULL,
+        "stdout": subprocess.PIPE,
+        "stderr": subprocess.STDOUT,
+        "bufsize": 0,  # raw 管道：read() 有数据就返回，不被 4KB 缓冲憋住
+    }
+    if os.name == "nt":
+        # 新进程组让 taskkill /T 能定位整棵树。
+        kwargs["creationflags"] = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+    else:
+        kwargs["start_new_session"] = True
+    try:
+        return subprocess.Popen([str(x) for x in argv], **kwargs), None
+    except FileNotFoundError:
+        return None, (127, f"命令不存在：{argv[0]}")
+    except OSError as exc:  # noqa: BLE001
+        return None, (126, f"{type(exc).__name__}: {exc}")
+
+
+def _wait_local_exit(proc, monitor, writer, *, stall_s: float,
+                     heartbeat_s: float,
+                     deadline: float | None) -> tuple[str, float]:
+    """轮询进程状态直到退出/总超时/停滞；返回 (timed_out, stall_grace)。"""
+    timed_out = ""  # "total" | "stall"
+    stall_grace = 0.0
+    last_emit = float("-inf")  # 启动后立刻写一帧，不依赖机器开机时长
+    last_sig: tuple[str, str] | None = None
+    while True:
+        snap = monitor.state(
+            idle_grace_s=(stall_s if stall_s > 0 else PLIVE.DEFAULT_IDLE_GRACE_S),
+            reasoning_floor_s=max(PLIVE.DEFAULT_REASONING_FLOOR_S, stall_s),
+        )
+        now = time.monotonic()
+        if writer is not None:
+            sig = (str(snap.get("state") or ""),
+                   str(snap.get("last_kind") or ""))
+            if now - last_emit >= heartbeat_s or (
+                    sig != last_sig and now - last_emit >= 0.25):
+                _emit_activity(writer, snap, proc.pid,
+                               heartbeat_s=heartbeat_s)
+                last_emit = now
+                last_sig = sig
+        if proc.poll() is not None:
+            break
+        if deadline is not None and now >= deadline:
+            timed_out = "total"
+            break
+        if stall_s > 0 and float(snap.get("quiet_s") or 0.0) > float(
+                snap.get("grace_s") or stall_s):
+            timed_out = "stall"
+            stall_grace = float(snap.get("grace_s") or stall_s)
+            _emit_activity(writer, snap, proc.pid, stalled=True,
+                           heartbeat_s=heartbeat_s)
+            break
+        time.sleep(_READ_CHUNK_S)
+    return timed_out, stall_grace
+
+
+def _reap_local(proc, reader: threading.Thread, read_stop: threading.Event,
+                text_parts: list[str], *, timed_out: str, stall_grace: float,
+                limit: float) -> tuple[int, str]:
+    """收尸：等读线程 EOF、补 wait，按超时/停滞/正常给出 (rc, out)。"""
+    # 进程退出/被杀后读线程应读到 EOF；给孙进程留着的管道 3s 上限。
+    reader.join(timeout=3.0 if timed_out else 5.0)
+    if reader.is_alive():
+        read_stop.set()
+        try:
+            proc.stdout.close()
+        except Exception:  # noqa: BLE001  # noqa: swallow（关闭失败不影响结论）
+            pass
+        reader.join(timeout=1.0)
+    try:
+        proc.wait(timeout=5)
+    except subprocess.TimeoutExpired:  # noqa: BLE001  # noqa: swallow（强杀后仍不退出：按超时结论返回）
+        pass
+    out = "".join(text_parts)
+    if timed_out == "total":
+        return TIMEOUT_RC, out + f"\n[超时 {int(limit)}s，进程已终止]"
+    if timed_out == "stall":
+        return TIMEOUT_RC, out + (
+            f"\n[停滞 {stall_grace:g}s 无活动，进程已终止]")
+    return int(proc.returncode), out
+
+
 def run_process(argv: list[str], cwd: Path | str, env: dict | None = None,
                 *, timeout: int = 0) -> tuple[int, str]:
     """跑一条命令并合并 stdout/stderr。返回 `(rc, out)`，永不抛。
@@ -235,25 +325,9 @@ def run_process(argv: list[str], cwd: Path | str, env: dict | None = None,
         return 126, "命令为空"
     child_env = dict(env) if env is not None else None
     cfg_env = child_env if child_env is not None else os.environ
-    kwargs: dict = {
-        "cwd": str(cwd),
-        "env": child_env,
-        "stdin": subprocess.DEVNULL,
-        "stdout": subprocess.PIPE,
-        "stderr": subprocess.STDOUT,
-        "bufsize": 0,  # raw 管道：read() 有数据就返回，不被 4KB 缓冲憋住
-    }
-    if os.name == "nt":
-        # 新进程组让 taskkill /T 能定位整棵树。
-        kwargs["creationflags"] = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
-    else:
-        kwargs["start_new_session"] = True
-    try:
-        proc = subprocess.Popen([str(x) for x in argv], **kwargs)
-    except FileNotFoundError:
-        return 127, f"命令不存在：{argv[0]}"
-    except OSError as exc:  # noqa: BLE001
-        return 126, f"{type(exc).__name__}: {exc}"
+    proc, spawn_err = _spawn_local(argv, cwd, child_env)
+    if proc is None:
+        return spawn_err
 
     # 记录启动令牌与进程组：超时收尸时做 PID 身份校验（防 PID 复用误杀），
     # 并在组长先退出后仍能 killpg 到组内孙进程。取不到为 None（未知），
@@ -278,62 +352,15 @@ def run_process(argv: list[str], cwd: Path | str, env: dict | None = None,
 
     t0 = time.monotonic()
     deadline = t0 + limit if limit > 0 else None
-    timed_out = ""  # "total" | "stall"
-    stall_grace = 0.0
-    last_emit = float("-inf")  # 启动后立刻写一帧，不依赖机器开机时长
-    last_sig: tuple[str, str] | None = None
     try:
-        while True:
-            snap = monitor.state(
-                idle_grace_s=(stall_s if stall_s > 0 else PLIVE.DEFAULT_IDLE_GRACE_S),
-                reasoning_floor_s=max(PLIVE.DEFAULT_REASONING_FLOOR_S, stall_s),
-            )
-            now = time.monotonic()
-            if writer is not None:
-                sig = (str(snap.get("state") or ""),
-                       str(snap.get("last_kind") or ""))
-                if now - last_emit >= heartbeat_s or (
-                        sig != last_sig and now - last_emit >= 0.25):
-                    _emit_activity(writer, snap, proc.pid,
-                                   heartbeat_s=heartbeat_s)
-                    last_emit = now
-                    last_sig = sig
-            if proc.poll() is not None:
-                break
-            if deadline is not None and now >= deadline:
-                timed_out = "total"
-                break
-            if stall_s > 0 and float(snap.get("quiet_s") or 0.0) > float(
-                    snap.get("grace_s") or stall_s):
-                timed_out = "stall"
-                stall_grace = float(snap.get("grace_s") or stall_s)
-                _emit_activity(writer, snap, proc.pid, stalled=True,
-                               heartbeat_s=heartbeat_s)
-                break
-            time.sleep(_READ_CHUNK_S)
-
+        timed_out, stall_grace = _wait_local_exit(
+            proc, monitor, writer,
+            stall_s=stall_s, heartbeat_s=heartbeat_s, deadline=deadline)
         if timed_out:
             _kill_tree(proc, expect_identity=identity, pgid=pgid)
-        # 进程退出/被杀后读线程应读到 EOF；给孙进程留着的管道 3s 上限。
-        reader.join(timeout=3.0 if timed_out else 5.0)
-        if reader.is_alive():
-            read_stop.set()
-            try:
-                proc.stdout.close()
-            except Exception:  # noqa: BLE001  # noqa: swallow（关闭失败不影响结论）
-                pass
-            reader.join(timeout=1.0)
-        try:
-            proc.wait(timeout=5)
-        except subprocess.TimeoutExpired:  # noqa: BLE001  # noqa: swallow（强杀后仍不退出：按超时结论返回）
-            pass
-        out = "".join(text_parts)
-        if timed_out == "total":
-            return TIMEOUT_RC, out + f"\n[超时 {int(limit)}s，进程已终止]"
-        if timed_out == "stall":
-            return TIMEOUT_RC, out + (
-                f"\n[停滞 {stall_grace:g}s 无活动，进程已终止]")
-        return int(proc.returncode), out
+        return _reap_local(
+            proc, reader, read_stop, text_parts,
+            timed_out=timed_out, stall_grace=stall_grace, limit=limit)
     finally:
         stop.set()
         sampler.join(timeout=1.0)

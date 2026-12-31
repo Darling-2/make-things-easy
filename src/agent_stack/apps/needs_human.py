@@ -9,14 +9,26 @@ from agent_stack.runtime.paths import life_dir
 from agent_stack.store.topic import TopicStore
 
 
-def _build_needs_human_item(d: dict, nowkey: str, seq: int, HA):
-    """把一条未解决、未 snooze 的账本行投影成清单条目；跳过返回 None。"""
+def _needs_human_skip(d, nowkey: str) -> bool:
+    """非对象行/已解决/snooze 未到的行不进清单。"""
     if not isinstance(d, dict):
-        return None  # 非对象行不是待办，不能让它拖垮第一屏
+        return True  # 非对象行不是待办，不能让它拖垮第一屏
     if d.get("resolved"):
-        return None
+        return True
     until = str(d.get("snooze_until") or "")
     if until and until > nowkey:
+        return True
+    return False
+
+
+def _clip_str_list(values, limit: int, width: int) -> list[str]:
+    """字符串列表投影：去空白项、截断、限量。"""
+    return [str(x)[:width] for x in (values or []) if str(x).strip()][:limit]
+
+
+def _build_needs_human_item(d: dict, nowkey: str, seq: int, HA):
+    """把一条未解决、未 snooze 的账本行投影成清单条目；跳过返回 None。"""
+    if _needs_human_skip(d, nowkey):
         return None
     return {"id": HA.item_id(d, seq),
             "at": d.get("at") or "", "first_seen": d.get("first_seen") or "",
@@ -30,10 +42,8 @@ def _build_needs_human_item(d: dict, nowkey: str, seq: int, HA):
             "blocked_by": str(d.get("blocked_by") or "")[:200],
             # 决策证据随行：人拍板时要看到 evidence/risks/options，
             # 此前投影直接丢弃，清单只是"看得懂的通知"。
-            "evidence": [str(x)[:300] for x in (d.get("evidence") or [])
-                         if str(x).strip()][:6],
-            "risks": [str(x)[:200] for x in (d.get("risks") or [])
-                      if str(x).strip()][:6],
+            "evidence": _clip_str_list(d.get("evidence"), 6, 300),
+            "risks": _clip_str_list(d.get("risks"), 6, 200),
             "options": [o for o in (d.get("options") or [])
                         if isinstance(o, dict)][:6]}
 

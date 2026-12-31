@@ -323,13 +323,8 @@ def _waiting(item: dict, now: datetime | None) -> dict:
             "waiting_label": label}
 
 
-def _decision(item: dict, now: datetime | None = None) -> dict:
-    """把一条 needs-human 自由文本条目翻译成决策卡。
-
-    条目本身没有结构化选项/后果/截止（写入方只写 problem/needs），
-    这里按可执行动作生成选项与后果，并明说不决定的默认结果——
-    人至少知道「不点会怎样、点了每个按钮会怎样」。
-    """
+def _decision_options(item: dict) -> list:
+    """按可执行动作生成选项；gate 自定义裁决选项的文案以 gate 写者为准。"""
     raw_choices = {}
     raw_decision = item.get("decision")
     if isinstance(raw_decision, dict):
@@ -352,6 +347,57 @@ def _decision(item: dict, now: datetime | None = None) -> dict:
                         "effect": effect,
                         "cmd": _decision_cmd(
                             action, str(item.get("id", "")))})
+    return options
+
+
+def _apply_structured_decision(card: dict, item: dict) -> None:
+    """结构化决策行（apps.decision schema）优先：问题/选项后果/
+    默认结果/截止以写者为准，动作按钮仍按可执行动作生成。"""
+    raw = item.get("decision")
+    if not isinstance(raw, dict):
+        return
+    from agent_stack.flow.human_decision import validate_decision
+    if not validate_decision(raw):
+        card["question"] = _clip(raw["question"], 200)
+        card["default_if_no_decision"] = _clip(
+            raw["default_if_no_decision"], 200)
+        card["deadline"] = raw.get("deadline")
+        card["deadline_unknown_reason"] = (
+            "" if raw.get("deadline") else "写者未设截止时间")
+        card["choices"] = [
+            {"id": str(o.get("id") or "").strip()
+                   or f"opt{i + 1}",
+             "label": _clip(o["label"], 80),
+             "effect": _clip(o["effect"], 160)}
+            for i, o in enumerate(raw["options"])]
+        card["structured"] = True
+
+
+def _apply_legacy_proposal(card: dict, item: dict) -> None:
+    """旧行（批3 前自由文本）同样给推进/不做可点选项：
+    此前 Web resolve 不收 note，点了等于把提案埋掉。
+    choice id 与 human_actions._KIND_CHOICE_IDS 同口径。"""
+    if card.get("choices") or card["kind"] != "personal-proposal":
+        return
+    card["question"] = _clip(
+        item.get("problem") or card["question"], 200)
+    card["choices"] = [
+        {"id": "approve", "label": "推进",
+         "effect": "按提案目标自主立项交付（已过检查者评审）"},
+        {"id": "reject", "label": "不做",
+         "effect": "归档该提案，不立项"},
+    ]
+    card["default_if_no_decision"] = (
+        "提案一直挂着等你拍板，系统不立项")
+
+
+def _decision(item: dict, now: datetime | None = None) -> dict:
+    """把一条 needs-human 自由文本条目翻译成决策卡。
+
+    条目本身没有结构化选项/后果/截止（写入方只写 problem/needs），
+    这里按可执行动作生成选项与后果，并明说不决定的默认结果——
+    人至少知道「不点会怎样、点了每个按钮会怎样」。
+    """
     card = {
         "id": item.get("id", ""),
         "kind": str(item.get("kind") or ""),
@@ -359,47 +405,15 @@ def _decision(item: dict, now: datetime | None = None) -> dict:
         "question": _clip(item.get("needs") or item.get("problem")
                           or "需要你处理", 160),
         "problem": _clip(item.get("problem"), 200),
-        "options": options,
+        "options": _decision_options(item),
         "default_if_no_decision": "保持阻塞，任务不会自己推进",
         "deadline": None,
         "deadline_unknown_reason": "条目未记录截止时间",
         "structured": False,
         **_waiting(item, now),
     }
-    # 结构化决策行（apps.decision schema）优先：问题/选项后果/
-    # 默认结果/截止以写者为准，动作按钮仍按可执行动作生成。
-    raw = item.get("decision")
-    if isinstance(raw, dict):
-        from agent_stack.flow.human_decision import validate_decision
-        if not validate_decision(raw):
-            card["question"] = _clip(raw["question"], 200)
-            card["default_if_no_decision"] = _clip(
-                raw["default_if_no_decision"], 200)
-            card["deadline"] = raw.get("deadline")
-            card["deadline_unknown_reason"] = (
-                "" if raw.get("deadline") else "写者未设截止时间")
-            card["choices"] = [
-                {"id": str(o.get("id") or "").strip()
-                       or f"opt{i + 1}",
-                 "label": _clip(o["label"], 80),
-                 "effect": _clip(o["effect"], 160)}
-                for i, o in enumerate(raw["options"])]
-            card["structured"] = True
-    if not card.get("choices") \
-            and card["kind"] == "personal-proposal":
-        # 旧行（批3 前自由文本）同样给推进/不做可点选项：
-        # 此前 Web resolve 不收 note，点了等于把提案埋掉。
-        # choice id 与 human_actions._KIND_CHOICE_IDS 同口径。
-        card["question"] = _clip(
-            item.get("problem") or card["question"], 200)
-        card["choices"] = [
-            {"id": "approve", "label": "推进",
-             "effect": "按提案目标自主立项交付（已过检查者评审）"},
-            {"id": "reject", "label": "不做",
-             "effect": "归档该提案，不立项"},
-        ]
-        card["default_if_no_decision"] = (
-            "提案一直挂着等你拍板，系统不立项")
+    _apply_structured_decision(card, item)
+    _apply_legacy_proposal(card, item)
     return card
 
 
@@ -997,6 +1011,48 @@ def pause_task(store: TopicStore, name: str, *, instruction: str = "",
             "next": f"python3 scripts/flow.py resume {name}"}
 
 
+def _resume_self_paused_topic(store: TopicStore, name: str, topic,
+                              who: str) -> dict:
+    """系统自暂停（infra / upstream / budget / fair / unit:error / p0）只把
+    Topic 投影成 paused，没有 Unit 级 pause_id；此前 resume_task 只查
+    Unit 暂停 → cockpit 提示「恢复推进」但 resume 必报不在暂停状态。
+    人工点名恢复时清掉 Topic 暂停投影，让下一拍照常推进；冷却/退避
+    仍是自动恢复的默认节拍，这里等价于「立即试一次」。"""
+    back = topic.paused_at_phase or "running"
+    prev = topic.paused_by or ""
+    store.set_phase(name, back, paused_by="", paused_at_phase="",
+                    control_state="active")
+    # 自暂停还会把根 Unit 标成 blocked_by=infra/budget；清掉它，
+    # 否则 resume 后到下一拍前驾驶舱仍显示「卡住了」。
+    try:
+        from agent_stack.store.quad import QuadStore
+        qs = QuadStore(store, name)
+        root = qs.load(str(topic.unit_id or "root"))
+        fields: dict = {}
+        if (not root.terminal
+                and str(root.schedule_state) == "blocked"
+                and set(root.blocked_by or ()) <= {"infra", "budget"}):
+            fields.update(schedule_state="ready", blocked_by=[])
+        # 人工显式 resume = 「根因已处理，立即再试一次」：清掉熔断计数，
+        # 否则旧 streak 残留会让修好环境后的第一次普通故障再次立刻暂停。
+        if not root.terminal and (root.infra_streak or root.last_infra_at):
+            fields.update(infra_streak=0, last_infra_at="")
+        rounds = dict(root.rounds or {})
+        if not root.terminal and rounds.get("step_error"):
+            rounds["step_error"] = 0
+            fields["rounds"] = rounds
+        if fields and not root.terminal:
+            qs.update(root.unit_id, expected_rev=root.rev, **fields)
+    except Exception:  # noqa: BLE001 # noqa: swallow（清投影失败不阻恢复）
+        pass
+    store.append_event(name, {
+        "event": "topic.resumed", "to": back,
+        "by": who, "from": prev, "manual": True})
+    return {"ok": True, "task": name, "action": "resume",
+            "detail": {"self_pause": True, "from": prev, "to": back},
+            "next": f"python3 scripts/flow.py watch {name}"}
+
+
 def resume_task(store: TopicStore, name: str, *, steer: str = "",
                 who: str = "human") -> dict:
     """恢复暂停的任务。pause_id/epoch 从账本自解，人不用填。"""
@@ -1006,45 +1062,8 @@ def resume_task(store: TopicStore, name: str, *, steer: str = "",
               and u.pause_id]
     if not paused:
         topic = store.load(name)
-        # 系统自暂停（infra / upstream / budget / fair / unit:error / p0）只把
-        # Topic 投影成 paused，没有 Unit 级 pause_id；此前 resume_task 只查
-        # Unit 暂停 → cockpit 提示「恢复推进」但 resume 必报不在暂停状态。
-        # 人工点名恢复时清掉 Topic 暂停投影，让下一拍照常推进；冷却/退避
-        # 仍是自动恢复的默认节拍，这里等价于「立即试一次」。
         if str(topic.phase) == "paused":
-            back = topic.paused_at_phase or "running"
-            prev = topic.paused_by or ""
-            store.set_phase(name, back, paused_by="", paused_at_phase="",
-                            control_state="active")
-            # 自暂停还会把根 Unit 标成 blocked_by=infra/budget；清掉它，
-            # 否则 resume 后到下一拍前驾驶舱仍显示「卡住了」。
-            try:
-                from agent_stack.store.quad import QuadStore
-                qs = QuadStore(store, name)
-                root = qs.load(str(topic.unit_id or "root"))
-                fields: dict = {}
-                if (not root.terminal
-                        and str(root.schedule_state) == "blocked"
-                        and set(root.blocked_by or ()) <= {"infra", "budget"}):
-                    fields.update(schedule_state="ready", blocked_by=[])
-                # 人工显式 resume = 「根因已处理，立即再试一次」：清掉熔断计数，
-                # 否则旧 streak 残留会让修好环境后的第一次普通故障再次立刻暂停。
-                if not root.terminal and (root.infra_streak or root.last_infra_at):
-                    fields.update(infra_streak=0, last_infra_at="")
-                rounds = dict(root.rounds or {})
-                if not root.terminal and rounds.get("step_error"):
-                    rounds["step_error"] = 0
-                    fields["rounds"] = rounds
-                if fields and not root.terminal:
-                    qs.update(root.unit_id, expected_rev=root.rev, **fields)
-            except Exception:  # noqa: BLE001 # noqa: swallow（清投影失败不阻恢复）
-                pass
-            store.append_event(name, {
-                "event": "topic.resumed", "to": back,
-                "by": who, "from": prev, "manual": True})
-            return {"ok": True, "task": name, "action": "resume",
-                    "detail": {"self_pause": True, "from": prev, "to": back},
-                    "next": f"python3 scripts/flow.py watch {name}"}
+            return _resume_self_paused_topic(store, name, topic, who)
         raise UserError(
             code="invalid_state", what=f"任务 {name} 不在暂停状态",
             why="没有处于 paused 的子任务（可能还在暂停中或已在推进）",

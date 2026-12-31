@@ -152,28 +152,31 @@ def _quad_units(topic_dir: Path) -> list[dict]:
     return out
 
 
-def _quad_row(topic_dir: Path, meta: dict, meta_path: Path) -> str:
-    units = _quad_units(topic_dir)
+def _quad_unit_counts(units: list[dict]) -> tuple[list, int, int, int]:
+    """Quad 行的单元计数：active（未退役未替代）/ 完成 / 失败 / 进行中。"""
     active = [u for u in units
               if str(u.get("control_state") or "") != "retired"
               and not str(u.get("superseded_by") or "")]
     done = sum(1 for u in active if str(u.get("phase") or "") == "COMPLETED")
     fail = sum(1 for u in active if str(u.get("phase") or "") == "FAILED")
     pend = max(0, len(active) - done - fail)
-    root_id = str(meta.get("unit_id") or meta.get("root_topic_id") or "")
-    root_unit = next((u for u in units
-                      if str(u.get("unit_id") or "") == root_id), {})
-    phase = str(meta.get("phase") or "?")
-    outcome = str(meta.get("terminal_outcome") or "")
-    root_phase = str(root_unit.get("phase") or "")
+    return active, done, fail, pend
+
+
+def _quad_state(meta: dict, phase: str, root_phase: str) -> str:
+    """Quad 行的状态列：paused > 终态(带 outcome) > 进行中(带根阶段)。"""
     paused = (bool(meta.get("paused")) or phase in ("paused", "pausing")
               or bool(meta.get("paused_by")))
     if paused:
-        state = "paused"
-    elif phase in ("closed", "failed"):
-        state = f"{phase}/{outcome or root_phase or '?'}"
-    else:
-        state = f"{phase}/{root_phase or '?'}"
+        return "paused"
+    if phase in ("closed", "failed"):
+        outcome = str(meta.get("terminal_outcome") or "")
+        return f"{phase}/{outcome or root_phase or '?'}"
+    return f"{phase}/{root_phase or '?'}"
+
+
+def _quad_mtime(meta_path: Path, topic_dir: Path) -> str:
+    """meta + 各 unit/events 文件的最近修改时间；竞态删除的文件跳过。"""
     files = [meta_path,
              *((topic_dir / "nodes").glob("*/unit.json")),
              *((topic_dir / "nodes").glob("*/events.jsonl"))]
@@ -183,8 +186,20 @@ def _quad_row(topic_dir: Path, meta: dict, meta_path: Path) -> str:
             mtimes.append(p.stat().st_mtime)
         except OSError:  # noqa: swallow（竞态删除的文件不参与最近时间）
             pass
-    last = (datetime.fromtimestamp(max(mtimes)).strftime("%Y-%m-%d %H:%M")
+    return (datetime.fromtimestamp(max(mtimes)).strftime("%Y-%m-%d %H:%M")
             if mtimes else "—")
+
+
+def _quad_row(topic_dir: Path, meta: dict, meta_path: Path) -> str:
+    units = _quad_units(topic_dir)
+    active, done, fail, pend = _quad_unit_counts(units)
+    root_id = str(meta.get("unit_id") or meta.get("root_topic_id") or "")
+    root_unit = next((u for u in units
+                      if str(u.get("unit_id") or "") == root_id), {})
+    phase = str(meta.get("phase") or "?")
+    root_phase = str(root_unit.get("phase") or "")
+    state = _quad_state(meta, phase, root_phase)
+    last = _quad_mtime(meta_path, topic_dir)
     return (f"  {topic_dir.name:<22} Quad {state:<22} Unit 共 {len(active)}"
             f" / 完成 {done} / 进行中 {pend} / 失败 {fail}   最近 {last}")
 
@@ -240,6 +255,47 @@ def tasks(_args: list[str] | None = None) -> int:
     return 0
 
 
+def _keys_template_names(template: Path) -> list[str]:
+    """stack.env.example 模板里声明的密钥名（按出现顺序去重）。"""
+    names: list[str] = []
+    if not template.is_file():
+        return names
+    for line in template.read_text(encoding="utf-8", errors="replace").splitlines():
+        match = re.match(r"^\s*([A-Z][A-Z0-9_]*)\s*=", line)
+        if match and match.group(1) not in names:
+            names.append(match.group(1))
+    return names
+
+
+def _keys_provider_names(names: list[str]) -> list[str]:
+    """providers.json 里各供应商的 key_env 并入清单；providers 缺/坏时跳过。"""
+    from agent_stack import config as C
+    try:
+        providers = json.loads(
+            (C.CONFIG / "providers.json").read_text(encoding="utf-8"))
+        for row in (providers.get("providers") or {}).values():
+            key_env = str((row or {}).get("key_env") or "").strip()
+            if key_env and key_env not in names:
+                names.append(key_env)
+    except (OSError, ValueError):  # noqa: swallow（providers 缺/坏时仍列模板密钥）
+        pass
+    return names
+
+
+def _keys_print(names: list[str]) -> None:
+    """只报是否已配置，不打印密钥值。"""
+    from agent_stack import config as C
+    print("上游/平台密钥（只报是否已配置，不打印密钥值）")
+    configured = 0
+    for name in names:
+        if C.secret(name):
+            configured += 1
+            print(f"  ✓ {name:<24} 已配置")
+        else:
+            print(f"  · {name:<24} 未配置")
+    print(f"\n已配置 {configured}/{len(names)} 项")
+
+
 def keys(args: list[str] | None = None) -> int:
     """密钥配置清单；test/login 保留原入口的转发与退出码。"""
     args = list(args or [])
@@ -268,32 +324,9 @@ def keys(args: list[str] | None = None) -> int:
     root = stack_root()
     template = Path(os.environ.get("AGENT_STACK_KEYS_TEMPLATE")
                     or root / "config" / "stack.env.example")
-    names: list[str] = []
-    if template.is_file():
-        for line in template.read_text(encoding="utf-8", errors="replace").splitlines():
-            match = re.match(r"^\s*([A-Z][A-Z0-9_]*)\s*=", line)
-            if match and match.group(1) not in names:
-                names.append(match.group(1))
-
-    try:
-        providers = json.loads(
-            (C.CONFIG / "providers.json").read_text(encoding="utf-8"))
-        for row in (providers.get("providers") or {}).values():
-            key_env = str((row or {}).get("key_env") or "").strip()
-            if key_env and key_env not in names:
-                names.append(key_env)
-    except (OSError, ValueError):  # noqa: swallow（providers 缺/坏时仍列模板密钥）
-        pass
-
-    print("上游/平台密钥（只报是否已配置，不打印密钥值）")
-    configured = 0
-    for name in names:
-        if C.secret(name):
-            configured += 1
-            print(f"  ✓ {name:<24} 已配置")
-        else:
-            print(f"  · {name:<24} 未配置")
-    print(f"\n已配置 {configured}/{len(names)} 项")
+    names = _keys_template_names(template)
+    names = _keys_provider_names(names)
+    _keys_print(names)
 
     for path in C.secret_files():
         print(f"  {path}: {'存在' if path.is_file() else '缺失'}")

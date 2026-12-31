@@ -804,6 +804,10 @@ class CockpitTests(unittest.TestCase):
         ]
         dash_src = (ROOT / "scripts" / "agent-dashboard.py") \
             .read_text(encoding="utf-8")
+        # 驾驶舱动作层已上收 apps/cockpit_web.py：dashboard 只留 HTTP
+        # 传输与再导出；白名单 handler 契约跟着实现走。
+        web_src = (ROOT / "src" / "agent_stack" / "apps" / "cockpit_web.py") \
+            .read_text(encoding="utf-8")
         bin_src = (ROOT / "bin" / "agent-stack") \
             .read_text(encoding="utf-8")
         self.assertIn("needs-human", bin_src)
@@ -815,9 +819,9 @@ class CockpitTests(unittest.TestCase):
                               f"{action} 无文案")
                 # 白名单有 handler：处置动作直认，gate 裁决走
                 # allow/deny 或 gate_option 通道
-                handled = (f'op == "{action}"' in dash_src
+                handled = (f'op == "{action}"' in web_src
                            or action in ("allow", "deny")
-                           or '"gate_option"' in dash_src)
+                           or '"gate_option"' in web_src)
                 self.assertTrue(handled, f"{action} 白名单无 handler")
                 # cmd 真实形状：needs-human 子命令或 resolve 带选项
                 cmd = CK._decision_cmd(action, "H1-abc123")

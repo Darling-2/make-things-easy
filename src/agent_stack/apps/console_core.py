@@ -202,6 +202,97 @@ def _sh(argv: list[str], timeout: float = 6.0) -> tuple[int, str]:
 
 
 # ── 服务 ────────────────────────────────────────────────────
+def _strip_unit_prefix(raw: str) -> str:
+    """launchd/任务计划前缀与 .service 后缀剥掉，拿单元短名。"""
+    b = str(raw or "")
+    for pre in ("com.agent-stack.", "AgentStack\\"):
+        if b.startswith(pre):
+            b = b[len(pre):]
+    return b.removesuffix(".service")
+
+
+def _service_row(services, raw: str, backend: str,
+                 failed: set) -> dict | None:
+    """单个用户服务单元的状态行；不属本系统/探针异常/未安装无证据 → None。"""
+    from agent_stack.ops.loopd import service_state_text
+    # 旧表只列 service 单元（--type=service）；path/timer 等不进这张表。
+    if str(raw).endswith((".path", ".timer", ".socket", ".target")):
+        return None
+    try:
+        st = services.status(raw)
+    except Exception:  # noqa: BLE001  # noqa: swallow（单个单元状态探针异常时跳过该行，不拖垮整个服务表；该单元下次刷新再试）
+        return None
+    base = str(getattr(st, "unit", "") or _strip_unit_prefix(raw))
+    # 只列**这套系统自己的**单元。用户级服务里还有 dbus、gnome 等
+    # 几十个桌面服务；混进来会把真正的 "agent-flow failed" 淹掉。
+    if not (base.startswith("agent-") or base.startswith("hermes-")
+            or base.startswith("bot-")):
+        return None
+    text = service_state_text(st)
+    if text in ("inactive", "unknown") and any(
+            base == f.removesuffix(".service") for f in failed):
+        text = "failed"
+    installed = getattr(st, "installed", None)
+    # 未安装且没有运行/失败证据的不展示（等价旧 --all 只列 loaded）。
+    if installed is False and text not in (
+            "active", "activating", "reloading", "failed"):
+        return None
+    return {
+        "unit": services.label(raw),
+        "load": "loaded" if installed is not False else "not-found",
+        "active": text,
+        "sub": "running" if text == "active" else text,
+        "desc": str(getattr(st, "detail", "") or "")[:160],
+        "enabled": getattr(st, "enabled", None),
+        "pid": getattr(st, "main_pid", None),
+        "backend": backend,
+    }
+
+
+def _service_items(services, names: list, backend: str,
+                   failed: set) -> list[dict]:
+    """去重后逐单元构建状态行；探针异常的单元被跳过。"""
+    items: list[dict] = []
+    seen: set[str] = set()
+    for raw in names:
+        if raw in seen:
+            continue
+        seen.add(raw)
+        row = _service_row(services, raw, backend, failed)
+        if row is not None:
+            items.append(row)
+    return items
+
+
+def _services_context(services) -> tuple[str, list, set, str, str]:
+    """服务层探测上下文：(backend, names, failed, flow_u, legacy_u)；
+    各子探针失败按空值降级，不炸控制台。"""
+    backend = services.backend_name()
+    try:
+        names = list(services.list_installed() or [])
+    except Exception:  # noqa: BLE001  # noqa: swallow（枚举失败按空处理）
+        names = []
+
+    # status 的 active=False 不区分 failed/inactive；用 failed_units()
+    # 补回 failed 子态（Linux 等价旧 list-units --state=failed）。
+    failed: set[str] = set()
+    try:
+        failed = set(services.failed_units() or [])
+    except Exception:  # noqa: BLE001  # noqa: swallow（failed_units 查询失败只少一项「失败单元」增强提示，不阻断服务状态总览）
+        failed = set()
+
+    # 推进器的单元名**不在这里写死**：`ops/engine` 是唯一事实源。
+    # 写死一份的后果是"换了引擎名字，控制台把两个都排到最后"，
+    # 而界面上看不出排序错了。`tests/unit/test_engine.py` 用 AST 锁这条。
+    try:
+        from agent_stack.ops import engine as EN
+        flow_u = EN.ENGINE_UNITS["flow"].removesuffix(".service")
+        legacy_u = EN.ENGINE_UNITS["legacy"].removesuffix(".service")
+    except Exception:  # noqa: BLE001  # noqa: swallow（引擎单元名读不到时排序键留空，控制台列表仍可打开）
+        flow_u = legacy_u = ""
+    return backend, names, failed, flow_u, legacy_u
+
+
 def units(*, refresh: bool = False) -> dict:
     """用户级服务一览。
 
@@ -214,7 +305,9 @@ def units(*, refresh: bool = False) -> dict:
     def _load():
         try:
             from agent_stack.ops import services
-            from agent_stack.ops.loopd import service_state_text
+            # 先在这里守卫一次 loopd 导入（_service_row 内引用）：
+            # loopd 坏掉时同 services 一样返回 unavailable 占位。
+            from agent_stack.ops import loopd as _loopd  # noqa: F401
         except Exception as exc:  # noqa: BLE001  # noqa: swallow（服务层导入失败时返回 unavailable 占位，控制台按无服务状态展示，不阻断总览）
             return {"available": False, "backend": "unknown",
                     "reason": f"服务层不可用: {type(exc).__name__}: {exc}",
@@ -231,81 +324,15 @@ def units(*, refresh: bool = False) -> dict:
             return {"available": False, "backend": backend,
                     "reason": f"{type(exc).__name__}: {exc}", "items": []}
 
-        try:
-            names = list(services.list_installed() or [])
-        except Exception:  # noqa: BLE001  # noqa: swallow（枚举失败按空处理）
-            names = []
-
-        # status 的 active=False 不区分 failed/inactive；用 failed_units()
-        # 补回 failed 子态（Linux 等价旧 list-units --state=failed）。
-        failed: set[str] = set()
-        try:
-            failed = set(services.failed_units() or [])
-        except Exception:  # noqa: BLE001  # noqa: swallow（failed_units 查询失败只少一项「失败单元」增强提示，不阻断服务状态总览）
-            failed = set()
-
-        # 推进器的单元名**不在这里写死**：`ops/engine` 是唯一事实源。
-        # 写死一份的后果是"换了引擎名字，控制台把两个都排到最后"，
-        # 而界面上看不出排序错了。`tests/unit/test_engine.py` 用 AST 锁这条。
-        try:
-            from agent_stack.ops import engine as EN
-            flow_u = EN.ENGINE_UNITS["flow"].removesuffix(".service")
-            legacy_u = EN.ENGINE_UNITS["legacy"].removesuffix(".service")
-        except Exception:  # noqa: BLE001  # noqa: swallow（引擎单元名读不到时排序键留空，控制台列表仍可打开）
-            flow_u = legacy_u = ""
-
-        def _base_of(raw: str) -> str:
-            b = str(raw or "")
-            for pre in ("com.agent-stack.", "AgentStack\\"):
-                if b.startswith(pre):
-                    b = b[len(pre):]
-            return b.removesuffix(".service")
-
-        items = []
-        seen: set[str] = set()
-        for raw in names:
-            if raw in seen:
-                continue
-            seen.add(raw)
-            # 旧表只列 service 单元（--type=service）；path/timer 等不进这张表。
-            if str(raw).endswith((".path", ".timer", ".socket", ".target")):
-                continue
-            try:
-                st = services.status(raw)
-            except Exception:  # noqa: BLE001  # noqa: swallow（单个单元状态探针异常时跳过该行，不拖垮整个服务表；该单元下次刷新再试）
-                continue
-            base = str(getattr(st, "unit", "") or _base_of(raw))
-            # 只列**这套系统自己的**单元。用户级服务里还有 dbus、gnome 等
-            # 几十个桌面服务；混进来会把真正的 "agent-flow failed" 淹掉。
-            if not (base.startswith("agent-") or base.startswith("hermes-")
-                    or base.startswith("bot-")):
-                continue
-            text = service_state_text(st)
-            if text in ("inactive", "unknown") and any(
-                    base == f.removesuffix(".service") for f in failed):
-                text = "failed"
-            installed = getattr(st, "installed", None)
-            # 未安装且没有运行/失败证据的不展示（等价旧 --all 只列 loaded）。
-            if installed is False and text not in (
-                    "active", "activating", "reloading", "failed"):
-                continue
-            items.append({
-                "unit": services.label(raw),
-                "load": "loaded" if installed is not False else "not-found",
-                "active": text,
-                "sub": "running" if text == "active" else text,
-                "desc": str(getattr(st, "detail", "") or "")[:160],
-                "enabled": getattr(st, "enabled", None),
-                "pid": getattr(st, "main_pid", None),
-                "backend": backend,
-            })
+        backend, names, failed, flow_u, legacy_u = _services_context(services)
+        items = _service_items(services, names, backend, failed)
 
         order = {flow_u: 0, legacy_u: 1, "agent-autonomy": 2,
                  "agent-supervisor": 3, "agent-dashboard": 4,
                  "agent-bridge": 5, "hermes-gateway": 6,
                  "hermes-dashboard": 7}
         items.sort(key=lambda x: (
-            order.get(_base_of(x["unit"]), 99), x["unit"]))
+            order.get(_strip_unit_prefix(x["unit"]), 99), x["unit"]))
         return {
             "available": True,
             "backend": backend,

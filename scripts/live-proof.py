@@ -144,14 +144,12 @@ def _run_streaming(argv: list[str], log_path: Path, *, cwd=None) -> int:
 
 # ── (a) equal-budget pilot k=1 smoke ─────────────────────────────
 
-def cmd_pilot(args) -> int:
+def _pilot_validate(args, task_path: Path) -> tuple[dict, list, list[str]]:
+    """pilot 前置校验；返回 (payload, tasks, missing)。missing 非空即拒绝。"""
     missing: list[str] = []
     if not args.yes_live:
         missing.append("--yes-live 未给：live pilot 烧真实额度，"
                        "确认供给与预算帽后显式加 --yes-live 重跑")
-    task_path = Path(args.task).expanduser()
-    if not task_path.is_absolute():
-        task_path = ROOT / task_path
     tasks: list[dict] = []
     payload: dict = {}
     if not task_path.is_file():
@@ -169,6 +167,72 @@ def cmd_pilot(args) -> int:
                         ("--budget-tool-calls", args.budget_tool_calls)):
         if value is not None and value <= 0:
             missing.append(f"{name} 帽上限须为正数（收到 {value}）")
+    return payload, tasks, missing
+
+
+def _pilot_common_args(args, ev: Path, subset_path: Path,
+                       out_path: Path) -> list[str]:
+    """eval_paper pilot 的公共 argv（帽上限显式传入才带）。"""
+    caps: list[str] = []
+    if args.budget_tokens is not None:
+        caps += ["--budget-tokens", str(args.budget_tokens)]
+    if args.budget_wall_s is not None:
+        caps += ["--budget-wall-s", str(args.budget_wall_s)]
+    if args.budget_tool_calls is not None:
+        caps += ["--budget-tool-calls", str(args.budget_tool_calls)]
+    return ["--task", str(subset_path), "--arms", "Q1,S1", "--k", "1",
+            "--executor", "live", "--out", str(out_path), *caps]
+
+
+def _pilot_read_rows(out_path: Path) -> "list[dict] | None":
+    """读 pilot 账本 jsonl；解析失败返回 None（调用方按失败收口）。"""
+    rows: list[dict] = []
+    if not out_path.is_file():
+        return rows
+    try:
+        for line in out_path.read_text(encoding="utf-8").splitlines():
+            if line.strip():
+                rows.append(json.loads(line))
+    except ValueError as exc:
+        print(f"pilot 账本行解析失败：{exc}", file=sys.stderr)
+        return None
+    return rows
+
+
+def _pilot_checks(rc: int, args, rows: list[dict], verdict: dict) -> dict:
+    """smoke 判读指标汇总（只报数，不作能力结论）。"""
+    return {
+        "pilot_rc": rc,
+        "cells_expected": args.tasks * 2,
+        "cells_done": len(rows),
+        "arms": sorted({str(r.get("arm") or "") for r in rows}),
+        "all_live": bool(rows) and all(
+            r.get("mode") == "live" and not r.get("fake") for r in rows),
+        "usage_unknown_rows": sum(1 for r in rows if r.get("usage_unknown")),
+        "model_label_missing_rows": sum(
+            1 for r in rows if not str(r.get("model") or "").strip()),
+        "passed_rows": sum(1 for r in rows if r.get("passed")),
+        "verdict": verdict.get("verdict"),
+        "capability_claim": verdict.get("capability_claim"),
+        "claim_blockers": verdict.get("claim_blockers") or [],
+    }
+
+
+def _pilot_ok(rc: int, checks: dict, verdict: dict) -> bool:
+    """smoke 通过判据：rc=0 + 格数齐 + 双臂齐 + 全 live + 用量/模型标签无缺失 + 有判读。"""
+    return (rc == 0 and checks["cells_done"] == checks["cells_expected"]
+            and checks["arms"] == ["Q1", "S1"] and checks["all_live"]
+            and checks["usage_unknown_rows"] == 0
+            and checks["model_label_missing_rows"] == 0
+            and bool(verdict))
+
+
+def cmd_pilot(args) -> int:
+    missing: list[str] = []
+    task_path = Path(args.task).expanduser()
+    if not task_path.is_absolute():
+        task_path = ROOT / task_path
+    payload, tasks, missing = _pilot_validate(args, task_path)
     if missing:
         return _finish(args, "pilot", EXIT_MISSING, missing=missing)
 
@@ -185,16 +249,8 @@ def cmd_pilot(args) -> int:
                            encoding="utf-8", newline="\n")
     out_path = Path(args.out).expanduser() if args.out else ev / "pilot.jsonl"
     report_path = ev / "pilot.report.md"
-    caps: list[str] = []
-    if args.budget_tokens is not None:
-        caps += ["--budget-tokens", str(args.budget_tokens)]
-    if args.budget_wall_s is not None:
-        caps += ["--budget-wall-s", str(args.budget_wall_s)]
-    if args.budget_tool_calls is not None:
-        caps += ["--budget-tool-calls", str(args.budget_tool_calls)]
     base = [sys.executable, str(ROOT / "scripts" / "eval_paper.py")]
-    common = ["--task", str(subset_path), "--arms", "Q1,S1", "--k", "1",
-              "--executor", "live", "--out", str(out_path), *caps]
+    common = _pilot_common_args(args, ev, subset_path, out_path)
 
     print(f"[pilot] preflight（{args.tasks} 题 × Q1,S1 × k=1，live）…")
     rc = _run_streaming([*base, "pilot-preflight", *common],
@@ -212,37 +268,18 @@ def cmd_pilot(args) -> int:
          "--report", str(report_path)],
         ev / "pilot.log")
 
-    rows: list[dict] = []
-    if out_path.is_file():
-        try:
-            for line in out_path.read_text(encoding="utf-8").splitlines():
-                if line.strip():
-                    rows.append(json.loads(line))
-        except ValueError as exc:
-            return _finish(args, "pilot", EXIT_FAILED,
-                           notes=[f"pilot 账本行解析失败：{exc}"],
-                           artifacts={"runs": str(out_path),
-                                      "log": str(ev / "pilot.log")})
+    rows = _pilot_read_rows(out_path)
+    if rows is None:
+        return _finish(args, "pilot", EXIT_FAILED,
+                       notes=["pilot 账本行解析失败（见 stderr）"],
+                       artifacts={"runs": str(out_path),
+                                  "log": str(ev / "pilot.log")})
     report_json = report_path.with_suffix(".json")
     verdict: dict = {}
     if report_json.is_file():
         verdict = (json.loads(report_json.read_text(encoding="utf-8"))
                    .get("verdict") or {})
-    checks = {
-        "pilot_rc": rc,
-        "cells_expected": args.tasks * 2,
-        "cells_done": len(rows),
-        "arms": sorted({str(r.get("arm") or "") for r in rows}),
-        "all_live": bool(rows) and all(
-            r.get("mode") == "live" and not r.get("fake") for r in rows),
-        "usage_unknown_rows": sum(1 for r in rows if r.get("usage_unknown")),
-        "model_label_missing_rows": sum(
-            1 for r in rows if not str(r.get("model") or "").strip()),
-        "passed_rows": sum(1 for r in rows if r.get("passed")),
-        "verdict": verdict.get("verdict"),
-        "capability_claim": verdict.get("capability_claim"),
-        "claim_blockers": verdict.get("claim_blockers") or [],
-    }
+    checks = _pilot_checks(rc, args, rows, verdict)
     artifacts = {"runs": str(out_path), "report_md": str(report_path),
                  "report_json": str(report_json),
                  "subset_tasks": str(subset_path),
@@ -256,11 +293,7 @@ def cmd_pilot(args) -> int:
         "k=1 smoke 题数不足，claim withheld 是预期结果，不是失败。"
         "正式结论跑全集 k=3（见 runbook）。",
     ]
-    ok = (rc == 0 and checks["cells_done"] == checks["cells_expected"]
-          and checks["arms"] == ["Q1", "S1"] and checks["all_live"]
-          and checks["usage_unknown_rows"] == 0
-          and checks["model_label_missing_rows"] == 0
-          and bool(verdict))
+    ok = _pilot_ok(rc, checks, verdict)
     if not ok:
         notes.append("失败形态对照见 docs/LIVE_PROOF_RUNBOOK_ZH.md §2"
                      "（缺格/usage_unknown/model 标签缺失分别对应什么）。")
@@ -270,8 +303,12 @@ def cmd_pilot(args) -> int:
 
 # ── (b) Orca 真派 agent 无害任务 ─────────────────────────────────
 
-def cmd_orca(args) -> int:
-    from agent_stack.agents.drivers.orca import OrcaDriver, resolve_command
+def _orca_validate(args) -> dict:
+    """Orca 前置校验：二进制 / agent|terminal / 终端身份 / cwd。
+
+    返回 {opts, binary, handle, cwd, missing}；missing 非空即拒绝。
+    """
+    from agent_stack.agents.drivers.orca import resolve_command
 
     missing: list[str] = []
     if not args.yes_live:
@@ -303,29 +340,38 @@ def cmd_orca(args) -> int:
     if cwd is None or not cwd.is_dir():
         missing.append(f"--cwd 须指向 Orca 已登记项目/worktree 目录"
                        f"（收到 {args.cwd!r}）")
-    if missing:
-        return _finish(args, "orca", EXIT_MISSING, missing=missing,
-                       checks={"command": binary})
+    return {"opts": opts, "binary": binary, "handle": handle,
+            "cwd": cwd, "missing": missing}
+
+
+def cmd_orca(args) -> int:
+    from agent_stack.agents.drivers.orca import OrcaDriver
+
+    v = _orca_validate(args)
+    if v["missing"]:
+        return _finish(args, "orca", EXIT_MISSING, missing=v["missing"],
+                       checks={"command": v["binary"]})
 
     ev = _evidence_dir(args, "orca")
+    opts = dict(v["opts"])
     opts.update({"agent": args.agent, "terminal": args.terminal,
-                 "terminal_handle": handle,
+                 "terminal_handle": v["handle"],
                  "timeout_s": args.timeout})
     driver = OrcaDriver("live-proof", opts)
-    version = driver.version_state(cwd)
+    version = driver.version_state(v["cwd"])
     from agent_stack.agents.drivers.base import RunRequest
     prompt = ("无害证明任务：不要修改任何文件、不要运行有副作用的命令。"
               "只回复一行：LIVE_PROOF_OK")
     try:
         result = driver.run(RunRequest(role="executor", prompt=prompt,
-                                       cwd=cwd, timeout=args.timeout))
+                                       cwd=v["cwd"], timeout=args.timeout))
     except Exception as exc:  # noqa: BLE001（驱动抛错=证明失败，不 traceback）
         return _finish(args, "orca", EXIT_FAILED,
-                       checks={"command": binary, "orca_version": version},
+                       checks={"command": v["binary"], "orca_version": version},
                        notes=[f"OrcaDriver.run 抛错："
                               f"{type(exc).__name__}: {exc}"])
     checks = {
-        "command": binary,
+        "command": v["binary"],
         "orca_version": version,
         "rc": result.rc,
         "outcome": (result.meta or {}).get("outcome"),
@@ -590,7 +636,8 @@ def _bwrap_version(binary: str) -> tuple[tuple[int, ...] | None, str, bool]:
     return parsed, (raw[0] if raw else ""), "--overlay-src" in help_text
 
 
-def cmd_overlay(args) -> int:
+def _overlay_missing(args) -> tuple[str, object, str, bool, list[str]]:
+    """bwrap 前置校验；返回 (binary, version, version_raw, overlay_opt, missing)。"""
     missing: list[str] = []
     if not sys.platform.startswith("linux"):
         missing.append(f"overlay 证明只在 Linux 上成立（当前 {sys.platform}，"
@@ -613,6 +660,23 @@ def cmd_overlay(args) -> int:
                 "overlay 需 ≥0.10（--overlay-src/--tmp-overlay）；"
                 "旧版上 overlay 树只会降级只读绑定，证明不了"
                 "「树内可写」——升级 bubblewrap 后重跑")
+    return binary, version, version_raw, overlay_opt, missing
+
+
+def _overlay_inside(stdout: str) -> dict:
+    """从子进程 stdout 倒序找最后一行合法 JSON 结果。"""
+    inside: dict = {}
+    for line in reversed((stdout or "").splitlines()):
+        try:
+            inside = json.loads(line)
+            break
+        except ValueError:  # noqa: swallow（非 JSON 行跳过，找最后一行结果）
+            continue
+    return inside
+
+
+def cmd_overlay(args) -> int:
+    binary, version, version_raw, overlay_opt, missing = _overlay_missing(args)
     checks = {"bwrap": binary, "version_raw": version_raw,
               "version": list(version) if version else None,
               "overlay_option": overlay_opt}
@@ -644,13 +708,7 @@ def cmd_overlay(args) -> int:
         rc, stdout, stderr = _run_capture(argv, timeout=60)
     except (OSError, subprocess.SubprocessError) as exc:
         rc, stdout, stderr = 1, "", f"{type(exc).__name__}: {exc}"
-    inside: dict = {}
-    for line in reversed((stdout or "").splitlines()):
-        try:
-            inside = json.loads(line)
-            break
-        except ValueError:  # noqa: swallow（非 JSON 行跳过，找最后一行结果）
-            continue
+    inside = _overlay_inside(stdout)
     checks.update({
         "rc": rc,
         "inside_write_ok": bool(inside.get("inside_write_ok")),

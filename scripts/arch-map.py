@@ -129,6 +129,31 @@ RETIRED_LEGACY_MODULES = {
 }
 
 
+def _register_from_import(out: set, pkg: list, node) -> None:
+    """登记一条 `from X import y`（y → X.y 全名；星号跳过）。
+
+    `from .. import apps` 这类相对导入且无 module 时，names 本身是
+    子模块，逐个登记全名、不登记基名（历史口径，避免给自身包造多余图边）。
+    """
+    if node.level:
+        base_parts = pkg[:len(pkg) - (node.level - 1)]
+        if node.module:
+            base_parts = base_parts + node.module.split(".")
+        base = ".".join(base_parts)
+        if not node.module:
+            for a in node.names:
+                if a.name and a.name != "*":
+                    out.add(f"{base}.{a.name}")
+            return
+    else:
+        base = node.module or ""
+    if base.startswith("agent_stack"):
+        out.add(base)
+        for a in node.names:
+            if a.name and a.name != "*":
+                out.add(f"{base}.{a.name}")
+
+
 def _imports_full(path: Path) -> set[str]:
     """文件的全部 agent_stack 绝对 import（含 `from X import y` 的 y → X.y）。"""
     import ast
@@ -141,25 +166,7 @@ def _imports_full(path: Path) -> set[str]:
         if _src() in path.parents else ["agent_stack"]
     for n in ast.walk(tree):
         if isinstance(n, ast.ImportFrom) and (n.module or n.level):
-            if n.level:
-                base_parts = pkg[:len(pkg) - (n.level - 1)]
-                if n.module:
-                    base_parts = base_parts + n.module.split(".")
-                base = ".".join(base_parts)
-                if not n.module:
-                    # `from ..apps import swarm` / `from .. import apps`：
-                    # names 本身是子模块，逐个登记全名。
-                    for a in n.names:
-                        if a.name and a.name != "*":
-                            out.add(f"{base}.{a.name}")
-                    continue
-            else:
-                base = n.module or ""
-            if base.startswith("agent_stack"):
-                out.add(base)
-                for a in n.names:
-                    if a.name and a.name != "*":
-                        out.add(f"{base}.{a.name}")
+            _register_from_import(out, pkg, n)
         elif isinstance(n, ast.Import):
             for a in n.names:
                 if a.name and a.name.startswith("agent_stack"):
@@ -395,9 +402,8 @@ CYCLE_ALLOW = {
 }
 
 
-def scan_cycles() -> list[dict]:
-    """顶层 import 图的强连通分量（SCC>1）：真循环依赖闸。"""
-    import ast
+def _cycle_mod_inventory() -> dict[str, Path]:
+    """src/ 下全部模块 → 路径（agent_stack 顶层包口径）。"""
     mods: dict[str, Path] = {}
     for p in _src().rglob("*.py"):
         if "__pycache__" in p.parts:
@@ -407,6 +413,33 @@ def scan_cycles() -> list[dict]:
         if parts[-1] == "__init__":
             parts = parts[:-1]
         mods["agent_stack" + ("." + ".".join(parts) if parts else "")] = p
+    return mods
+
+
+def _top_import_targets(tree, pkg: list) -> list[str]:
+    """顶层 import 语句解析出的候选模块名（逐条累积，等价原逐条消费）。"""
+    import ast
+    names: list[str] = []
+    for n in tree.body:  # 只看顶层：延迟 import 是既定模式
+        if isinstance(n, ast.Import):
+            names += [a.name for a in n.names]
+        elif isinstance(n, ast.ImportFrom):
+            if n.level:
+                base = pkg[:len(pkg) - (n.level - 1)]
+                if n.module:
+                    names += [".".join(base + n.module.split("."))]
+                else:
+                    names += [".".join(base + [a.name])
+                              for a in n.names]
+            elif n.module:
+                names += [n.module] + [f"{n.module}.{a.name}"
+                                       for a in n.names]
+    return names
+
+
+def _cycle_graph(mods: dict[str, Path]) -> dict[str, set]:
+    """模块依赖图：顶层 import 解析到已登记模块名（逐级剥后缀）。"""
+    import ast
     graph: dict[str, set[str]] = {m: set() for m in mods}
     for mod, p in mods.items():
         try:
@@ -416,28 +449,17 @@ def scan_cycles() -> list[dict]:
             continue
         pkg = mod.split(".") if p.name == "__init__.py" \
             else mod.split(".")[:-1]
-        for n in tree.body:  # 只看顶层：延迟 import 是既定模式
-            names: list[str] = []
-            if isinstance(n, ast.Import):
-                names = [a.name for a in n.names]
-            elif isinstance(n, ast.ImportFrom):
-                if n.level:
-                    base = pkg[:len(pkg) - (n.level - 1)]
-                    if n.module:
-                        names = [".".join(base + n.module.split("."))]
-                    else:
-                        names = [".".join(base + [a.name])
-                                 for a in n.names]
-                elif n.module:
-                    names = [n.module] + [f"{n.module}.{a.name}"
-                                          for a in n.names]
-            for imp in names:
-                cand = imp
-                while cand and cand not in mods:
-                    cand = cand.rpartition(".")[0]
-                if cand and cand != mod:
-                    graph[mod].add(cand)
-    # Tarjan（迭代版，避免深链撞递归上限）
+        for imp in _top_import_targets(tree, pkg):
+            cand = imp
+            while cand and cand not in mods:
+                cand = cand.rpartition(".")[0]
+            if cand and cand != mod:
+                graph[mod].add(cand)
+    return graph
+
+
+def _tarjan_sccs(graph: dict[str, set]) -> list[list[str]]:
+    """Tarjan（迭代版，避免深链撞递归上限）；返回 size>1 的 SCC。"""
     index: dict[str, int] = {}
     low: dict[str, int] = {}
     on_stack: set[str] = set()
@@ -482,6 +504,14 @@ def scan_cycles() -> list[dict]:
                         break
                 if len(comp) > 1:
                     sccs.append(sorted(comp))
+    return sccs
+
+
+def scan_cycles() -> list[dict]:
+    """顶层 import 图的强连通分量（SCC>1）：真循环依赖闸。"""
+    mods = _cycle_mod_inventory()
+    graph = _cycle_graph(mods)
+    sccs = _tarjan_sccs(graph)
     return [{"modules": comp,
              "why": "顶层 import 循环（新 SCC 未登记 CYCLE_ALLOW）"}
             for comp in sccs if frozenset(comp) not in CYCLE_ALLOW]

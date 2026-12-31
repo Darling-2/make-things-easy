@@ -275,6 +275,49 @@ def _agent_of(record: dict | None) -> str:
                or rec.get("driver") or "")
 
 
+def _card_identity(row: dict) -> tuple[list, dict, str]:
+    """从行里取 history/current/sid；current 缺失时回退到最近一帧。"""
+    history = row.get("history") if isinstance(row.get("history"), list) else []
+    current = row.get("current") if isinstance(row.get("current"), dict) else {}
+    if not current and history:
+        current = history[-1] if isinstance(history[-1], dict) else {}
+    sid = str(current.get("id") or "")
+    return history, current, sid
+
+
+def _card_title(task: dict, unit: dict, role: str, role_label: str) -> str:
+    """卡片标题：任务短名 > 角色动作 > 单元目标短语。"""
+    if task:
+        # 任务短名（planner 的 title 或按目标/写集推的人话短名）；
+        # 单元归属由卡片的 unit 字段单独展示，标题不再拼「· 根单元」。
+        return AB.task_title(task, role=role) or ROLE_ACTION.get(role, role_label)
+    if role in ROLE_ACTION:
+        return ROLE_ACTION[role]
+    return AB.action_phrase(unit.get("goal")) or headline(unit.get("goal")) or role_label
+
+
+def _card_usage(records: list) -> tuple[list, int, int]:
+    """记录序列的用时/用量合计（缺失记 None 的 elapsed 除外）。"""
+    elapsed_vals = [v for v in (_as_float(r.get("elapsed")) for r in records)
+                    if v is not None]
+    tokens_in = sum(_as_int(r.get("input_tokens")) for r in records)
+    tokens_out = sum(_as_int(r.get("output_tokens")) for r in records)
+    return elapsed_vals, tokens_in, tokens_out
+
+
+def _card_context(status: str, current: dict, record: dict | None,
+                  unit: dict, goal: str) -> dict:
+    """卡片展示上下文：goal/detail、at、model、summary 的回退链。"""
+    detail = goal or str(unit.get("goal") or "")
+    summary_text = goal or str(unit.get("goal") or "")
+    return {
+        "detail": detail,
+        "summary": _summary_of(status, record, summary_text),
+        "at": str((record or {}).get("at") or current.get("at") or ""),
+        "model": str(current.get("model") or (record or {}).get("model") or ""),
+    }
+
+
 def _build_card(ctx: _TopicContext, key: str, row: dict) -> dict:
     parsed = parse_key(key)
     role = parsed["role"] or str(row.get("role") or "")
@@ -286,20 +329,9 @@ def _build_card(ctx: _TopicContext, key: str, row: dict) -> dict:
     goal = str(task.get("goal") or "") or str(task.get("deliverable") or "")
     unit_hint = ctx.unit_hint(unit_id, unit)
 
-    history = row.get("history") if isinstance(row.get("history"), list) else []
-    current = row.get("current") if isinstance(row.get("current"), dict) else {}
-    if not current and history:
-        current = history[-1] if isinstance(history[-1], dict) else {}
-    sid = str(current.get("id") or "")
+    history, current, sid = _card_identity(row)
 
-    if task:
-        # 任务短名（planner 的 title 或按目标/写集推的人话短名）；
-        # 单元归属由卡片的 unit 字段单独展示，标题不再拼「· 根单元」。
-        title = AB.task_title(task, role=role) or ROLE_ACTION.get(role, role_label)
-    elif role in ROLE_ACTION:
-        title = ROLE_ACTION[role]
-    else:
-        title = AB.action_phrase(unit.get("goal")) or headline(unit.get("goal")) or role_label
+    title = _card_title(task, unit, role, role_label)
 
     records = _session_records(ctx.root, ctx.topic, key, sid) if sid else []
     record = records[-1] if records else None
@@ -308,11 +340,8 @@ def _build_card(ctx: _TopicContext, key: str, row: dict) -> dict:
     else:
         status = _status_of(record)
 
-    elapsed_vals = [v for v in (_as_float(r.get("elapsed")) for r in records)
-                    if v is not None]
-    tokens_in = sum(_as_int(r.get("input_tokens")) for r in records)
-    tokens_out = sum(_as_int(r.get("output_tokens")) for r in records)
-    detail = goal or str(unit.get("goal") or "")
+    elapsed_vals, tokens_in, tokens_out = _card_usage(records)
+    meta = _card_context(status, current, record, unit, goal)
     return {
         "role": role,
         "role_label": role_label,
@@ -322,15 +351,15 @@ def _build_card(ctx: _TopicContext, key: str, row: dict) -> dict:
         "status": status,
         "status_label": STATUS_LABEL.get(status, status),
         "tone": STATUS_TONE.get(status, "muted"),
-        "summary": _summary_of(status, record, goal or str(unit.get("goal") or "")),
-        "at": str((record or {}).get("at") or current.get("at") or ""),
+        "summary": meta["summary"],
+        "at": meta["at"],
         "turns": len(history),
         "elapsed": round(sum(elapsed_vals), 1) if elapsed_vals else None,
         "tokens_in": tokens_in,
         "tokens_out": tokens_out,
-        "model": str(current.get("model") or (record or {}).get("model") or ""),
+        "model": meta["model"],
         "agent": _agent_of(record),
-        "goal": detail[:600],
+        "goal": meta["detail"][:600],
     }
 
 
@@ -596,6 +625,88 @@ def _live_topic_map(store, name: str, now: float) -> dict:
         return {}
 
 
+def _live_card_hit(card: dict, hit: tuple[str, dict] | None) -> dict | None:
+    """实时账本命中后的卡片终态；返回 None 表示本卡不再展示。
+
+    本卡派发之后会话已收口（terminal 且时间不早于派发）→ 撤卡；
+    心跳超时/长时间无新帧 → 转「状态未知」，不冒充已开始。
+    """
+    if hit is None:
+        return card
+    _key, st = hit
+    start_epoch = _ts_epoch(card.get("at"))
+    if st.get("terminal"):
+        # 本卡派发之后会话已经收口：不再冒充「正在运行」。
+        if start_epoch is None or float(st.get("epoch") or 0) >= start_epoch:
+            return None
+        return card
+    if st.get("alive"):
+        _apply_live(card, st)
+    elif start_epoch is None or float(st.get("epoch") or 0) >= start_epoch:
+        # 非终态但不活跃（心跳超时/长时间无新帧）：不能继续挂「已开始」。
+        _apply_stale_live(card, st)
+    return card
+
+
+def _missing_task_live_cards(ctx: "_TopicContext", unit_id: str,
+                             unit_hint: str, live_map: dict,
+                             matched: set) -> list[dict]:
+    """账本里已有活动、但任务派发事件还没落到的任务会话：补一张卡，
+    避免「刚起会话」到「事件写入」之间空窗。"""
+    cards: list[dict] = []
+    for key, st in live_map.items():
+        if key in matched or not st.get("alive"):
+            continue
+        pk = parse_key(key)
+        if str(pk.get("unit") or "") != unit_id:
+            continue
+        tid = str(pk.get("task_id") or "")
+        if not tid:
+            continue
+        role = str(pk.get("role") or st.get("role") or "executor")
+        task = ctx.task(unit_id, tid)
+        goal = str(task.get("goal") or "") or str(task.get("deliverable") or "")
+        card = _live_card(
+            role, unit_hint,
+            title=AB.task_title(task, role=role) or ROLE_ACTION.get(role, role),
+            task_id=tid,
+            summary=headline(goal, 48) or "已开始，等待首次输出",
+            at=str(st.get("at") or ""), elapsed=st.get("elapsed_s"),
+            goal=goal[:600])
+        _apply_live(card, st)
+        cards.append(card)
+    return cards
+
+
+def _unit_live_cards(ctx: "_TopicContext", unit_path, live_map: dict,
+                     now: float) -> list[dict]:
+    """一个 Unit 的进行中卡片：任务/预留派生 + 实时账本命中覆盖 + 补卡。"""
+    events = _read_event_rows(unit_path / "events.jsonl")
+    if not events:
+        return []
+    folded = _fold_unit_events(events)
+    unit_id = unit_path.name
+    unit = ctx.unit(unit_id)
+    unit_hint = ctx.unit_hint(unit_id, unit)
+    task_cards = _task_live_cards(ctx, unit_id, unit_hint, folded, now)
+    task_roles = {c["role"] for c in task_cards}
+    res_cards = _reservation_live_cards(unit, unit_hint, folded,
+                                        task_roles, now)
+    matched: set[str] = set()
+    cards: list[dict] = []
+    for card in task_cards + res_cards:
+        hit = _match_live(live_map, unit_id, str(card.get("role") or ""),
+                          str(card.get("task_id") or ""))
+        if hit is not None:
+            matched.add(hit[0])
+        card = _live_card_hit(card, hit)
+        if card is not None:
+            cards.append(card)
+    cards.extend(_missing_task_live_cards(ctx, unit_id, unit_hint,
+                                          live_map, matched))
+    return cards
+
+
 def live_agents(store, name: str, *, now: float | None = None) -> list[dict]:
     """正在跑的 agent：任务/预算预占派生 + 实时账本（hook / 流式活跃度）覆盖。
 
@@ -617,60 +728,5 @@ def live_agents(store, name: str, *, now: float | None = None) -> list[dict]:
         return []
     out: list[dict] = []
     for unit_path in sorted(unit_dirs, key=lambda p: p.name):
-        events = _read_event_rows(unit_path / "events.jsonl")
-        if not events:
-            continue
-        folded = _fold_unit_events(events)
-        unit_id = unit_path.name
-        unit = ctx.unit(unit_id)
-        unit_hint = ctx.unit_hint(unit_id, unit)
-        task_cards = _task_live_cards(ctx, unit_id, unit_hint, folded, now)
-        task_roles = {c["role"] for c in task_cards}
-        res_cards = _reservation_live_cards(unit, unit_hint, folded,
-                                            task_roles, now)
-        matched: set[str] = set()
-        for card in task_cards + res_cards:
-            hit = _match_live(live_map, unit_id, str(card.get("role") or ""),
-                              str(card.get("task_id") or ""))
-            if hit is None:
-                out.append(card)
-                continue
-            key, st = hit
-            matched.add(key)
-            start_epoch = _ts_epoch(card.get("at"))
-            if st.get("terminal"):
-                # 本卡派发之后会话已经收口：不再冒充「正在运行」。
-                if start_epoch is None or float(st.get("epoch") or 0) >= start_epoch:
-                    continue
-                out.append(card)
-                continue
-            if st.get("alive"):
-                _apply_live(card, st)
-            elif start_epoch is None or float(st.get("epoch") or 0) >= start_epoch:
-                # 非终态但不活跃（心跳超时/长时间无新帧）：不能继续挂「已开始」。
-                _apply_stale_live(card, st)
-            out.append(card)
-        # 账本里已有活动、但任务派发事件还没落到的任务会话：补一张卡，
-        # 避免「刚起会话」到「事件写入」之间空窗。
-        for key, st in live_map.items():
-            if key in matched or not st.get("alive"):
-                continue
-            pk = parse_key(key)
-            if str(pk.get("unit") or "") != unit_id:
-                continue
-            tid = str(pk.get("task_id") or "")
-            if not tid:
-                continue
-            role = str(pk.get("role") or st.get("role") or "executor")
-            task = ctx.task(unit_id, tid)
-            goal = str(task.get("goal") or "") or str(task.get("deliverable") or "")
-            card = _live_card(
-                role, unit_hint,
-                title=AB.task_title(task, role=role) or ROLE_ACTION.get(role, role),
-                task_id=tid,
-                summary=headline(goal, 48) or "已开始，等待首次输出",
-                at=str(st.get("at") or ""), elapsed=st.get("elapsed_s"),
-                goal=goal[:600])
-            _apply_live(card, st)
-            out.append(card)
+        out.extend(_unit_live_cards(ctx, unit_path, live_map, now))
     return out

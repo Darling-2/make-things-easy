@@ -66,5 +66,10 @@ def ts() -> float:
     return _default.ts()
 
 
+def now_ts(now: float | None = None) -> float:
+    """时间戳归一：显式 now 优先，否则取系统时间（测试可传 now 固定时点）。"""
+    return float(now if now is not None else time.time())
+
+
 def sleep(seconds: float) -> None:
     _default.sleep(seconds)

@@ -30,6 +30,7 @@ def check(name: str, cond: bool, detail: str = "") -> None:
 # ── A 脱敏：env 名形与厂商前缀 ────────────────────────────────
 from agent_stack.ports.masking import mask  # noqa: E402
 from agent_stack.ports.obslog import is_sensitive_key, redact  # noqa: E402
+from agent_stack.ports.obslog import redact_truncate  # noqa: E402
 
 _SECRET_CASES = [
     ("OPENAI_API_KEY", "abc123xyz9"),
@@ -74,6 +75,16 @@ for _s in ("monkey=banana123", "keyboard=abc12345", "sort_key=name123",
     check(f"redact benign {_s.split('=')[0]}", redact(_s) == _s, redact(_s))
 check("is_sensitive sort_key", not is_sensitive_key("sort_key"))
 check("is_sensitive input_tokens", not is_sensitive_key("input_tokens"))
+# 账本字段统一口径（trigger_ledger / denial_ledger 的 _clean 共用）：
+# 先 redact 再截断，默认上限 300；空值归一为空串。
+check("redact_truncate 默认 300 截断",
+      redact_truncate("x" * 400) == "x" * 300
+      and len(redact_truncate("x" * 400)) == 300)
+_sec = "OPENAI_API_KEY=" + "a" * 50
+check("redact_truncate = redact 后按上限截断",
+      redact_truncate(_sec, limit=10) == redact(_sec)[:10]
+      and len(redact_truncate(_sec, limit=10)) == 10)
+check("redact_truncate 空值", redact_truncate(None) == "" and redact_truncate("") == "")
 
 # ── B doctor diff Windows 路径与 _env 豁免 ─────────────────────
 from agent_stack.apps.swarm.doctor_diff import _diff_text, _diff_value  # noqa: E402

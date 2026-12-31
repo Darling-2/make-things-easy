@@ -184,6 +184,10 @@ s = PCLOCK.SystemClock()
 check("ts 是浮点数", isinstance(s.ts(), float))
 check("now 是 datetime", hasattr(s.now(), "year"))
 
+print("\n[C3] clock：now_ts 显式 now 优先 / 缺省取系统时间")
+check("显式 now 归一为 float", PCLOCK.now_ts(12) == 12.0 and isinstance(PCLOCK.now_ts(12), float))
+check("缺省取当前时间", PCLOCK.now_ts() > 1_600_000_000)
+
 print("\n" + "=" * 50)
 print(f"通过 {P} / 失败 {F}")
 if F:

@@ -49,6 +49,7 @@ from pathlib import Path
 
 from agent_stack.flow.progress_ledger import novelty
 from agent_stack.ports import filelock as FILELOCK
+from agent_stack.ports.clock import now_ts as _now_ts
 from agent_stack.runtime.paths import life_dir
 
 __all__ = [
@@ -78,10 +79,6 @@ def ledger_path() -> Path:
     if raw:
         return Path(raw).expanduser()
     return life_dir() / "evolution" / "ledger.jsonl"
-
-
-def _now_ts(now: float | None = None) -> float:
-    return float(now if now is not None else time.time())
 
 
 def _fmt(ts: float) -> str:

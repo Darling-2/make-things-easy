@@ -78,7 +78,7 @@ import time
 from pathlib import Path
 
 from agent_stack.gateways.external import ledger_rotation as ROT
-from agent_stack.ports.obslog import redact
+from agent_stack.ports.obslog import redact_truncate
 
 LEDGER_ENV = "AGENT_STACK_TRIGGER_LEDGER"
 OUTCOMES = ("accepted", "filtered", "rejected")
@@ -87,7 +87,6 @@ ALL_OUTCOMES = OUTCOMES + ENTRY_OUTCOMES
 REASON_CODES = ("created", "duplicate", "filtered", "signature",
                 "invalid", "submit_rejected", "error") + ENTRY_OUTCOMES
 MAX_REASON_CHARS = 400
-_MAX_FIELD_CHARS = 300
 _DISABLED_WORDS = ("off", "none", "disabled")
 
 
@@ -125,8 +124,7 @@ def ledger_path(path: Path | str | None = None,
     return Path(home) / "life" / "trigger-dispatch-events.jsonl"
 
 
-def _clean(value, limit: int = _MAX_FIELD_CHARS) -> str:
-    return redact(str(value or ""))[:limit]
+_clean = redact_truncate
 
 
 def record_dispatch(*, trigger: str, kind: str, scheme: str = "",

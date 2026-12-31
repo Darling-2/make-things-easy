@@ -42,6 +42,7 @@ import time
 from pathlib import Path
 
 from agent_stack.ports import filelock as FILELOCK
+from agent_stack.ports.clock import now_ts as _ts
 from agent_stack.ports.state import fsync_dir
 from agent_stack.runtime.paths import life_dir, stack_root
 from agent_stack.store.jsonio import atomic_json, read_json_object
@@ -93,10 +94,6 @@ def draft_path(root: Path, name: str) -> Path:
 
 def archive_dir(root: Path, name: str) -> Path:
     return root / _ARCHIVE_DIR / name
-
-
-def _ts(now: float | None = None) -> float:
-    return float(now if now is not None else time.time())
 
 
 def _stamp(ts: float) -> str:

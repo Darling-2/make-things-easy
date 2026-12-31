@@ -233,6 +233,11 @@ def redact(text: str) -> str:
     return out
 
 
+def redact_truncate(value, limit: int = 300) -> str:
+    """脱敏后按字符数截断（账本字段统一口径：先 redact 再截断）。"""
+    return redact(str(value or ""))[:limit]
+
+
 # 仅 PII 的家目录路径模式（C:\Users\<名>、\\host\Users\<名>、/home|/Users/<名>）：
 # redact 要打码它们，但交付密钥闸不该因此把整份正常脚本/调研文档拒之门外。
 _PII_PATH_PATTERNS = frozenset({9, 10, 11})

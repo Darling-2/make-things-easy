@@ -6,7 +6,9 @@ from agent_stack.flow.quad_unit_archive import (
     _LIVE_DIRS,
     _LIVE_FILES,
     _archive_unit,
+    _atomic_json,
     _clean_live,
+    _node_dir,
 )
 
 import hashlib
@@ -21,7 +23,6 @@ from agent_stack.contracts import PausedBy
 from agent_stack.contracts.unit import ControlState, QuadPhase, ScheduleState
 from agent_stack.ports import gitcmd as GITCMD
 from agent_stack.ports.state import fsync_dir
-from agent_stack.store.jsonio import atomic_json
 from agent_stack.store.quad import QuadStore
 from agent_stack.store.topic import TopicPhase, TopicStore, now
 
@@ -50,14 +51,6 @@ def _safe_id(value: str) -> str:
     if not _ID.fullmatch(out):
         raise QuadInterventionError(f"request_id 非法：{value!r}")
     return out
-
-
-def _atomic_json(path: Path, data: dict) -> None:
-    atomic_json(path, data, indent=2, sort_keys=True, trailing_newline=True)
-
-
-def _node_dir(store: TopicStore, topic: str, unit_id: str) -> Path:
-    return store.dir(topic) / "nodes" / unit_id
 
 
 def _request_path(store: TopicStore, topic: str, unit_id: str,

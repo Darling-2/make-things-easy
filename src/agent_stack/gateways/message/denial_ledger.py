@@ -61,13 +61,12 @@ from pathlib import Path
 import agent_stack.gateways.ledger_rotation as ROT
 from agent_stack.gateways.message.flows import (
     DENY_CATEGORIES, deny_category, parse_address, subject_kind)
-from agent_stack.ports.obslog import redact
+from agent_stack.ports.obslog import redact_truncate
 
 LEDGER_ENV = "AGENT_STACK_COMM_DENIAL_LEDGER"
 LEDGER_NAME = "comm-denial-events.jsonl"
 CATEGORIES = DENY_CATEGORIES
 MAX_REASON_CHARS = 400
-_MAX_FIELD_CHARS = 300
 _DISABLED_WORDS = ("off", "none", "disabled")
 TREND_WINDOW_MINUTES = 60
 TREND_BASELINE_MINUTES = 360
@@ -114,8 +113,7 @@ def ledger_path(queue_root: Path | str | None = None,
             / "message_queue" / LEDGER_NAME)
 
 
-def _clean(value, limit: int = _MAX_FIELD_CHARS) -> str:
-    return redact(str(value or ""))[:limit]
+_clean = redact_truncate
 
 
 def _recipient_kind(recipient: str) -> str:

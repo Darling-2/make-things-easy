@@ -1,9 +1,15 @@
 # Good First Issues (curated from real repo data)
 
-> Updated 2026-12-28 from `scripts/hygiene.py --json` and `docs/HEALTH_AUDIT_2026-12-28.md`.
+> Updated 2026-12-28 from `scripts/hygiene.py --json` and `docs/HEALTH_AUDIT_2026-12-28.md`; **re-triaged 2026-12-31** against current code and gates.
 > These are **real, measurable backlog items**, not invented beginner tasks. Claim one by opening an issue referencing its ID before starting.
 >
-> 2026-12-30 triage note: this is a time-bound backlog snapshot, not an automatically current issue tracker. The config-coverage, small-duplicate helper, and English beginner-guide work in `feat/config-hygiene` addressed selected hygiene items; remaining duplicate/stale-doc findings are recorded in `docs/STATUS_ZH.md` §7. Do not close unrelated GF items solely because this snapshot is old.
+> **2026-12-31 re-triage（认领前先看这里，避免做已完成项）**
+>
+> - **已解决，无需认领**：GF-5 覆盖率（`scripts/coverage-gate.py` + `tests/coverage-baseline.json` + CI `coverage-ratchet` 已落地）；GF-6 复杂度热点（`scripts/hygiene.py --summary` 当前报告 0 处复杂度热点 / 0 个上帝模块，原文的 139 处 / 6 个 >3000 行模块已收敛）。
+> - **部分完成**：GF-1（`docs/BEGINNER_GUIDE_EN.md` 已补齐并在 `docs/README.md` 登记；`ARCHITECTURE_ZH.md` 仍无英文对应）；GF-2（2026-12-31 批次又收敛 `_atomic_json`/`_node_dir`、`_clean`、`_now_ts`/`_ts` 三组，当前榜单以 `hygiene.py --json` 的 `small_dups` 为准）。
+> - **仍开放**：GF-3（当前 `stale_docs` 候选为 `EXTERNAL-HERMES-GUIDE.md`、`GETTING_STARTED_EN.md`、`GOOD_FIRST_ISSUES.md`、`SELF_EVOLUTION_ZH.md`，属时间启发式，逐条裁定见 `STATUS_ZH.md` §7）、GF-4、GF-7、GF-8（真实 pilot 仍未跑，见 `STATUS_ZH.md` §8）。
+> - **别误修的"重复"**：`_unsandboxed_opt_in`（`agents/drivers/api_agent_guard.py` 与 `gateways/mcp.py`）读的是不同环境开关（`AGENT_STACK_ALLOW_UNSANDBOXED_SHELL` / `..._MCP`），语义独立，不要合并。
+> - **2026-12-30 旧 triage note（历史）**：this is a time-bound backlog snapshot, not an automatically current issue tracker. The config-coverage, small-duplicate helper, and English beginner-guide work in `feat/config-hygiene` addressed selected hygiene items; remaining duplicate/stale-doc findings are recorded in `docs/STATUS_ZH.md` §7. Do not close unrelated GF items solely because this snapshot is old.
 
 ## Before you start
 
@@ -18,6 +24,8 @@ See [CONTRIBUTING.md](../CONTRIBUTING.md) for the pre-PR gate list and [GETTING_
 ---
 
 ## GF-1 · Translate one core doc to English ⭐ Easy
+
+**Status (2026-12-31):** 部分完成 —— `docs/BEGINNER_GUIDE_EN.md` 已存在；`docs/ARCHITECTURE_ZH.md` 仍只有中文版，可认领。
 
 **Why:** The README is bilingual but most deep docs are Chinese; this is the main barrier for non-Chinese contributors and users.
 **Where:** Pick the Chinese beginner guide or the Chinese architecture doc under `docs/`; write an accurate English counterpart in the same directory, keeping all `path:line` references and commands. Register it in `docs/README.md`.
@@ -43,11 +51,15 @@ See [CONTRIBUTING.md](../CONTRIBUTING.md) for the pre-PR gate list and [GETTING_
 
 ## GF-5 · Coverage measurement for the offline suite ⭐⭐ Medium
 
+**Status (2026-12-31): 已解决，无需认领** —— `scripts/coverage-gate.py`、`tests/coverage-baseline.json` 与 CI `coverage-ratchet` job 已落地（docs/ROADMAP_ZH.md 记本机 macOS 实测 80.42% / 基线 80.0%）。
+
 **Why:** 350+ offline test scripts exist, but the project has **no coverage number** — a key engineering gap in `docs/HEALTH_AUDIT_2026-12-28.md`.
 **Where:** `scripts/` + `.github/workflows/ci.yml`. Propose a zero-runtime-dependency or single-CI-leg approach (e.g. `coverage` with `COVERAGE_PROCESS_START` + subprocess sitecustomize) that measures `src/agent_stack` across `tests/run-local.py` child processes.
 **Acceptance:** Reproducible command outputs a coverage percentage on macOS and Ubuntu; CI step reports without failing the matrix; doc updated in `docs/TESTING-INVENTORY.md`.
 
 ## GF-6 · Split one god function ⭐⭐ Medium–Hard
+
+**Status (2026-12-31): 已失效（按原判据）** —— `scripts/hygiene.py --summary` 当前报告 0 处复杂度热点、0 个上帝模块；原文的 139 处 ≥40 复杂度与 6 个 >3000 行模块已收敛。若仍想做重构，请以 hygiene 的实时输出另开条目。
 
 **Why:** `scripts/hygiene.py --summary` reports 139 complexity hotspots (≥40 cyclomatic complexity) and 6 modules >3000 lines. Top target: `src/agent_stack/agents/session.py::_run_inner` (complexity 253, 728 lines).
 **Where:** Choose one of the Top 3 reported in `complexity_hotspots.top`; extract cohesive pure helpers with unit tests, preserving exact behavior.

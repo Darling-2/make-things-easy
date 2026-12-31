@@ -613,6 +613,16 @@ driver/extras，缺失明确失败不伪造、不静默回退）。逐项：
 
 收敛后 hygiene 仍显示 `small_dups 10`，是因为榜单按 Top 10 展示，原 10 组被移出后，排名靠后的候选（如 `_atomic_json`、`_clean`、时间戳/目录 helper）进入榜单；这不是原 6 组未处理。
 
+**small_dups 续批（2026-12-31）**：再收敛 3 组，均落在既有层且无新增顶层模块——
+
+| 原重复组 | 收敛位置 | 行为保留点 |
+|---|---|---|
+| `quad_intervention._atomic_json` / `quad_unit_archive._atomic_json`（及同对 `_node_dir`） | 复用 `flow/quad_unit_archive.py`（该模块 docstring 本就声明供干预/升级/契约共用；`quad_intervention` 直接导入，测试 `patch.object(QI, "_atomic_json")` 仍生效） | 写入口径不变：`indent=2, sort_keys=True, trailing_newline=True` |
+| `gateways/external/trigger_ledger._clean` / `gateways/message/denial_ledger._clean` | `ports/obslog.py::redact_truncate(value, limit=300)`，两处 `_clean = redact_truncate` 别名（两处各自的 `_MAX_FIELD_CHARS = 300` 一并删除） | 仍先 `redact` 再按字符数截断，默认上限 300 不变 |
+| `flow/evolution._now_ts` / `flow/skill_curator._ts` | `ports/clock.py::now_ts(now=None)`（时间端口是"时间唯一入口"，两处 `from ... import now_ts as _旧名`） | 显式 `now` 优先、否则 `time.time()`，返回 `float` |
+
+榜单补位到 `outbound_webhook` 双 `__init__`、`acceptance._ledger_path`/`amendment_ledger._path`、`enums` 双 `values`、`api_agent_guard._unsandboxed_opt_in`/`mcp._unsandboxed_opt_in` 等；其中最后一对读的是**不同环境开关**（`AGENT_STACK_ALLOW_UNSANDBOXED_SHELL` vs `..._MCP`），属语义独立，不按重复合并。其余 4 组保留原因同上节。
+
 **stale docs 处置**：hygiene 的 stale 判定基于“文档引用代码的最后提交晚于文档提交”，是时间启发式，不是链接失效或内容错误证明。本轮逐条核对，不把历史快照强行重写：
 
 | 文档 | 本轮结论 |

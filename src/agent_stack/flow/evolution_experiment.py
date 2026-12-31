@@ -43,7 +43,33 @@ from __future__ import annotations
 __all__ = [
     "METRICS", "normalize_experiment", "derive_experiment",
     "metric_value", "evaluate", "experiment_quality",
+    "cop_window", "l0_lock_ok",
 ]
+
+
+def cop_window(topic_rows: list[dict]) -> dict:
+    """窗口级 CoP 聚合：cop_tokens = sum(tokens) / max(1, passed_topics)。"""
+    rows = [r for r in (topic_rows or []) if isinstance(r, dict)]
+    total = 0
+    for r in rows:
+        v = r.get("tokens")
+        if isinstance(v, (int, float)) and not isinstance(v, bool) and v > 0:
+            total += int(v)
+    passed = sum(1 for r in rows if r.get("delivered_ok") is True)
+    return {"topics": len(rows), "passed_topics": passed,
+            "total_attempt_tokens": total,
+            "cop_tokens": round(total / max(1, passed), 2)}
+
+
+def l0_lock_ok(prop: dict, *, max_paths: int = 2) -> tuple[bool, str]:
+    """系统不变式提案的 L0 稀疏锁：单条最多触及 2 条路径，超限拒止。"""
+    touched = [str(p).strip() for p in (prop or {}).get("touched_paths") or []
+               if str(p or "").strip()]
+    if len(touched) > max_paths:
+        return False, (f"系统不变式提案触及 {len(touched)} 条路径"
+                       f"（L0>{max_paths}）：一次只锁一条不变式，"
+                       "拆分成多个提案")
+    return True, ""
 
 def _success_rate(m: dict):
     w = m.get("window_recent") or {}

@@ -632,6 +632,7 @@ FIX_GUIDES: dict[str, str] = {
     "bare_sleep": "编排与业务路径禁止用裸 time.sleep 等待状态或掩盖竞态，请改用锁/事件同步或通过 ports.clock 注入",
     "excuse_baseline_grew": "不要往 EXCUSE_BASELINE 里加条目：借口注释全仓零容忍",
     "sleep_baseline_grew": "不要往 SLEEP_BASELINE 里加条目：新模块一律零容忍",
+    "benchmark_leak": "自治/进化/校准模块与 20 题里程碑评测集物理隔离：删掉该引用（评测集只允许 eval/ 与其 CLI 入口触碰）",
     "comment_debt": "先删；确需保留的语义挪进断言/单行 docstring/ADR，只留 noqa 与 https:// 链接",
     "docstring_debt": "docstring 收成单行说明，其余挪进文档或删除",
     "comment_debt_stale": "同步下调 config/comment-baseline.json 对应条目（只许降）",
@@ -650,12 +651,44 @@ def _with_guide(prob: dict) -> dict:
     return prob
 
 
+_BENCHMARK_LEAK_TOKEN = "equal-budget-pilot"
+_LEAK_SCAN_RELPREFIX = "src/agent_stack/flow/"
+
+
+def _leak_scan_target(rel: str) -> bool:
+    """泄漏扫描只盯自治回路模块：autonomy*/evolution*/lessons/calibration/gate_candidates。"""
+    if not rel.startswith(_LEAK_SCAN_RELPREFIX):
+        return False
+    stem = Path(rel).stem
+    return (stem in {"lessons", "calibration", "gate_candidates"}
+            or stem.startswith("autonomy")
+            or stem.startswith("evolution"))
+
+
+def check_benchmark_leakage(p: Path, src: str) -> list[dict]:
+    """基准物理铁幕：自治回路模块出现评测集代号 equal-budget-pilot 即红，无豁免。"""
+    try:
+        rel = p.resolve().relative_to(Path(STACK).resolve()).as_posix()
+    except ValueError:  # noqa: swallow（仓库外文件不在泄漏扫描范围，跳过即可）
+        return []
+    if not _leak_scan_target(rel):
+        return []
+    out = []
+    for i, line in enumerate(src.splitlines(), 1):
+        if _BENCHMARK_LEAK_TOKEN in line:
+            out.append({"file": str(p), "line": i, "kind": "benchmark_leak",
+                        "msg": "自治回路模块出现评测集代号 "
+                               f"{_BENCHMARK_LEAK_TOKEN}——评测集泄漏进自主改进闭环"})
+    return out
+
+
 def check_file(p: Path) -> list[dict]:
     """单文件全量检查（语法/未定义/吞异常/左移规则），msg 统一带修复指引。"""
     out = check_syntax(p)
     out += check_undefined(p)
     out += check_swallowed(p)
     src = p.read_text(encoding="utf-8", errors="replace")
+    out += check_benchmark_leakage(p, src)
     try:
         tree = ast.parse(src)
     except SyntaxError:  # noqa: swallow（语法错已由 check_syntax 独立报出，这里跳过即可）

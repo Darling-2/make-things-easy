@@ -641,8 +641,8 @@ def _micro_planning(ctx: QuadContext, u: QuadUnit) -> tuple[str, str]:
         ctx.hooks.resolve("_record_forced_reject")(ctx, u, "C1", verdict)
         return ctx.hooks.resolve("_reject")(ctx, ctx.store.load(u.unit_id), "C1",
                        QuadPhase.MICRO_PLANNING.value, verdict)
-    problems = QD.micro_problems(plan, tasks)
-    warnings = QD.micro_warnings(plan, tasks)
+    problems = QD.micro_problems(plan, tasks, goal=str(u.goal or ""))
+    warnings = QD.micro_warnings(plan, tasks, goal=str(u.goal or ""))
     if warnings:
         _write_json(node / "phase1_warnings.json", {"warnings": warnings})
         ctx.store.append_event(u.unit_id, {

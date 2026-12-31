@@ -35,6 +35,37 @@ def _project_paused(ctx: QuadContext, topic, *, control_state: str) -> None:
                          total_units=total)
 
 
+def _topic_lesson_tick(ctx, topic: str, outcome: str) -> None:
+    """终态按配额触发教训提炼（autonomy.lessons_every_n_topics，默认每 8 个 1 次）。"""
+    try:
+        from agent_stack.flow import lessons as LS
+        if not LS.lessons_enabled():
+            return
+        from agent_stack.flow.autonomy_state import load_state, _save
+        from agent_stack.runtime.paths import life_dir
+        st = load_state()
+        n = int(st.get("topic_lessons_seen") or 0) + 1
+        st["topic_lessons_seen"] = n
+        try:
+            from agent_stack import limits as L
+            every = int(L.get("autonomy.lessons_every_n_topics", 8) or 0)
+        except Exception:  # noqa: BLE001 # noqa: swallow（面板读不到按默认配额）
+            every = 8
+        _save(st)
+        if every <= 0 or (n - 1) % every != 0:
+            return
+        kind = "landed" if outcome == "succeeded" else "failed"
+        LS.distill(ctx.topics, topic, kind=kind, life_dir=life_dir(),
+                   attempts=1)
+    except Exception as exc:  # noqa: BLE001 # noqa: swallow（教训提炼失败不影响关单投影）
+        try:
+            ctx.store.append_event(ctx.root_id, {
+                "event": "topic.lesson.tick_failed",
+                "why": f"{type(exc).__name__}: {exc}"[:160]})
+        except Exception:  # noqa: BLE001 # noqa: swallow（事件兜底失败静默，教训本就是锦上添花）
+            pass
+
+
 def _project_topic(ctx: QuadContext) -> None:
     topic = ctx.topics.load(ctx.topic)
     if topic.phase in TERMINAL_PHASES:
@@ -82,6 +113,7 @@ def _project_topic(ctx: QuadContext) -> None:
             ctx.store.append_event(ctx.root_id, {
                 "event": "delivery.finalize_failed",
                 "why": f"{type(exc).__name__}: {exc}"[:240]})
+        _topic_lesson_tick(ctx, ctx.topic, outcome)
 
 
 def _validate_unit_graph(units: list[QuadUnit], by_id: dict[str, QuadUnit]) -> None:

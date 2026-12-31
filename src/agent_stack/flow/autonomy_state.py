@@ -45,6 +45,8 @@ def _blank() -> dict:
             "landed_total": 0, "landed_by_origin": {}, "landed_by_source": {},
             "landed_rounds": 0, "landed_last": {},
             "knowledge_hits": {},
+            "bounties": [], "bounty_picks": 0, "bounty_used": 0,
+            "topic_lessons_seen": 0,
             "metrics_snapshot": {}}
 def load_state() -> dict:
     d = _state().read(STATE_NAME, None)

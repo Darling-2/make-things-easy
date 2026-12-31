@@ -423,7 +423,15 @@ def _merge_findings(findings: list[Finding], scopes: list[dict], *,
     problems = _scope_problem_lines(scopes, findings)
     proposals = _scope_proposal_blocks(scopes, findings)
     benefits = _uniq([f.expected_benefit for f in good], cap=12)
-    risks = _uniq([r for f in good for r in f.risks], cap=80)
+    gaps: list[str] = []
+    for scope, f in zip(scopes, findings):
+        title = str((scope or {}).get("title") or "").strip() or "未命名分片"
+        if f is None:
+            gaps.append(f"BLOCKED/INCONCLUSIVE: {title}（分片超时/异常/无产出）")
+            continue
+        if not (f.problem or f.evidence or f.proposal or f.risks):
+            gaps.append(f"BLOCKED/INCONCLUSIVE: {title}（空壳返回，未完成）")
+    risks = _uniq([r for f in good for r in f.risks] + gaps, cap=80)
     alts = _uniq([a for f in good for a in f.alternatives], cap=60)
     paths = _uniq([p for f in good for p in f.touched_paths], cap=80)
     evidence = _uniq([e for f in good for e in f.evidence], cap=120)

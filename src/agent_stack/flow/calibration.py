@@ -48,6 +48,7 @@ from contextlib import contextmanager
 from pathlib import Path
 
 __all__ = ["DEFAULTS", "BOUNDS", "MIN_N", "current", "tune", "rollback",
+           "preview_tune",
            "state_path", "status", "reconciliation_summary",
            "decomposition_review", "append_weight_suggestions",
            "render_decomposition_review"]
@@ -398,6 +399,81 @@ def _rework_adjust(values: dict, overall: dict,
     return changes, reasons
 
 
+def _replay_split(rows: list[dict], threshold: float) -> list[dict]:
+    """按委派阈值重放行归属：predicted_net>=threshold 进 split 组，缺字段保原 shape。"""
+    out: list[dict] = []
+    for r in rows:
+        net = r.get("predicted_net")
+        if isinstance(net, (int, float)) and not isinstance(net, bool):
+            if float(net) >= threshold:
+                out.append(r)
+            continue
+        if str(r.get("shape") or "").strip().lower() in _SPLIT_SHAPES:
+            out.append(r)
+    return out
+
+
+def _group_econ(group: list[dict]) -> dict:
+    """组内经济投影：每成功成本与成功率（无成功记 None）；token 口径同 _shape_group_stats。"""
+    ok = sum(1 for r in group if _is_success(r))
+    cost = 0
+    for r in group:
+        try:
+            cost += (float(r.get("tokens_in") or 0)
+                     + float(r.get("tokens_out") or 0)) \
+                or float(r.get("actual_tokens") or 0)
+        except (TypeError, ValueError):  # noqa: swallow（脏 token 行按 0 计，预演不因单行坏数据崩）
+            continue
+    return {"rows": len(group), "success": ok,
+            "cost_per_success": round(cost / ok, 2) if ok else None,
+            "success_rate": round(ok / len(group), 4) if group else None}
+
+
+def preview_tune(rows: list[dict], candidate_values: dict | None = None, *,
+                 current_values: dict | None = None) -> dict:
+    """调前 0-Token 离线预演：候选阈值重放委派分组，成本恶化超限或净收益不显著即拒止。"""
+    cur = {k: _clamp(k, (current_values or {}).get(k, DEFAULTS[k]))
+           for k in DEFAULTS}
+    cand = dict(cur)
+    for k, v in (candidate_values or {}).items():
+        if k in DEFAULTS:
+            cand[k] = _clamp(k, v)
+    rows = [r for r in (rows or []) if isinstance(r, dict)]
+    baseline = _group_econ(_replay_split(rows, cur["delegation_net_threshold"]))
+    after = _group_econ(_replay_split(rows, cand["delegation_net_threshold"]))
+    out = {"ok": True, "why": "预演通过", "baseline": baseline,
+           "candidate": after}
+    if baseline["success"] == 0 or after["success"] == 0:
+        out["why"] = "预演无成功样本信号，放行"
+        return out
+    b_cost = baseline["cost_per_success"]
+    n_cost = after["cost_per_success"]
+    if not b_cost or not n_cost:
+        out["why"] = "预演无成本信号（行未计量 token），按成功率判定"
+        if (baseline["success_rate"] is not None
+                and after["success_rate"] is not None
+                and baseline["success_rate"] - after["success_rate"]
+                > _SIGNAL):
+            out["ok"] = False
+            out["why"] = "预演成功率下降超阈值且无成本信号可比，拒止"
+        return out
+    ratio = n_cost / b_cost
+    out["cost_ratio"] = round(ratio, 4)
+    if ratio > _MAX_COST_RATIO:
+        out["ok"] = False
+        out["why"] = (f"预演每成功成本恶化 {ratio:.2f}x（>"
+                      f"{_MAX_COST_RATIO}）：候选阈值把贵失败卷进委派组")
+        return out
+    if (baseline["success_rate"] is not None
+            and after["success_rate"] is not None
+            and baseline["success_rate"] - after["success_rate"] > _SIGNAL
+            and after["cost_per_success"] >= baseline["cost_per_success"]):
+        out["ok"] = False
+        out["why"] = (f"预演成功率下降超 {_SIGNAL:.0%} 且每成功成本未降，"
+                      "净收益不显著")
+    return out
+
+
 def tune(rows: list[dict], *, path: Path | None = None,
          min_n: int = MIN_N, now: float | None = None) -> dict:
     """按账本证据有界调阈。返回 {changed, values, changes, reason,...}。
@@ -450,6 +526,15 @@ def tune(rows: list[dict], *, path: Path | None = None,
         rw_changes, rw_reasons = _rework_adjust(values, overall, min_n)
         changes.update(rw_changes)
         reasons.extend(rw_reasons)
+        if changes:
+            preview = preview_tune(rows, values,
+                                   current_values=dict(state["values"]))
+            if not preview.get("ok"):
+                return {"changed": False,
+                        "values": dict(state["values"]), "changes": {},
+                        "reason": f"调前预演拒止：{preview.get('why')}",
+                        "preview": preview, "stats": stats,
+                        "version": state["version"], "state_note": note}
         entry = {"kind": "tune", "at": int(now_ts),
                  "fingerprint": fp, "changes": changes,
                  "reason": "；".join(reasons), "stats": stats,

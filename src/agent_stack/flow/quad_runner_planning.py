@@ -1062,6 +1062,9 @@ def _task_prompt(ctx: QuadContext, u: QuadUnit, role: str, task: dict,
             guidance=guidance, visibility=visibility, recalled=recalled,
             brief=brief, brief_path=brief_path, upstream=upstream,
             time_budget_s=time_budget_s, dead_attempt=dead_attempt)
+    if role == "executor":
+        prompt += ("\n\n架构取舍与方案决策请记录到决策日志（decision_journal）"
+                   "或交接摘要的 decisions/risks 字段；源码里不堆砌解释性注释。")
     _emit_task_prompt_event(ctx, u, task, role, mode, prompt, pack)
     return prompt
 

@@ -404,6 +404,39 @@ def _verification_mutation_pass(store: TopicStore, topic: str) -> int:
         return 0
 
 
+def _verification_proof_gate(store: TopicStore, project: str,
+                             prev_topic: str) -> str | None:
+    """派下一版前的反空洞自证门禁：验证技能必须过 prove_skill（含 mutation）。"""
+    from agent_stack.flow import verify_skill as VS
+    skills_root = Path(store.dir(prev_topic)) / "workspace" / VS.ROOT_DIR
+    if not skills_root.is_dir():
+        return None
+    try:
+        skills = [d for d in sorted(skills_root.iterdir())
+                  if d.is_dir() and VS.validate_skill(d).get("ok")]
+    except OSError:  # noqa: swallow（技能目录读不到按无技能处理，覆盖率棘轮仍在）
+        return None
+    if not skills:
+        return None
+    failures = []
+    for d in skills:
+        proof = VS.prove_skill(d, strict=True)
+        VS.write_proof_receipt(d, proof)
+        if not proof.get("ok"):
+            failures.append({"skill": d.name,
+                             "issues": list(proof.get("issues") or [])[:3]})
+    if failures:
+        store.append_event(project, {
+            "event": "project.improvement.proof_failed",
+            "topic": prev_topic, "failures": failures,
+            "note": "验证技能自证未过（含反空洞 mutation）：拒绝派下一版"})
+        return ("验证技能自证未过："
+                + "；".join(f"{f['skill']}（{'; '.join(f['issues'])}）"
+                            for f in failures)[:200]
+                + "（修复技能或 Feature Map 后再推进）")
+    return None
+
+
 def schedule_next(store: TopicStore, project: str, prev_topic: str, *,
                   log=None) -> dict:
     """为项目创建下一个迭代 Topic（幂等）。"""
@@ -424,6 +457,9 @@ def schedule_next(store: TopicStore, project: str, prev_topic: str, *,
     plateau = _verification_plateau_stop(store, project, its, prev_topic, data)
     if plateau:
         return plateau
+    proof_skip = _verification_proof_gate(store, project, prev_topic)
+    if proof_skip:
+        return {"skipped": proof_skip}
     cur_mut = _verification_mutation_pass(store, prev_topic)
     next_idx = latest_idx + 1
     version = f"v{next_idx}"

@@ -164,12 +164,44 @@ def _increment_seed() -> tuple[str, str, str, str] | None:
     return None
 
 
-def _pick_seed(store: TopicStore, st: dict) -> tuple[str, str, str, str]:
-    """选一个探索方向。返回 `(seed, 来源, proposal_id, 用掉的失败 topic)`。
+BOUNTY_QUOTA = 0.7
 
-    优先级：进化账本评分最高的合格提案 > 增量探索 > 失败模式 >
-    轮换的默认方向（评分含来源战绩，管理者证据型提案天然占优）。
-    提议带着证据，比默认方向具体得多；默认方向是"没有具体线索时看什么"。
+
+def _bounty_seed(st: dict) -> tuple[str, str, str, str] | None:
+    """70/30 悬赏配额：bounty 消费占比未达 0.7 且池非空时优先定向调研。"""
+    pool = [b for b in (st.get("bounties") or []) if isinstance(b, dict)
+            and str(b.get("fingerprint") or "").strip()]
+    if not pool:
+        return None
+    picks = int(st.get("bounty_picks") or 0)
+    used = int(st.get("bounty_used") or 0)
+    if used / max(1, picks) >= BOUNTY_QUOTA:
+        return None
+    b = pool[0]
+    fp = str(b.get("fingerprint"))
+    seed = (
+        f"「悬赏」缺陷指纹 {fp} 已在 {b.get('topics')} 个主题重复出现 "
+        f"{b.get('count')} 次。定向调研它的根因与确定性拦截方案：先读失败 "
+        "transcript 与 attempts 账本，再提出可自动检查的修复；"
+        "重复表面现象没有价值。")
+    return seed, "bounty", "", ""
+
+
+def _pick_seed(store: TopicStore, st: dict) -> tuple[str, str, str, str]:
+    """选一个探索方向；每次选择计入 70/30 悬赏配额记账。"""
+    seed = _pick_seed_core(store, st)
+    st["bounty_picks"] = int(st.get("bounty_picks") or 0) + 1
+    if seed is not None and seed[1] == "bounty":
+        st["bounty_used"] = int(st.get("bounty_used") or 0) + 1
+        picked_fp = str(seed[0]).split("缺陷指纹 ", 1)[-1].split(" ", 1)[0]
+        st["bounties"] = [b for b in (st.get("bounties") or [])
+                          if isinstance(b, dict)
+                          and str(b.get("fingerprint") or "") != picked_fp]
+    return seed
+
+
+def _pick_seed_core(store: TopicStore, st: dict) -> tuple[str, str, str, str]:
+    """选一个探索方向：70% 悬赏配额内定向调研 > 评分最高提案 > 增量 > 失败 > 轮换。
 
     **每条失败只当一次种子**（第 4 个返回值会落进 `st["failure_seed"]`）。
     原来这里每次都取 `failed[-1]`，而 FAILED 是一条不会自己消失的账：
@@ -179,6 +211,9 @@ def _pick_seed(store: TopicStore, st: dict) -> tuple[str, str, str, str]:
     退休它，而不是把它当成永久的作业。
     """
     _sync_proposals(st)
+    bounty = _bounty_seed(st)
+    if bounty is not None:
+        return bounty
     EV = _evolution()
     try:
         from agent_stack.flow import autonomy_roles as _AR

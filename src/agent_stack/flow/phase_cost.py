@@ -76,6 +76,32 @@ def summarize(topic_dir) -> dict:
     }
 
 
+def cop_summary(topic_dir) -> dict:
+    """单 Topic CoP 核算：total_attempt_tokens 与 delivered_ok（对账行 completed 才算）。"""
+    report = summarize(topic_dir)
+    delivered_ok = False
+    path = Path(topic_dir) / "attempts.jsonl"
+    if path.is_file():
+        for raw in path.read_text(encoding="utf-8",
+                                   errors="replace").splitlines():
+            raw = raw.strip()
+            if not raw:
+                continue
+            try:
+                row = json.loads(raw)
+            except ValueError:  # noqa: swallow（坏行跳过，对账判定不受单行脏数据影响）
+                continue
+            if (isinstance(row, dict)
+                    and row.get("record_kind") == "reconciliation"
+                    and str(row.get("outcome") or "").strip().lower()
+                    == "completed"):
+                delivered_ok = True
+                break
+    return {"schema": "cop_summary_v1",
+            "total_attempt_tokens": report["total_tokens"],
+            "delivered_ok": delivered_ok}
+
+
 def format_report(report: dict) -> str:
     rows = [(b, report["buckets"][b]) for b in BUCKETS]
     lines = ["阶段成本（token；0 且 measured_rows=0 表示未计量，不冒充 0 消耗）",
@@ -90,4 +116,4 @@ def format_report(report: dict) -> str:
     return "\n".join(lines)
 
 
-__all__ = ["SCHEMA", "BUCKETS", "summarize", "format_report"]
+__all__ = ["SCHEMA", "BUCKETS", "summarize", "cop_summary", "format_report"]

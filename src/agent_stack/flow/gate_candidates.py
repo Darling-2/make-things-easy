@@ -166,6 +166,32 @@ def decide(candidate_id, decision, *, by="", note="", life_dir=None) -> dict | N
     return updated
 
 
+def verify_candidate(candidate, *, fault_samples=None, live_samples=None,
+                     detector=None, life_dir=None) -> dict:
+    """静态规则候选验真：正例必拦 + 存量 0 误报，结果以 verified 字段入队。"""
+    cand = candidate if isinstance(candidate, dict) else {}
+    token = str(cand.get("fingerprint") or "").strip() \
+        or str(cand.get("target") or "").strip()
+
+    def _default_hit(text: str) -> bool:
+        return bool(token) and token in str(text)
+
+    hit = detector if callable(detector) else _default_hit
+    faults = [str(s) for s in (fault_samples or []) if str(s).strip()]
+    lives = [str(s) for s in (live_samples or []) if str(s).strip()]
+    missed = [s[:80] for s in faults if not hit(s)]
+    false_pos = [s[:80] for s in lives if hit(s)]
+    verified = {"schema": "gate_candidate_verify_v1",
+                "ok": bool(faults or lives) and not missed and not false_pos,
+                "fault_samples": len(faults), "live_samples": len(lives),
+                "missed": missed[:3], "false_positives": false_pos[:3]}
+    if not faults and not lives:
+        verified["why"] = "无样本可验真（需至少 1 条故障样本或存量样本）"
+    if cand.get("id") and any(faults or lives):
+        record_candidate({**cand, "verified": verified}, life_dir=life_dir)
+    return verified
+
+
 def format_table(rows) -> str:
     items = [r for r in (rows or []) if isinstance(r, dict)]
     if not items:
@@ -248,4 +274,4 @@ def scan_repeated_defects(topics_dir=None, *, min_count=2, life_dir=None,
 
 __all__ = ["SCHEMA", "QUEUE_FILE", "KINDS", "STATUSES", "queue_path",
            "make_candidate", "record_candidate", "load_candidates", "decide",
-           "format_table", "scan_repeated_defects"]
+           "format_table", "scan_repeated_defects", "verify_candidate"]

@@ -283,7 +283,7 @@ def _apply_exploration_replan(ctx: QuadContext, u: QuadUnit, node: Path,
         new_tasks = _Q_quad_runner_planning._tasks(new_plan)
     except Exception as exc:
         raise QuadInfra(f"探索后重规划 task DAG 不成立：{exc}") from exc
-    problems = QD.micro_problems(new_plan, new_tasks)
+    problems = QD.micro_problems(new_plan, new_tasks, goal=str(u.goal or ""))
     if problems:
         raise QuadInfra("探索后重规划契约未过：" + "；".join(problems[:6]))
     _write_json(node / "phase1_plan.pre_replan.json", plan)

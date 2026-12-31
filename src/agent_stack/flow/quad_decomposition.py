@@ -784,13 +784,9 @@ def _independence_pairs(tasks: list[dict]) -> list[tuple[str, str]]:
     return pairs
 
 
-def _micro_restate_issues(plan: dict, soft: list[str]) -> None:
-    """意图复述（restate）软提示：缺复述/空白/照抄原句只告警，不打回。
-
-    来自「先让 Agent 用自己的话复述目标与成功判据」的意图对齐实践：
-    planner 在规划前先复述，C1 检查者对照任务书核对；确定性层只给
-    软提示（旧计划/legacy fixture 无此字段仍可运行）。
-    """
+def _micro_restate_issues(plan: dict, soft: list[str], *, goal: str = "",
+                          bad: list[str] | None = None) -> None:
+    """意图复述（restate）软提示；例外是照抄硬闸：去空白标点后逐字相同进 bad。"""
     restate = plan.get("restate")
     if not isinstance(restate, dict):
         soft.append("C1 计划缺 restate 目标复述（软提示）：先用自己的话写清 "
@@ -800,6 +796,12 @@ def _micro_restate_issues(plan: dict, soft: list[str]) -> None:
     if len(goal_text) < 8:
         soft.append("restate.goal 为空或太短（软提示）：用自己的话复述要达成的结果，"
                     "不是照抄 goal 原句")
+    raw_goal = re.sub(r"[\s\W_]+", "", str(goal or ""), flags=re.UNICODE)
+    raw_restate = re.sub(r"[\s\W_]+", "", goal_text, flags=re.UNICODE)
+    if raw_goal and len(raw_goal) >= 20 and raw_restate == raw_goal \
+            and bad is not None:
+        bad.append("restate.goal 与原始目标逐字相同（in-your-own-words 硬闸）："
+                   "请用自己的话拆解真实意图与成功判据，不要照抄 goal 原句")
     if not _text(restate.get("success")):
         soft.append("restate.success 为空（软提示）：写清怎样算成功/可观察的验收判据")
     gaps = restate.get("gaps")
@@ -807,11 +809,12 @@ def _micro_restate_issues(plan: dict, soft: list[str]) -> None:
         soft.append("restate.gaps 应为字符串列表（软提示）")
 
 
-def _micro_header_issues(plan: dict, bad: list[str], soft: list[str]) -> None:
+def _micro_header_issues(plan: dict, bad: list[str], soft: list[str],
+                         *, goal: str = "") -> None:
     size = len(json.dumps(plan, ensure_ascii=False, sort_keys=True))
     if size > MAX_PLAN_JSON:
         soft.append(f"C1 计划 JSON 超过 {MAX_PLAN_JSON} 字符（当前 {size}）；建议长材料放文件")
-    _micro_restate_issues(plan, soft)
+    _micro_restate_issues(plan, soft, goal=goal, bad=bad)
     if "verify_timeout_s" not in plan:
         return
     raw_timeout = plan.get("verify_timeout_s")
@@ -986,7 +989,14 @@ def _micro_analysis(plan: dict, tasks: list[dict]) -> tuple[list[str], list[str]
         return [], []
     bad: list[str] = []
     soft: list[str] = []
-    _micro_header_issues(plan, bad, soft)
+def _micro_analysis(plan: dict, tasks: list[dict], *,
+                    goal: str = "") -> tuple[list[str], list[str]]:
+    """C1 计划的硬问题与软提示（warnings）。`goal` 是原始目标，供 restate 照抄闸对照。"""
+    if not micro_schema_active(plan):
+        return [], []
+    bad: list[str] = []
+    soft: list[str] = []
+    _micro_header_issues(plan, bad, soft, goal=goal)
     by_id = {task["id"]: task for task in tasks}
     for task in tasks:
         _micro_task_issues(task, bad, soft)
@@ -996,17 +1006,19 @@ def _micro_analysis(plan: dict, tasks: list[dict]) -> tuple[list[str], list[str]
 
 
 def micro_problems(plan: dict, tasks: list[dict], *,
+                   goal: str = "",
                    warnings: list[str] | None = None) -> list[str]:
     """C1 计划的结构硬契约；官僚字段与长度上限进入 warnings 不打回。"""
-    bad, soft = _micro_analysis(plan, tasks)
+    bad, soft = _micro_analysis(plan, tasks, goal=goal)
     if warnings is not None:
         warnings.extend(soft)
     return bad
 
 
-def micro_warnings(plan: dict, tasks: list[dict]) -> list[str]:
+def micro_warnings(plan: dict, tasks: list[dict], *,
+                   goal: str = "") -> list[str]:
     """C1 计划的软提示（字段长度、缺失理由等），仅记录日志。"""
-    _bad, soft = _micro_analysis(plan, tasks)
+    _bad, soft = _micro_analysis(plan, tasks, goal=goal)
     return soft
 
 

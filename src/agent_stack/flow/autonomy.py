@@ -425,13 +425,10 @@ def _manager_raw_index(rep: dict) -> dict:
     return raw_by_problem
 
 
-def _manager_normalize_findings(findings, raw_by_problem: dict, AR) -> list:
-    """把 manager findings 与原始报告对齐补齐后归一化为提议。
-
-    模型若给了 alternatives/touched_paths/risks/evidence/
-    new_dimensions/effort/where，在这里按 problem 对回补齐，不让影响面
-    在入队前被抹掉；补不到的由 completeness 显式标注缺失。
-    """
+def _manager_normalize_findings(findings, raw_by_problem: dict, AR,
+                                log=None) -> list:
+    """manager findings 对齐补齐后归一化；系统不变式级提议受 L0<=2 稀疏锁。"""
+    _log = log or (lambda m: None)
     raw: list = []
     for f in findings:
         d = f.to_dict()
@@ -449,6 +446,11 @@ def _manager_normalize_findings(findings, raw_by_problem: dict, AR) -> list:
         d.setdefault("analyzer", "model")
         p = AR.normalize_proposal(d, origin_kind="internal", author="manager")
         if p:
+            from agent_stack.flow.evolution_experiment import l0_lock_ok
+            ok, why = l0_lock_ok(p)
+            if not ok:
+                _log(f"  ! 系统不变式提案被 L0 锁拒止：{why}")
+                continue
             raw.append(p)
     return raw
 
@@ -464,6 +466,71 @@ def _manager_calibrate(store: TopicStore, log) -> dict:
     except Exception as exc:  # noqa: BLE001  # noqa: swallow（校准失败不阻断体检，阈值保持上次值）
         log(f"  ! 校准调阈失败：{type(exc).__name__}: {exc}")
     return calibration
+
+
+def push_bounty(fingerprint: str, *, count: int = 0, topics: int = 0,
+                note: str = "", source: str = "manager") -> bool:
+    """把高频失败指纹写入自治种子池（Manager 定向悬赏，幂等去重）。"""
+    fp = str(fingerprint or "").strip()
+    if not fp:
+        return False
+    try:
+        st = load_state()
+        pool = [b for b in (st.get("bounties") or [])
+                if isinstance(b, dict)
+                and str(b.get("fingerprint") or "") != fp]
+        pool.append({"fingerprint": fp[:120],
+                     "count": max(0, int(count or 0)),
+                     "topics": max(0, int(topics or 0)),
+                     "note": str(note or "")[:200],
+                     "source": str(source or "manager"),
+                     "created_at": now()})
+        st["bounties"] = pool[-20:]
+        _save(st)
+        return True
+    except Exception:  # noqa: BLE001 # noqa: swallow（种子池写失败只少一条悬赏，不挡体检）
+        return False
+
+
+def _sync_bounties_from_defects(store: TopicStore, log) -> list[str]:
+    """体检时把高频重复失败指纹转成 bounty 悬赏种子（最多 3 条）。"""
+    try:
+        from agent_stack.flow import gate_candidates as GC
+        rows = GC.scan_repeated_defects(min_count=2, apply=False)
+    except Exception as exc:  # noqa: BLE001 # noqa: swallow（指纹扫描失败本轮不出悬赏）
+        log(f"  ! 悬赏指纹扫描失败：{type(exc).__name__}: {exc}")
+        return []
+    pushed = []
+    for row in sorted(rows, key=lambda r: -int(r.get("topic_count") or 0))[:3]:
+        fp = str(row.get("fingerprint") or "")
+        if push_bounty(fp, topics=int(row.get("topic_count") or 0),
+                       source="manager"):
+            pushed.append(fp)
+    if pushed:
+        log(f"  · 悬赏种子：{len(pushed)} 条高频失败指纹入池")
+    return pushed
+
+
+def _knowledge_prune_tick(log) -> list[dict]:
+    """知识库零贡献条目可见时，触发技能归档清理提案（只提议，不删除）。"""
+    try:
+        from agent_stack.flow import skill_curator as SC
+        from agent_stack.flow.autonomy_knowledge import _knowledge_health
+        st = load_state()
+        health = _knowledge_health(st)
+        never = list(health.get("never_examples") or [])
+        if not never:
+            return []
+        proposals = SC.curate(proposer="knowledge-prune")
+        _log_row({"kind": "knowledge_prune", "never_hit": len(never),
+                  "proposals": len(proposals)})
+        if proposals:
+            log(f"  · 知识库零贡献 {len(never)} 条：技能归档提案 "
+                f"{len(proposals)} 条（待人审）")
+        return proposals
+    except Exception as exc:  # noqa: BLE001 # noqa: swallow（清理提案失败不影响体检）
+        log(f"  ! 技能归档提案失败：{type(exc).__name__}: {exc}")
+        return []
 
 
 def manager_tick(store: TopicStore, *, log=None) -> dict:
@@ -486,9 +553,11 @@ def manager_tick(store: TopicStore, *, log=None) -> dict:
         ("attempts", "failure_modes", "checker_disagreements",
          "tokens_per_attempt", "code", "window_recent", "window_prior")}
     raw_by_problem = _manager_raw_index(rep)
-    raw = _manager_normalize_findings(findings, raw_by_problem, AR)
+    raw = _manager_normalize_findings(findings, raw_by_problem, AR, log=log)
     added = _enqueue_proposals(st, raw + internal)
     calibration = _manager_calibrate(store, log)
+    bounties = _sync_bounties_from_defects(store, log)
+    knowledge_prune = _knowledge_prune_tick(log)
     st["last_manager_at"] = now()
     _save(st)
     _log_row({"kind": "manager", "origin_kind": "internal",
@@ -496,6 +565,8 @@ def manager_tick(store: TopicStore, *, log=None) -> dict:
               "problems": len(rep.get("problems") or []),
               "proposals": len(added),
               "internal_metric_proposals": len(internal),
+              "bounties": len(bounties),
+              "knowledge_prune": len(knowledge_prune),
               "attempts": metrics.get("attempts"),
               "model": rep.get("_model", ""),
               "parse_error": rep.get("parse_error", "")})
@@ -504,6 +575,8 @@ def manager_tick(store: TopicStore, *, log=None) -> dict:
             "verdict": rep.get("verdict"),
             "problems": rep.get("problems") or [],
             "proposals": added, "metrics": metrics,
+            "bounties": bounties,
+            "knowledge_prune": len(knowledge_prune),
             "model": rep.get("_model", ""),
             "calibration": {k: calibration.get(k) for k in
                             ("changed", "reason", "values", "evaluation")},

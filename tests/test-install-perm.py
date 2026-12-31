@@ -13,7 +13,7 @@
   · apt → `priv-exec apt-install`（唯一特权入口，包名形状 + 危险包 denylist
            + 动手前先记回滚命令）
 
-这个测试**只走拒绝路径**，绝不真的装包：所有断言都要求 rc≠0 或在 dry-run 阶段
+这个测试**只走拒绝路径**，不真的装包：所有断言都要求 rc≠0 或在 dry-run 阶段
 就被挡下。真装真卸的验证在实现时手工做过（tree / python3-pip）。
 """
 from __future__ import annotations

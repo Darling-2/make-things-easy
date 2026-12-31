@@ -7,7 +7,7 @@
 > docscheck 豁免表放行。本文于 2026-12-22 从**代码已实现的口径**
 > （模块 docstring、钉死常量、函数语义与单测）重建落仓，豁免随之删除。
 >
-> 本文**不是**原始协议的复刻：不声称原始措辞、原始日期、作者或假设
+> 本文为原始协议的重建稿：不复刻原始措辞、原始日期、作者或假设
 > 陈述；只写代码里有消费者的条款（R2/R3/R4/R5/R6/R8.3）。代码未
 > 引用的编号（如 R1、R7、R8 其余小节、Part II）**不重建、不猜测**——
 > 需要时找回原始协议再补，不得从本文反推原文存在过什么。
@@ -110,7 +110,7 @@ runs.jsonl 复算；MAST 标注只解释分子中真缺陷占比，不改变分�
 
 次指标：first_pass 率（经典链收割口径 = 无 `topic.retried`
 事件；Q1 口径 = closed 且 F1 轮数 ≤1——两口径按臂实现如实
-区分，不假装统一）、pass^k（题×臂组内前 k 个 run 全 closed）、
+区分，不做强行统一）、pass^k（题×臂组内前 k 个 run 全 closed）、
 单位交付 token、缺陷捕获层级分布（root / checking /
 merged_verify 三段，计数含未交付 run 的缺陷引用，未知 source
 落 other 不静默丢账）。
@@ -126,7 +126,7 @@ MAST 标注：只标注已交付 run（R4 分母）；双标注 + 仲裁
 （两名标注者各标一遍，组级模式集合一致性 + Cohen kappa，
 分歧单列供仲裁）。已知未决冲突：`eval_paper` 头部
 MAST_PATTERNS 表与 `mast_annotate` 官方 codebook 表编号-名称
-不一致，两表统一前各按各的表校验——本文不仲裁、不假装已统一，
+不一致，两表统一前各按各的表校验——本文不仲裁、不视为已统一，
 发布前须人工校准（见 `scripts/mast_annotate.py` docstring）。
 
 ## R5 统计方案（钉死参数）
@@ -158,7 +158,7 @@ MAST_PATTERNS 表与 `mast_annotate` 官方 codebook 表编号-名称
   不删除）；Q1 live 另有 wall/tool_calls 帽，同为 censored
   入账。live 不接受「不限/靠 limits 默认」。
 - 失败不重跑：每个 run 一次机会，工具不做重试；run-matrix
-  断点续跑只补没跑过的格，已跑过的格哪怕失败绝不重试；单格
+  断点续跑只补没跑过的格，已跑过的格哪怕失败也不重试；单格
   崩溃记缺、不炸矩阵。
 - 运行数据只追加 runs.jsonl（append-only），collect/report
   只读；重标覆盖取最后一段（MAST 标注同纪律）。

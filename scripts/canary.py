@@ -58,7 +58,7 @@ def _dash_token() -> str:
 
 #: 依赖 Linux 专属隔离（bwrap/tmpfs）的金丝雀项：非 Linux 上无法用同一套
 #: 断言复现（与 tests/run-local.py 的 PLATFORM_SKIP 同口径）。跳过行带
-#: skipped=True、按“不通过也不失败”记账——绝不把平台缺口伪装成绿的通过数，
+#: skipped=True、按“不通过也不失败”记账——不把平台缺口伪装成绿的通过数，
 #: 也不把它当退化。
 PLATFORM_SKIP = {
     "invariants": "依赖 Linux 沙箱隔离（bwrap/tmpfs）与 POSIX 命令",

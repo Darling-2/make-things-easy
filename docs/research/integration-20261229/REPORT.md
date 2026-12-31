@@ -30,7 +30,7 @@
 
 - **规范基线**：官方最新发布 v1.0.1（协议协商 Major.Minor=`1.0`）；发现路径 `/.well-known/agent-card.json`；Agent Card 必填 8 项（name/description/supportedInterfaces/version/capabilities/defaultInputModes/defaultOutputModes/skills）；v1.0.1 方法为 PascalCase（`SendMessage`/`SendStreamingMessage`/`GetTask`/`ListTasks`/`CancelTask`/`SubscribeToTask`/push config CRUD），状态枚举 `TASK_STATE_*`；push 至少一次、接收端 2xx + taskId 校验 + 幂等 + 凭据校验；生产必须 HTTPS/TLS 且每请求认证/授权。v0.2.1 旧路径 `/.well-known/agent.json`、斜杠方法名、小写 state、`kind` 判别 SSE。
 - **已实现**：`agent_card.py:65` 路径正确；gateway 401 提供 card、437+ `_agent_card` 在缺 description/url 时诚实 503；card security 声明一致性检查；`a2a_client.py` 客户端支持 fetch card、skill 预检、`message/send`、`message/stream` SSE、`tasks/get`、push config 嵌入、OAuth2 clientCredentials、https/loopback 凭据硬线、同 origin、不跟随重定向、云元数据 host 硬拒；`a2a_push.py` 接收旧形状 push 并做归一化/哈希幂等/账本；`swarm/doctor` 有 A2A/OAuth 面。
-- **缺口**：card 不满足 v1.0 必填面（无 `supportedInterfaces`/`capabilities`/`defaultInputModes`/`defaultOutputModes`/`skills`），`security` vs `securityRequirements` 不兼容；无 A2A 服务端任务入口；客户端仅 v0.2 wire profile、无 cancel/resubscribe/list/push config CRUD；`input-required/auth-required` 被当终态而非 interrupted；push receiver 不认 `statusUpdate`/`artifactUpdate`，不校验 taskId 归属白名单与 `authentication` 凭据；OAuth 仅 clientCredentials + secret_basic，缺 PKCE/device code/authorizationCode/PRM，gateway 无 TLS 与 JWT 验证（依赖反代/声明）。
+- **缺口**：card 不满足 v1.0 必填面（无 `supportedInterfaces`/`capabilities`/`defaultInputModes`/`defaultOutputModes`/`skills`），`security` vs `securityRequirements` 不兼容；无 A2A 服务端任务入口；客户端仅 v0.2 wire profile、无 cancel/resubscribe/list/push config CRUD；`input-required/auth-required` 被当终态，未识别为 interrupted；push receiver 不认 `statusUpdate`/`artifactUpdate`，不校验 taskId 归属白名单与 `authentication` 凭据；OAuth 仅 clientCredentials + secret_basic，缺 PKCE/device code/authorizationCode/PRM，gateway 无 TLS 与 JWT 验证（依赖反代/声明）。
 
 ### 3.2 MCP / HTTP Agent 边界（S5–S10）
 
@@ -58,7 +58,7 @@
 ### 4.1 设计目标与原则
 
 - **离线可重复**：仅用标准库 `http.server`/`urllib`/`hmac` + 仓库现有模块，在临时 `AGENT_STACK_HOME`/`AGENT_STACK_TOPICS` 下运行；不联网、不读真实 `~/topics`、不改仓库文件、不依赖外部 Python 包。
-- **跨组件链路而非单测复刻**：覆盖 gateway HTTP 路由 + triggers 归一化/签名 + A2A client + A2A push receiver + outbox 状态机，弥补现有单测各自用 monkeypatch/假对象、未串到真实 gateway server 的空隙。
+- **跨组件链路（未靠单测复刻）**：覆盖 gateway HTTP 路由 + triggers 归一化/签名 + A2A client + A2A push receiver + outbox 状态机，弥补现有单测各自用 monkeypatch/假对象、未串到真实 gateway server 的空隙。
 - **协议边界显式断言**：对“诚实缺口”也写断言（如无 description/url 时 card 503、card 不冒充未实现能力、A2A 未声明 skill 联网前拒绝、push 无 token 401、同事件重放 duplicate），避免未来实现漂移时静默变坏。
 - **不污染生产状态**：所有账本路径、limits 文件、triggers 配置均在临时目录；退出清理；不启动 systemd/后台常驻进程。
 

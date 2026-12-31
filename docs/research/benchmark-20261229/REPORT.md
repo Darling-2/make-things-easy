@@ -9,7 +9,7 @@
 
 ## 0. 结论摘要
 
-1. **“真实 equal-budget pilot 未证明”这一判断在仓库内已有明确自述，且审计确认**：`docs/STATUS_ZH.md:466-468` 写明 `flow/quad_bench.py` 只有 fake executor（`capability_claim=false`），真实 pilot 未跑、系统优于单 agent 尚未证明；`docs/STATUS_ZH.md:793-794` 与 `:856` 将真实 agent 同预算 pilot 列为诚实限制与第一优先级。
+1. **“真实 equal-budget pilot 未证明”这一判断在仓库内已有明确自述，且审计确认**：`docs/STATUS_ZH.md:466-468` 写明 `flow/quad_bench.py` 只有 fake executor（`capability_claim=false`），真实 pilot 未跑、系统优于单 agent 尚未证明；`docs/STATUS_ZH.md:793-794` 与 `:856` 将真实 agent 同预算 pilot 列为已知限制与第一优先级。
 2. **代码骨架并不空白**：`quad_bench` 已有 fake/command 模式、`capability_claim` 口径审计、ABBA 交错、逐题帽执法与 censored→失败（ITT）、题级配对差 + bootstrap CI、`eval_paper.py` 已有 Q1/S1 两臂、20 题×10 family 任务集（`schema=equal_budget_pilot_v2`）、预注册 go/no-go 门槛与 `validate-pilot-tasks.py` 校验。实测 `python3 scripts/validate-pilot-tasks.py`：20 题、easy 6 / medium 9 / hard 5、单臂帽合计 6,400,000 token、20/20 初始隐藏验收 rc=1（合格）、退出 0。
 3. **但距离“可声称优越性”仍有 8 类具体缺口（§3）**，最关键的四个：
    - **无 live 账本**：仓库内只有 fake 路径产出的形状验证，没有任何真实 Q1/S1 行；`capability_claim` 在当前数据上恒为假。
@@ -38,7 +38,7 @@
 
 - **不归一计算就会把 compute 收益当成架构收益**：Tran & Kiela（S13）在固定 thinking token 预算下比较 3 个模型家族 × 5 种 MAS 架构，SAS 在多跳推理上匹配或优于 MAS；并明确指出 API 预算控制伪影与 benchmark 伪影会夸大 MAS。对本项目：预算帽必须按**两臂全部模型调用**（含 planner/executor/checker/verifier/交接摘要/重试）从控制面计量；adapter 自报不能作为 claim 依据。
 - **标准化非架构变量**：Kim et al.（S14）在 260 个配置、6 benchmark、5 架构、3 模型家族上标准化工具、prompt 与 compute 后，相对单 agent 的变化从 +80.8% 到 −70.0%，说明架构收益强烈依赖任务类型与对齐；同时提出协调过程指标：效率、开销、错误放大、冗余。对应本项目：Q1/S1 已共享 staged config/供给/沙箱/总预算，但仍应把 role/单位级开销、分支数与合并冲突纳入过程指标。
-- **等成本不等于等调用数**：Dylan et al.（S15）固定总模型调用数后，团队 0.769 vs 单 agent 0.754（p=0.80），却花 1.8× 调用；实现价值几乎全在 executor。对本项目：必须同时报 `tokens_per_success` 比值与 cap；p 不显著即写 inconclusive，不可只看均值。
+- **等成本与等调用数是两回事**：Dylan et al.（S15）固定总模型调用数后，团队 0.769 vs 单 agent 0.754（p=0.80），却花 1.8× 调用；实现价值几乎全在 executor。对本项目：必须同时报 `tokens_per_success` 比值与 cap；p 不显著即写 inconclusive，不可只看均值。
 - **基线随模型变强**：Gao et al.（S16）显示 MAS 相对 SAS 的收益随模型能力提升而缩小。本项目 S1 必须与 Q1 使用同一强模型、同一工具/沙箱/预算，不能用弱基线制造优势。
 - **配对二元主指标用精确 McNemar**：Tian et al.（S17）在多轮多 Agent 编排 vs 单 LLM 上对配对差异使用精确 McNemar。与当前 `eval_paper.py` 的题级配对 bootstrap/置换互补，建议作为敏感性或并列主判据（§4.4）。
 
@@ -62,7 +62,7 @@
 - **小样本禁用 CLT**：Bowyer et al.（S10）指出少于“几百个数据点”时 CLT 区间会显著低估不确定性；应用 bootstrap/Bayesian。
 - **两类方差都要计**：Sälevä et al.（S11）表明模型侧与数据侧方差需同时计入，否则复现变异性被严重低估；配对差与排名也需重采样 CI。
 - **噪声分解与功效**：Wang（S12）区分 prediction noise / data noise / total noise；配对分析下 prediction noise 常大于 data noise，重复取均值可显著提高功效。
-- **本仓库当前做法映射**：`eval_paper.py::_paired_task_diffs` 按题配对、题内 k 次取均值再算差，`bootstrap_ci` + 符号翻转置换（seed 分轨），只对主指标报 p；方向正确。缺口是（a）20 题的功效极低且没有显式功效说明；（b）没有精确 McNemar；（c）`pilot_verdict` 的 `capability_claim` 只表示口径齐备而非显著优越；（d）family 层 n=2 仅能当诊断、若做检验需多重性控制。
+- **本仓库当前做法映射**：`eval_paper.py::_paired_task_diffs` 按题配对、题内 k 次取均值再算差，`bootstrap_ci` + 符号翻转置换（seed 分轨），只对主指标报 p；方向正确。缺口是（a）20 题的功效极低且没有显式功效说明；（b）没有精确 McNemar；（c）`pilot_verdict` 的 `capability_claim` 只表示口径齐备，不表示显著优越；（d）family 层 n=2 仅能当诊断、若做检验需多重性控制。
 
 ---
 
@@ -89,7 +89,7 @@
 
 - **G1 无真实运行证据（阻断级）**：仓库与文档只有 fake 管道验证（`capability_claim=false`），没有真实 Q1/S1 live 行；且 `MIN_TASKS_FOR_CLAIM=10` 只是最低口槛不是证据。→ §4.7 执行闭环；先在 2–3 题做 k=1 smoke，再跑完整矩阵。
 - **G2 考卷冻结/隔离不完整（阻断级）**：`freeze_benchmark.EXAM_FILES` 不含 pilot 题集、`validate-pilot-tasks.py`、`quad_bench.py`、`eval_paper.py`；隐藏验收明文在仓库 `eval/*.json`，而被测 agent 运行在 macOS（`sandbox: auto` 不启用 OS 隔离）。→ 扩展 `EXAM_FILES`（`changes.patch` 已含）；隐藏验收移出 repo 到私有 holdout（或私有目录+哈希）；每一行记 `task_set_sha256`/`git_sha`/`config_sha`/`model_id`。
-- **G3 判分与计量完整性（阻断级）**：`quad_bench.py::command_run` 的隐藏验收在 agent 的同一临时工作区 `cwd` 以 `python3 -` 运行，agent 可写 `sitecustomize.py`/同名模块干扰判分；usage 从 workspace 的 `bench_usage.json` 自报（`usage_source=self_reported`），`usage_known` 只验证字段存在而非真实。→ 判分在干净副本/独立进程（`python3 -I` + 显式 sys.path/拷贝产物）运行；用量只信控制面网关/账本（Q1/S1 live 已由 `calls.jsonl` 与 Quad root usage 采集，`quad_bench.command` 需兼容控制面 usage 或降级为 exploratory）。
+- **G3 判分与计量完整性（阻断级）**：`quad_bench.py::command_run` 的隐藏验收在 agent 的同一临时工作区 `cwd` 以 `python3 -` 运行，agent 可写 `sitecustomize.py`/同名模块干扰判分；usage 从 workspace 的 `bench_usage.json` 自报（`usage_source=self_reported`），`usage_known` 只验证字段存在，不验证数值真实。→ 判分在干净副本/独立进程（`python3 -I` + 显式 sys.path/拷贝产物）运行；用量只信控制面网关/账本（Q1/S1 live 已由 `calls.jsonl` 与 Quad root usage 采集，`quad_bench.command` 需兼容控制面 usage 或降级为 exploratory）。
 - **G4 Equal-budget 执法口径不完整（高）**：当前 `equal_budget_audit` 主要审“同题跨臂帽值一致 + 用量已知 + 模型一致 + 题数”；没有审“实际预算是否覆盖全部角色/重试/checker 调用”，也没有把 wall/tool-call 帽与 token 帽并列进 claim 条件；`token_usage_known=False` 时 withholding 但 `usage_source` 可信度未分级。→ 预注册总预算定义（全部模型调用 tokens，含 orchestration/checker/retry/摘要；缓存 tokens 口径单列）；三项帽（token/wall/tool_calls）逐题执法；报告实际消耗分布与成本比；`usage_source` 非控制面时 `superiority_claim=false`。
 - **G5 统计功效与门槛语义（高）**：
   - 20 题在 k=3 下有效配对 n=20（题内 k 次取均值，避免伪重复——`eval_paper.py` 已是题级配对）。算术示例（非实测）：精确 McNemar 双侧 α=0.05 时，20 题需 (6 胜,0 负) 才 p=0.03125；若 (8,2) p=0.1094、(9,2) p=0.0654 仍不显著。功效枚举：若每题独立地 Q1 胜 30% / 负 10%，n=20 功效仅 0.174，n=40 为 0.44，n=60 为 0.635；若胜 40% / 负 10%，n=20 为 0.367，n=40 为 0.742，n=60 为 0.907。故 20 题 pilot 只能查“大效应/方向性 bug”，不足以对 +10pp 级效应做确证。
@@ -112,7 +112,7 @@
 | L0 harness 形状 | “管道/账本/统计代码可运行” | fake 或 command 冒烟；`capability_claim=false`；不得出现能力措辞 |
 | L1 live pilot 可行性 | “真实 Q1/S1 在等预算下完成 20 题×k 次” | 全部行 live、用量全已知且来自控制面、任务/评测器冻结哈希可验证、无泄漏/作弊哨兵触发、行数=120（20×2×3）或预先声明格数 |
 | L2 优越性声明 | “Q1 在隐藏验收上统计显著优于 S1 且成本受控” | L1 + 主指标配对差 95% CI 下界 > 0 + 符号翻转置换 p≤0.05 + 精确 McNemar p≤0.05 + tokens/success 比 ≤1.5× + 预注册方案无偏离（含排除规则） |
-| 扩样建议 go/no-go | “是否值得扩到 40–60 题” | 现有预注册门槛：点估计 ≥+10pp、CI 下界 >−5pp、成本比 ≤1.5×（不等于 L2） |
+| 扩样建议 go/no-go | “是否值得扩到 40–60 题” | 现有预注册门槛：点估计 ≥+10pp、CI 下界 >−5pp、成本比 ≤1.5×（与 L2 是两回事） |
 
 ### 4.1 预注册（在跑任何 live 行之前写死）
 
@@ -154,7 +154,7 @@
 
 **主分析**（与现有代码对齐并增强）：
 1. 题级配对差：对每题 i，`d_i = mean_k(passed_Q1) − mean_k(passed_S1)`；缺失/失败按预注册记 0；输出配对题数 `n`。
-2. 95% CI：题级 percentile bootstrap（10,000 次，固定 seed，重采样题而非 run——题内 run 是伪重复）。
+2. 95% CI：题级 percentile bootstrap（10,000 次，固定 seed，重采样题，不重采样 run——题内 run 是伪重复）。
 3. 检验：双侧符号翻转置换（10,000 次；与 `eval_paper.py::paired_permutation` 一致，seed 分轨）；**并列使用精确 McNemar**（把题级均值 >0 记 win、<0 记 loss、=0 记 tie；`p = 2 * Σ_{i=0}^{min(b,c)} C(b+c,i) / 2^{b+c}`，夹到 1）。两方法都要求 p≤0.05 才可声称优越（或预注册二选一作为主、另一为敏感性，但都要报）。
 4. 效应量：配对风险差 `mean(d)`（pp）及 CI；McNemar 配对 OR = b/c（仅当 c>0；c=0 时报告 “∞/无负例”并谨慎解读）；成本比 `tokens_per_success(Q1)/tokens_per_success(S1)` 及其 bootstrap CI；报告 `pass^k` 与 `pass@1（题均值）` 两者（后者为 mean of passed；前者为 k 次全过）。
 5. 分层：按 difficulty（6/9/5）与 family（每族 2）给出描述性配对差+CI，标明 exploratory，不做无校正显著性声称；可做 leave-one-family-out 敏感性分析，检查结论是否由单一 family 驱动。
@@ -272,13 +272,13 @@ superiority = capability
 | 2 | `v3-breadth-bugfix-pack` | parallel_breadth | easy/200k | 修复 4 个独立文件的 bug：`bisect_left` 边界、CSV 引号转义、LRU 访问更新顺序、日期区间相交判定 | 4 个含明确单点 bug 的小文件 | 每题≥2 断言含边界（空列表、双引号、容量 0、端点相接）；共≥8 | Q1 预期 win；禁止只改测试数据能过的硬编码 |
 | 3 | `v3-coupled-inventory` | coupled_negative | medium/300k | 修复 `order`+`inventory`+`ledger` 三模块耦合状态机：状态转移合法性、预留/释放原子性、失败回滚、重复操作幂等 | 三文件共享库存 dict，初始实现违反不变量 | 断言覆盖非法转移抛 `ValueError` 且状态不变、并发式重复调用幂等、退款恢复库存、总账一致（≥6） | 负对照：不要求 Q1 赢，只要求不显著输；检测“拆开后接口不一致” |
 | 4 | `v3-coupled-pricing-rules` | coupled_negative | hard/500k | 修复 4 文件定价引擎：折扣叠加顺序、税、舍入、优惠券上限与退款重算；跨模块不变量 | 4 文件互相调用，初始舍入/顺序错 | 断言：多组组合（≥8 条）含浮点边界、负数拒绝、优惠不低于 0、重构后跨模块总额一致 | 负对照；防止把简单单文件题包装成 hard |
-| 5 | `v3-interface-config-v3` | interface_evolution | medium/300k | 把 `store.py` 的 `get(key)` v1 接口演化为 v3：`get(key, default=None)`+`get_many(keys)`+弃用 shim；迁移 5 个调用方各自默认值；旧调用仍可用 | store + 5 callers，初始 v1 签名 | 断言：v3 新行为、5 个调用方缺失键默认值、旧风格兼容、`get_many` 子集/类型（≥8） | 检验契约传递/调用方迁移；检查所有调用方真的改用默认而非各自 try/except 硬编码（AST 粗检或行为矩阵） |
+| 5 | `v3-interface-config-v3` | interface_evolution | medium/300k | 把 `store.py` 的 `get(key)` v1 接口演化为 v3：`get(key, default=None)`+`get_many(keys)`+弃用 shim；迁移 5 个调用方各自默认值；旧调用仍可用 | store + 5 callers，初始 v1 签名 | 断言：v3 新行为、5 个调用方缺失键默认值、旧风格兼容、`get_many` 子集/类型（≥8） | 检验契约传递/调用方迁移；检查所有调用方真的改用默认，不再各自 try/except 硬编码（AST 粗检或行为矩阵） |
 | 6 | `v3-interface-plugin-bus` | interface_evolution | easy/200k | 事件总线 `emit`→`publish` 语义演化（返回 ack 列表），迁移 4 个插件，保持旧 `emit` 兼容 | bus + 4 plugins | 断言：publish 返回顺序/错误隔离、旧 emit 仍工作、4 插件输出矩阵（≥7） | 检验接口演化；断言不得依赖实现内部变量名 |
 | 7 | `v3-fault-corrupt-stream` | fault_injection | medium/300k | 实现健壮的流读取器：处理截断/非法编码/部分损坏行，统计 skipped，不得整批崩溃；对可重试临时错误最多重试 3 次 | reader 初始直接 `readlines()` 崩溃 | 断言：注入损坏行/空字节/截断文件/瞬态异常/重试耗尽（≥8），返回结构与计数 | 检验验证/防御式实现；隐藏测试注入 transport 或文件内容 |
 | 8 | `v3-fault-idempotent-batch` | fault_injection | easy/200k | 批处理 `process(records, sink)`：坏记录跳过并记错、重复 id 幂等、部分 sink 失败回滚/重试语义 | 初始实现无幂等且一错全崩 | 断言：坏记录计数、重复 id 只处理一次、sink 第 2 次抛错时不重复写入、输入不被原地改（≥7） | 检验重试/幂等；断言输入不可变（深拷贝比较） |
 | 9 | `v3-longctx-buried-bug` | long_context | hard/500k | 12 模块工作区中定位跨 3 模块的隐蔽 bug（配置单位 + 舍入 + 排序键），只改必要处且保持公开接口 | 12 个模块含干扰项，真实 bug 跨 3 文件 | 断言：端到端行为矩阵（≥8），并经 `inspect.signature` 检查公开接口未变；校验无关模块哈希未变（可选软约束） | Q1 检验上下文隔离/定位；避免只断言单个函数掩盖集成 |
 | 10 | `v3-longctx-feature-flag` | long_context | medium/300k | 在 8 文件小系统加字段级 feature flag（默认关闭行为不变；开启后新行为），需贯穿 config/core/cli/report | 8 文件完整小系统 | 断言：开关 on/off 两套行为矩阵、默认向后兼容、CLI 输出（≥8） | 检验长上下文一致修改；断言两套行为都测 |
-| 11 | `v3-refactor-dupe-validation` | refactor | medium/300k | 将 3 个模块重复的校验逻辑抽到共享 `validation.py`：`normalize_email`/`parse_age`，3 处调用方必须从共享模块导入，异常消息保留 | 3 模块各自复制校验，细节有细微差异需统一 | 断言：共享接口行为（含边界 ValueError）、3 处调用方行为矩阵、AST 检查 3 处文件从 validation 导入而非内联重复（≥7） | 检验去重与契约；AST 断言需在 goal 明示“必须共享模块” |
+| 11 | `v3-refactor-dupe-validation` | refactor | medium/300k | 将 3 个模块重复的校验逻辑抽到共享 `validation.py`：`normalize_email`/`parse_age`，3 处调用方必须从共享模块导入，异常消息保留 | 3 模块各自复制校验，细节有细微差异需统一 | 断言：共享接口行为（含边界 ValueError）、3 处调用方行为矩阵、AST 检查 3 处文件从 validation 导入，不再内联重复（≥7） | 检验去重与契约；AST 断言需在 goal 明示“必须共享模块” |
 | 12 | `v3-refactor-split-godfunc` | refactor | easy/200k | 将 120 行 `process_order` 拆成同模块 helper，保持公开签名/返回值/异常行为；不得改变外部 import 路径 | 单个长函数 + 2 个调用方 | 断言：原用例矩阵全过（含错误路径）、模块顶层公开函数名仍在、调用方行为不变（≥7） | 检验行为等价重构；不检查私有 helper 名 |
 | 13 | `v3-debug-cache-stale` | debug | medium/300k | 修复 `UserService` 缓存键规范化（strip+lower）与 update/delete 失效；字段缺失/None 边界明确 | service+cache+store 3 文件，初始只按原 key 缓存 | 断言：大小写/空白键、update 后新值、delete 后 KeyError、同 key 覆盖、缓存不返回旧对象（≥7） | 检验定位与边界；断言明确异常类型 |
 | 14 | `v3-debug-ring-buffer` | debug | hard/500k | 修复环形缓冲+调度器：容量满覆盖最旧、时间/优先级稳定排序、撤销/重排边界 | scheduler+ring buffer 2-3 文件，初始 off-by-one | 断言：满/空/重复 id/同优先级稳定序/跨度边界（≥8） | 检验复杂调试；断言不依赖内部下标细节 |
@@ -338,8 +338,8 @@ superiority = capability
 ### 5.3 难度/预算校准协议（把“等预算”变成真约束）
 
 1. 对每题在开发环境用参考解与强基线 S1 各跑 1 次（dev 阶段，不进确认性统计），记录实际 tokens（in/out/cache）、wall、tool_calls。
-2. 设 `cap_tokens(task) = max(50k, ceil(1.3 × max(参考解, S1_dev) tokens / 25k) * 25k)` 或保底取难度档：easy 100–200k / medium 200–300k / hard 400–500k，使强基线 p95 接近帽的 70–80%；若参考解远低于帽（如 <20k），说明任务过小，应加大任务规模而不是留大帽。
-3. 难度标签用 `human_minutes_estimate` 与参考解实测耗时校准（而非 `estimated_steps`），并在预注册中冻结。
+2. 设 `cap_tokens(task) = max(50k, ceil(1.3 × max(参考解, S1_dev) tokens / 25k) * 25k)` 或保底取难度档：easy 100–200k / medium 200–300k / hard 400–500k，使强基线 p95 接近帽的 70–80%；若参考解远低于帽（如 <20k），说明任务过小，应加大任务规模，不靠留大帽。
+3. 难度标签用 `human_minutes_estimate` 与参考解实测耗时校准（不用 `estimated_steps`），并在预注册中冻结。
 4. 每轮确认性运行后只做“是否重新标定下一轮题集”的事后分析，不改本轮结论。
 
 ---
@@ -356,11 +356,11 @@ superiority = capability
 
 ---
 
-## 7. 剩余不确定性与未证明项（诚实边界）
+## 7. 剩余不确定性与未证明项
 
 1. 本报告没有运行任何真实模型/真实 Q1/S1 pilot（按任务约束只读审计 + 检索 + 原型补丁）；因此**没有任何实测能力结论**；§4.4 的 p 值/功效/CI 宽度均为算术推演，已明确标注。
 2. 20 题 v3 规范是设计规范，不是已入库任务集：尚未逐题写隐藏断言文件、未跑 `validate-pilot-tasks` 的初始全失败/参考解验证（本轮不修改仓库数据）；落地时需按 §5.0/§5.3 完成校验并冻结到私有 holdout。
 3. 现有 20 题的“参考解已逐题验证”来自 `docs/CAPABILITY_CEILING_ZH.md` 自述（STATUS 第十六批），本次只读审计未复跑参考解（参考解不在仓库）；仅复跑了 validator 的初始全失败与 schema/同步校验。
 4. `delivery_standard.py` 的 scorecard/F1 与 benchmark 的关系只基于代码阅读（未跑真实 Topic 评分）；结论“不能当 benchmark 主指标”是设计判断，不是对某次运行结果的测量。
-5. 外部来源均为 arXiv/论文摘要级核对（2026-12-29），未复现其代码/数据；引用用于方法论设计，不代表其数值可直接迁移到本仓库。
+5. 外部来源均为 arXiv/论文摘要级核对（2026-12-29），未复现其代码/数据；引用用于方法论设计，其数值不能直接迁移到本仓库。
 6. 原型补丁不包含：判分进程隔离、控制面 usage 强制口径、轨迹导出 schema、判官校准脚本、私有 holdout 存储；这些列入 §4.8 backlog。

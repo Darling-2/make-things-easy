@@ -249,7 +249,7 @@ def sent_task_registry_path(path: Path | str | None = None) -> Path:
 def load_sent_tasks(path: Path | str | None = None) -> dict:
     """读本机已发 taskId 归属账本；损坏/不存在按空账本处理。
 
-    账本只存 URL、创建时间和凭据哈希，绝不存 push token 明文。
+    账本只存 URL、创建时间和凭据哈希，不存 push token 明文。
     """
     target = sent_task_registry_path(path)
     data = _read_json_object(target)

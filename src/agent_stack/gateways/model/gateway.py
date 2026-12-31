@@ -50,7 +50,7 @@ EMPTY_MARK = f"{ERR} EMPTY"
 #: 截断标记：finish_reason=length，输出被 max_tokens 切断（可能带半截正文）。
 #: 这是**预算问题不是模型故障**：上层先有界升档重试（core.token_budget
 #: .escalate），升无可升才换候选，且不给模型设冷却——把预算不足记成
-#: 模型能力不行，会把一圈健康模型逐个打进冷却。半截正文绝不放行：
+#: 模型能力不行，会把一圈健康模型逐个打进冷却。半截正文不放行：
 #: 截断的 JSON/裁决被当完整结果往下传，比报错危险得多。
 TRUNCATED_MARK = f"{ERR} TRUNCATED"
 
@@ -516,7 +516,7 @@ def _stop_reason() -> str:
 #: 的职责就是 429 休息/退避，错误串带 cool= 交上层候选链换人，
 #: 直连重试会绕开休息语义（既有钉住行为）。400/404 等参数/模型类
 #: 错误直连同模型大概率同错，不重试。EMPTY/TRUNCATED/BAD_BODY 是
-#: 已产生 usage 的响应，重试等于重复花额度，绝不重试。
+#: 已产生 usage 的响应，重试等于重复花额度，不重试。
 _MAGPIE_FAILOVER_HTTP = frozenset({401, 403, 500, 502, 503, 504})
 #: 连接类失败（请求根本没到网关，无 usage）：URLError/连接被拒/DNS。
 #: TimeoutError 不在此列——超时可能上游已处理并计费，重试有重复
@@ -628,7 +628,7 @@ class Gateway:
                 and _magpie_failover_worthy(out)):
             # 供给 failover 第二档：探活时选了 external、请求时网关
             # 鉴权被拒/5xx/连不上 → 直连重试一次（prefer_external 的
-            # builtin 本就是保底；external_only 绝不回退——那正是
+            # builtin 本就是保底；external_only 不回退——那正是
             # 「密钥不许落本机」的语义）。结算口径：重试是**新的一次
             # attempt**，走 direct post 的全部闸（付费/rateplan/
             # attempt 预算 take()），账本两行（magpie 失败行 +

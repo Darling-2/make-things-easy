@@ -1,7 +1,7 @@
 [Unit]
 Description=agent-stack 自主探索驱动器（管理者体检 + 探索者调研 + 检查者评估 → 立项）
 Documentation=file://%h/agent-stack/docs/ARCHITECTURE_ZH.md
-# 为什么它是**独立单元**而不是 flow 循环里的一段：
+# 为什么它是**独立单元**、不在 flow 循环里：
 #   1. 一次探索要起 2~3 个会话、跑几分钟。塞进 flow 的 tick 会让 P0 在这
 #      几分钟里排不上队——"人优先"当场失效。
 #   2. 自主必须能**单独关掉**。`systemctl --user stop agent-autonomy` 就是

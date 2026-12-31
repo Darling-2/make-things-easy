@@ -96,7 +96,7 @@ def _copy_write_set_files(wt: Path, write_set: list[str],
         src = wt / rel_path
         try:
             src.resolve().relative_to(wt.resolve())
-        except (OSError, ValueError):  # noqa: swallow（单个链接目标不可解析时跳过，绝不复制逃逸文件）
+        except (OSError, ValueError):  # noqa: swallow（单个链接目标不可解析时跳过，不复制逃逸文件）
             continue
         if src.is_file() and not src.is_symlink() and src.stat().st_nlink == 1:
             _copy_file(src, archive / "files" / rel_path)

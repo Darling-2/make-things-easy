@@ -128,7 +128,7 @@ conda run -n make-things-easy python docs/research/prompt-eval-20261229/eval/rep
 
 live 模式**不改路由、不改 frozen、不写运行态**，只是"拿同一份提示词去测一个模型"。
 注意 `LLM.complete_json` 返回解析后的 dict（坏 JSON 会按生产逻辑重试），落盘 `response`
-是规范化 JSON 文本而非逐字原文。
+是规范化 JSON 文本，不是逐字原文。
 本次**未跑 live**（无凭据、不烧预算），所以"提示词改动是否真的提升召回率"仍是未验证项。
 
 ## 6. 局限

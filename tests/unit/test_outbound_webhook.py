@@ -829,7 +829,7 @@ def main() -> int:
             check("解析到受限地址应在建立连接前拒绝", False)
         except W.WebhookSSRFBlocked:
             check("解析到受限地址应在建立连接前拒绝", True)
-        check("被拒地址绝不建立 TCP 连接", targets == [], str(targets))
+        check("被拒地址不建立 TCP 连接", targets == [], str(targets))
 
     run("SSRF 拒绝在连接前发生且零连接", t_pin_blocked_no_connect)
 

@@ -224,7 +224,7 @@ def promote(store, bb_root, parent_name: str, ws, *, depth_cap: int,
     entry = entries.get(uid)
     if entry is None:
         return False, "ws_not_in_roster"
-    # 重入幂等：该单元已有在途/已提交 intent → 续做或返回，绝不建第二个子容器
+    # 重入幂等：该单元已有在途/已提交 intent → 续做或返回，不建第二个子容器
     handled, existing_child = _reuse_existing_intent(store, bb_root, uid)
     if handled:
         return True, existing_child

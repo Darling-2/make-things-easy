@@ -30,7 +30,7 @@ from agent_stack.flow.unit_tasks import (plan_parallelism,
 TREE_SCHEMA = "decomposition_v2"
 MICRO_SCHEMA = "micro_plan_v2"
 
-#: 子 Unit 的工作性质。kind 不是阶段，而是“这一块交付什么”。
+#: 子 Unit 的工作性质：kind 描述“这一块交付什么”，阶段另由 phase 表示。
 CHILD_KINDS = frozenset({
     "discover",     # 调研 / 侦察 / 对比
     "environment",  # 运行、构建、部署环境与工具准备
@@ -652,10 +652,34 @@ def _independence_pairs(tasks: list[dict]) -> list[tuple[str, str]]:
     return pairs
 
 
+def _micro_restate_issues(plan: dict, soft: list[str]) -> None:
+    """意图复述（restate）软提示：缺复述/空白/照抄原句只告警，不打回。
+
+    来自「先让 Agent 用自己的话复述目标与成功判据」的意图对齐实践：
+    planner 在规划前先复述，C1 检查者对照任务书核对；确定性层只给
+    软提示（旧计划/legacy fixture 无此字段仍可运行）。
+    """
+    restate = plan.get("restate")
+    if not isinstance(restate, dict):
+        soft.append("C1 计划缺 restate 目标复述（软提示）：先用自己的话写清 "
+                    "goal/success/gaps，供 C1 对照任务书核对意图一致")
+        return
+    goal_text = _text(restate.get("goal"))
+    if len(goal_text) < 8:
+        soft.append("restate.goal 为空或太短（软提示）：用自己的话复述要达成的结果，"
+                    "不是照抄 goal 原句")
+    if not _text(restate.get("success")):
+        soft.append("restate.success 为空（软提示）：写清怎样算成功/可观察的验收判据")
+    gaps = restate.get("gaps")
+    if gaps is not None and not isinstance(gaps, list):
+        soft.append("restate.gaps 应为字符串列表（软提示）")
+
+
 def _micro_header_issues(plan: dict, bad: list[str], soft: list[str]) -> None:
     size = len(json.dumps(plan, ensure_ascii=False, sort_keys=True))
     if size > MAX_PLAN_JSON:
         soft.append(f"C1 计划 JSON 超过 {MAX_PLAN_JSON} 字符（当前 {size}）；建议长材料放文件")
+    _micro_restate_issues(plan, soft)
     if "verify_timeout_s" not in plan:
         return
     raw_timeout = plan.get("verify_timeout_s")

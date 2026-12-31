@@ -4,9 +4,9 @@
 钉住的契约：
   · Orca 成功路径：status→run-create→task-create→worker-start→check 轮询，
     worker_done 的 outcome/files-modified 正确映射到 RunResult；
-  · escalation/question 只记录进 meta 继续等，绝不误判完成、绝不擅自批准；
+  · escalation/question 只记录进 meta 继续等，不误判完成、不擅自批准；
   · outcome=failed 如实 rc!=0；Orca 缺失/未运行明确失败，不回退别的 agent；
-  · 超时 rc=124 且带 dispatch id（超时不等于 worker 失败）；
+  · 超时 rc=124 且带 dispatch id（超时不算 worker 失败）；
   · scripted 逐轮回复、dict 条目带 rc/files/tokens、耗尽明确失败不编造、
     每次调用被记录（内存 calls + calls_file JSONL）。
 外部 CLI 用临时目录里的假可执行脚本模拟（契约测试，真 Orca 未联调）。
@@ -183,7 +183,7 @@ def test_orca_timeout(tmp: Path) -> None:
     elapsed = time.time() - started
     check("超时 rc=124", result.rc == 124, str(result.rc))
     check("超时带 dispatch id 供恢复", "disp_1" in result.error, result.error)
-    check("超时不等于 worker 失败", "不等于" in result.error, result.error)
+    check("超时不算 worker 失败", "不算" in result.error, result.error)
     check("按超时等待", 0.8 <= elapsed <= 6.0, str(elapsed))
 
 

@@ -1,6 +1,6 @@
 """控制台黑板观测快照（自 apps/console.py 拆出）。
 
-只读观测，绝不实例化 flow.blackboard.Blackboard；缺什么报什么、损坏如实报，
+只读观测，不实例化 flow.blackboard.Blackboard；缺什么报什么、损坏如实报，
 不写 0 冒充成功。保持 console.blackboard_state 的公开导出不变。
 """
 from __future__ import annotations
@@ -115,7 +115,7 @@ def _bb_assets(root: Path, rj) -> tuple[dict, str]:
 def blackboard_state(store: TopicStore, name: str) -> dict:
     """topic 黑板/契约库的**只读观测**快照（B1 落地后才有内容）。
 
-    绝不实例化 flow.blackboard.Blackboard——它的构造器会建目录、持锁，
+    不实例化 flow.blackboard.Blackboard——它的构造器会建目录、持锁，
     看一眼不能留下副作用。这里只用自己的文件读取：缺什么就报什么未
     启用；某个文件结构看不懂就跳过那一项（观测层不裁决数据对错，
     fail-closed 是黑板读侧自己的语义，不该由控制台复制一份）。

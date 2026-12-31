@@ -13,7 +13,7 @@
 
 安全
 ----
-`test_cmd` 是**模型写的字符串**，绝不能 shell=True 直接跑。两道闸：
+`test_cmd` 是**模型写的字符串**，不能 shell=True 直接跑。两道闸：
   1. `sandbox.refuse_reason()` —— 词表拦截特权/越界动作（sudo、systemctl…）；
   2. `sandbox.wrap()` —— 进 bwrap，仓库只读，写操作落到临时 overlay。
 跑不动就记 failed，**不重试**：重试一条本来就错的命令只是再烧一次时间。

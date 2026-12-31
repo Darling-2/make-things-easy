@@ -383,7 +383,7 @@ class CockpitTests(unittest.TestCase):
 
     def test_k_setup_init_default_config_dir_respects_root(self):
         # 不传 config_dir 时必须走 runtime.paths.config_dir()（认
-        # AGENT_STACK_ROOT），绝不把配置写回源码树。
+        # AGENT_STACK_ROOT），不把配置写回源码树。
         root = self.home / "isolated-root"
         (root / "config").mkdir(parents=True)
         (root / "config" / "agents.example.json").write_text(

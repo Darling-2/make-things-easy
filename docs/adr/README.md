@@ -9,7 +9,7 @@
 | [0002](0002-single-driver-lease.md) | 单 driver 租约 | Accepted |
 | [0003](0003-delivery-outbox.md) | 外部交付回执箱 | Accepted |
 | [0004](0004-cross-parent-dependencies.md) | 跨父级依赖与隐式等待环 | Accepted |
-| [0005](0005-adaptive-unit-delegation.md) | 自适应 Unit 委派（活树而非静态 WBS） | Accepted |
+| [0005](0005-adaptive-unit-delegation.md) | 自适应 Unit 委派（活树替代静态 WBS） | Accepted |
 | [0006](0006-modular-monolith-single-driver.md) | 保持模块化单体 + 单 driver 租约，不做服务化 | Accepted |
 | [0007](0007-unified-event-envelope.md) | 统一事件信封作为账本族的上层投影（阶段 1：双写 sidecar + 只读投影已落地） | Proposed（阶段 1 已落地） |
 | [0008](0008-quad-kernel-subdomain-split.md) | Quad 内核按子域拆分（阶段 1：已搬出 verify_view / human_text 两刀） | Proposed（阶段 1 已落地） |

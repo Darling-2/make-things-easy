@@ -164,7 +164,7 @@ class WaitSessionTimeoutTests(unittest.TestCase):
 class RssSamplingTests(unittest.TestCase):
     def test_none_and_exception_do_not_crash_or_fake_zero(self):
         """platform_resources 取不到 RSS（None/抛错）时采样线程不死亡、
-        峰值保持初始 0，绝不把 None 当数值比较。"""
+        峰值保持初始 0，不把 None 当数值比较。"""
         p = _spawn([sys.executable, "-c", "import time;time.sleep(30)"])
         try:
             for bad in (None, RuntimeError("boom")):

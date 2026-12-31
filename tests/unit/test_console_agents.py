@@ -5,11 +5,11 @@
   [A] 无配置/空 PATH：不伪造任何可用 agent；sandbox 给原因；engine 标出 bin 在不在
   [B] 配置声明：cli / http / mailbox / 壳 合并进注册表，可用性如实标不可用与原因；
       roles / fallbacks / route 预览来自同一份配置；mcp_servers 只出名字与目标，
-      绝不回显 headers / env / api_key 等密钥面
+      不回显 headers / env / api_key 等密钥面
   [C] 本机发现 + probe：PATH 上的 CLI 进注册表，probe=True 才起 --version，
       proves 口径写死 binary+version only；probe 开关原样进 config.probed
   [D] 坏配置：坏 JSON / 非对象 / 未来 schema_version / 坏 agents.d manifest
-      —— ok=False 且 errors 点名，绝不抛异常、不把坏档画成空配置
+      —— ok=False 且 errors 点名，不抛异常、不把坏档画成空配置
   [E] 引擎 command 模式：显示 argv_template 与是否可用；缺失时回落 hermes
   [F] runtime() 带 quad_budget 面板值；_device() 带 platform/machine
   [G] 角色名册 / 后端类型目录 / 默认后端判定 / 上手判定 / 系统机制 / 24h 画像：
@@ -275,7 +275,7 @@ try:
           and mcp["weird"]["transport"] == "unknown"
           and mcp["weird"]["target"] == "", str(mcp))
     blob = json.dumps(d, ensure_ascii=False)
-    check("[B] 密钥面绝不回显（headers/env/api_key_env/URL 凭据与查询串都不出现）",
+    check("[B] 密钥面不回显（headers/env/api_key_env/URL 凭据与查询串都不出现）",
           "SUPER-SECRET" not in blob and "hidden-value" not in blob
           and "MY_SECRET_KEY" not in blob and "Authorization" not in blob
           and "pw@" not in blob and "qsecret" not in blob

@@ -378,7 +378,7 @@ try:
     from agent_stack.llm import usage as U  # noqa: E402
     from agent_stack.ports import JsonState  # noqa: E402
 
-    # 记账会写 `~/.hermes/state/llm/calls.jsonl`。测试**绝不能**有生产副作用，
+    # 记账会写 `~/.hermes/state/llm/calls.jsonl`。测试**不能**有生产副作用，
     # 所以从 B13 起把账本目录换到临时目录，B15 结束时再换回来。
     _real_u_store = U.STORE
     U.STORE = JsonState(Path(tempfile.mkdtemp(prefix="ledger-")))
@@ -591,7 +591,7 @@ try:
 
     print("\n[B17] 多来源整合：显式供应商路由 / 免密钥 / 总清单")
     # 2026-11-01 接入两个本地反代：g4f(:8080, 免密钥, 272 模型)、magpie(:3425)。
-    # 它们的模型名大量与网关重叠（g4f 272 个里 201 个同名），所以**绝不能**
+    # 它们的模型名大量与网关重叠（g4f 272 个里 201 个同名），所以**不能**
     # 靠名字解析选中它们——只能靠调用方显式指定 provider。
     check("g4f 已登记", P.get("g4f") is not None)
     check("magpie 已登记", P.get("magpie") is not None)

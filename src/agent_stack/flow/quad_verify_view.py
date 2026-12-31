@@ -64,7 +64,8 @@ def _verify_output(stage_rows: list[dict], tasks: list[dict],
             lines.append("  commands: " + " ; ".join(cmds))
             # 证据强度（none/weak/ok）是既有判定口径：恒真/空声明必须让
             # 检查者看见，而不是与普通命令一样只列个命令字符串。
-            lines.append("  evidence: " + CHECKER.describe_evidence(cmds))
+            lines.append("  evidence: " + CHECKER.describe_evidence(
+                cmds, changed_files=row.get("changed_files") or []))
             lines.append("  result: " + (verify[:600] or "(empty)"))
         elif row.get("status") == "completed":
             lines.append("  commands: (none declared) — verify=not_required；"

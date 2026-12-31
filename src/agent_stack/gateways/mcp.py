@@ -519,7 +519,7 @@ def _expand_env(declared: dict, *, server: str = "") -> dict:
 
 
 def _server_env(declared: dict) -> dict:
-    """白名单继承 + 配置声明（已展开）覆盖。绝不全量 dict(os.environ)。"""
+    """白名单继承 + 配置声明（已展开）覆盖。不全量 dict(os.environ)。"""
     env = {k: os.environ[k] for k in _ENV_ALLOWLIST if k in os.environ}
     env.update(declared or {})
     return env

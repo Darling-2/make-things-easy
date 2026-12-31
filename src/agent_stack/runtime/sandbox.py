@@ -30,7 +30,7 @@
    路径 + profile 分区（tmpfs/只读/可写文件逐个点名）。闭包解析
    不了或点名路径不存在时**明确降级**：note 明示 + obslog
    `sandbox.strict.degraded` 事件 + 计数，仍保持最小可见，
-   **绝不静默回退全盘只读**。strict 保留宿主 HOME 环境变量（profile
+   **不静默回退全盘只读**。strict 保留宿主 HOME 环境变量（profile
    路径靠它解析），但 HOME 下只有被点名的子树存在。
 
    overlay 会话（`wrap_overlay_session`，life/manager/topic 的 agent
@@ -40,7 +40,7 @@
    其它 profile 由 `hide_paths` 在树内遮掉。bwrap 不支持 overlay
    （<0.10）时 overlay 树降级为只读绑定；闭包解析不了、点名路径
    缺失/为根、沙箱被关或没装 bwrap 时一律明确降级（note 明示 +
-   obslog `sandbox.overlay.degraded` 事件 + 计数），**绝不静默回退
+   obslog `sandbox.overlay.degraded` 事件 + 计数），**不静默回退
    `--ro-bind / /` 全盘只读**——全盘 + secret mask 的旧形状已删除。
 
 网络：`allow_network=False` 时优先 `--unshare-net`；netns 不可用时
@@ -248,7 +248,7 @@ def _with_interp_shims(cmd: str) -> str:
     """模型写的验收命令常用裸 `python`/`pytest`，而目标机往往只有 python3
     加 `python3 -m pytest`。给这类命令前挂一段 shim：在 /tmp（沙箱里是
     tmpfs，宿主也可写）建 python→python3、pytest→python3 -m pytest，
-    **追加**到 PATH——真实解释器若存在仍优先，绝不覆盖；没有 python3 就不挂。
+    **追加**到 PATH——真实解释器若存在仍优先，不覆盖；没有 python3 就不挂。
     只补缺的那一个，两个都在则原样返回。
 
     实测 2026-11-12：epic 机器判据 `python -m py_compile scripts/health_demo.py`
@@ -341,7 +341,7 @@ def _netns_ok() -> bool:
 def _network_args(allow_network: bool, *, nested: bool = False,
                   ) -> tuple[list[str], str]:
     """(bwrap 网络参数, 降级警告)。allow_network=False 却隔离不了网络时
-    绝不静默：警告进返回 note；REQUIRE_NETNS_ENV=1 时直接拒绝。
+    不静默：警告进返回 note；REQUIRE_NETNS_ENV=1 时直接拒绝。
 
     nested=True 表示已在外层沙箱内：外层是否 unshare-net 无法从内层
     核验（外层 agent 沙箱默认允许联网），同样按"未核验"明示/拒绝。
@@ -841,7 +841,7 @@ def wrap_overlay_bwrap(
     在沙箱里**不存在**。保留宿主 HOME 环境变量（profile 路径靠它
     解析），但 HOME 下只有被点名的子树存在。
 
-    降级一律明确、绝不静默全盘：`enabled=False`（运维显式关）或
+    降级一律明确、不静默全盘：`enabled=False`（运维显式关）或
     没装 bwrap 时原样返回 inner argv，note 明示未隔离 + obslog
     `sandbox.overlay.degraded` 事件；闭包解析不了、点名路径缺失/
     为根目录、overlay 不受支持时跳过/收紧该项，note 明示降级 +
@@ -1029,7 +1029,7 @@ def wrap_argv_bwrap(argv: list[str], wd: Path, *, writable_wd: bool = True,
         tmpfs/可写文件仍能覆盖其上；
       - 闭包解析不了、点名路径不存在/为根目录时明确降级：note 明示
         + obslog `sandbox.strict.degraded` 事件，仍最小可见，
-        绝不静默回退 `--ro-bind / /` 全盘只读；
+        不静默回退 `--ro-bind / /` 全盘只读；
       - 保留宿主 HOME 环境变量（agent profile 路径靠它解析），但
         HOME 下只有被点名的子树存在；HOME 未设置时指向 /tmp/home。
     非 strict 的 HOME 指向 tmpfs 里的 /tmp/home，宿主 HOME 不可见。
@@ -1223,7 +1223,7 @@ def wrap_quad_bwrap(argv: list[str], wd: Path, *, profile: str,
 # 纯 argv 构造测试可在任意平台 mock ``BWRAP`` 后直接调用。macOS 走
 # ``sandbox_seatbelt``，Windows 由 S2 的 ``sandbox_windows`` 延迟导入。
 # 后端不可用 / profile 建不起来时，strict 与 macOS 调用一律
-# ``SandboxUnavailable`` fail-closed，绝不返回未隔离 argv（显式
+# ``SandboxUnavailable`` fail-closed，不返回未隔离 argv（显式
 # ``enabled=False`` 的运维关闭除外，仍走降级留痕）。
 # ---------------------------------------------------------------------------
 
@@ -1452,7 +1452,7 @@ def wrap_overlay_session(
     显式 ``overlay_paths`` 降级为**只读**（写入被拒），并走
     ``sandbox.overlay.degraded`` 留痕；真正需要持久化的子树必须放进
     ``writable_paths``。这与 Linux bwrap 不支持 overlay 时的只读降级同一
-    口径，绝不直接放行写原目录却声称"已丢弃"。
+    口径，不直接放行写原目录却声称"已丢弃"。
     """
     name = backend_name()
     if name == "seatbelt":

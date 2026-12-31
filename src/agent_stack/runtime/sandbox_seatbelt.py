@@ -52,7 +52,7 @@
    只对守规矩的工具生效；直连 socket 不受 env 约束（与 Linux 同）。
 
 后端不可用（无 sandbox-exec、冒烟失败）或 profile 构造遇到硬错误时，
-统一 raise ``SandboxUnavailable``，绝不返回未隔离 argv。
+统一 raise ``SandboxUnavailable``，不返回未隔离 argv。
 """
 
 from __future__ import annotations
@@ -633,7 +633,7 @@ def _prepare_interp_shims(SB, cmd: str) -> tuple[str, Path | None]:
             if not shim.exists() or shim.read_text(encoding="utf-8") != body:
                 shim.write_text(body, encoding="utf-8")
                 shim.chmod(0o755)
-    except OSError:  # noqa: swallow（建不出 shim 就退回原 cmd，解释器名可能找不到但绝不放开 /tmp）
+    except OSError:  # noqa: swallow（建不出 shim 就退回原 cmd，解释器名可能找不到但不放开 /tmp）
         return cmd, None
     return cmd, d
 

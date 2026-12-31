@@ -665,7 +665,7 @@ def blocking_gates(*, topic: str = "", unit_id: str = "",
     """挡住指定 topic/unit/task 的 pending gate（任一维度命中即挡）。
 
     unit_id 是 topic 内命名（每个 topic 都有 root）：gate 带 topic
-    且与查询 topic 不同时绝不命中，否则 A topic 的 gate 会误挡
+    且与查询 topic 不同时不命中，否则 A topic 的 gate 会误挡
     B topic 的同名 unit。
     """
     out = []

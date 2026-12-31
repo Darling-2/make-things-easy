@@ -76,7 +76,7 @@ _WALK_SKIP_DIRS = {".git", "__pycache__", ".venv", "venv", "node_modules",
 
 
 def sensitive_path(rel: str) -> str | None:
-    """路径本身是否属于「绝不该进版本库」的敏感文件；命中返回原因。"""
+    """路径本身是否属于「不该进版本库」的敏感文件；命中返回原因。"""
     norm = rel.replace("\\", "/")
     if norm.startswith("./"):
         norm = norm[2:]

@@ -272,7 +272,7 @@ def resolve(role: str, agent: str = "") -> ShellDecision:
     清单内且二进制在 PATH）时零配置可用——装了 claude 就能让某个
     Unit 用 claude，不必先手写 agents.json。指定者不可用且配了
     fallbacks 时显式降级（meta.degraded=True + tried 链进转录）；
-    无 fallback 时 fail-closed 点名，绝不静默换人。
+    无 fallback 时 fail-closed 点名，不静默换人。
 
     开启 `supply_pool.enabled` 且角色/Unit 未点名时，改从多路并发供应池
     按有效权重抽样（所有可用 agent / Magpie / API 同时在工作，429 只短暂
@@ -295,7 +295,7 @@ def backend_status(role: str = "executor") -> dict:
     ``engine_bin()``）；http/api 驱动配了 endpoint；mailbox 配了信箱根
     （外部 worker 是否在监听无法廉价判定，如实标注 unverified）。
     返回 ``{ok, backend, why, hint}``——ok=False 时 why/hint 必须能让
-    用户直接照着修，而不是提交后对着 phase=received 猜。
+    用户直接照着修，不必提交后对着 phase=received 猜。
     """
     try:
         decision = resolve(role)

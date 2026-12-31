@@ -623,7 +623,7 @@ def apply_pending_human(topics: TopicStore, topic: str, *, log=None) -> list[str
     Quad Topic 没有 workstream 槽位，唯一生效路径是写进
     `topic.human_feedback["human:<scope>:<id>"]`——`_human_text` 每次组 prompt
     时按面（surface）过滤后取用。`scope=workstream` 在 Quad 无叶子可打回，
-    终态 Topic 无可送达对象：两者都诚实 rejected 留痕，不假装 applied。
+    终态 Topic 无可送达对象：两者都记 rejected 留痕，不标记 applied。
     写槽走 `put_human_feedback`（锁内读—改—写，并行 Unit 的 settle 不会
     互相覆盖）；先写反馈再 mark applied，中途失败时 pending 仍在，下一拍重试。
     """
@@ -865,14 +865,92 @@ def _recall_task_context(ctx: QuadContext, u: QuadUnit, task: dict) -> list:
         return []
 
 
+def _dead_attempt_snapshot(node: Path, task: dict):
+    """最近一次中断/超时 attempt 的快照 (manifest, dir)；没有返回 None。"""
+    tid = "".join(c if c.isalnum() or c in "._-" else "_"
+                  for c in str(task.get("id") or "task"))
+    base = Path(node) / "dead_attempts"
+    try:
+        dirs = sorted(p for p in base.glob(f"{tid}-e*") if p.is_dir())
+    except OSError:  # noqa: swallow（快照目录读不到时不提示，不阻断任务）
+        return None
+    for d in reversed(dirs):
+        try:
+            manifest = _read_json(d / "manifest.json", {})
+        except Exception:  # noqa: BLE001  # noqa: swallow（坏快照跳过，继续找更早的）
+            continue
+        if isinstance(manifest, dict) and manifest.get("copied"):
+            return manifest, d
+    return None
+
+
+def _dead_attempt_hint(node: Path, task: dict) -> tuple[str, str]:
+    """生成上一次中断/超时的续做提示与快照目录；无快照返回 ("", "")。"""
+    found = _dead_attempt_snapshot(node, task)
+    if not found:
+        return "", ""
+    manifest, d = found
+    copied = [str(x) for x in (manifest.get("copied") or [])][:12]
+    total = len(manifest.get("copied") or [])
+    files = "、".join(copied) + (f" 等 {total} 个文件" if total > len(copied) else "")
+    text = (
+        f"- 快照目录：{d}\n"
+        f"- 中断原因：{str(manifest.get('reason') or '（未记录）')[:200]}\n"
+        f"- 可复用文件：{files}\n"
+        "- 本任务包同目录 `dead_attempt/` 下有可复用副本（严格沙箱也可读）；"
+        "这是未验收的中间产物，只作续做起点，不能当作已通过。")
+    return text, str(d)
+
+
+def _copy_dead_attempt_payload(snapshot_dir: str, pack_dir: Path, *,
+                               max_files: int = 20,
+                               max_bytes: int = 2 * 1024 * 1024) -> int:
+    """把快照 files/ 下有界复制到任务包 dead_attempt/，并在无快照时清旧副本。"""
+    import shutil as _shutil
+    dst_root = Path(pack_dir) / "dead_attempt"
+    try:
+        if dst_root.exists():
+            _shutil.rmtree(dst_root)
+    except OSError:  # noqa: swallow（清理旧副本失败不阻断任务）
+        return 0
+    if not snapshot_dir:
+        return 0
+    src_root = Path(snapshot_dir) / "files"
+    try:
+        files = sorted(p for p in src_root.rglob("*")
+                       if p.is_file() and not p.is_symlink())
+    except OSError:  # noqa: swallow（快照不可读则不复制，提示仍指向原目录）
+        return 0
+    copied = 0
+    total = 0
+    for src in files:
+        if copied >= max_files:
+            break
+        try:
+            rel = src.relative_to(src_root)
+            size = src.stat().st_size
+            if total + size > max_bytes:
+                continue
+            dst = dst_root / rel
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            _shutil.copy2(src, dst)
+            copied += 1
+            total += size
+        except OSError:  # noqa: swallow（单文件复制失败跳过，不阻断任务）
+            continue
+    return copied
+
+
 def _files_mode_prompt(*, role: str, task: dict, pack: dict,
                        brief_path: str, visibility, recalled,
-                       human: str, governance: str) -> str:
+                       human: str, governance: str,
+                       time_budget_s: int = 0) -> str:
     """可读文件角色的短指针提示词，人工/治理指令始终内联在最高优先级位置。"""
     from agent_stack.flow import prompt_pack as PP
     prompt = PP.task_pointer_prompt(
         role=role, task=task, pack=pack, brief_path=brief_path,
-        has_visibility=bool(visibility), has_recalled=bool(recalled))
+        has_visibility=bool(visibility), has_recalled=bool(recalled),
+        time_budget_s=time_budget_s)
     if human:
         prompt += "\n\n人工指令（最高优先级，必须落实）：\n" + human
     if governance:
@@ -885,7 +963,8 @@ def _inline_mode_prompt(*, role: str, unit_id: str, unit_goal: str, task: dict,
                          governance: str, sibling_contracts: list,
                          feedback: str, guidance: str, visibility,
                          recalled, brief: str, brief_path: str,
-                         upstream) -> str:
+                         upstream, time_budget_s: int = 0,
+                         dead_attempt: str = "") -> str:
     """无文件通道（api/http/纯文本）的内联完整提示词，保留旧字段行。"""
     from agent_stack.flow import prompt_pack as PP
     return PP.task_inline_fallback(
@@ -894,7 +973,8 @@ def _inline_mode_prompt(*, role: str, unit_id: str, unit_goal: str, task: dict,
         human=human, governance=governance,
         sibling_contracts=sibling_contracts, feedback=feedback,
         guidance=guidance, visibility=visibility, recalled=recalled,
-        brief_text=brief, brief_path=brief_path, upstream=upstream)
+        brief_text=brief, brief_path=brief_path, upstream=upstream,
+        time_budget_s=time_budget_s, dead_attempt=dead_attempt)
 
 
 def _emit_task_prompt_event(ctx: QuadContext, u: QuadUnit, task: dict,
@@ -941,19 +1021,24 @@ def _task_prompt(ctx: QuadContext, u: QuadUnit, role: str, task: dict,
     node = _node_dir(ctx, u.unit_id)
     agent_override = str((u.spec or {}).get("agent") or "")
     upstream = _QR._task_upstream(node, task)
+    time_budget_s = int(getattr(ctx, "session_timeout_s", 0) or 0)
+    dead_attempt, dead_dir = _dead_attempt_hint(node, task)
     pack = PP.write_task_pack(
         node, pack_name=f"task-{task.get('id') or role}", role=role,
         unit_id=str(u.unit_id), unit_goal=str(u.goal or ""), task=task,
         context_json=context_full, contract_json=contract, guidance=guidance,
         brief_path=brief_path, visibility=visibility, recalled=recalled,
         feedback=feedback, sibling_contracts=sibling_contracts,
-        upstream=upstream)
+        upstream=upstream, time_budget_s=time_budget_s,
+        dead_attempt=dead_attempt)
     if PP.can_read_files(role, agent=agent_override):
         mode = "files"
+        pack_dir = node / "prompts" / PP.safe_name(f"task-{task.get('id') or role}")
+        _copy_dead_attempt_payload(dead_dir, pack_dir)
         prompt = _files_mode_prompt(
             role=role, task=task, pack=pack, brief_path=brief_path,
             visibility=visibility, recalled=recalled,
-            human=human, governance=governance)
+            human=human, governance=governance, time_budget_s=time_budget_s)
     else:
         mode = "inline"
         prompt = _inline_mode_prompt(
@@ -962,7 +1047,8 @@ def _task_prompt(ctx: QuadContext, u: QuadUnit, role: str, task: dict,
             human=human, governance=governance,
             sibling_contracts=sibling_contracts, feedback=feedback,
             guidance=guidance, visibility=visibility, recalled=recalled,
-            brief=brief, brief_path=brief_path, upstream=upstream)
+            brief=brief, brief_path=brief_path, upstream=upstream,
+            time_budget_s=time_budget_s, dead_attempt=dead_attempt)
     _emit_task_prompt_event(ctx, u, task, role, mode, prompt, pack)
     return prompt
 

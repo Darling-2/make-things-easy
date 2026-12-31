@@ -6,7 +6,7 @@
 1. 探测能力矩阵（discovery.report：平台/agent/网关/MCP/配置）；
 2. 生成 ``config/agents.json``：发现的 CLI agent 写 ``type: cli``
    条目，活着的网关写 api 驱动条目（model 留空标注待选），
-   ``mcp_servers`` 空声明。文件已存在**绝不覆盖**；``--force``
+   ``mcp_servers`` 空声明。文件已存在**不覆盖**；``--force``
    先备份 ``.bak-<时间戳>`` 再写；
 3. ``config/private/secrets.env`` 只增不删合并模板键：已有行逐字
    保留，已有键永不丢，缺的键以空值追加；
@@ -22,7 +22,7 @@ schema 版本（备份后写、幂等）；``--import-mcp <path>`` 把生态
 
 设备迁移：``--export <path>`` 把可移植配置（agents.json、
 config/agents.d/、secrets.env 键名清单、能力矩阵摘要）打包
-单个 JSON；密钥**值**绝不导出、绝对路径脱敏、不含
+单个 JSON；密钥**值**不导出、绝对路径脱敏、不含
 topics/life 运行数据（那是数据迁移，不在本面）。新设备
 ``--import <path>`` 落盘（已有文件不覆盖、冲突逐项跳过，
 ``--force`` 先备份再覆盖）、secrets 只补空键、导入后与本机
@@ -59,7 +59,7 @@ def _root(root, environ=None) -> tuple[Path, str]:
 
 
 def materialize_resources(base: Path, *, check: bool = False) -> list[dict]:
-    """把出厂资源补齐到配置根（只补缺失，绝不覆盖用户改动）。
+    """把出厂资源补齐到配置根（只补缺失，不覆盖用户改动）。
 
     仓库布局下资源根就是配置根，天然齐全、零动作；包安装形态
     资源在 share/agent-stack，物化到用户配置根后其余模块按
@@ -1089,7 +1089,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--export", default="", metavar="PATH",
                         help="导出设备迁移包到 PATH（agents.json + "
                              "agents.d + 密钥键名 + 能力摘要；"
-                             "密钥值绝不导出）")
+                             "密钥值不导出）")
     parser.add_argument("--import", dest="import_bundle", default="",
                         metavar="PATH",
                         help="导入设备迁移包（已有文件不覆盖、冲突"

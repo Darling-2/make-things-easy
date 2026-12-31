@@ -38,7 +38,7 @@
   - 6.81：overlay/ApiAgent 沙箱默认拒绝、控制台入口统一。
   - 6.84：七线整合（一致性/能力上限/可移植/Swarm 复用/自进化/产品 UX/可靠性安全）。
   - 6.85：Swarm 批次 13–70 全量纳入（工具审批、A2A、多触发源 intake、decision gate、guardrail 闭环、账本轮转、控制台十五面、OTel metrics 等）；核心运行期仍零第三方依赖。
-  - 当前跟踪文件总数：**1161**（2026-12-31 新增 F1 主交付物正文采样 `flow/deliverable_samples.py` 与质量合同保真，此前新增 Topic Field Guide `flow/field_guide.py`（探索产出确定性交接给规划/执行/审查）、项目文件夹布局 `flow/project_layout.py` 与持续改进/RSI 循环 `flow/improvement.py`；此前新增真实任务试跑记录 `docs/REAL_RUN_INTRO_VIDEO_2026-12-31.md` 与桌面发布隐私测试 `tests/unit/test_desktop_release_privacy.py`；2026-12-30 五条并行批整合入 main 后 `git ls-files` 实测：覆盖率棘轮 4 文件、出站 webhook 5 文件、OTel logs 2 文件、Python CLI 收敛第一批 2 文件、配置校验深化与工程卫生 4 文件；此前深度合并口径 1139，含 origin/main #13..#30、`feat/cross-platform` 三平台原生能力与本地桌面开发线；更早口径 1097 / 1082 / 1076 / 1064 / 1046 / 1035 … 见 git 历史）。
+  - 当前跟踪文件总数：**1167**（2026-12-31 新增多智能体实践研究 `docs/research/multi-agent-practices-20261231/` 6 文件与 F1 主交付物正文采样 `flow/deliverable_samples.py` 与质量合同保真，此前新增 Topic Field Guide `flow/field_guide.py`（探索产出确定性交接给规划/执行/审查）、项目文件夹布局 `flow/project_layout.py` 与持续改进/RSI 循环 `flow/improvement.py`；此前新增真实任务试跑记录 `docs/REAL_RUN_INTRO_VIDEO_2026-12-31.md` 与桌面发布隐私测试 `tests/unit/test_desktop_release_privacy.py`；2026-12-30 五条并行批整合入 main 后 `git ls-files` 实测：覆盖率棘轮 4 文件、出站 webhook 5 文件、OTel logs 2 文件、Python CLI 收敛第一批 2 文件、配置校验深化与工程卫生 4 文件；此前深度合并口径 1139，含 origin/main #13..#30、`feat/cross-platform` 三平台原生能力与本地桌面开发线；更早口径 1097 / 1082 / 1076 / 1064 / 1046 / 1035 … 见 git 历史）。
   - 2026-12-28 整理：移除内部 `analysis/` 工作分析、v7 设计草稿 `DESIGN-SPEC.md` / `DESIGN-PREVIEW.html`、内部清理计划文档；重写运行手册并同步全部文档与测试口径（`tests/unit` 275 个、`run-local` 325 通过 / 0 失败 / 31 跳过）。
 
 ## 排除
@@ -96,8 +96,7 @@ bwrap、真实 git worktree 与 Linux 全量回归仍以 Pi/Linux 为准。
 `test_topic_tag_callback.py`、`test_quad_cross_deps.py` 和既有的版本单一事实源
 与指标测试。
 这些测试覆盖回执幂等/退避/确认、Quad 关单收口与真实产物收集、外部拓扑投影、
-父级上下文预算、跨父级依赖与隐式等待环；它们**不等于** Pi/Linux 上的全量回归，
-也不替代真实 Hermes/Gateway 联调。
+父级上下文预算、跨父级依赖与隐式等待环；这些属于局部验证依据；Pi/Linux 全量回归与真实 Hermes/Gateway 联调以对应环境为准。
 
 6.52.3 发布副本的公开记录是 **141 通过 / 14 失败 / 0 跳过**（11-26 清单，
 未随 6.53.1/6.54.0 更新）。失败原因包括发布时排除的本机配置/退役文件/旧架构

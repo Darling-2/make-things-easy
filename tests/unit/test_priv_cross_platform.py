@@ -3,7 +3,7 @@
 
 锁定：
 * Linux 只有在 sudo + 受控 helper 都就位时才 ``available()``，并给出缺失原因；
-* macOS/Windows 绝不因 sudo/runas 存在而误报可用，``explain/capability`` 写清
+* macOS/Windows 不因 sudo/runas 存在而误报可用，``explain/capability`` 写清
   平台不支持与管理员安装路径；
 * 执行前闸门 ``require_available`` / ``enforce=True`` 在不可用时抛
   ``PrivilegeUnavailable``，且不产生任何特权 argv；

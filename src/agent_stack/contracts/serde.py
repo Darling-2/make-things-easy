@@ -72,7 +72,7 @@ def registered_tags() -> tuple[str, ...]:
 
 def encode(obj: Any) -> Any:
     """Python 值 → JSON 安全值。未注册的非原生类型明确报错，
-    绝不退化成 repr/str 假装存下了。"""
+    不退化成 repr/str 假装存下了。"""
     if obj is None or isinstance(obj, (str, int, float, bool)):
         return obj
     if isinstance(obj, dict):

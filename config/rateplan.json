@@ -24,7 +24,7 @@
       "rpd": null,
       "tpm": null,
       "tpd": null,
-      "notes": "限速形态是'按模型并发上限'而不是次数窗口——次数闸对它无效，撞了 429 换模型比等同一个有效（providers.json 里的既定结论）。等官方给出可引用的并发数再补。｜scope=model（每模型独立）",
+      "notes": "限速形态是'按模型并发上限'，不是次数窗口——次数闸对它无效，撞了 429 换模型比等同一个有效（providers.json 里的既定结论）。等官方给出可引用的并发数再补。｜scope=model（每模型独立）",
       "scope": "model"
     },
     "nous": {
@@ -124,7 +124,7 @@
       "tpm": null,
       "tpd": null,
       "daily_reset": "utc",
-      "notes": "按 10000 Neurons/天计费而不是请求数，次数闸表达不了（Neuron 折算依模型而异）。免费层留给轻量任务；上下文普遍 2K-8K。"
+      "notes": "按 10000 Neurons/天计费，不按请求数，次数闸表达不了（Neuron 折算依模型而异）。免费层留给轻量任务；上下文普遍 2K-8K。"
     },
     "llm7": {
       "source": "https://llm7.io（官方口径：100K tokens/天、250 请求/时、60 RPM；2026-11-06 实测 /models 可用但 chat 端 503 频繁）",

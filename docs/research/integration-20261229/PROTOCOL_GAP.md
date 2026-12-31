@@ -2,7 +2,7 @@
 
 审计基线：2026-12-29，仓库 `<repo-root>`，只读审计；未修改源码/测试/配置。来源编号见 [SOURCES.md](SOURCES.md)。
 
-> 重要版本结论：仓库当前 A2A 相关代码/测试钉住的是 **v0.2.x 时代（斜杠方法名、小写 state、`kind` 判别 SSE、扁平 `url` 卡片、`security` 字段）** 的形状，而 A2A 官方最新发布为 **v1.0.1**（协议协商 Major.Minor = `1.0`，PascalCase 方法名、`supportedInterfaces`、`securityRequirements`、`TASK_STATE_*` 枚举、`statusUpdate`/`artifactUpdate` 等，见 S1–S3）。两者不是同一个 wire profile；文档/卡片若直接宣称“已接入 A2A”会产生兼容性误判。
+> 重要版本结论：仓库当前 A2A 相关代码/测试钉住的是 **v0.2.x 时代（斜杠方法名、小写 state、`kind` 判别 SSE、扁平 `url` 卡片、`security` 字段）** 的形状，而 A2A 官方最新发布为 **v1.0.1**（协议协商 Major.Minor = `1.0`，PascalCase 方法名、`supportedInterfaces`、`securityRequirements`、`TASK_STATE_*` 枚举、`statusUpdate`/`artifactUpdate` 等，见 S1–S3）。两者属于不同的 wire profile；文档/卡片若直接写“已接入 A2A”会产生兼容性误判。
 
 ---
 
@@ -41,7 +41,7 @@
 - **规范**：v1.0.1 协议协商版本为 `1.0`，发现路径 `/.well-known/agent-card.json`；v0.2.1 旧路径为 `/.well-known/agent.json`（S1–S4）。
 - **已实现**：`src/agent_stack/gateways/external/agent_card.py:65` 使用 `WELL_KNOWN_PATH = "/.well-known/agent-card.json"`；`scripts/agent-gateway.py:401` GET 路由；`agent_card.py:738` client `fetch_card` 也只拉该路径。
 - **缺口**：
-  - 路径符合现代规范，但卡片字段形状为旧版：无 `supportedInterfaces`（含 `protocolBinding`/`protocolVersion`），而是单个 `url`；无 v1.0 的 `securityRequirements`，而是旧 `security`；无 `A2A-Version` 请求/响应版本协商。
+  - 路径符合现代规范，但卡片字段形状为旧版：只有单个 `url`（无 `supportedInterfaces` 及其 `protocolBinding`/`protocolVersion`）；只有旧 `security`（无 v1.0 的 `securityRequirements`）；无 `A2A-Version` 请求/响应版本协商。
   - `scripts/agent-gateway.py:437-518` 的 `_agent_card`：缺 `AGENT_STACK_CARD_DESCRIPTION`/`URL` 返回 503 是诚实的（不编造）；但系统卡 `system_card`（`agent_card.py:303-334`）只从各 descriptor 收 capability 字符串列表，并不发射 `capabilities` 对象、`skills`、`defaultInputModes`/`defaultOutputModes`，与 v1.0 必填字段清单差距大。
   - 实测 harness 确认：配置 description/url 后 card 200，但返回对象无 `capabilities`（见 [VERIFY.md](VERIFY.md)）。当前实现是“可发现但不满规范必填面”，外部 v1.0 客户端可能直接拒绝采用。
 
@@ -90,7 +90,7 @@
 - **缺口**：
   - 仅旧 `security` 字段与 bearer/oauth2 两方案，不覆盖 v1.0 的 apiKey/openIdConnect/mtls 及 `securityRequirement` 新版结构。
   - OAuth 只支持 clientCredentials + `client_secret_basic`（文档亦自认 `SWARM_ORCA_REUSE_ZH.md:791-797`），缺 Authorization Code + PKCE、Device Code、`oauth2MetadataUrl` 发现；`tokenUrl` 要求同 origin（`a2a_client.py:639-650`）比 OAuth 允许独立 IdP origin 更严，可能拒绝合法部署。
-  - gateway 本身是明文 HTTP server（scripts/agent-gateway.py 用 `ThreadingHTTPServer`），TLS 依赖反代；card `AGENT_STACK_CARD_URL` 未强制 https（只要求非空文本），生产需部署侧校验；声明 oauth2 时“真实性依赖部署方”是文档化边界而非代码强制。
+  - gateway 本身是明文 HTTP server（scripts/agent-gateway.py 用 `ThreadingHTTPServer`），TLS 依赖反代；card `AGENT_STACK_CARD_URL` 未强制 https（只要求非空文本），生产需部署侧校验；声明 oauth2 时“真实性依赖部署方”是文档化边界，代码不作强制。
   - 无按资源/任务所有者的授权模型；gateway token 是全权/分级静态凭据，A2A 多调用方场景下无法隔离任务可见范围。
 
 ---

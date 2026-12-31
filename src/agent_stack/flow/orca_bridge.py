@@ -7,7 +7,7 @@
 - **Orca 负责**：worker 生命周期、worktree、消息/事件流、实时交互。
 - 本桥只作为 **coordinator 客户端** 调 Orca CLI（`status` / `run-create` /
   `task-create` / `worker-start` / `check --peek` / `dispatch-show`），
-  **绝不启用 Orca 的模型 coordinator 替我们拆分/做规则决策**。
+  **不启用 Orca 的模型 coordinator 替我们拆分/做规则决策**。
 - `worker_done` **只是证据，不是交付完成**：事件带 `counts_as_delivery=False`，
   仍必须跑我方 `verify_commands`、C/E 检查、合并与 `merged_verify`。
 - 外部执行默认关闭：只有能力绑定 `agent.execution` 解析为 external（Orca
@@ -43,7 +43,7 @@ EXIT_STATUSES = frozenset({
     "completed", "failed", "cancelled", "canceled", "exited", "stopped",
     "aborted", "terminated", "done", "error",
 })
-#: Orca 明确在跑/排队（绝不释放槽位）。
+#: Orca 明确在跑/排队（不释放槽位）。
 ALIVE_STATUSES = frozenset({
     "starting", "running", "active", "busy", "dispatched", "pending",
     "queued", "ready", "in_progress",
@@ -652,7 +652,7 @@ def poll_events(driver, root=None, *, run_id: str, cwd=None,
 
     - `check --peek`（默认）不消费收件箱；崩溃重读由游标去重，不重复入账。
     - question/escalation 交 `flow.decision_gate.gate_from_orca_notice` 建
-      阻塞裁决点（**绝不自动 approve**）；建 gate 失败留 `gate_error`。
+      阻塞裁决点（**不自动 approve**）；建 gate 失败留 `gate_error`。
     - worker_done 更新映射状态并标 `counts_as_delivery=False`。
     - 给了 `topics_root` 时把事件写进 `store.transcripts`（旁路，失败不炸）。
     """

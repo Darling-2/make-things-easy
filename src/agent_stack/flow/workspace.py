@@ -11,7 +11,7 @@ pipeline（它会拉模型中间件、读家目录、注册信号处理）。
 ------------------------------------------
 1. **`changed_files` 读不出就抛**，不能返回空列表。
    把"读不出状态"当成"没有改动"等于放行一切。
-2. **`repo_lock` 在 `.git` 缺失时抛，绝不 mkdir**。
+2. **`repo_lock` 在 `.git` 缺失时抛，不 mkdir**。
    造一个空 `.git` 会让 `ensure_git` 以为仓库已存在而跳过 `git init`。
 3. **`stray_files` 只豁免 `.git` 与 `.git/`**，不豁免 `.git*`。
    原来的 `startswith(".git")` 会把 `.github/workflows/ci.yml`、
@@ -40,6 +40,7 @@ from agent_stack.runtime.paths import home as _home
 from agent_stack.runtime.paths import stack_root as _stack_root
 from agent_stack.runtime.paths import topics_dir as _topics_dir
 from agent_stack.flow import plan_check as PC
+from agent_stack.flow import benchmark_contracts as BC
 from agent_stack.flow.verify_command import (
     _normalize_verify_command,
     _verify_heredoc_open,
@@ -304,7 +305,7 @@ def commit_lock(ws: Path):
 # 实现下沉 ports/gitcmd（全仓共用）；本文件只保留 _git 薄封装，
 # 调用点不变。硬化口径见 ports/gitcmd.py docstring。
 def _git(args: list[str], *, cwd: Path | str, **kwargs):
-    # workspace 的所有 git 调用都以「仓库/worktree 根」为 cwd：绝不许 git 因
+    # workspace 的所有 git 调用都以「仓库/worktree 根」为 cwd：不许 git 因
     # cwd 下 .git 缺失/损坏而向上借用外层父仓库（否则 merge/reset/add 会写进
     # 用户的父仓库）。no_ascend 经 GIT_CEILING_DIRECTORIES 硬隔离。
     kwargs.setdefault("no_ascend", True)
@@ -320,7 +321,7 @@ def repo_lock(ws: Path):
     `.git/index.lock`，其中 13/20 次有分支**根本没合进去**——产物丢了，
     任务还判成功。
 
-    **`.git` 不存在时直接报错，绝不 mkdir 它**：造一个空的 `.git` 目录会让
+    **`.git` 不存在时直接报错，不 mkdir 它**：造一个空的 `.git` 目录会让
     `ensure_git()` 以为仓库已存在而跳过 `git init`，之后所有 git 命令都失败。
 
     边界同 :func:`project_write_lock`：锁文件为 ``<ws>/.git/pipeline.lock``，
@@ -1018,6 +1019,9 @@ def commit_paths(wd: Path, paths: list[str], task: dict) -> tuple[bool, str]:
     hit = frozen_hit(targets)
     if hit:
         return False, f"冻结区文件不许自主落地：{hit[:3]}"
+    hooks = BC.integrity_violations(targets)
+    if hooks:
+        return False, f"启动钩子文件不许落盘（可在解释器启动绕过验收）：{hooks[:3]}"
     with commit_lock(wd):
         staged_targets, early = _stage_and_validate(wd, targets, allowed)
         if early is not None:
@@ -1337,6 +1341,9 @@ def commit_optimistic(wd: Path, task: dict, *, base_ref: str = ""
     hit = frozen_hit(normalized)
     if hit:
         return False, f"冻结区文件不许自主落地：{hit[:3]}", normalized
+    hooks = BC.integrity_violations(normalized)
+    if hooks:
+        return False, f"启动钩子文件不许落盘（可在解释器启动绕过验收）：{hooks[:3]}", normalized
     return _stage_and_commit(
         wd, before=before, committed_since=committed_since,
         normalized=normalized, task=task)

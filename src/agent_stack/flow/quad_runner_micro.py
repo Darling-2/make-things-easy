@@ -80,7 +80,7 @@ def _generated_holdout_problems(commands) -> tuple[list[str], str]:
         if not cmd or cmd in cleaned:
             continue
         # 长度上限与承诺清洗共用同一常量：超长命令显式降级，
-        # 绝不出现"生成 N 条→提交时静默丢光"的账本矛盾。
+        # 避免"生成 N 条→提交时静默丢光"的账本矛盾。
         if len(cmd) > TB._MAX_HOLDOUT_CMD:
             return [], "command_too_long"
         if _QR._HOLDOUT_UNSAFE.search(cmd):
@@ -405,6 +405,10 @@ def _micro_prompt_head(ctx: QuadContext, u: QuadUnit, brief_block: str) -> str:
 _MICRO_PLAN_SPEC = (
     "你在为当前 Unit 制定可执行、可验收的计划（phase1_plan.json）。\n"
     "【怎么想】\n"
+    "- 动手规划前先在 `restate` 里用**你自己的话**复述（不是抄 goal 原句）："
+    "`goal` 要达成什么结果、`success` 怎样算成功（可观察的验收判据）、"
+    "`gaps` 还有哪些信息缺口要先探索或提问。C1 检查者会对照任务书核对它是否对齐；"
+    "复述后发现理解有偏差就先改计划，不要带着偏差点硬排 task。\n"
     "- 先把目标变成可验收的结果，再决定做什么：分清已确认事实、会改变路线的关键未知和可逆假设。"
     "未知需要查证就安排 explorer task；不查也能先推进时写清 assumption/risk/fallback，"
     "不要凭猜测硬写实现、也不要编造调研。\n"
@@ -423,6 +427,8 @@ _MICRO_PLAN_SPEC = (
     "父级反向整合 executor 由系统在子 Unit 交付后动态生成，不必提前写死后验未知的细节。\n"
     "【输出】只输出 JSON object（不要 Markdown 围栏或解释）：\n"
     "{\"schema\":\"micro_plan_v2\",\"mode\":\"executing\","
+    "\"restate\":{\"goal\":\"用自己的话复述目标\",\"success\":\"怎样算成功\","
+    "\"gaps\":[\"还不确定、需要探索/提问的点\"]},"
     "\"execution_mode\":\"direct|standard|full\",\"parallel_enabled\":false,"
     "\"max_parallel\":1,\"verify_timeout_s\":120,\"unknowns\":[{\"id\":\"u1\","
     "\"area\":\"environment\",\"question\":\"...\",\"resolved_by\":\"task-id\"}],"

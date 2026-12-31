@@ -12,7 +12,7 @@ Orca 在这里只是一个"把这一轮交给外部 worker 并回收 worker_done
 
 已核实的 CLI 语义（Orca 官方文档 docs/cli/orchestration 与 skills/orchestration）：
   · 命令解析：`ORCA_CLI_COMMAND` 环境变量优先；Linux 且不在 Orca 终端内用
-    `orca-ide`（裸 `orca` 在 Linux 上通常是 GNOME 屏幕阅读器，绝不能误启）；
+    `orca-ide`（裸 `orca` 在 Linux 上通常是 GNOME 屏幕阅读器，不能误启）；
     其他平台用 `orca`。opts.command 可显式覆盖（字符串或 argv 列表）。
   · `status --json` 探活；编排层是**实验性**功能，需在 Orca 设置里启用，
     命令面快速变动——生产使用请 pin Orca 版本并跑本驱动的契约测试。
@@ -27,7 +27,7 @@ Orca 在这里只是一个"把这一轮交给外部 worker 并回收 worker_done
     outcome(succeeded|failed) + files-modified；`failed` 只表示 worker 没能
     做完，活做完但结果差仍是 succeeded（问题写在 body 里）。
   · escalation / question 是阻塞类消息：权限提示只有人能批。本驱动只记录进
-    meta 并继续等，**绝不擅自 approve**。第十批核源码确认回推命令面存在
+    meta 并继续等，**不擅自 approve**。第十批核源码确认回推命令面存在
     （`orchestration approve|deny --dispatch --prompt <approvalId>
     --reason`，approve 须用户在 Orca 设置开启 coordinator 批准；
     question 回复走 `send --for <messageId>`）：notice 捕获
@@ -40,12 +40,12 @@ Orca 在这里只是一个"把这一轮交给外部 worker 并回收 worker_done
     跳权限参数，但也无法替 Orca 内部的 worker 套上本项目的 bwrap
     default-deny 沙箱——因此 orca 驱动只适合可信任务，启用即视为接受
     Orca 的隔离强度，验证与合并仍由本系统在回收后执行。
-  · 超时不等于失败：req.timeout 到期只说明本驱动不等了，worker 可能仍在
+  · 超时不算失败：req.timeout 到期只说明本驱动不等了，worker 可能仍在
     Orca 里跑。超时结果带 dispatchId / taskId / runId 供人工恢复，
-    不伪装成 worker 失败，更不伪装成功。
+    不记为 worker 失败，也不记为成功。
 
 失败一律如实返回：Orca 缺失/未运行/编排未启用 rc=1 并写明原因，
-绝不静默回退到别的 agent 执行。
+不静默回退到别的 agent 执行。
 
 只读查询面（第二十三批，按 2026-12-22 版官方编排文档核实）：
   · 有：`orchestration task-list`、`dispatch-show --task <id>`、
@@ -116,7 +116,7 @@ _VERSION_RE = re.compile(
 # flow 层注入的 decision gate 回调（agents 不 import flow，注入反转
 # 依赖，同 session.USAGE_SINK 先例）：开关开时 escalation/question
 # 经此回调建 gate 阻塞对应 unit 等裁决；None = 未安装，notice 里
-# 如实记 gate_error，不假装已建。安装方：decision_gate.
+# 如实记 gate_error，不标记已建。安装方：decision_gate.
 # install_orca_gate_sink（quad_runner 安全点在开关开时调用）。
 GATE_SINK = None
 TIMEOUT_RC = 124
@@ -508,7 +508,7 @@ class OrcaDriver:
 
         结果写回 notice（gate_id/gate_result 或 gate_error），
         建 gate 失败不判 worker 失败：它仍在等，失败原因留痕
-        供上层发现，而不是把阻塞信号吞掉或误判完成。
+        供上层发现，避免把阻塞信号吞掉或误判完成。
         """
         if not self.decision_gate \
                 or notice.get("type") not in ("escalation", "question"):
@@ -687,8 +687,8 @@ class OrcaDriver:
                             duplicates.append(dup)
                         continue
                     if mtype in _NOTICE_TYPES or mtype:
-                        # escalation/question 等：记录后继续等，绝不擅自批准，
-                        # 也绝不把通知误判成完成。
+                        # escalation/question 等：记录后继续等，不擅自批准，
+                        # 也不把通知误判成完成。
                         notice = self._notice_record(msg, mtype, mtid)
                         self._maybe_gate(notice, req)
                         notices.append(notice)
@@ -706,7 +706,7 @@ class OrcaDriver:
                     started,
                     f"等待 Orca worker_done 超时（{timeout}s）："
                     f"task={task_id} dispatch={dispatch_id or '?'} run={run_id}；"
-                    "超时不等于 worker 失败，它可能仍在 Orca 里跑，"
+                    "超时不算 worker 失败，它可能仍在 Orca 里跑，"
                     f"可用 dispatch id 在 Orca 里恢复查看{detail}",
                     {**meta, "notices": notices}, rc=TIMEOUT_RC)
             time.sleep(min(self.poll_s, max(0.05, deadline - time.time())))

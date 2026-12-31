@@ -1,50 +1,45 @@
 # 系统现状（STATUS）
 
-> 更新：2026-12-30 · 当前版本 **6.87.0**（`pyproject.toml` / `src/agent_stack/__init__.py` / `CHANGELOG.md` 三处一致）。
+> 更新：2026-12-31 · 当前版本 **6.88.0**（`pyproject.toml` / `src/agent_stack/__init__.py` / `CHANGELOG.md` 三处一致）。
 > 本文件是**当前口径**；版本历史见 [CHANGELOG.md](../CHANGELOG.md)。
 > 验收范围：Linux / macOS / Windows 三平台均用原生机制实现（bwrap / Seatbelt / AppContainer+Job Object、systemd / launchd / Task Scheduler、flock / LockFileEx、libproc / GetProcessTimes）；macOS 本机跑全量回归与静态闸门，Linux/Windows 由 GitHub Actions 三平台矩阵 + `cross-platform-smoke` 真机验证（CI run 以 Actions 实际结果为准）。
 > 测试阶段路由：本机忽略配置可将角色路由到单一模型；同模型独立上下文检查沿用单家族降级机制（阈值 0.75），跨家族检查能力保留在配置/代码中。
 
-## 当前状态速览（2026-12-30）
+## 当前状态速览（2026-12-31，v6.88.0）
 
-**定位**：确定性控制面 + 任意 agent 执行的自托管自主多 agent 交付系统；Quad 是唯一交付引擎，模型只生产，程序掌握状态、验证、合并与交付权威。
+**定位**：确定性控制面 + 任意 agent 执行的自托管多智能体交付系统；Quad 是唯一交付引擎。模型产出内容，程序决定状态、验证、合并与交付。
 
-**已落地（以代码与闸门为准）**：
-- **引擎**：递归 Quad Unit 树，Unit 九态状态机、C1/C2/E1/C3/C4/F1 独立闸门、自适应委派与探索后重规划、typed spec/handoff/port、子树预算信封与硬预算闸、合并前验绿与失败局部化。
-- **legacy 收口**：legacy unit 引擎与经典 pipeline 的退役模块已物理删除（清单 `scripts/arch-map.py::RETIRED_LEGACY_MODULES` 共 10 项：`unit_runner` / `decompose` / `microfix` / `turnaround` / `budget` / `assembly` / `delivery_gate` / `escalation` / `slots` / `workstream`，其中 v6.86 删除 6 个共 2461 行），arch-map 退役闸防复活；`flow/runner.py` 是推进器入口、`flow/final_review.py` 是现役 F1 终审实现，均非 legacy 模块；legacy Topic 由 intake 显式拒绝，`scripts/legacy-drain.py` 只读观测遗留记录。
-- **安全与外部接入**：三平台原生默认拒绝最小可见沙箱（Linux bwrap / macOS Seatbelt / Windows AppContainer + Job Object；verify 默认无网络；`sandbox: auto` 缺后端即 fail-closed）、冻结区 fail-closed、工具执行审批、决策闸门、护栏裁决、账本轮转、A2A 客户端/服务端与 Agent Card、A2A OAuth2 `client_secret_basic`/`client_secret_post` 与 RFC 8414 metadata 发现、多触发源（GitHub/Slack/Linear）、MCP client 与工具面审计、OTel traces/metrics/logs 导出。
-- **信任边界批（2026-12-30）**：脱敏单源、非沙箱会话 env 白名单、MCP 分级只升不降、permission gate 禁超时自动批准、坏 limits restrictive、decision gate 默认开、webhook 无签名拒绝、verify 硬黑名单+env 白名单、交付包密钥闸、push 专用凭据+A2A 归属主体化、SSRF 编码拒绝、出站禁重定向、账本 0600（`test_trust_boundary.py` 127 checks）。未证明：通信矩阵/工具审批默认关、sender 凭证化、Windows ACL/.bat。
-- **交互协议（6.87.0）**：QUESTION 提问建 decision gate 且推进默认咨询、裁决答案回注 prompt；route_to 先遣侦察真消费；返工指纹内容键跨轮收敛、objective 反馈合并、checker 跨轮缺陷记忆与 convergence 指标、申辩内容键摘除；子 Unit 层级状态不下沉、动态委派契约 finalize 合并、READY 载荷注入；compact_context 字段级装配；CI 五平台为绿证据。
-- **三平台原生能力（2026-12-30）**：macOS Seatbelt 沙箱、Windows AppContainer + Job Object 沙箱与每会话 overlay 副本、`ops/services.py` 统一用户服务（systemd / launchd / Task Scheduler）、Windows `LockFileEx` 文件锁 / 原生判活与进程树终止 / 真实资源读数、Windows 原生入口 `bin/agent-stack.{py,cmd,ps1}`；`run-local` 不再按平台整文件跳过（仅剩仓库外 Hermes 外部依赖跳过），CI 三平台矩阵 + cross-platform-smoke 实跑；诚实边界见 AGENTS §9。
-- **交付与观测**：任务书 `BRIEF.md`、转录与脱敏捕获、attempt 账本与策略阶梯、交付评分卡/RESULT.md、交付 outbox 幂等回执、控制台 `/console`（13 页签含 delivery-outbox 回执页）与任务驾驶舱 `/cockpit`（提交/介入/验收/决策全通）；2026-12-30 产品四批：驾驶舱闭环、上手一条龙（setup --init 接 bootstrap 发现）、决策写者结构化迁移、console 总览与驾驶舱同源收敛（hero/待办卡/标签表单一事实源）。默认入口仍 `/console`，是否升驾驶舱待用户决定。
+**引擎与协议**
+- 递归 Quad Unit 树：Unit 九态状态机、C1/C2/E1/C3/C4 闸门与根节点唯一一次 F1 终审；direct / standard / full 三种执行模式；typed spec/handoff/port；子树预算信封；合并前验绿与失败局部化。
+- 交互协议（v6.87.0 起）：`QUESTION:` 建 decision gate、裁决答案回注；返工指纹用缺陷内容键、checker 跨轮缺陷记忆与 convergence 指标；子 Unit 层级状态不下沉；`compact_context` 字段级装配。
+- 结构性递归与本地调研：领域分支不可 direct；进入制作前需本地调研证据，或拆出调研/设计子 Unit 与依赖它的交付子 Unit；调研叶子快车道收口；拆分时父级重叠 executor 由子接管；每 Unit 每角色首跑写 `unit.session.capabilities` 事件。
+- 多智能体研究落地（v6.88.0）：目标复述 `restate`；跨轮缺陷 quote-only + 锚点复核；effort 规模软引导；死 attempt 快照与续做回灌；判据自改信号；启动钩子防篡改闸；F1 第二裁判意图镜头；pipeline 净收益门槛；会话时间预算提示；收尾确定性跳过 Macro-Planner+C4；Topic Field Guide；验收强度透出（只披露不硬拒）。
+- 任务书与材料保真：结构化目标分区抽取显式【交付物】；`_fit_prompt_sections` 每节保底可见；checker/planner 材料结构化收缩；F1 材料注入主交付物正文摘录。
+- legacy 收口：legacy unit 引擎与经典 pipeline 退役模块已物理删除（`scripts/arch-map.py::RETIRED_LEGACY_MODULES` 10 项），arch-map 退役闸防复活；legacy Topic 由 intake 显式拒绝。
 
-- **工程收口（2026-12-30 续）**：src 裸 `Path.home()` 全量分类并由 `test_v682_closure.py` [I] 白名单闸锁定，修掉 `agents/context.py` CodeBuddy 遥测跨隔离读宿主 `~/.codebuddy`；`docscheck.version_drift` 扩面到 README 中英/AGENTS/desktop 包清单与说明（ACP `clientInfo.version` 改走 `__version__`）；`scripts/live-proof.py::cmd_magpie` 拆为参数/探活/请求/证据/结局 helpers（并补编排单测）后 hygiene 复杂度热点（≥40）归零。
-- **Python CLI 收敛第一批（2026-12-30）**：新增 `src/agent_stack/apps/stack_cli.py`，把 `version/tasks/keys/unit/tools/inbox/agents/task` 的 POSIX bash 内联实现改为共享 Python 模块；`bin/agent-stack` 仅保留 `-m` 薄壳，Windows `bin/agent-stack.py` 复用同一模块。`unit` 直接执行仍保持原 bash 退出码 0，doctor 聚合通过 `AGENT_STACK_UNIT_PROBE=1` 获得非零失败信号；`--help` 明确剩余命令仍在 bash/scripts/平台服务后端。新增 `tests/unit/test_stack_cli_parity.py`，用隔离 `AGENT_STACK_HOME/AGENT_STACK_ROOT` 做双路径 parity、密钥不泄漏、空格/Windows 路径安全与不一致负向检测。`tasks` 拆为 `_quad_row`/`_legacy_row`/`_read_json_dict` helpers 后复杂度热点归零。
-- **出站 Webhook 通道（2026-12-30）**：`gateways/external/outbound_webhook.py` 默认关闭，支持 HMAC-SHA256 时间戳签名（±300s 防重放）、稳定幂等键、有限指数退避与 429 `Retry-After`、禁重定向/禁环境代理、SSRF DNS 分类与 allowlist、密钥仅 env:/secret: 引用、日志脱敏，并接入 `flow/delivery_dispatch.py` 交付终态与 outbox 重试/死信分类；`config/webhooks.json` 出厂默认关闭，`config_cli validate/warnings` 复用同一通道唯一实现；连接层 IP 钉扎已补齐（每端点整轮仅一次 DNS 解析，TCP 直连校验过的 IP，Host/SNI 仍用原域名，多地址按序故障转移）。已知边界：仅 loopback 与离线假解析/假连接验证，尚未联调真实公网端点；解析当下权威 DNS 可信性、证书钉扎/DoH 等仍未覆盖（见 [OUTBOUND_WEBHOOK_ZH.md](OUTBOUND_WEBHOOK_ZH.md) §7）。
-- **OTel logs 导出面（2026-12-30）**：`apps/otel_logs.py` 纯 stdlib OTLP/HTTP JSON `/v1/logs`，从 attempts/topic 事件/转录/可选 calls 派生，真实时间戳缺失不补造、trace/span 关联不可证明时留空、失败与 partialSuccess 不写成功 marker；默认关闭，支持 env/CLI/`--dry-run`，接入 flow/dashboard/doctor 开关与控制台详情。
-- **配置校验深化与工程卫生（2026-12-30）**：`config validate` 覆盖全部 21 个顶层 JSON + runtime schema（通用叶子/env 名/URL/密钥形状/大表摘要），model-provenance 哈希与坏 manifest 纳入硬校验，`config warnings` 覆盖 active 与 example agents + webhook 未知字段；收敛 6 组 small_dups，新增英文入门指南 `docs/BEGINNER_GUIDE_EN.md`；生成模型数据出 git 评估结论为暂不移动（见 §8.4）。
-- **五批整合（2026-12-30）**：五条并行 worktree 分支已按序合入 main，并修复整合缺陷：`views_common.py` 恢复 `datetime` re-export（修复 swarm 视图导入链）、`config/webhooks.json(+example)` 登记进 `discovery.REQUIRED_RESOURCES`/pyproject data-files、`config_cli` 接受 `secret:` 与 `_ref` 裸环境名引用、`tasks` 复杂度拆分、`test_v678_reuse` 入口断言改指 `stack_cli`。
-- **验收强度透出 + Python 3.13+ 兼容（2026-12-31）**：Quad 唯一引擎链路恢复弱验收端到端披露（checker 合同材料 `### ⚠ 验收强度` 块、C1 `unit.acceptance.strength` 事件、交付 manifest/README/控制台、F1 评分卡 verification detail；只披露不硬拒；`flow/unit_acceptance.py::plan_acceptance/node_plan_acceptance`）；修复 `runtime/sandbox_windows.py::normalize_windows_path` 在 Python 3.13+ 把单反斜杠 root-relative 路径当相对路径、导致 POSIX 宿主 `HOME` 下 `build_spec` 抛错（macOS Python 3.14 全量回归原 1 失败→0 失败；383 通过 / 0 失败 / 4 跳过）。
-- **真实任务试跑（2026-12-31，Topic `mte-intro-video`）**：用真实 doubao CLI 跑完 60 秒中文介绍视频交付（`closed/succeeded`，scorecard 100，F1 干净快照复验 14/14 verify 通过；主片 64.91 s 1920×1080 + 竖屏 1080×1920 + 封面 + storyboard/research/README/promo/evidence）。过程中暴露并修复的通用缺陷：setup 严格沙箱预检与最小 profile 补建、`env node`/Homebrew `libnode` 工具链闭包、人工 resume 清熔断计数、大 manifest 截断 verify 证据（`prompt_pack._compact_shrink`）、F1 快照 symlink/overlay 失败（`final_verify._overlay_tree`）、交付密钥闸把家目录 PII 与 `key=lambda` 等代码散文误拒 80 文件（`obslog.secret_material_hit`，重打包后 `secret_refused` 80→0）。未解/后续：strict Seatbelt 对第三方 Node CLI 运行期足迹仍不兼容（本次操作员显式 `sandbox=off` 留痕后恢复 auto）、会话超时丢工作树重试、父级子拆分后原 executor 任务重复、单家族 checker 全程降级；完整 16 项问题与证据见 `docs/REAL_RUN_INTRO_VIDEO_2026-12-31.md`。本批全量回归 383 通过 / 0 失败 / 4 跳过。
-- **真实任务反馈驱动的通用优化（2026-12-31，第二批）**：针对交付反馈（报告 incomplete/乱/文件多、prompt 截断读不全、成片与音质一般、Unit 树仅 1 层、闸门重复烧 token、内容偏题/AI 味/防御性重）做根因修复（记录见同文档 §6）：① 任务书确定性抽取 `【交付物/事实/期望】` 分区替代通用模板，新增 `experience` 受众/质量 rubric，`honesty`/d4 区分内部报告与主交付物正文；② checker/planner 材料改结构化优先收缩（`compact_json`/`compact_plan_json`/`compact_document`/浅层优先 manifest），不再腰斩 JSON/截掉 verify 与限制节（真实数据重算 C1 12.7K 含全部 t1–t6、C4 13.3K 含限制节、F1 9.1K 含事实）；③ 执行/反向阶段收尾确定性跳过 Macro-Planner+C4（保留 C4 reject 复判与根 F1），direct 快车道不再白付宏观两次调用；C1 明确多交付面应拆/选 standard 但**不强制树深**，C1/C2 保持分离不合并；④ 交付收集跳过 vendor/缓存/临时物、`too_large` 与历史声明残留记 `skipped` 不算缺件、changed_files 不进 declared、README/RESULT 分组摘要+主产物优先（重打包本 Topic：complete、missing 0、617→204 文件、README 137 KB→14.8 KB）。诚实边界：未重做视频，观感/听感需下一次真实任务验证；§3 的沙箱/超时/单家族等未解项仍在。
-- **结构性递归与本地调研（2026-12-31，第三批，纠偏）**：按反馈撤回「把项目事实/过程质量要求抽进 brief 提示词、用提示词提醒反思」的做法（§6 的 facts/user_expectations/experience rubric 注入与闸门话术已移除），改为抽象结构机制（记录见同文档 §7）：领域分支（根直接 build/integrate 且多写集/大预估）不能 direct 跳过探索，C4 进入制作前必须有本地调研证据或拆出 `discover/reference/design` 调研设计子 Unit + 依赖它的 `build/integrate` 交付子 Unit（确定性闸门退回重规划不烧产品轮，最多 3 次转常规拒绝）；调研叶子确定性收口并跳过 assembler/C3；拆分时父级与子 Unit 写集重叠的 executor 由子接管（修重复劳动，保留父级独有集成）；每 Unit 每角色首跑写 `unit.session.capabilities` 审计事件（明确 web_search/toolsets），调研分支探案例/规律/成熟工具/方案能力可见。新机制经 mock 全链路 + 真实首轮 Unit spec 判定 + 108 项 quad 单测验证；未重跑真实 doubao 任务，需下一次真实任务验证效果；§3 未解项仍在。
-- **终审材料保真：质量合同不省略 + 主交付物正文直读（2026-12-31，第七批）**：① `contracts/brief.py::_fit_prompt_sections` 改「每节保底可见 + 短节结余按权重补给长节」，修复真实 F1 材料中「质量评分标准/DoD/约束」被预算挤成省略章节、终审看不到质量 rubric 的问题（质量 rubric 权重 12→20，C1/C4/E1/F1 同受益）；② 新增 `flow/deliverable_samples.py` 并注入 F1 材料：按浅层/文档优先摘录最多 4 个主交付文本产物前部 + 非文本产物路径/大小（限制工作区内、拒绝符号链接、跳过 vendor/缓存/内部报告），让终审直接看真实产物而非只读生产者报告。测试：task_brief 15/0（新增预算保真）、delivery_completeness 23/0（新增采样与 F1 注入）；未重跑真实任务，终审质量改善需下一次真实任务验证。
+**交付与观测**
+- 交付：任务书 `BRIEF.md`、转录与脱敏捕获、attempt 账本与策略阶梯、交付评分卡/RESULT.md、交付 outbox 幂等回执；交付去噪（vendor/缓存/临时物跳过、`too_large` 与历史声明残留记 skipped、README/RESULT 分组摘要）。
+- 项目文件夹视图 + 持续改进/RSI：`units/<unit_id>/{README.md,manifest.json,files/}` 平铺、`PROJECT.md`、`units/tree.json`、`versions/vN/`；`rsi`/`improve` 等标签成功后自动派 `<project>-vN`（版本保留、幂等、上限停止）；CLI `flow improve`。
+- 控制台 `/console`（13 页签）与驾驶舱 `/cockpit`（提交/介入/验收/决策闭环）；桌面工作台（agent 卡片、实时会话、子智能体式简报）。
+- 可观测：OTel traces/metrics/logs 导出面（默认关闭，纯 stdlib OTLP/HTTP JSON）；覆盖率棘轮（基线 80.0%）。
 
-- **Topic Field Guide 探索→下游交接（2026-12-31，第六批）**：新增 `flow/field_guide.py`，把已完成 explorer 交付（`research.md` 等）中的环境实测/工具路径/约束风险/推荐路线/对标基准确定性抽取为有界 `<topic>/FIELD_GUIDE.md`，注入 `_context_text`（C1/C4/汇总/handoff）、`_checker_contract_text`（C1/C2/E1/C3 检查材料）、`_run_session`（executor/explorer/assembler 提示词）与 F1 终审材料；失败/未验探索、工作区外路径不进入；无探索产出为空对老流程零影响。解决真实试跑“探索已证实 verify 沙箱路径，下游规划/验收未消费”的交接断点（动态发现的事实，不预置项目事实/质量要求）。测试：`test_quad_artifacts.py::FieldGuideTests` 3 项；未重跑真实任务，下游消费效果需下一次真实任务验证。
+**安全、外部接入与平台**
+- 三平台原生沙箱（Linux bwrap / macOS Seatbelt / Windows AppContainer + Job Object；`sandbox: auto` 缺后端 fail-closed）、原生用户服务（systemd / launchd / Task Scheduler）、原生锁与进程/资源能力、`bin/agent-stack.{py,cmd,ps1}`；CI 三平台矩阵 + `cross-platform-smoke`。
+- 信任边界：冻结区 fail-closed、工具执行审批、决策闸门、护栏裁决、账本轮转、verify 硬黑名单 + env 白名单、交付包密钥闸（凭据形状判定，重打包 80 个误拒→0）、出站 webhook（默认关闭，HMAC 签名 / 幂等 / 退避 / SSRF 分类 / 连接层 IP 钉扎）、A2A 客户端/服务端与 Agent Card、A2A OAuth2 `client_secret_basic`/`client_secret_post` + RFC 8414 metadata 发现、MCP client、GitHub/Slack/Linear 触发源。
+- 工程：路径隔离 AST 白名单闸、版本单一事实源（README 中英 / AGENTS / desktop 包清单）、Python CLI 第一批 `apps/stack_cli.py`、配置校验 21 个顶层 JSON、`scripts/live-proof.py` 复杂度热点归零。
 
-- **项目文件夹 Unit 视图 + 持续改进/自主 RSI（2026-12-31，第五批）**：① 项目文件夹 `<topics>/<project>/` 增加可读视图：`units/<unit_id>/{README.md,manifest.json,files/}`（**并行兄弟、不嵌套在父 Unit 下**：稳定 id、重挂/替换不搬家、Windows 路径、控制面/交付包本就按 unit_id 平铺）、`PROJECT.md`（版本表 + 缩进 Unit 树）、`units/tree.json`、`versions/vN/`；`nodes/` 内部状态与 `workspace/` 不变；交付收口自动同步（已有 `mte-intro-video` 已物化 4 个 Unit 文件夹 + PROJECT.md/versions/v1）。② 项目标签 `rsi`/`improve`/`continuous`/`持续优化`/`持续提升` 开启持续改进：成功后自动派 `<project>-vN`，复制上一版 workspace 基线并提交 baseline commit、附 `previous_delivery/` 报告摘要，版本保留不覆盖；`autonomy.tick` 兜底补派、同项目单在飞、FAILED 不续版、达到 `max_iterations`/关闭标签停止（可调高上限继续）；CLI `flow improve <topic> --tag/--target/--max-iterations/--status/--advance/--off` 与 `flow submit --tag...`。诚实边界：不自动判定“达到 AAA”，停机上界由用户标签/目标/上限控制；新版依赖 `agent-flow` 引擎调度；新代码经 21 项交付单测（含布局/RSI 全流程）与静态闸门验证，尚未真实跑多轮迭代。
+**真实试跑（2026-12-31，Topic `mte-intro-video`）**：真实 doubao CLI 跑完 60 秒中文介绍视频交付并 `closed/succeeded`（scorecard 100，F1 干净快照复验 14/14）。过程中修复：严格沙箱预检与最小 profile 补建、Node 工具链闭包、人工 resume 清熔断计数、大 manifest 截断 verify 证据、F1 快照 symlink/overlay、交付密钥闸误拒。遗留：strict Seatbelt 对第三方 Node CLI 运行期足迹不兼容、会话超时丢工作树、父级拆分后原 executor 任务重复、单家族 checker 全程降级；16 项问题与证据见 `docs/REAL_RUN_INTRO_VIDEO_2026-12-31.md`。
 
-**验证口径**：
-- 测试清单：`tests/unit/` **307** 个 `test_*.py` + `tests/` **75** 个顶层 `test*.py`（2026-12-30 五批整合后实测，与 [TESTING-INVENTORY.md](TESTING-INVENTORY.md) 及 docscheck 计数闸一致）。
-- 五批整合后主工作区全量回归（2026-12-30，conda Python 3.12.16）：`tests/run-local.py` **382 通过 / 0 失败 / 4 跳过（EXIT=0）**；`lint` 525 文件、`docscheck`、`privacy-scan`（1156 个跟踪文件 0 命中）、`arch-map.py --check` 0 失败、`entrypoint-check`、`test-architecture` 64/0、`test-layering` 15/0、`hygiene --summary`（死代码 0 / 复杂度热点 0 / 上帝模块 0）全绿；桌面冒烟 `node desktop/scripts/smoke.mjs` 全部视图渲染通过。
-- 深度合并基线（2026-12-30：origin/main #13..#30 + 三平台原生能力 `feat/cross-platform` + 本地桌面工作台/子智能体式简报/实时会话线）本地 macOS 全量回归：**378 通过 / 0 失败 / 4 跳过**；PR/CI 以 GitHub Actions 实际结果为准。
+**验证口径（v6.88.0，2026-12-31）**
+- `tests/run-local.py`：**383 通过 / 0 失败 / 4 跳过（EXIT=0）**（macOS 本机，conda Python 3.12.16）。
+- 静态闸门：`lint`（529 文件）、`docscheck`、`privacy-scan`（1167 跟踪文件 0 命中）、`arch-map.py --check` 0 失败、`entrypoint-check`、`test-architecture` 64/0、`test-layering` 15/0、`hygiene --summary`（死代码 0 / 复杂度热点 0 / 上帝模块 0）；桌面冒烟 `node desktop/scripts/smoke.mjs` 全部视图通过。
+- 测试清单：`tests/unit/` **308** 个 `test_*.py` + `tests/` **75** 个顶层 `test*.py`（详见 [TESTING-INVENTORY.md](TESTING-INVENTORY.md)）。
+- CI：Linux / macOS / Windows 三平台矩阵与 `cross-platform-smoke` 由 GitHub Actions 执行。
 
-**未做项（摘要，详见 §8 / §9）**：
-- 真实 equal-budget 单 agent 对照 pilot 尚未运行（Quad 优于单 agent **未证明**；目前只有 fake executor harness 证据）。live 一键路径接线阻塞已修（见 §8.1），但真实 pilot 仍未跑。
-- 真网关 HTTP（真账号供给）/ 真 Orca 桌面端 / 公网真远端 A2A / 真 OAuth IdP / 真 GitHub/Slack/Linear webhook 公网联调未完成（反代形态样例+威胁模型+本地真 HTTP 模拟已落地，见 [WEBHOOK_REVERSE_PROXY_ZH.md](WEBHOOK_REVERSE_PROXY_ZH.md)；出站 webhook 通道已落地但默认关闭、仅 loopback/离线假连接验证、真实公网端点未联调（连接层 IP 钉扎已补齐），见 [OUTBOUND_WEBHOOK_ZH.md](OUTBOUND_WEBHOOK_ZH.md)）；需用户设备/密钥的四件（pilot k=1 smoke/Orca 真派/magpie 429 消化/overlay bwrap≥0.10）一键脚本 `scripts/live-proof.py` 与判读标准 [LIVE_PROOF_RUNBOOK_ZH.md](LIVE_PROOF_RUNBOOK_ZH.md) 已落地，四件本身待真机真账号跑；MCP 真包、官方 A2A SDK 本地服务、真 OTel collector 已联调（§8.2/§8.8）。
-- Linux / Pi 真机全量验收本轮不做；三平台 CI 绿证据以 Actions 为准。
-- **覆盖率棘轮已落地（2026-12-30）**：`scripts/coverage-gate.py`（核心 `src/agent_stack/apps/coverage_gate.py`，纯 stdlib、执行走 ExecPort）为 `tests/run-local.py` 子进程链采集 `src/agent_stack` 行覆盖（`coverage` 仅 CI 测试工具，运行期零依赖不变），CI 单条 ubuntu `coverage-ratchet` job 报告+拦截；基线 `tests/coverage-baseline.json`（本机 macOS Python 3.12 实测 80.42% → 保守基线 80.0%），低于基线退出 1、`--update-baseline` 显式更新且默认拒绝下调。产品面收敛仍在进行：Python CLI 第一批已落地，其余命令与 dashboard 体量收敛、生成模型数据出 git 未完成。
-- 真实运行数据积累前，委派/调度/校准阈值未经实证校准；探索者/管理者提议质量未实证。
+**未做项（详见 §8 / §9）**
+- 真实 equal-budget 单 agent 对照 pilot 未运行（目前只有 fake executor harness 证据）。
+- 真网关 HTTP / 真 Orca 桌面端 / 公网 A2A → 真 OAuth IdP / 公网 webhook 联调未运行；`scripts/live-proof.py` 四件需真实设备与账号。
+- 委派/调度/校准阈值尚未经实证校准；多轮 RSI 真实迭代尚未跑满；分布外的外部联调留待后续。
 
 ---
 
@@ -69,7 +64,7 @@
 
 1. **生产 / 判断分离**——执行者不能给自己判卷，checker 由控制面派发。
 2. **程序拥有权威**——预算、深度、依赖、验收、合并全部 fail-closed。
-3. **失败不是成功**——降级、部分交付、未验证都显式标注，不伪装。
+3. **失败如实记录**——降级、部分交付、未验证都显式标注。
 
 ## 2. 架构分层
 
@@ -205,7 +200,7 @@ fetcher/runner 测试）；真实运行数据积累前，提议质量未经检�
 - 分层 AST 锁死（见 §2）；typed spec/handoff/port；一角色一文件；
   执行壳与驱动分离，换 agent 不动流程。
 - Quad 是**唯一引擎**：legacy unit 引擎与经典 pipeline 已删（见 §6），
-  legacy topic 明确抛 `LegacyEngineRetiredError` 拒绝，不假装兼容。
+  legacy topic 明确抛 `LegacyEngineRetiredError` 拒绝。
 - 便携插件：`agents/registry.py` 按 PATH 发现本机
   claude/codex/hermes/gemini/opencode/aider 等；`gateways/model/
   external_gateway.py` 预设 magpie（`127.0.0.1:3425`）、LiteLLM
@@ -241,7 +236,7 @@ fetcher/runner 测试）；真实运行数据积累前，提议质量未经检�
 - 人工干预闭环（`flow/human_actions.py`）：needs-human 带稳定编号的
   一键动作 resolve/snooze/retry/recover，隔离区一键恢复不用内部
   参数，全部动作（含失败）审计落账，控制台与 CLI 同源；不可映射
-  明确报错不假装。install 自治改 opt-in。
+  无法映射时明确报错。install 自治改 opt-in。
 
 ### 4.5 可控
 
@@ -249,19 +244,19 @@ fetcher/runner 测试）；真实运行数据积累前，提议质量未经检�
   非 strict、strict Quad agent 会话、overlay 会话
   （`wrap_overlay_session`，life/manager/topic）、ApiAgent shell、
   MCP server 全部 tmpfs 根 + 系统必需路径 + Python 前缀 +
-  工具链闭包 + 显式点名路径；宿主 secret 路径不存在而非遮罩。
+  工具链闭包 + 显式点名路径；宿主 secret 路径不进入沙箱。
   **env 同样默认拒绝**：所有包裹 `--clearenv` + 安全白名单 +
   调用方显式声明清单（只带模型出口密钥），宿主密钥不进沙箱；
   命名路径 canonicalize，symlink→根/HOME 本身/密钥分区拒绝。
   降级 fail-closed：ApiAgent/MCP 无沙箱默认拒绝执行，运维 opt-in
-  才裸跑并落事件，绝不静默回退全盘。详见
+  才裸跑并落事件；回退全盘必须显式开启并留事件。详见
   [RELIABILITY_SECURITY_ZH.md](RELIABILITY_SECURITY_ZH.md)。
 - exec 资源硬限额（流式截断、timeout 必正、rlimit 可见、
   `RLIMIT_CORE=0`、进程身份校验）；ApiAgent 文件工具拒 `.git/` 与
   敏感名；transcript 脱敏单点化（JSON 形/JWT/DSN/Cookie 全补）、
   capture 包含性 fail-closed、0600/0700。
 - 状态可靠性：原子写、CAS、文件锁；坏账抛 `CorruptStoreError`
-  + 隔离副本绝不静默覆盖；审批单向状态机 + 过期 + `decided_by`；
+  + 隔离副本保留原样、不覆盖；审批单向状态机 + 过期 + `decided_by`；
   intake 原子受理（候选锁 + journal 崩溃续完 + 幂等键，外部入口
   同锁同 journal 同磁盘闸）；预算预留租约（id/owner/TTL 回收、
   幂等结算、实际 usage 入账、全局日账熔断）；哈希链审计先行
@@ -288,7 +283,7 @@ fetcher/runner 测试）；真实运行数据积累前，提议质量未经检�
   daily_digest 两个由各自批次负责的文件；eval_paper 与
   react_baseline 的默认输出已改走 `runtime.paths.life_dir()`
   调用时求值，移出豁免）。src 内仍有散点裸 `Path.home()`
-  （见 §8.4），未宣称全仓清零。
+  （见 §8.4）。
   坏配置抛 `ConfigError` 不静默回落。
 
 ### 4.6 结构化 / 自进化
@@ -510,7 +505,7 @@ driver/extras，缺失明确失败不伪造、不静默回退）。逐项：
 
 - 测试清单：`tests/unit/` **307** 个 `test_*.py` + `tests/` **75** 个顶层 `test*.py`
   （2026-12-30 五批整合后实测，与 [TESTING-INVENTORY.md](TESTING-INVENTORY.md) 及 docscheck 计数闸一致）。
-- 2026-12-30 出站 webhook 连接层 IP 钉扎（branch `feat/webhook-ip-pinning`，基线 `935289c`）：`outbound_webhook.py` 把「解析时刻校验」升级为「解析一次 + 连接层钉扎」——每端点整轮投递仅一次 DNS 解析，对全部结果地址套用既有 SSRF 策略，随后经自定义 `http.client` 连接（HTTP/HTTPS handler + 钉扎建连工厂）直连本次校验过的具体 IP，`Host` 头与 HTTPS 的 SNI/证书主机名校验仍用原始 hostname，多已校验地址按解析顺序尝试、传输失败可故障转移；`ports/httpguard.no_redirect_opener` 增加可选 `extra_handlers`（禁重定向/禁环境代理语义不变）；`test_outbound_webhook.py` 由 14 组扩到 20 组，新增单次解析、TCP 目标为已校验 IP、解析后 DNS 变化不改变钉扎、被拒/DNS 失败零连接、Host/SNI 用原域名、地址故障转移、IPv6 字面量与 `allowed_hosts` 共存等离线确定性断言。定向测试 `test_outbound_webhook.py`、`test_delivery_dispatch/outbox/completeness`、`test_config_cli_upgrade`、`test_live_proof_webhook_proxy` 全绿；`lint`（525 文件）、`docscheck`、`arch-map --check`、`entrypoint-check`、`test-architecture`（64/0）、`test-layering`（15/0）、`privacy-scan`（1156 文件 0 命中）、`hygiene --summary`（复杂度热点 0）通过。未新增/删除跟踪文件，计数不变（unit 307、lint 525、跟踪 1156）。诚实边界：未做真实公网端点/TLS 联调；钉扎不防御解析当下权威 DNS 返回被策略允许的地址，也未做证书钉扎/DoH（见 [OUTBOUND_WEBHOOK_ZH.md](OUTBOUND_WEBHOOK_ZH.md) §7）。
+- 2026-12-30 出站 webhook 连接层 IP 钉扎（branch `feat/webhook-ip-pinning`，基线 `935289c`）：`outbound_webhook.py` 把「解析时刻校验」升级为「解析一次 + 连接层钉扎」——每端点整轮投递仅一次 DNS 解析，对全部结果地址套用既有 SSRF 策略，随后经自定义 `http.client` 连接（HTTP/HTTPS handler + 钉扎建连工厂）直连本次校验过的具体 IP，`Host` 头与 HTTPS 的 SNI/证书主机名校验仍用原始 hostname，多已校验地址按解析顺序尝试、传输失败可故障转移；`ports/httpguard.no_redirect_opener` 增加可选 `extra_handlers`（禁重定向/禁环境代理语义不变）；`test_outbound_webhook.py` 由 14 组扩到 20 组，新增单次解析、TCP 目标为已校验 IP、解析后 DNS 变化不改变钉扎、被拒/DNS 失败零连接、Host/SNI 用原域名、地址故障转移、IPv6 字面量与 `allowed_hosts` 共存等离线确定性断言。定向测试 `test_outbound_webhook.py`、`test_delivery_dispatch/outbox/completeness`、`test_config_cli_upgrade`、`test_live_proof_webhook_proxy` 全绿；`lint`（525 文件）、`docscheck`、`arch-map --check`、`entrypoint-check`、`test-architecture`（64/0）、`test-layering`（15/0）、`privacy-scan`（1156 文件 0 命中）、`hygiene --summary`（复杂度热点 0）通过。未新增/删除跟踪文件，计数不变（unit 307、lint 525、跟踪 1156）。未做真实公网端点/TLS 联调；钉扎以解析时刻的权威 DNS 结果为准，未做证书钉扎/DoH（见 [OUTBOUND_WEBHOOK_ZH.md](OUTBOUND_WEBHOOK_ZH.md) §7）。
 - 2026-12-30 五批整合（coverage-ratchet / outbound-webhook / otel-logs / py-cli-batch / config-hygiene）验证：主工作区 conda Python 3.12.16 `tests/run-local.py` **382 通过 / 0 失败 / 4 跳过（EXIT=0）**；`lint` 525 文件、`docscheck`、`privacy-scan` 1156 跟踪文件 0 命中、`arch-map.py --check` 0 失败、`entrypoint-check`、`test-architecture` 64/0、`test-layering` 15/0、`hygiene --summary` 热点 0、桌面冒烟通过。
 - 2026-12-30 OTel logs 增量验证：新增 `tests/unit/test_otel_logs.py`
   10 项本地 fake HTTP/账本/marker 测试全绿；相关 `test_swarm_otel_pipeline`、
@@ -626,7 +621,7 @@ driver/extras，缺失明确失败不伪造、不静默回退）。逐项：
 | `AUDIT_FINDINGS_ZH.md` | 6.62 时期历史审计，已有“历史快照、以 STATUS 为准”横幅；保留原位和入链，不移动、不覆盖历史结论。 |
 | `CAPABILITY_CEILING_ZH.md` | 能力上限设计/计量记录；“系统优于单 agent 仍未证明”的结论仍被 STATUS §8 引用，保留；不把历史实验数据改成当前结果。 |
 | `EXTERNAL-HERMES-GUIDE.md` | 现役外部接入指南；补维护说明，明确 v6.85 是叙述基线，工具 schema/鉴权/回执以当前代码、AGENTS 和测试为准。 |
-| `GETTING_STARTED_EN.md` | 现役英文上手文档；修正已过期的非 Linux 沙箱表述（当前 macOS Seatbelt / Windows AppContainer+Job Object，缺后端 fail-closed）。未在本工作树手工跑完整 demo，不宣称真机端到端。 |
+| `GETTING_STARTED_EN.md` | 现役英文上手文档；修正已过期的非 Linux 沙箱表述（当前 macOS Seatbelt / Windows AppContainer+Job Object，缺后端 fail-closed）。本轮未手跑完整 demo；真机端到端尚待验证。 |
 | `GOOD_FIRST_ISSUES.md` | 2026-12-28 的时间敏感 backlog 快照；补 triage 说明，不自动关闭无关 GF 项，当前可做项以 hygiene/STATUS 为准。 |
 | `HEALTH_AUDIT_2026-12-28.md` | 带采集时间的历史体检报告；保留，不把当时 CI/规模数字当作当前状态。 |
 | `LIVE_PROOF_RUNBOOK_ZH.md` | 现役 runbook；已有“四件未在真机/真账号证明”的状态横幅，本轮未改 live-proof 行为，结论不变。 |
@@ -635,7 +630,7 @@ driver/extras，缺失明确失败不伪造、不静默回退）。逐项：
 
 **英文指南**：新增 `docs/BEGINNER_GUIDE_EN.md`，并登记到 `docs/README.md`；翻译以中文原文为底，同时把已被当前 STATUS/代码确认的口径写成现在时（legacy 已删除、F1 为唯一终审、跨家族盲审未强制等）。
 
-## 8. 诚实限制与未证明项
+## 8. 已知限制与未证明项
 
 1. **价值未证明**：Q1 同预算基准只有 fake executor 数据，真实 agent
    pilot（Quad vs 单 agent、同预算、隐藏验收）未跑；委派/调度阈值
@@ -644,7 +639,7 @@ driver/extras，缺失明确失败不伪造、不静默回退）。逐项：
    被丢弃致 wall/tool 帽缺失、verdict 与 equal_budget_audit 两套
    claim 口径、模型一致性闸对 Q1 多值标签不可达），已修通并加
    负向测试；无密钥环境 pilot live 实测 fail-closed 拒绝、不写
-   账本。接线修通不等于已证明——真实 pilot 仍未跑。
+   账本。接线已修通；真实 pilot 仍未跑。
 2. **真实联调部分完成**：Magpie 0.1.7433（隔离 `magpie serve --web` +
    本地 fake 上游，零外网/零真模型：显式模型/`X-Magpie-Session`/
    `/v1/magpie/route`/429 内消化/KeyRest 经 web Cookie 读取）与 Orca CLI
@@ -667,7 +662,7 @@ driver/extras，缺失明确失败不伪造、不静默回退）。逐项：
    agent（会调用真模型）仍未联调。
 3. **token 用量接缝部分闭合、未实机验证**：网关 HTTP 路径
    usage 已回流 Quad 硬预算结算（§4.2），无 usage 按预留估算
-   入账绝不记 0 并标 `usage_known=False`，预留租约自动回收；
+   无 usage 按预估入账并标 `usage_known=False`，预留租约自动回收；
    但 CLI agent 会话用量仍靠会话账事后归集，真实模型/checker
    usage 字段形状与估算精度未实机证明，被杀进程预留靠 TTL 回收。
 4. **产品面半成品**：bash CLI 未换 Python；dashboard 大文件
@@ -754,7 +749,7 @@ driver/extras，缺失明确失败不伪造、不静默回退）。逐项：
    `MAGPIE_KEY`，无密钥不带头、带密钥不跟随重定向），且
    prefer_external 选定 external 后请求遇 401/403/5xx/连接类
    失败会直连重试一次（新 attempt 过全部闸、账本两行各自
-   结算；429 保留 Magpie 休息语义、external_only 绝不回退、
+   结算；429 保留 Magpie 休息语义、external_only 不回退、
    预算耗尽不重试）——假网关真 HTTP 已钉住
    （`test_capability_host.py`/`test_magpie_supply.py`），
    但开鉴权的真 Magpie 网关仍未实机联调；guardrail 预筛语料内 100%/0% 有过拟合

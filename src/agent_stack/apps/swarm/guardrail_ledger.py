@@ -167,7 +167,7 @@ def _guardrail_adjudication(meta: dict, hit_kinds: list[str],
     """读显式误报裁决标记（只读口径，第六十七批）。
 
     现有生产者不写裁决标记——命中不等于误报、也没人裁决过，
-    本面绝不把未标记推断成误报或真阳性。只认转录 meta 里
+    本面不把未标记推断成误报或真阳性。只认转录 meta 里
     显式留下的标记（人工/外部复核回写时用）：
     ``guardrail_adjudication`` / ``guardrail_review`` 可为全局词、
     {verdict|status|result}，或按 kind 分键的 dict；

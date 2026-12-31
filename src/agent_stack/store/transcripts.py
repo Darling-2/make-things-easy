@@ -249,7 +249,7 @@ def _copy_capture(src: Path, size: int, target_root: Path):
         shutil.copy2(src, dest)
         dest.chmod(0o600)
         # 源在扫描与复制之间被换内容（TOCTOU）：以副本为准复扫，
-        # 命中就删副本拒绝，绝不留一份含密钥的捕获。
+        # 命中就删副本拒绝，不留一份含密钥的捕获。
         if _contains_secret(dest):
             dest.unlink(missing_ok=True)
             return None, "内容含密钥形状拒绝捕获"
@@ -374,7 +374,7 @@ def record(root: Path | str, topic: str, key: str, *,
            ) -> dict:
     """追加一轮转录。返回落盘的条目（含捕获结果）。**永不抛**。
 
-    转录是旁路：写不进去只意味着"控制台少一段对话"，绝不能反过来
+    转录是旁路：写不进去只意味着"控制台少一段对话"，不能反过来
     让一次已经跑完的会话变成失败。
     """
     prompt_text, prompt_cut = _clip(redact(prompt))

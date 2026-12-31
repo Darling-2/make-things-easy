@@ -38,7 +38,7 @@ sink 未安装而开关已开时 **fail-closed 不执行**——审批面坏了�
 （allow 可放行写工具、ask 可拦只读工具、deny 无条件拒绝）。
 文件不存在 = 无策略、行为与此前逐字节一致；文件存在但形状/
 动作/模式非法 → ``PolicyError`` 当场报错，审批路径 fail-closed
-不执行，绝不把坏配置当无配置放行。路径可用
+不执行，不把坏配置当无配置放行。路径可用
 ``AGENT_STACK_TOOL_APPROVAL_CONFIG`` 覆盖（测试/部署）；按
 mtime+size 缓存，改配置下一次调用即生效不用重启。
 
@@ -152,7 +152,7 @@ def audit_hard_deny(tool: str, reason: str,
 
 
 class PolicyError(ValueError):
-    """策略配置非法：当场报错，绝不降级为无配置（坏规矩≠没规矩）。"""
+    """策略配置非法：当场报错，不降级为无配置（坏规矩≠没规矩）。"""
 
 
 @dataclass(frozen=True)
@@ -420,7 +420,7 @@ def _verbs(tool: str) -> list[str]:
 
     ``mcp__github__create_issue`` → [create, issue]；
     ``search_docs`` → [search, docs]。server 名不参与判定
-    （叫 github 不等于只读或可写，看工具自己的动词）。
+    （叫 github 说明不了只读还是可写，看工具自己的动词）。
     """
     name = str(tool or "").strip().lower()
     if name.startswith("mcp__"):
@@ -600,7 +600,7 @@ def request_approval(tool: str, arguments: Mapping | None = None,
     调用方只在 ``enabled()``（或显式 opt-in）时咨询本函数；本函数
     本身不读开关——开关口径归调用方，避免双重判定漂移。
     sink 缺失/抛错/返回形状非法一律 deny 侧结论（unavailable/error），
-    绝不因审批面故障放行。配置策略（第十七批）：context.role 选
+    不因审批面故障放行。配置策略（第十七批）：context.role 选
     角色覆盖；context.policy 可注入 ToolPolicy/None，缺省读
     config/tool-approval.json；坏配置 PolicyError 在此转 error
     fail-closed（当场报错且不执行，不把坏规矩当没规矩）。

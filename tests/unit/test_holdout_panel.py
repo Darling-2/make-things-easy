@@ -391,6 +391,39 @@ class HoldoutIntegrityTests(HoldoutPanelBase):
         self.assertEqual(TB.load_holdout(self.store, name)["commands"],
                          ["python3 -m unittest -v", _exists_cmd('done.txt')])
 
+    def test_final_verify_flags_self_modified_test_commands(self):
+        from agent_stack.flow import final_verify as FV
+        name, _qs = self.topic()
+        node = self.store.dir(name) / "nodes" / "root"
+        node.mkdir(parents=True, exist_ok=True)
+        plan = {"schema": "micro_plan_v2", "tasks": [{
+            "id": "t1", "kind": "executor", "goal": "实现",
+            "deliverable": "app.py",
+            "write_set": ["app.py", "tests/test_app.py"],
+            "verify_commands": ["python3 -m pytest -q tests/test_app.py",
+                                _exists_cmd("app.py")],
+            "rubric": []}]}
+        (node / "phase1_plan.json").write_text(
+            json.dumps(plan, ensure_ascii=False), encoding="utf-8")
+        (node / "task_runs.json").write_text(json.dumps({"tasks": {
+            "t1": {"status": "completed",
+                   "changed_files": ["app.py", "tests/test_app.py"]}}}),
+            encoding="utf-8")
+        collected = FV.collect_verify_commands(self.store, name)
+        by_cmd = {c["command"]: c for c in collected}
+        self.assertEqual(
+            by_cmd["python3 -m pytest -q tests/test_app.py"]["judgment_edited"],
+            ["tests/test_app.py"])
+        self.assertNotIn("judgment_edited", by_cmd[_exists_cmd("app.py")])
+        rows = [{**FV._public_row(c), "ok": True, "rc": 0}
+                for c in collected]
+        fv = {"ok": True, "evaluated": True, "commands": rows,
+              "holdout_count": 0}
+        text = FV.prompt_text(fv)
+        self.assertIn("判据被同任务修改 1 条", text)
+        self.assertIn("判据/测试文件被同任务修改", text)
+        self.assertIn("tests/test_app.py", text)
+
     def test_holdout_arbitration_right_marks_done_and_no_mutation(self):
         name, qs = self.topic()
         TB.commit_generated_holdout(self.store, name, [SECRET_CMD])
@@ -620,6 +653,45 @@ class PanelWiringTests(HoldoutPanelBase):
             action, why = QR._final_review(ctx, qs.load("root"))
         self.assertEqual(action, "advance", why)
         self.assertEqual(len(single_calls), 1)
+
+
+class SecondJudgeLensTests(unittest.TestCase):
+    def test_second_judge_gets_intent_lens_material(self):
+        from dataclasses import dataclass, field
+        from unittest.mock import patch
+        from agent_stack.flow import final_review as FR
+        from agent_stack.ops import checker as GATE
+
+        @dataclass
+        class FakeV:
+            auditor_model: str = "m1"
+            passed: bool = True
+            effort: dict = field(default_factory=dict)
+
+        task = SimpleNamespace(material="BASE-MATERIAL")
+        captured = {}
+
+        def fake_inspect(checker, task_arg, *, store, log, model,
+                         producer_model, fresh_reason):
+            captured["material"] = task_arg.material
+            v2 = SimpleNamespace(passed=True, infra=False, shallow=False,
+                                 auditor_model="m2", cross_family=True)
+            return v2, "{}", None
+
+        with patch.object(GATE, "model_family",
+                          side_effect=lambda m: {"m1": "famA", "m2": "famB"}.get(m, "")), \
+                patch.object(GATE, "model_score", return_value=80), \
+                patch.object(GATE, "choose_auditor", return_value={
+                    "model": "m2", "family": "famB", "score": 80}), \
+                patch.object(FR, "_inspect_final", side_effect=fake_inspect):
+            out_v, early = FR._second_judge(
+                object(), task, store=None, log=lambda m: None,
+                v=FakeV(), rep="prod", fams=["prodFam"], floor=44)
+        self.assertIsNone(early)
+        self.assertTrue(captured["material"].startswith("BASE-MATERIAL"))
+        self.assertIn("第二裁判独立镜头", captured["material"])
+        self.assertIn("意图与用户价值", captured["material"])
+        self.assertEqual(out_v.effort["panel"]["second"], "m2")
 
 
 if __name__ == "__main__":

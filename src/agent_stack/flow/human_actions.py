@@ -279,7 +279,7 @@ def _find_row(ref: str, rows: list[dict],
     """按编号/短码/序号/sig 定位一行。找不到或歧义 → (None, 原因)。
 
     fail-closed：格式非法、短码撞车（多条未决同码）一律拒绝动作，
-    绝不猜人指的是哪一条。
+    不猜人指的是哪一条。
     """
     ref = str(ref or "").strip()
     if not ref:

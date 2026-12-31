@@ -3,20 +3,20 @@
 # mte
 
 **Make Things Easy — a self-hosted multi-agent delivery system for complex tasks.**
-**Decompose only when it pays, verify with evidence, and never call failure a success.**
+**Decompose only when it pays, verify with evidence, and record failures as failures.**
 
 [![CI](https://github.com/Darling-2/make-things-easy/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/Darling-2/make-things-easy/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 [![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-3776AB?logo=python&logoColor=white)](pyproject.toml)
 [![Dependencies: none](https://img.shields.io/badge/dependencies-none-brightgreen)](#quick-start)
 [![Platforms](https://img.shields.io/badge/platform-Linux%20%7C%20macOS%20%7C%20Windows-lightgrey)](#platform-support)
-[![Version](https://img.shields.io/badge/version-6.87.0-informational)](CHANGELOG.md)
+[![Version](https://img.shields.io/badge/version-6.88.0-informational)](CHANGELOG.md)
 
 **English** · [简体中文](README.zh-CN.md)
 
 [![mte banner](docs/assets/banner.svg)](docs/ARCHITECTURE_ZH.md)
 
-[30-second demo](#try-it-in-30-seconds) · [Why mte](#why-mte) · [How it works](#how-it-works) · [Quick start](#quick-start) · [Safety](#safety-boundaries) · [Honest limits](#honest-limits) · [Docs](#documentation)
+[30-second demo](#try-it-in-30-seconds) · [Why mte](#why-mte) · [How it works](#how-it-works) · [Quick start](#quick-start) · [Safety](#safety-boundaries) · [Known limits](#known-limits) · [Docs](#documentation)
 
 </div>
 
@@ -41,13 +41,13 @@ final_verify : True · scorecard: 100/100
 
 [![mte 30-second demo](docs/assets/demo.svg)](docs/assets/demo.svg)
 
-The planner, agent and checker in this demo are **deterministic scripts** (`mode=fake`); the state machine, gates, verify execution, task brief, scorecard and delivery closure are the **real production code**. It proves the control plane works — not that a real model produces this quality. For real tasks, see [Quick start](#quick-start).
+The planner, agent and checker in this demo are **deterministic scripts** (`mode=fake`); the state machine, gates, verify execution, task brief, scorecard and delivery closure are the **real production code**. It exercises the control plane end to end; real-model output quality is covered in [Quick start](#quick-start).
 
 ## What is mte?
 
-mte turns one goal into a **Topic** with an isolated workspace, a recursive **Quad Unit** tree, a task brief, budgets, transcripts and a delivery package. A single deterministic control plane owns state, scheduling, verification, commits/merges and delivery closure. Models produce work and judgments; they never own authority. A model's claim of "done" is never evidence.
+mte turns one goal into a **Topic** with an isolated workspace, a recursive **Quad Unit** tree, a task brief, budgets, transcripts and a delivery package. A single deterministic control plane owns state, scheduling, verification, commits/merges and delivery closure. Models produce work and judgments; the control plane owns authority and treats a model's claim of "done" as pending evidence.
 
-It is built for long, complex development, research and operations tasks where decomposition, context isolation, independent verification and an audit trail matter. It is not a group chat, not a fixed pipeline of simulated job roles, and not a turnkey SaaS product.
+It is built for long, complex development, research and operations tasks where decomposition, context isolation, independent verification and an audit trail matter.
 
 ## Why mte?
 
@@ -62,7 +62,7 @@ Most agent frameworks are either chat loops or fixed DAGs where the model decide
 | Auditability | Task brief, transcripts, attempt ledger, delivery scorecard, `RESULT.md` | Usually logs only | Session history |
 | Runtime footprint | **Python stdlib only**, runs on a 4 GB Raspberry Pi | Often many dependencies | Native binary + cloud service |
 
-If you want a turnkey SaaS or a chat-with-your-repo assistant, this is not it. If you want an inspectable, self-hosted runtime that can be trusted to attempt long tasks and **refuse to call failure a success**, keep reading.
+If you want an inspectable, self-hosted runtime built to attempt long tasks with evidence-backed delivery, keep reading.
 
 ## How it works
 
@@ -85,26 +85,26 @@ Unit phases: `INIT → MICRO_PLANNING → EXPLORING → AGGREGATING → MACRO_PL
 ## Design principles
 
 1. **Default to one capable lead agent.** Split only when parallel benefit + context-isolation benefit + risk-isolation benefit exceeds coordination, handoff, aggregation, checking, token and latency cost.
-2. **A Unit is a work contract**, not a persona: goal, deliverable, acceptance, interface, independence, write set, budget share and typed ports.
+2. **A Unit is a work contract**: goal, deliverable, acceptance, interface, independence, write set, budget share and typed ports.
 3. **Evidence before decomposition.** Planners see a deterministic workspace index and may request bounded read-only excerpts before committing to a plan.
 4. **Production and judgment are separate.** Checkers are dispatched by the control plane; a producer cannot review itself.
 5. **The program owns authority.** Verify commands, state transitions, merges and delivery are executed deterministically.
-6. **Failure is localized, never disguised.** Failed children are quarantined for parent decision, replacement or explicit degradation; partial delivery cannot pass final review as success.
-7. **Measure, don't ritualize.** Attempt ledger, checker confidence and an equal-budget benchmark harness exist so strategy claims can be calibrated instead of asserted.
+6. **Failure is localized.** Failed children are quarantined for parent decision, replacement or explicit degradation; partial delivery is labelled before final review.
+7. **Calibrate by measurement.** Attempt ledger, checker confidence and an equal-budget benchmark harness calibrate strategy claims.
 
 ## Core mechanisms
 
 ### Adaptive unit tree
 - **Dynamic delegation:** an executor that discovers an isolatable subproblem mid-work can emit an explicit `DELEGATION_JSON` charter; the control plane validates deliverable/acceptance/interface/independence/budget/write-set overlap, appends a child wave, waits, then the parent resumes and integrates. Single-child delegation and replacement of a failed child are supported; policy-rejected work cannot delegate around the rejection.
 - **Exploration can change the plan:** declared unknowns or an explicit `PLAN_CHANGE:` trigger one evidence-based confirm/revise replan before executors run.
-- **Typed spec & handoff:** Units carry normalized spec and structured handoff (decisions, assumptions, risks, open questions, evidence, deliverables, verification), so aggregation preserves semantics instead of flattening reports.
+- **Typed spec & handoff:** Units carry normalized spec and structured handoff (decisions, assumptions, risks, open questions, evidence, deliverables, verification), so aggregation preserves semantics.
 - **Typed ports:** JSON schema subset, Python symbol/parameter checks, file artifacts and CLI/HTTP declarations are validated before an export may publish READY. A changed port fingerprint bumps the export version and supersedes the old shape; consumers may pin `expected_port_sha256`.
 
 ### Planning with evidence
 - Deterministic planner evidence pack: bounded workspace index, tests, sibling state/handoff decisions and failures — never file bodies, never head-clipped JSON.
 - **Investigation loop:** Micro/Macro planners may first answer `{"investigate": [...]}`; the control plane returns bounded read-only excerpts/search hits from inside the workspace (sensitive paths and escapes refused, total capped, max 2 rounds), then the planner commits to a decomposition.
 
-### Budget as allocation, not just a circuit breaker
+### Budget as allocation and circuit breaker
 - Each subtree gets a share of root calls/tokens/wall time (product of `budget_share` along the path, children total ≤ 85%, ≥15% reserved for parent integration/final review).
 - Usage is attributed to the owning Unit. At the 85% soft limit, new delegation is refused and parallelism is capped to serial convergence; the hard root budget still fail-closes.
 
@@ -120,22 +120,22 @@ Unit phases: `INIT → MICRO_PLANNING → EXPLORING → AGGREGATING → MACRO_PL
 
 ### Measurement
 - Append-only attempt ledger (locked, bounded fields, spec hashed) plus `recommend()` calibration by success rate and tokens per success; insufficient samples produce no recommendation.
-- `scripts/quad-bench.py` compares `single_lead`, `quad_direct`, `quad_adaptive`, `flat_fanout` and `Q1` arms under equal budgets with hidden acceptance the adapter never sees. Fake mode validates harness shape only; pilot tasks are calibration placeholders, not capability evidence.
-- `scripts/eval_paper.py --arms Q1` is the current Quad benchmark arm: it submits a Quad topic in a temporary store, drives it, runs hidden acceptance afterwards, and ledgers `tokens`/`wall_s`/`tool_calls` against the same-budget fields. Fake rows are labeled `mode=fake`, `capability_claim=false` — harness evidence, not capability scores. Hard token/wall budgets are enforced by pre-dispatch reservation: parallel dispatches reserve estimated tokens/wall atomically and are refused fail-closed past the cap, then settle against actuals.
+- `scripts/quad-bench.py` compares `single_lead`, `quad_direct`, `quad_adaptive`, `flat_fanout` and `Q1` arms under equal budgets with hidden acceptance the adapter never sees. Fake mode validates harness shape; pilot tasks are calibration placeholders.
+- `scripts/eval_paper.py --arms Q1` is the current Quad benchmark arm: it submits a Quad topic in a temporary store, drives it, runs hidden acceptance afterwards, and ledgers `tokens`/`wall_s`/`tool_calls` against the same-budget fields. Fake rows are labeled `mode=fake`, `capability_claim=false` (harness evidence). Hard token/wall budgets are enforced by pre-dispatch reservation: parallel dispatches reserve estimated tokens/wall atomically and are refused fail-closed past the cap, then settle against actuals.
 
 ### Pluggable execution shell
 - Any CLI agent (argv template), HTTP agent, file mailbox, or built-in OpenAI-compatible API agent can back a role — swap the shell without changing the workflow. Every prompt, output, usage record and artifact is written to `store/transcripts/`.
 
 ## Safety boundaries
 
-- Verify/hypothesis commands and agent sessions run inside the platform-native OS sandbox: bubblewrap on Linux, Seatbelt (`sandbox-exec`) on macOS, and AppContainer + Job Object on Windows. All three use default-deny minimal visibility, read-only system/toolchain allowlists, writes only to the workspace/explicit writable paths, cleared environment with an explicit allowlist, and **no network by default** (Seatbelt `deny network*`; AppContainer starts with no network capability SID; bwrap uses a network namespace when available, else explicit fail-closed/opt-in semantics). Missing or unbuildable backend fails closed — `sandbox: auto` does not silently degrade to unsandboxed execution on any platform. Agent sessions that need model APIs opt in to network explicitly.
+- Verify/hypothesis commands and agent sessions run inside the platform-native OS sandbox: bubblewrap on Linux, Seatbelt (`sandbox-exec`) on macOS, and AppContainer + Job Object on Windows. All three use default-deny minimal visibility, read-only system/toolchain allowlists, writes only to the workspace/explicit writable paths, cleared environment with an explicit allowlist, and **no network by default** (Seatbelt `deny network*`; AppContainer starts with no network capability SID; bwrap uses a network namespace when available, else explicit fail-closed/opt-in semantics). Missing or unbuildable backend fails closed on every platform (with an event recorded for `sandbox: auto`). Agent sessions that need model APIs opt in to network explicitly.
 - Frozen-zone manifest is fail-closed; delegation cannot bypass policy rejection; budget/depth/cycle/acceptance checks fail closed.
 - Gateway/dashboard enforce Host/Origin/Sec-Fetch/Content-Type checks; transcript capture refuses sensitive paths and redacts secret shapes before writing; captured copies are `0600`.
 - Secrets live only in gitignored `config/private/` (0700/0600) or environment variables. Nothing secret ships in this repo.
 
 ## Quick start
 
-**Requirements:** Python ≥ 3.10, standard library only at runtime. The installer's config check also uses PyYAML (`python3 -m pip install pyyaml`) if you run `install.sh` or installer tests on Linux. Note: `install.sh` is **not** the new-user installer — it re-applies customization to an existing Hermes deployment; new users follow the path below.
+**Requirements:** Python ≥ 3.10, standard library only at runtime. The installer's config check also uses PyYAML (`python3 -m pip install pyyaml`) if you run `install.sh` or installer tests on Linux. `install.sh` re-applies customization to an existing Hermes deployment; new users follow the path below.
 
 One path end to end — demo → generate config → confirm → submit →
 run → cockpit → result:
@@ -160,7 +160,7 @@ python3 tests/test-architecture.py
 
 ```bash
 python3 scripts/flow.py submit "Build a tool that organizes my desktop files, must be cross-platform" --origin human --name my-task
-python3 scripts/flow.py run --topic my-task   # advance one round — submit only accepts, it does not run (or --loop / agent-flow daemon)
+python3 scripts/flow.py run --topic my-task   # advance one round (submit only accepts; or --loop / agent-flow daemon)
 python3 scripts/flow.py brief my-task     # how the system understood the goal
 python3 scripts/flow.py cockpit           # what's running, what's blocked, what needs you
 python3 scripts/flow.py result my-task    # delivery result card (--json for machines)
@@ -214,18 +214,18 @@ The shared service abstraction (`agent_stack.ops.services`) exposes `install/uni
 
 **Engine note:** Quad is the sole delivery engine — the legacy unit engine and classic pipeline are physically removed (listed in `scripts/arch-map.py::RETIRED_LEGACY_MODULES`); intake rejects legacy topics and `scripts/legacy-drain.py` only observes leftover legacy records. Model-supply data carries a provenance manifest (`scripts/model-provenance.py`).
 
-## Current status (2026-12-30)
+## Current status (2026-12-31)
 
-- Version **6.87.0**; core runtime stays **stdlib-only**.
-- Latest local macOS verification: **378 passed / 0 failed / 4 skipped** (`tests/run-local.py`; the 4 skips are all out-of-repo Hermes external dependencies); lint, docscheck, privacy-scan, arch-map, entrypoint-check and test-architecture green. See [docs/STATUS_ZH.md](docs/STATUS_ZH.md) for the detailed evidence log.
+- Version **6.88.0**; core runtime stays **stdlib-only**.
+- Latest local macOS verification: **383 passed / 0 failed / 4 skipped** (`tests/run-local.py`; the 4 skips are all out-of-repo Hermes external dependencies); lint, docscheck, privacy-scan, arch-map, entrypoint-check and test-architecture green. See [docs/STATUS_ZH.md](docs/STATUS_ZH.md) for the detailed evidence log.
 - Recent releases: v6.87 deepened the interaction protocol (QUESTION creates a decision gate, rework convergence and defect memory); v6.86 tightened agent-to-agent feedback/handoff fidelity, closed approval-bypass and A2A outbound security holes, and removed six retired legacy modules; v6.85 added A2A client/server, multi-source triggers, decision gates, guardrail adjudication and OTel metrics. Full history: [CHANGELOG.md](CHANGELOG.md).
 
-## Honest limits
+## Known limits
 
-- No equal-budget single-agent benchmark result yet: mechanism design is principled, superiority is **not** yet measured. Run the bench pilot with a real adapter before claiming gains.
-- Planner investigation is control-plane excerpt readback, not a free tool session. Delegation/scheduling/budget scores are heuristics awaiting calibration data.
-- Sandbox: verify commands and strict Quad agent sessions are default-deny minimal-visibility on Linux (network off for verify where the kernel supports it); API-agent shell mode and legacy scripts overlay sessions still have weaker isolation.
-- This is a self-hosted source release for review, not a turnkey product. Current boundaries are in [docs/STATUS_ZH.md](docs/STATUS_ZH.md) and [docs/ROADMAP_ZH.md](docs/ROADMAP_ZH.md); [docs/AUDIT_FINDINGS_ZH.md](docs/AUDIT_FINDINGS_ZH.md) and [docs/HEALTH_AUDIT_2026-12-28.md](docs/HEALTH_AUDIT_2026-12-28.md) are dated snapshots, not current status.
+- No equal-budget single-agent benchmark result yet: the mechanism design follows established principles; measured gains await the bench pilot with a real adapter.
+- Planner investigation is control-plane excerpt readback. Delegation/scheduling/budget scores are heuristics awaiting calibration data.
+- Sandbox: verify commands and strict Quad agent sessions are default-deny minimal-visibility on Linux (network off for verify where the kernel supports it); API-agent shell mode and legacy scripts overlay sessions have coarser isolation.
+- This is a self-hosted source release. Current boundaries are in [docs/STATUS_ZH.md](docs/STATUS_ZH.md) and [docs/ROADMAP_ZH.md](docs/ROADMAP_ZH.md); [docs/AUDIT_FINDINGS_ZH.md](docs/AUDIT_FINDINGS_ZH.md) and [docs/HEALTH_AUDIT_2026-12-28.md](docs/HEALTH_AUDIT_2026-12-28.md) are dated snapshots.
 
 ## Contributing & community
 

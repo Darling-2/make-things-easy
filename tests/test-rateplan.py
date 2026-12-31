@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""每家上游的显式限速计划（rateplan）——声明了就必须真的拦得住，且绝不误伤主路径。
+"""每家上游的显式限速计划（rateplan）——声明了就必须真的拦得住，且不误伤主路径。
 
 这个文件钉八件事：
   [A] plan_for/resolve_key：label 层计划直接命中；per-model 覆盖生效且

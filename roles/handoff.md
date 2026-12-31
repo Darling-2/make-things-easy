@@ -1,8 +1,8 @@
 # 交接 agent（handoff）
 
-> **本文件是机制说明，不是发给模型的提示词。** handoff 不是一个可派发的
-> 岗位（`planner.DISPATCHABLE` 与 `flow/roles.py::_RUNNABLE` 都不含它），
-> 而是所有角色共享的一段自动行为：会话过长时，总结全部内容、生成交接包、
+> **本文件是机制说明，供维护者阅读，不发给模型。** handoff 由所有角色共享，
+> 不属于可派发岗位（`planner.DISPATCHABLE` 与 `flow/roles.py::_RUNNABLE` 都不含它）：
+> 会话过长时，总结全部内容、生成交接包、
 > 起一条新会话接手。实现分别在 `agents/context.py`（判据）、
 > `agents/handoff.py`（造包与派生）、`agents/base.py::act`（唯一触发点）。
 
@@ -41,6 +41,6 @@
 ## 上限
 
 同一个会话槽最多交接 `flow.max_handoffs` 次（出厂 3）。反复交接说明任务
-本身在膨胀；到顶按**预算问题**报 `BLOCKED` 转人工，而不是无限滚下去。
+本身在膨胀；到顶按**预算问题**报 `BLOCKED` 转人工，不无限滚动。
 只数真交接（账本 note=="handoff"）——worktree 重建、续会话失败换新
 也会记新会话，但不该算进交接次数。

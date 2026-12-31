@@ -19,7 +19,7 @@ HTTP gateway 与 external 工具面。A2A（Agent2Agent）生态的发现入口
   · 分层原因本模块不 import agents.registry（gateways 在 agents
     之下）：吃描述符 dict、吐 card dict，调用方负责喂数据。
 
-映射规则（读不到就省略，绝不编造）：
+映射规则（读不到就省略，不编造）：
   · name ← descriptor.name（缺失当场 ValueError：无名卡没有意义）
   · description ← 参数或 descriptor.description；都没有就省略
     （A2A 规范要求该字段，调用方对外发布前应补齐，本层不替它编）

@@ -4,7 +4,7 @@ card 的 securitySchemes 声明 oauth2 + clientCredentials flow 时
 按 tokenUrl 取 token：client_id/secret 只从环境变量读，进程内
 缓存到过期前刷新，401 时失效缓存刷新一次重试（重试在
 a2a_client 传输层）。声明了却取不到 token/凭据缺失一律明确
-报错，绝不降级匿名或静态 token 裸发；tokenUrl 同 origin 纪律
+报错，不降级匿名或静态 token 裸发；tokenUrl 同 origin 纪律
 在 a2a_guard._require_token_origin。
 
 客户端认证方式支持 RFC 6749 的 ``client_secret_basic`` 与
@@ -78,7 +78,7 @@ def _oauth_requirement(card: "RemoteCard") -> dict | None:
 
     未声明 oauth2 → None（不走 OAuth）。声明了但没有
     clientCredentials flow / 多个 oauth2 scheme 且 security
-    没点名选哪个 → unsupported 明确报错，绝不降级匿名。
+    没点名选哪个 → unsupported 明确报错，不降级匿名。
     scopes 取 security 要求里点名的；没点名则空（服务端默认），
     不擅自把 flow 声明的全部 scope 都要来。
     """

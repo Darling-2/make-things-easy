@@ -59,7 +59,7 @@
 - 所有外部来源见 [SOURCES.md](SOURCES.md)，访问日期均为 2026-12-29；包含 A2A v1.0.1/v0.2.1 官方规范与 proto、A2A Releases、A2A/MCP 官方对比、MCP 2026-07-28 规范/Streamable HTTP/Authorization/Tools/Agents IG、GitHub webhook 三页、Slack 签名/Events/HTTP Request URLs/slash commands、Microsoft Transactional Outbox/Idempotent Consumer、Debezium Outbox Event Router、AWS SQS at-least-once/DLQ/backoff-jitter、IETF Idempotency-Key draft、Stripe idempotent requests，共 26 组可核验来源（超过要求的至少 8 条）。
 - 所有代码对照均在 [PROTOCOL_GAP.md](PROTOCOL_GAP.md) 中给出 `file:line`（例如 `agent_card.py:65`、`scripts/agent-gateway.py:401/783-810`、`a2a_client.py:919/1227/1285`、`a2a_push.py:136-215`、`triggers.py:1031-1042`、`delivery_outbox.py:90/681-701`、`delivery_dispatch.py:279-295`）；未修改源码，无自造测试结果。
 
-## 5. 未证明 / 未联调项（诚实边界）
+## 5. 未证明 / 未联调项
 
 - 未访问真实 A2A 远端、真实 MCP server、真实 GitHub/Slack/Linear 平台、真实 OAuth IdP；未发外网 webhook 或运行 systemd 服务。
 - 协议版本结论基于 2026-12-29 访问的官方规范/文档；A2A v1.0.1 规范页面顶部横幅显示 1.0.0 的站点不一致已在 [SOURCES.md](SOURCES.md) 标注。

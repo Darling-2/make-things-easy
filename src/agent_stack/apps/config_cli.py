@@ -1045,7 +1045,7 @@ def show(root: Path | None = None) -> str:
     return "\n".join(lines)
 
 
-#: 场景预设解释器（只读，绝不写 config/limits.json——它在冻结区）。
+#: 场景预设解释器（只读，不写 config/limits.json——它在冻结区）。
 #: 每项: (中文名, 生效域, 说明, {starter, balanced, research})
 _KNOBS: dict[str, tuple[str, str, str, dict[str, object]]] = {
     "models.free_only": ("免费模型优先", "选模策略（全局）",

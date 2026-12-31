@@ -164,7 +164,7 @@ def session_cost() -> tuple[int, str]:
 
     1. `concurrency.session_mb > 0` 是人工显式覆盖（调试/特殊设备用）；
     2. 否则读 `admission.typical_mb()`——真实会话峰值 RSS 的 EMA，取最重角色；
-    3. 没有样本时返回 0，调用方先跑 1 路取样，绝不拿常量冒充实测。
+    3. 没有样本时返回 0，调用方先跑 1 路取样，不拿常量冒充实测。
 
     `AGENT_STACK_TEST=1` 时用固定夹具，避免测试机没有真实子进程导致
     “永远 1 路”拖慢回归；生产路径不受影响。
@@ -365,7 +365,7 @@ def hardware_allowance_mb(avail_mb: int | None = None) -> int:
     - 硬件更紧：只拿“可用 - 保留线”的 75%，给 OS/其他程序留 25%；
     - 真实遥测 unknown：返回 0 作为“无内存额度”的内部信号，由
       ``system_slots``/``session_budget`` 按 known=False 转成有界 1 路，
-      绝不把 unknown 当成设计上限。显式传入的普通 int 0 是旧调用的
+      不把 unknown 当成设计上限。显式传入的普通 int 0 是旧调用的
       “无数据”兼容值；MemoryReading(0, known=True) 才是真实低内存。
     """
     design = design_budget_mb()
@@ -792,7 +792,7 @@ def _pid_alive(pid: object) -> bool:
     """租约 owner 是否还活着；三平台统一走 ports.process.alive。
 
     非法/非正 pid 直接判 False（租约文件损坏或无 owner，不能占槽）；
-    自身 pid 短路为 True。Windows 绝不能用 kill(pid,0)（那是
+    自身 pid 短路为 True。Windows 不能用 kill(pid,0)（那是
     TerminateProcess）；POSIX 侧端口还会把僵尸判为已退出。
     """
     try:
@@ -1167,7 +1167,7 @@ def acquire_session_lease(timeout: float | None = None,
             with _SLOT_COND:
                 _SLOT_COND.wait(timeout=min(
                     0.25, max(0.0, deadline - time.monotonic())))
-    except Exception as exc:  # noqa: BLE001（槽位故障=拒绝，绝不无限放行）
+    except Exception as exc:  # noqa: BLE001（槽位故障=拒绝，不无限放行）
         _LOG.warning("会话槽管理器不可用，拒绝新会话：%s: %s",
                      type(exc).__name__, exc)
         return ""
@@ -1197,7 +1197,7 @@ def release_session_slot(token: object = None) -> bool:
     """释放会话槽。带 token 时只删该租约，错/重复 token 不扣任何槽。
 
     不带 token 是旧调用兼容口径：只释放本进程最旧的一个自有租约，
-    没有自有租约时才扣本进程旧式计数；绝不扣其它进程的槽。
+    没有自有租约时才扣本进程旧式计数；不扣其它进程的槽。
     """
     global _ACTIVE_SESSIONS
     token_s = str(getattr(token, "token", token) or "")

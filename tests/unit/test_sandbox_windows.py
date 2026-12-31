@@ -223,7 +223,7 @@ class SpecPureTests(unittest.TestCase):
         self.assertTrue(entry.get("explicit_read"))
         self.assertTrue(entry.get("required"))
         # 受保护系统根（C:\Windows / Program Files）由 OS 默认 ACL 提供，
-        # 绝不进 grants（否则会向整棵系统树传播 ACE）；显式用户路径必须
+        # 不进 grants（否则会向整棵系统树传播 ACE）；显式用户路径必须
         # 按会话 SID 精确授权并清理，且不吃 protected_roots 跳过。
         win_entry = by_path.get(r"c:\windows")
         self.assertIsNotNone(win_entry)

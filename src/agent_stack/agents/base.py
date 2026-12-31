@@ -99,7 +99,7 @@ def parse_output(out: str) -> tuple[bool, bool, str, list[str]]:
 class Agent:
     """角色基类。子类只实现 `prompt_body()`，其余全部继承。
 
-    继承而不是各自实现，是为了让"预算检查 / 交接 / 输出解析"只有一份。
+    统一在基类实现，是为了让"预算检查 / 交接 / 输出解析"只有一份。
     v2 里这三个能力在每个调用点各写一遍，于是 `life` 那条路从来没做过
     交接、`bridge` 那条路从来没解析过 BLOCKED。
     """
@@ -141,7 +141,7 @@ class Agent:
         done = HF.handoff_count(store, topic, key) if task.session else 0
         if done >= cap:
             log(f"  ⊘ {self.role} 交接已达上限（{done}/{cap}），"
-                f"转人工而不是再交接一次")
+                f"转人工，不再交接")
             return AgentResult(
                 rc=1, blocked=True, reason=(
                     f"CONTEXT_LIMIT：上下文已超限，这个会话槽已交接 {done} 次"
@@ -192,7 +192,7 @@ class Agent:
         done, blocked, reason, qs = parse_output(rotated.out)
         if rotated.stopped:
             # 摘要跑完之后才收到停止：新会话没起来，交接包已经落盘。
-            # 这一样不算白做（包是给下一班人看的），但绝不能把
+            # 这一样不算白做（包是给下一班人看的），但不能把
             # "没人接手"报成正常一轮。
             return AgentResult(
                 rc=rotated.rc, out=rotated.out, model=rotated.model,
@@ -250,7 +250,7 @@ class Agent:
                                reason=f"停止中：{SHUTDOWN.reason()}")
         _ts = self.toolsets() if toolsets is None else toolsets
         tracker = tracker or CTX.tracker()
-        # 统一存储类型：调用方可能传 TopicStore（管 topic）而不是
+        # 统一存储类型：调用方可能传 TopicStore（管 topic），也可能传
         # SessionStore（管会话）。传错时退化成默认根目录，不抛 AttributeError。
         store = PSESSION.as_session_store(store)
 
@@ -315,7 +315,7 @@ class Agent:
 def _flow_limit(key: str, fallback: int) -> int:
     """读统一控制面板的 `flow.*` 旋钮（调用时读，改完下一轮 act 生效）。
 
-    读不到/类型不对就退回出厂值，绝不抛：act() 是所有角色的热路径，
+    读不到/类型不对就退回出厂值，不抛：act() 是所有角色的热路径，
     一次面板故障不该变成全线 BLOCKED。
     """
     try:
@@ -330,7 +330,7 @@ def _flow_limit(key: str, fallback: int) -> int:
 
 # ── 公共提示词片段 ──────────────────────────────────────────
 def common_rules(write_set: list[str], verify_commands: list[str]) -> str:
-    """所有执行类角色共用的硬约束。写成函数而不是各自复制。
+    """所有执行类角色共用的硬约束。统一写成函数，避免各自复制。
 
     v2 里这段在 `exec_prompt` 与 `role_task_prompt` 各写一遍，
     两版措辞不同、要求也不同（一版要求"最后一行 DONE"，另一版没提）。

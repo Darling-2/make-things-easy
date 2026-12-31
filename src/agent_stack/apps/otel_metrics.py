@@ -25,7 +25,7 @@
   缺 SDK → ``degraded/sdk_missing``，不抛、不阻塞主流程。
 * flush 失败有界重试（force_flush），最终失败进 result + obslog
   留痕，永不抛异常。
-* 属性只放低基数字段：topic/unit_id 这类高基数标识**绝不**进
+* 属性只放低基数字段：topic/unit_id 这类高基数标识**不**进
   metrics 属性（那是 span/账本的活），否则摄入端时序爆炸。
 * 非法数据点（负耗时、分歧率越界、空 outcome）不入队、不伪造，
   record 返回 False 并计数留痕——读不到/不合法的数不写假值。

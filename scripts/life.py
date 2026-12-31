@@ -135,7 +135,7 @@ def cfg() -> dict:
             pass
     # 节流面板覆盖。所有"一天几次 / 冷却多久 / 预算几秒"只在一个地方定义
     # （config/limits.json，网页端限额面板直接读写），不在这里再存一份。
-    # 面板读不到就退回 life.json——一次坏写入绝不能让自主循环停摆。
+    # 面板读不到就退回 life.json——一次坏写入不能让自主循环停摆。
     try:
         from agent_stack import limits as _LIMITS
         c.update(_LIMITS.overlay_life())

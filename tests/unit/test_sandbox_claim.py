@@ -484,7 +484,7 @@ class OverlaySessionTests(unittest.TestCase):
     """overlay 会话（life/manager/topic）默认拒绝最小可见 + 降级留痕。
 
     负向钉子：宿主 secret 路径不进沙箱、显式树内密钥分区/其它
-    profile 被遮、降级必有 note + obslog 事件，绝不回退全盘只读。
+    profile 被遮、降级必有 note + obslog 事件，不回退全盘只读。
     """
 
     def setUp(self):

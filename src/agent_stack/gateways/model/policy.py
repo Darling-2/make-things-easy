@@ -382,7 +382,7 @@ def is_role_routed(model: str) -> bool:
     """是不是外部网关的跨模型路由伪模型（`auto:*` / 排序表 `role_routed`）。
 
     用户口径（2026-12-26）：上层模型选取归我方，请求必须带明确模型 id，
-    绝不把 `auto:*` 交给 Magpie 的 group rules / intent classifier 替我们
+    不把 `auto:*` 交给 Magpie 的 group rules / intent classifier 替我们
     跨模型选——那会破坏难度上限、跨家族盲审与预算可控。
     """
     m = str(model or "")
@@ -897,7 +897,7 @@ def _eligible(e: dict, cap: float | None, exclude_family: str,
         return False                      # 付费模型不进候选（见 free_only 的说明）
     # 2026-12-26：跨模型路由伪模型（`role_routed`）不再进候选。用户口径是
     # "上层模型选取和调整归我方"，把选模交给外部网关的 auto:* 会绕过难度
-    # 上限、跨家族盲审和预算控制。默认路径绝不选中，出口也拒绝（gateway）。
+    # 上限、跨家族盲审和预算控制。默认路径不选中，出口也拒绝（gateway）。
     if e.get("role_routed"):
         return False
     if cap is not None and float(e.get("score") or 0) > cap:
@@ -1080,7 +1080,7 @@ def acquire(agent: str = "", exclude_family: str = "",
         # 2) 只是冷却中 → 等它，别切
         _aw = _affinity_wait()
         if _fast_429():
-            # 并发池模式：亲和只是偏好，绝不为了等一路供应空转 45s
+            # 并发池模式：亲和只是偏好，不为了等一路供应空转 45s
             _aw = min(_aw, 8)
         if 0 < wait <= _aw:
             time.sleep(min(wait + 1, _aw + 1))

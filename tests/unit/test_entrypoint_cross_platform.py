@@ -94,7 +94,7 @@ class EnvPreparationTests(unittest.TestCase):
             self.assertIn("/existing/site-packages", env["PYTHONPATH"])
             self.assertEqual(env["AGENT_STACK_PYSRC"], str(ROOT / "src"))
             self.assertEqual(env["AGENT_STACK_ROOT"], str(ROOT))
-            # 调用方设置的 AGENT_STACK_HOME 绝不被覆盖。
+            # 调用方设置的 AGENT_STACK_HOME 不被覆盖。
             self.assertEqual(env["AGENT_STACK_HOME"], tmp_home)
             self.assertEqual(env["PYTHONIOENCODING"], "utf-8")
 

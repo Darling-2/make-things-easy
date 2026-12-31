@@ -167,7 +167,7 @@ def health_state() -> dict:
 
 def _cache_key(domain: str, binding: dict, *, resolved_cmd: str = "") -> str:
     # 探活密钥只进「变量名 + 是否已配置」：health_state() 会把缓存键
-    # 原样暴露给 doctor，密钥值/哈希绝不能进键。配上密钥后 kset 翻转
+    # 原样暴露给 doctor，密钥值/哈希不能进键。配上密钥后 kset 翻转
     # → 缓存键变化 → 不被此前 401 的缓存/冷却继续误杀。
     key_env, key = _probe_key(binding)
     probe = binding.get("probe")

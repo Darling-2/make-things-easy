@@ -17,7 +17,7 @@
     `openai_content` / `_parse` 无需感知流式差异。
 
 零第三方依赖；线程只读一条连接，主循环负责看门狗与聚合；异常一律
-fail-closed 成 `(None, error)`，绝不把半截流当成功。
+fail-closed 成 `(None, error)`，不把半截流当成功。
 """
 from __future__ import annotations
 

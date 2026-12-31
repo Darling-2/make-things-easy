@@ -170,7 +170,7 @@ def cmd_collect(a) -> int:
 
 # ── Pilot 落地包（preflight / 一键 pilot / 判读报告）──────────────
 # 目标：用户在自己机器上一条命令跑 equal-budget pilot 并得到可判读
-# 报告。缺供给/任务集坏/预算未确认时 preflight 明确报错，绝不假跑；
+# 报告。缺供给/任务集坏/预算未确认时 preflight 明确报错，不假跑；
 # 断点续跑复用 run_matrix 的 done_keys；判读按预注册标准机械判定，
 # capability_claim 门槛不满足时只报数字不许宣称能力结论。
 

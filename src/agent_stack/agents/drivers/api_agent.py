@@ -33,7 +33,7 @@ AST 白名单降级层执行（双键 opt-in、默认关，
 ALLOW_UNSANDBOXED 仍 fail-closed 拒绝），policy required
 时 AST 层永不接管。
 
-默认 agent 不假装自己是完整的外部 agent：它不联网、不装依赖、不越界。
+默认 agent 只具备基本能力：它不联网、不装依赖、不越界。
 需要这些能力时，把壳里的 `agent` 指向真正的 agent（CLI / HTTP / 信箱）。
 
 厂商免疫靠**参数协商**不靠写死：OpenAI 兼容网关对
@@ -159,7 +159,7 @@ def _detect_adjustments(body: dict, error_text: str) -> set:
 
     错误文本点名哪个参数就调整哪个；没点名或字段本就不在请求
     里则无可协商，返回空集让调用方照常报错。max_tokens 被点名
-    一律改名 max_completion_tokens（新模型的参数名），而不是
+    一律改名 max_completion_tokens（新模型的参数名），不
     直接摘除丢掉输出上限。
     """
     text = str(error_text or "").lower()
@@ -753,7 +753,7 @@ class ApiAgent:
         此前审批只挂在 JSON-action 分支，原生 tool_calls（默认主
         路径）直调执行面，审批开关开了也绕过 write/run/MCP/桌面。
         下沉到这里后两条路径同口径、只审一次；deny/timeout 返回
-        未执行理由给模型换路，绝不执行。
+        未执行理由给模型换路，不执行。
         """
         if self._approval_enabled():
             deny = self._approve_tool(req, name, args or {})

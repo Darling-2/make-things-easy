@@ -540,7 +540,7 @@ def _existing_delivery(path: Path, rid: str, fingerprint: str,
     corrupt_rows.append({"path": str(path), "why": problem})
     state = tombstone["state"]
     if state in {DELIVERED, ACKED, DEAD}:
-        # 终态行损坏：墓碑即事实，绝不重置 queued 复活重投。
+        # 终态行损坏：墓碑即事实，不重置 queued 复活重投。
         return {**existing, "id": rid, "state": state,
                 "quarantined": True, "quarantine_problem": problem}
     if state == "unknown":

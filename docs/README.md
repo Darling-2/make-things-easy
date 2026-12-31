@@ -32,7 +32,7 @@
 - [能力上限与分解质量：计量/接地信号/经济学闸门/equal-budget 对照](CAPABILITY_CEILING_ZH.md)
 - [多路并发稳定供应：加权并发池、供应商/设备并发与节奏、事件级判活、当轮改派、持久化与运维](SUPPLY_STABILITY_ZH.md)
 - [企业级可靠性与安全专题：审计 P0、四批修复、行为变更与未证明项](RELIABILITY_SECURITY_ZH.md)
-- [工程完善路线图（v6.87.0 当前口径）](ROADMAP_ZH.md)
+- [工程完善路线图（v6.88.0 当前口径）](ROADMAP_ZH.md)
 - [可认领的新手任务（基于真实卫生扫描数据）](GOOD_FIRST_ISSUES.md)
 
 ## 历史归档（只读，结论以 STATUS_ZH.md 为准）
@@ -48,6 +48,11 @@
 ## 研究
 
 - [paper-2027 预注册协议（2026-12-22 历史协议重建：R2/R3/R4/R5/R6/R8.3 代码已实现口径）](research/paper-2027/PREREGISTRATION.md)
+- [外部多智能体协作实践对照（土豆姐 / Cognition / Anthropic / Cursor，2026-12-31）](research/multi-agent-practices-20261231/REPORT.md)
+- [第二轮深度研究：上下文压缩 / 裁判 / 路由 / 奖励黑客 / 技能 / 人机监督（2026-12-31）](research/multi-agent-practices-20261231/ROUND2.md)
+- [第三轮深度研究：验证独立性 / 交接失败模式 / 提示注入 / 工具契约（2026-12-31）](research/multi-agent-practices-20261231/ROUND3.md)
+- [第四轮深度优化：断点续做 / 终审判据自改披露 / 生产可靠性（2026-12-31）](research/multi-agent-practices-20261231/ROUND4.md)
+- [Agent-facing 文本审计（规则增殖治理，2026-12-31）](research/multi-agent-practices-20261231/RULE_AUDIT.md)
 
 ## 测试、发布与仓库
 
@@ -59,14 +64,14 @@
 - [安全配置与公开发布](SECURITY_AND_GITHUB_ZH.md)
 - [本发布包清单](PUBLICATION_MANIFEST.md)
 
-## 5. 四个「体检」的分工
+## 四个「体检」的分工
 
-`bin/agent-stack --help` 指向本节。四个入口查的东西不同，别混用：
+`bin/agent-stack --help` 指向本节。四个入口的职责范围如下：
 
 | 入口 | 查什么 | 什么时候敲 |
 |---|---|---|
 | `agent-stack setup`（`flow.py setup` / `doctor --quick`） | 阻塞项快速体检：Python 版本、agent 后端可用性、数据目录可写；结论先行、只给一条下一步，只读不写配置 | 第一次上手、或「能不能开始」不确定时 |
-| `flow.py setup --init` / `scripts/bootstrap.py` | 发现与生成：探测 PATH 上 agent CLI 与活网关（magpie/LiteLLM/Ollama），生成 default 指向可用后端的 `config/agents.json`（绝不覆盖已有配置、不碰密钥）；探测不到如实报阻塞 | setup 报后端缺失时；bootstrap 另有 `--check` 只读预演与能力矩阵 |
+| `flow.py setup --init` / `scripts/bootstrap.py` | 发现与生成：探测 PATH 上 agent CLI 与活网关（magpie/LiteLLM/Ollama），生成 default 指向可用后端的 `config/agents.json`（不覆盖已有配置、不写密钥）；探测不到如实报阻塞 | setup 报后端缺失时；bootstrap 另有 `--check` 只读预演与能力矩阵 |
 | `agent-stack doctor` | 深度部署体检（bash 清单）：Hermes 配置段、profile 同步、systemd 单元、模型链、权限、running_stale | 改了配置/部署后；有红项先跑这个。注意 `--full` 开关不存在（参数会被忽略），quick 即 setup |
 | diagnostics（控制台诊断页 `/api/console/diagnostics`） | 结构化八组体检（engine/services/store/dag/transcripts/delivery/capacity/config），level/evidence/remedy 机器可读 | 在控制台里看系统健康与深度追踪时；CLI 入口未做 |
 

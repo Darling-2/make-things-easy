@@ -8,7 +8,7 @@
 //   node scripts/pack.mjs --uninstall      把 /Applications 中的应用移到废纸篓（保留用户数据）
 //
 // 可选参数：
-//   --app PATH            对指定 .app 执行校验/安装/归档扫描，而不是使用本次构建产物
+//   --app PATH            对指定 .app 执行校验/安装/归档扫描，不使用本次构建产物
 //   --no-build            --install/--archive 时复用已有 dist（配合 --app 或最近一次构建）
 //   --identity ID         codesign 身份；默认本地 ad-hoc（-），也可用 MTE_CODESIGN_IDENTITY
 //   --release             --archive 的别名

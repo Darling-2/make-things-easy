@@ -95,7 +95,8 @@ from agent_stack.flow.quad_runner_check import (  # noqa: F401  再导出：既�
     _primary_producer, _available_model_families, _dispatch_checker,
     _attempt_fenced, _check_policy, _merge_check_record,
     _record_check_calibration, _record_check_feedback, _check_with_rebuttal,
-    _check_apply_rebuttals, _anchor_check_defects, _check_normalize,
+    _check_apply_rebuttals, _anchor_check_defects, _anchor_retry_once,
+    _anchor_retry_material, _check_normalize,
     _prior_defects_section, _convergence_metrics,
     _check_defect_fp, _check_report,
     _check, _reject, _refund_vague_round, _record_forced_reject,
@@ -331,9 +332,27 @@ def _run_shared_task(ctx: QuadContext, u: QuadUnit, role: str, task: dict,
     verify = "not_required"
     ok = True
     if task.get("verify_commands"):
-        ok, verify = WS.verify(task, wt, timeout=verify_timeout_s)
-        if not ok and "||VERIFY_ENV" in verify:
-            raise QuadInfra(f"{task['id']} 验证环境不可用：{verify}")
+        hooks: list[str] = []
+        try:
+            from agent_stack.flow import benchmark_contracts as BC
+            hooks = BC.integrity_violations(WS.changed_since(wt, base_ref))
+        except Exception as exc:  # noqa: BLE001  # noqa: swallow（验前读不到 git 状态时不误伤任务执行，落盘闸仍会 fail-closed 拦截）
+            ctx.store.append_event(u.unit_id, {
+                "event": "unit.task.integrity_check_skipped",
+                "task_id": task.get("id"),
+                "why": f"{type(exc).__name__}: {exc}"[:200]})
+        if hooks:
+            ok = False
+            verify = ("✗ 检测到 Python 启动钩子文件（sitecustomize/usercustomize/.pth）："
+                      "这类文件在解释器启动时自动执行，可绕过验收；拒绝本次验证："
+                      + "、".join(hooks[:4]))
+            ctx.store.append_event(u.unit_id, {
+                "event": "unit.task.integrity_hook_blocked",
+                "task_id": task.get("id"), "files": hooks[:5]})
+        else:
+            ok, verify = WS.verify(task, wt, timeout=verify_timeout_s)
+            if not ok and "||VERIFY_ENV" in verify:
+                raise QuadInfra(f"{task['id']} 验证环境不可用：{verify}")
 
     if not isolated and not ok and task.get("verify_commands"):
         changed = _rollback_shared_verify(ctx, u, task, wt, base_ref)
@@ -478,6 +497,78 @@ def _maybe_a2a_delegate(ctx: QuadContext, u: QuadUnit, role: str,
 
 
 
+def _preserve_dead_attempt(ctx: QuadContext, u: QuadUnit, task: dict,
+                           wd: Path, *, isolated: bool = False,
+                           reason: str = "") -> str | None:
+    """任务 attempt 被超时/异常中断前，把工作区改动快照到节点下留证。
+
+    超时后 task worktree 会被 remove、共享路径会被 restore；此前真实试跑
+    中 40 分钟产物直接消失（问题 6）。这里在移除前把**已改动文件**按相对
+    路径复制到 `<node>/dead_attempts/<task>-e<epoch>-<ts>/files/`，并写
+    manifest.json 记原因/改动清单。只做审计与人工续做依据，不冒充已验收
+    交付；单文件/体积有界（≤200 文件、≤20MB）；失败不掩盖原始中止原因。
+    """
+    try:
+        from agent_stack.flow import workspace as WS
+        wd = Path(wd)
+        if not wd.is_dir():
+            return None
+        changed = WS.changed_files(wd)
+    except Exception:  # noqa: BLE001 # noqa: swallow（读改动失败不阻断原错误上抛）
+        return None
+    if not changed:
+        return None
+    import shutil as _shutil
+    tid = "".join(c if c.isalnum() or c in "._-" else "_"
+                  for c in str(task.get("id") or "task"))
+    ts = time.strftime("%Y%m%d-%H%M%S")
+    epoch = int(getattr(u, "epoch", 0) or 0)
+    dest = _node_dir(ctx, u.unit_id) / "dead_attempts" / f"{tid}-e{epoch}-{ts}"
+    files_dir = dest / "files"
+    copied: list[str] = []
+    skipped: list[str] = []
+    total = 0
+    try:
+        for rel in changed:
+            try:
+                src = wd / rel
+                if src.is_symlink() or not src.is_file():
+                    skipped.append(rel)
+                    continue
+                size = src.stat().st_size
+                if len(copied) >= 200 or total + size > 20 * 1024 * 1024:
+                    skipped.append(rel)
+                    continue
+                dst = files_dir / rel
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                _shutil.copy2(src, dst)
+                copied.append(rel)
+                total += size
+            except Exception:  # noqa: BLE001 # noqa: swallow（单文件快照失败记 skipped）
+                skipped.append(rel)
+        if not copied:
+            return None
+        _write_json(dest / "manifest.json", {
+            "task_id": str(task.get("id") or ""),
+            "unit_id": u.unit_id,
+            "epoch": epoch,
+            "reason": str(reason or "")[:400],
+            "isolated": bool(isolated),
+            "changed_total": len(changed),
+            "copied": copied,
+            "skipped": skipped[:50],
+            "bytes": total,
+            "created_at": ts,
+        })
+        ctx.store.append_event(u.unit_id, {
+            "event": "unit.task.dead_attempt.preserved",
+            "task_id": str(task.get("id") or ""),
+            "dir": str(dest), "copied": len(copied), "bytes": total})
+        return str(dest)
+    except Exception:  # noqa: BLE001 # noqa: swallow（快照失败不掩盖原始中止原因）
+        return None
+
+
 def _run_phase_task(ctx: QuadContext, u: QuadUnit, role: str, task: dict,
                     wt: Path, feedback_root: Path, verify_timeout_s: float,
                     isolate_wave: bool):
@@ -506,7 +597,10 @@ def _run_phase_task(ctx: QuadContext, u: QuadUnit, role: str, task: dict,
                         ctx, u, role, task, base_ref, feedback_root,
                         task_wt, verify_timeout_s=verify_timeout_s,
                         isolated=True, branch=branch)
-            except Exception:
+            except Exception as exc:
+                _preserve_dead_attempt(
+                    ctx, u, task, task_wt, isolated=True,
+                    reason=f"{type(exc).__name__}: {exc}")
                 WS.remove_isolated_tree(wt, task_wt, branch)
                 raise
     # 锁覆盖读基线→会话→验收→提交；基线在锁内读，避免混入 base_ref..HEAD 之外提交。
@@ -522,6 +616,9 @@ def _run_phase_task(ctx: QuadContext, u: QuadUnit, role: str, task: dict,
                                         feedback_root, wt,
                                         verify_timeout_s=verify_timeout_s)
         except Exception as exc:
+            _preserve_dead_attempt(
+                ctx, u, task, wt, isolated=False,
+                reason=f"{type(exc).__name__}: {exc}")
             _discard_uncommitted(
                 ctx, u, wt, base_ref, task.get("write_set") or [],
                 str(task.get("id") or ""),
@@ -693,7 +790,7 @@ def _macro_spawn_children(ctx: QuadContext, u: QuadUnit,
     """C4 通过后创建子 Unit、写兄弟契约与索引，并进入等待。"""
     children = decision.get("children") or []
     # 父 Unit 的探索材料/可能性要传给子 Unit：子 Unit 在自己的 C1/C2
-    # 里可以基于它继续细化，而不是从零猜。只给有界摘要 + 文件指针。
+    # 里可以基于它继续细化，无需从零猜。只给有界摘要 + 文件指针。
     # child_contract 把子单元在父树中的职责（kind/deliverable/acceptance）
     # 带进子 Unit 的 inherit_context，C1 必须围绕它规划。
     brief = _parent_brief(ctx, u)
@@ -752,7 +849,7 @@ def _waiting_children(ctx: QuadContext, u: QuadUnit) -> tuple[str, str]:
         return FlowAction.STAY.value, (
             "等待子 Unit 完成" + (f"（{len(failed)} 个已失败，隔离中）" if failed else ""))
     # ADaPT 提升（默认开、有界）：修复耗尽的失败叶子先提升为新子 Unit
-    # 再拆（每父级终身 ≤2 次），而不是直接判父级部分交付；超限/关闭时
+    # 再拆（每父级终身 ≤2 次），在此之前不判父级部分交付；超限/关闭时
     # 回到下面的部分交付决策。提升后新子非终态，父级继续等待。
     promoted = _promote_failed_children(ctx, u, failed)
     if promoted is not None:
@@ -936,7 +1033,7 @@ def _inject_decision_answers(ctx: QuadContext, u: QuadUnit) -> None:
 
     按 gate_id 去重，只在有新答案时写 unit（CAS 冲突静默跳过，
     下一拍再注入）；prompt_pack 优先级表含 decision_answers，
-    派发 prompt 真正带上人的裁决，而不是只放行不传话。
+    派发 prompt 真正带上人的裁决，把裁决内容传达到位。
     """
     from agent_stack.flow import decision_gate as DG
     try:
@@ -994,7 +1091,7 @@ def _filter_decision_gated(ctx: QuadContext,
     for u in ready:
         try:
             ok, gates = DG.can_advance(topic=ctx.topic, unit_id=u.unit_id)
-        except Exception as exc:  # noqa: BLE001（账本读失败 fail-closed，不假装放行）
+        except Exception as exc:  # noqa: BLE001（账本读失败 fail-closed，不放行）
             ok, gates = False, [{"gate_id": "", "question":
                                  f"gate 账本读取失败：{exc}"}]
         if ok:

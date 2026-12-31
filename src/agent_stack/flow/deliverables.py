@@ -14,7 +14,7 @@
   不用钻进 topics/<name>/workspace 翻 git，也不用量日志猜"最后交了什么"。
 · **副本，不是移动**——workspace 的 git 历史仍是真身，这里是取阅点。
 · **副本可校验**：每个文件带 sha256，manifest 是唯一机器事实源。
-· **收集失败绝不影响交付关闭**（fail-open）：调用方 try/except + 留痕，
+· **收集失败不影响交付关闭**（fail-open）：调用方 try/except + 留痕，
   回填任务（due deliverables）按清单兜底。
 · **幂等**：重复 collect 重写同一文件夹；旧产物里不再属于本次交付的副本
   会被清掉（只动 manifest 里登记过的 files/ 路径，不碰人手工放进去的文件）。

@@ -56,7 +56,7 @@ def runnable_roles() -> tuple[str, ...]:
 
 
 def agent_for(role: str):
-    """角色 → Agent 实例。不在表里就抛，绝不回落成裸 `Agent()`。
+    """角色 → Agent 实例。不在表里就抛，不回落成裸 `Agent()`。
 
     回落等于把"这个角色没实现"推迟到三层深、并且丢掉角色名。加一个角色 =
     往 `_RUNNABLE` 加一行 + 一个 `agents/<role>.py`，别处不用动。

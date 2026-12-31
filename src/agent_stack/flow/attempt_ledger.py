@@ -446,7 +446,7 @@ def read_attempts(topic_dir: Path | str) -> list[dict]:
         seen |= keys
         missing = [k for k in ("ts_utc", "attempt_id") if not row.get(k)]
         if missing:
-            # 旧行缺时间/身份：标注缺失，绝不伪造（OTel 导出据此写 null）。
+            # 旧行缺时间/身份：标注缺失，不伪造（OTel 导出据此写 null）。
             row = {**row, "_legacy_missing": missing}
         rows.append(row)
     return rows

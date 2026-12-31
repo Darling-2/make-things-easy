@@ -17,7 +17,7 @@
 **执行能力只在控制面成功创建的快照副本内开放**。允许在副本中跑验证命令，
 但不能修复产物后冒充原产物通过，不能在真实目录执行、安装或写入。
 快照失败时只给 `capabilities.REVIEW_TOOLSETS`：不能跑命令，控制面也不重放
-repro；只读核对材料中的真实 verify 输出，证据不足时明确说明，不虚报验证。
+repro；只读核对材料中的真实 verify 输出，证据不足时明确说明。
 本轮提示词里的 `[review:snapshot]` / `[review:readonly]` 标识当前边界。
 
 ## 判位（gate）
@@ -40,7 +40,7 @@ repro；只读核对材料中的真实 verify 输出，证据不足时明确说�
    分数与位置都有硬约束：`confidence`/`evidence_coverage` 低于阈值（常态 0.5、
    单家族降级 0.75）时 pass 会被降级返工；缺陷 `where` 必须是材料里真实存在的
    位置，编造的行号会被当成可执行缺陷发给生产者。
-   blocker/major 应附 `repro`（cmd、steps、expected、actual）；不可重放不等于不存在，
+   blocker/major 应附 `repro`（cmd、steps、expected、actual）；不可重放不能视作不存在，
    不得靠降低严重度、缩减验收标准或用尽预算放行真实 major。
 4. **不要为了显得严格而挑刺**：产物达标就判过，minor 可以留在 `suggestions`。
    面对模糊需求，材料已明确写出的合理假设、未决点与验证/降级路径不阻塞；只有把未验证

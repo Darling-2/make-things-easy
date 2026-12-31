@@ -107,6 +107,7 @@ def _classify_work_shape(s: WorkSignals, net: float,
     """按信号与净收益做初始形状分类，返回 (shape, mode, max_children, rationale)。"""
     rationale: list[str] = []
     if (s.risk >= 0.7 and s.verifiability <= 0.4
+            and s.coupling <= 0.45 and s.shared_state <= 0.55
             and s.interface_clarity <= 0.55 and s.budget_pressure <= 0.7):
         shape, mode, max_children = "tournament", "standard", 3
         rationale.append("高风险且难客观判定：独立多路尝试的信息价值高于细拆")
@@ -115,9 +116,9 @@ def _classify_work_shape(s: WorkSignals, net: float,
         shape, mode, max_children, note = _fanout_or_tree(s)
         rationale.append(note)
     elif (s.independent_slices >= 0.45 and s.coupling >= 0.6
-            and s.interface_clarity >= 0.65):
+            and s.interface_clarity >= 0.65 and net > net_threshold):
         shape, mode, max_children = "pipeline", "standard", 4
-        rationale.append("切片存在但强耦合：按依赖串行交接，不伪装并行")
+        rationale.append("切片存在但强耦合，且净收益过门槛：按依赖串行交接，不按并行处理")
     elif s.uncertainty >= 0.65 and s.context_load < 0.85:
         shape, mode, max_children = "scout_solo", "direct", 0
         rationale.append("未知会改变路线：先由同一 lead agent 侦察，再决定是否拆")
@@ -451,11 +452,8 @@ def signals_from_children(children) -> dict:
     }
 
 
-def parse_delegation_request(text, *, parent_goal=""):
-    """解析输出尾部的 DELEGATION_JSON；普通闲聊不触发调度。
-
-    ``parent_goal`` 用于拒绝把父目标原样转交（子任务必须真正产生分解）。
-    """
+def decode_delegation_json(text):
+    """只解析输出尾部的委派 JSON；普通闲聊不触发调度。"""
     raw = str(text or "")
     pos = raw.rfind(_DELEGATION_MARKER)
     if pos < 0:
@@ -470,6 +468,18 @@ def parse_delegation_request(text, *, parent_goal=""):
         return None, [f"DELEGATION_JSON 不是合法 JSON：{exc}"]
     if not isinstance(request, dict):
         return None, ["DELEGATION_JSON 必须是对象"]
+    return request, []
+
+
+def parse_delegation_request(text, *, parent_goal="", grounded_signals=None):
+    """解析并评估委派；普通闲聊不触发调度。
+
+    ``parent_goal`` 用于拒绝把父目标原样转交（子任务必须真正产生分解）；
+    ``grounded_signals`` 存在时优先融合程序测量的信号。
+    """
+    request, parse_problems = decode_delegation_json(text)
+    if parse_problems or request is None:
+        return None, parse_problems
     problems = []
     if len(_text(request.get("reason"))) < 12:
         problems.append("委派必须说明为何收益大于单 agent 继续做的协调成本")
@@ -485,6 +495,9 @@ def parse_delegation_request(text, *, parent_goal=""):
     else:
         signals = signals_from_children(request.get("children"))
         problems.append("signals 如提供必须是对象；省略即由系统按子任务契约推导")
+    if isinstance(grounded_signals, dict):
+        signals = blend_signals(signals, grounded_signals)
+        signals_source += "+grounded"
     try:
         from agent_stack.flow import calibration as CAL
         thresholds = CAL.current()
@@ -514,12 +527,25 @@ def parse_delegation_request(text, *, parent_goal=""):
 
 def guidance_text() -> str:
     """给 planner / lead agent 的短引导：只给判断原则，不塞协议模板。"""
+    try:
+        from agent_stack.flow import calibration as CAL
+        thr = CAL.current()
+        net_t = float(thr.get("delegation_net_threshold", 0.02))
+        fan_t = float(thr.get("fanout_min_slices", 0.65))
+    except Exception:  # noqa: BLE001 # noqa: swallow（校准层不可用回落设计门槛）
+        net_t, fan_t = 0.02, 0.65
     return (
         "【工作形状由你判断】默认由一个负责到底的 agent 连贯完成；只有当存在"
         "边界清晰、可独立验收、并行或上下文隔离收益明显大于协调成本的子问题时才拆分或委派。"
         "按可独立交付的产物切分，不按角色切分；耦合强、共享状态多或接口说不清时不要拆，"
         "先侦察或自己推进。规划阶段把拆分直接写进本阶段 JSON；执行中发现这样的子问题，"
-        "可按任务包 `DELEGATION.md` 的简短协议动态委派，父任务始终保留整合与验收责任，不要把父目标原样转交。"
+        "可按任务包 `DELEGATION.md` 的简短协议动态委派，父任务始终保留整合与验收责任，不要把父目标原样转交。\n"
+        "【经验规模（软引导，硬闸由控制面按信号判定）】单一内聚目标/一个可独立交付物 → "
+        "solo（1 个 lead 连贯做完，不要为拆而拆）；2–4 个边界清楚、可各自验收的切片 → "
+        "fanout/pipeline；切片独立度低于当前门槛"
+        f"（{fan_t:.2f}）或净收益未过 {net_t:.2f} 时不要拆；超过 4 个切片或要递归时先探索再决定。"
+        "宏观静态拆分最多 12 个子 Unit；动态委派每 Unit 最多 6 个、最多 3 波；"
+        "需要更多时先证明第一波值得。"
     )
 
 

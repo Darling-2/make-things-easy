@@ -676,7 +676,7 @@ function renderOverview(o, dg = null) {
     })(),
 
     // v6.5.4 系统自愈卡：自愈是系统自己的事（全自愈口径），不进待人工卡——
-    // 但"系统自己在修什么"应该可读：透明，而不是静默。
+    // 但"系统自己在修什么"应该可读：保持透明。
     `<div class="card s4"><h3>${esc(tr("系统自愈", "Self-healing"))}<span class="r ${sh.failed_streak ? "warn" : "ok"}">${sh.watching.length ? esc(sh.watching.length) + esc(tr(" 项盯梢中", " watching")) : (sh.failed_streak ? esc(tr("连续失败", "failing")) : esc(tr("正常", "ok")))}</span></h3>
       ${(sh.healed || []).length || (sh.watching || []).length ? `<div class="list">
         ${(sh.watching || []).map((x) => `<div class="li"><div class="lt"><div class="l1">⏳ ${esc(x.pkg)} → ${esc(x.want || "?")}</div><div class="l2">${esc(tr("盯梢中：", "Watching: "))}${esc(x.blocker || "")}</div></div></div>`).join("")}
@@ -691,7 +691,7 @@ function renderOverview(o, dg = null) {
       const ag = o.agents || {}, gw = ag.gateway || {}, tk2 = ag.tokens || {};
       const hermes = ag.hermes || [];
       // 诚实纪律：读不到账本 ≠ 没有调用。两个数据源各自的 ok 标记——
-      // false 就明说"读不到"，绝不冒充零。
+      // false 就明说"读不到"，不冒充零。
       const gwOk = ag.gateway_ok === true && ag.gateway != null;
       const hmOk = ag.hermes_ok !== false;
       const agentRows = hmOk ? hermes.map((a) => {
@@ -1275,7 +1275,7 @@ function renderArchitecture(rt) {
       "stack_status / submit / deliveries",
     ],
     cls: gateOn ? ["live"] : ["dim"],
-    tip: "外部来源与人间为 P0；是否可提交受 external.submit_enabled 与每日额度约束，读工具照常可用；submitted 只表示受理，不等于执行",
+    tip: "外部来源与人间为 P0；是否可提交受 external.submit_enabled 与每日额度约束，读工具照常可用；submitted 只表示受理，不表示已执行",
   });
   s += _anode(932, 628, 232, 104, {
     title: "持久化账本", val: store.topics != null ? store.topics : "?",
@@ -1413,8 +1413,8 @@ function renderLogicSeq(unitPhase) {
     `<div class="${stepCls(0)}"><div class="lx-n">01</div><div class="lx-card">
       <div class="lx-head"><b>${esc(tr("受理与根 Unit", "Intake and root unit"))}</b><span class="lx-actors">${actor("program", tr("程序 intake", "program intake"))}${actor("human", tr("人", "human"))}${actor("human", tr("外部", "external"))}${actor("model", tr("自主线", "autonomy"))}</span><span class="r">${esc(tr("无模型调用", "no model call"))}</span></div>
       <p>${esc(tr(
-        "目标从控制台、CLI 或外部信箱进入成为 Topic：打标签、定来源与优先级（人 / 外部 = P0，管理者 = P2，自主 = P3；P0 在安全点让低优先 Topic 暂停，不强杀在飞会话）。Quad 是唯一引擎（unit.intake_cutover=true），legacy topic 明确拒绝、不假装执行。受理后建根 Unit（unit_kind=container），九态从 INIT 起步。",
-        "A goal enters from the console, CLI or the external mailbox and becomes a Topic: tagged, assigned a source and priority (human / external = P0, manager = P2, autonomy = P3; P0 pauses lower-priority topics at safe points but never kills running sessions). Quad is the only engine (unit.intake_cutover=true); legacy topics are rejected explicitly rather than pretended to run. A root unit (unit_kind=container) is then created and starts in INIT."))}</p>
+        "目标从控制台、CLI 或外部信箱进入成为 Topic：打标签、定来源与优先级（人 / 外部 = P0，管理者 = P2，自主 = P3；P0 在安全点让低优先 Topic 暂停，不强杀在飞会话）。Quad 是唯一引擎（unit.intake_cutover=true），legacy topic 明确拒绝。受理后建根 Unit（unit_kind=container），九态从 INIT 起步。",
+        "A goal enters from the console, CLI or the external mailbox and becomes a Topic: tagged, assigned a source and priority (human / external = P0, manager = P2, autonomy = P3; P0 pauses lower-priority topics at safe points but never kills running sessions). Quad is the only engine (unit.intake_cutover=true); legacy topics are rejected explicitly. A root unit (unit_kind=container) is then created and starts in INIT."))}</p>
       ${io(tr("一句目标 / 来源 / 标签", "one goal / source / tags"), tr("Topic · 根 Unit(INIT) · 事件", "Topic · root Unit (INIT) · events"))}
     </div></div>`,
     `<div class="${stepCls(1)}"><div class="lx-n">02</div><div class="lx-card">
@@ -2407,7 +2407,7 @@ async function loadDeliveries(force) {
 // 队列状态与任务结果是两层：state 管投递（queued/sending/delivered/acked/dead），
 // outcome 管任务结果（succeeded/partial/failed/cancelled）。失败重试中的行
 // 仍是 queued/sending，只有耗尽或不可重试才转 dead；「结果失败」与「死信」
-// 会重叠，卡片副标题必须写明口径。读不到的计数是 null，显示「?」而不是 0。
+// 会重叠，卡片副标题必须写明口径。读不到的计数是 null，显示「?」，不显示 0。
 const OB_STATE_CN = { queued: "排队中", sending: "发送中", delivered: "已投递", acked: "已确认", dead: "死信" };
 const OB_OUTCOME_CN = { succeeded: "成功", partial: "部分成功", failed: "失败", cancelled: "已取消" };
 function obNum(v) { return v == null ? "?" : String(v); }
@@ -5176,8 +5176,8 @@ function renderAgents(d) {
         kv.push([who, `<span class="${pr.ok ? "ag-ok" : "ag-bad"}">${esc(txt)}</span><span class="faint"> · ${esc(pr.proves || "binary+version only")}</span>`]);
       } else if (avail && !cfg.probed && cliKind) {
         kv.push([tr("探测版本", "probed version"),
-          `<span class="faint">${esc(tr("未探测（二进制可用不代表登录态与 flag 可用；点上方「探测版本」只读版本）",
-            "not probed (an available binary does not prove sign-in state or flags; click Probe versions above to read the version only)"))}</span>`]);
+          `<span class="faint">${esc(tr("未探测（二进制可用不说明登录态与 flag 可用；点上方「探测版本」只读版本）",
+            "not probed (an available binary says nothing about sign-in state or flags; click Probe versions above to read the version only)"))}</span>`]);
       }
       const argv = Array.isArray(a.argv_template) ? a.argv_template : [];
       let tpl = "";
@@ -7698,7 +7698,7 @@ Object.assign(I18N_EN, {
   "探索阶段最多几轮": "Max discovery rounds",
   "自主来源先探索、再立项。**环外**班数：一轮 = 探索者出一版发现 + 检查者审一次（审完没过时意见留在账本里，下一班接着改）。用完仍未通过就判 failed 转人工。": "Autonomous sources discover first, then open a topic. Outer rounds: one round = one explorer Finding + one checker review (feedback stays in the ledger for the next shift). Exhausted without passing → failed to humans.",
   "规划阶段最多几轮": "Max planning rounds",
-  "**环外**班数。每一班都带着检查者上一轮的缺陷接着改（`topic.review_feedback`），不是从零重想一遍。规划反复被驳回时，到数就转人工，而不是继续对着同一份目标磨。": "Outer rounds. Each shift continues from the checker's previous defects (`topic.review_feedback`), not a fresh rewrite. Repeated rejection hands to humans at the cap.",
+  "**环外**班数。每一班都带着检查者上一轮的缺陷接着改（`topic.review_feedback`），不从零重想。规划反复被驳回时，到数就转人工，不再对着同一份目标磨。": "Outer rounds. Each shift continues from the checker's previous defects (`topic.review_feedback`), not a fresh rewrite. Repeated rejection hands to humans at the cap.",
   "检查者⇄生产者最多循环几轮": "Max checker⇄producer loops",
   "RUNNING 阶段最多几轮": "Max RUNNING rounds", "汇总阶段最多几轮": "Max assembly rounds",
   "汇总者写报告 + 被审的次数（不含打回工作流那些轮）。": "Assembler report writes + reviews (excluding workstream rework rounds).",
@@ -7707,7 +7707,7 @@ Object.assign(I18N_EN, {
   "汇总最多打回几次工作流": "Max workstream reworks from assembly",
   "汇总者发现某几个部分互相矛盾时把它们打回重做。下限 1：0 会被读成「一次都不许打回」，那是另一个意思，别混在这里。": "When parts contradict each other, the assembler sends them back. Minimum 1: 0 would mean “never send back”, which is a different semantics.",
   "单个 topic 一次最多走几步": "Max steps per topic run",
-  "一次 `run_topic` 内的状态机步数。到顶就暂停（`paused_by=budget`）并等冷却，不判失败——步数用尽说明我们可能绕进了环，而不是产物不合格。": "State-machine steps in one `run_topic`. At the cap, pause (`paused_by=budget`) and cool down; this is not a failure — running out of steps suggests a loop, not a bad artifact.",
+  "一次 `run_topic` 内的状态机步数。到顶就暂停（`paused_by=budget`）并等冷却，不判失败——步数用尽说明我们可能绕进了环，未必是产物不合格。": "State-machine steps in one `run_topic`. At the cap, pause (`paused_by=budget`) and cool down; this is not a failure — running out of steps suggests a loop, not a bad artifact.",
   "步": "steps", "同档时间片": "Same-tier time slice",
   "单通道推进器里，一个 topic 连续跑多久后让位给同优先级 peer。只在还有同档 topic 等待时生效；让位不判失败、不烧轮次。": "In the single-channel engine, how long one topic runs before yielding to a same-priority peer. Only when a same-tier topic waits; yielding is not failure and burns no rounds.",
   "上游连续不可用几次才停": "Consecutive upstream failures before pause",
@@ -7715,11 +7715,11 @@ Object.assign(I18N_EN, {
   "一波同时跑几个工作流": "Parallel workstreams per wave",
   "规划按「部分」分波之后，同波写集不相交的部分**真的同时**起会话（原来是一个跑完再跑下一个——分解可以并行，执行却是串行）。这只是意愿值：实际并行数取 min(这里, 本波宽度, 内存装得下几个)，内存不够自动降回串行。每个会话实测 220~240MB。": "After planning splits parts into waves, parts with disjoint write sets really start sessions concurrently. This is a willingness value: actual = min(this, wave width, memory capacity); low memory falls back to serial. Each session measures ~220–240MB.",
   "同一会话槽最多交接几次": "Max handoffs per session slot",
-  "上下文超限 → 总结 → 新会话接手是自动的；但一个槽位反复交接说明任务本身在膨胀。到顶按「预算问题」报 BLOCKED 转人工，而不是让交接-超限-再交接滚成死循环。只数真交接（note=handoff），worktree 重建、续会话失败换新都不算。": "Context overflow → summary → successor session is automatic; repeated handoffs mean the task is expanding. At the cap, report BLOCKED as a budget issue to humans instead of looping handoff-overflow-handoff. Only real handoffs (note=handoff) count.",
+  "上下文超限 → 总结 → 新会话接手是自动的；但一个槽位反复交接说明任务本身在膨胀。到顶按「预算问题」报 BLOCKED 转人工，避免交接-超限-再交接滚成死循环。只数真交接（note=handoff），worktree 重建、续会话失败换新都不算。": "Context overflow → summary → successor session is automatic; repeated handoffs mean the task is expanding. At the cap, report BLOCKED as a budget issue to humans instead of looping handoff-overflow-handoff. Only real handoffs (note=handoff) count.",
   "会话上下文窗口": "Session context window",
   "交接预算的分母。跟 hermes 会话的模型窗口走；换了长窗口模型就把这里一起调大，否则压缩计数还没攒够就先撞硬窗口。": "The denominator for handoff budget. Follows the hermes session model window; raise it with long-window models, or the hard window hits before the compression count.",
   "同会话压缩几次就交接": "Compressions before handoff",
-  "hermes 自己压过 2 次说明摘要已经摘要过了，信息损耗开始大于收益——这时该换一个带着交接包的新会话，而不是继续压。": "If hermes compresses twice, summaries are being summarized and information loss exceeds the benefit; switch to a new session with a handoff packet instead of compressing again.",
+  "hermes 自己压过 2 次说明摘要已经摘要过了，信息损耗开始大于收益——这时该换一个带着交接包的新会话，不要再压。": "If hermes compresses twice, summaries are being summarized and information loss exceeds the benefit; switch to a new session with a handoff packet instead of compressing again.",
   "周期维护节律乘数": "Maintenance cadence multiplier",
   "<1 更勤、>1 更懒。乘在 due.py 的每个 cadence 上（备份/夜间汇总/日审/维护/模型清单刷新）。旧值：源码常数不可调。注意调快会压缩备份窗（保留 7 份 × 周期）。": "<1 more often, >1 less often. Multiplies every cadence in due.py (backup/nightly summary/daily audit/maintenance/model list refresh). Faster cadence compresses the backup window (7 copies × period).",
   "倍": "×", "自愈动作每小时几次": "Self-heal actions per hour",
@@ -7786,7 +7786,7 @@ Object.assign(I18N_EN, {
   "探索/体检 → 检查者 → Quad 受理": "explore/checkup → checker → Quad intake",
   "上下文满 → 摘要 → 新会话": "context full → summary → new session",
   "同角色同槽位接管；事实包兜底": "same role/slot takes over; facts packet as fallback",
-  "外部来源与人间为 P0；submitted 只表示受理，不等于执行": "external sources share P0 with humans; submitted means accepted, not executed",
+  "外部来源与人间为 P0；submitted 只表示受理，不表示已执行": "external sources share P0 with humans; submitted means accepted, not executed",
   "状态写入走原子替换/锁；events 追加；读不到表示未知，不写 0": "state writes use atomic replace/locks; events append; unreadable means unknown, never 0",
   "方向：contracts → ports → runtime → gateways → agents → flow → apps。": "Direction: contracts → ports → runtime → gateways → agents → flow → apps.",
   "任何一条反向边都会被": "Any reverse edge is",

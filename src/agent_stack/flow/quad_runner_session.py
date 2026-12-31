@@ -472,7 +472,7 @@ def _maybe_orca_dispatch(ctx: QuadContext, u: QuadUnit, role: str, prompt: str,
 
     默认无 `config/capabilities.json` → 内置 shell，直接返回 None 走原会话。
     外部执行只把 worker_done 当证据：返回输出后仍由 `_run_shared_task`
-    跑 verify_commands / 提交 / 检查，绝不直接判 Unit 完成。
+    跑 verify_commands / 提交 / 检查，不直接判 Unit 完成。
     """
     from agent_stack.flow import orca_bridge as OB
     spec = u.spec or {}
@@ -757,7 +757,7 @@ def _rollback_shared_verify(ctx: QuadContext, u: QuadUnit, task: dict,
 
 def _reverify_merged(ctx: QuadContext, u: QuadUnit, wt: Path,
                      result: dict, pre_head: str) -> dict:
-    """合并后在新主线上复验：隔离树验绿不等于与兄弟改动组合后仍绿。
+    """合并后在新主线上复验：隔离树验绿，组合后未必仍绿。
 
     复验失败则把主线退回合并前 HEAD（合并提交是控制面刚做的，退回
     不丢任何已验收工作），task 标 verify 失败走返工。
@@ -890,11 +890,11 @@ def _discard_uncommitted(ctx: QuadContext, u: QuadUnit, wt: Path,
 
 def _maybe_dynamic_delegation(ctx: QuadContext, u: QuadUnit, role: str,
                               tasks: list[dict], runs: dict) -> tuple[str, str] | None:
-    """执行期动态委派：树从真实发现中生长，而不是只在执行前猜测。"""
+    """执行期动态委派：树从真实发现中生长，不必只在执行前猜测。"""
     if role != "executor":
         return None
     requests, problems = _collect_delegation_requests(
-        tasks, runs, str(u.goal or ""))
+        ctx, tasks, runs, str(u.goal or ""))
     if not requests and not problems:
         return None
     node = _node_dir(ctx, u.unit_id)
@@ -902,7 +902,7 @@ def _maybe_dynamic_delegation(ctx: QuadContext, u: QuadUnit, role: str,
     children = _flatten_delegation_children(requests)
     waves = _check_delegation_budget(ctx, fresh, children, problems)
     _check_delegation_replacements(ctx, fresh, children, problems)
-    # 跨 task 合并后仍要检查重叠/写集冲突，单个请求合法不等于整波合法。
+    # 跨 task 合并后仍要检查重叠/写集冲突，单个请求合法不保证整波合法。
     if children and not problems:
         problems.extend(QDL.validate_children(children, parent_goal=fresh.goal))
     if problems:

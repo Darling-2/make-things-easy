@@ -4,7 +4,7 @@
 ----------------
 用户要的是"系统像接口 / 容器，重的 agent 放在系统外"：agent 可能跑在
 另一台机器、另一个容器、或由一个完全不懂本系统的运行时托管。最通用的
-接口不是某个 SDK，而是**目录 + JSON**：
+接口取**目录 + JSON** 形式（不绑定任何 SDK）：
 
     <root>/<channel>/inbox/<task_id>.json    ← 系统派发的任务信封
     <root>/<channel>/inbox/<task_id>.prompt.txt
@@ -14,7 +14,7 @@
 进程模型都不限；系统负责等待、超时、把结果与产物收进转录账本。
 
 约定细节见 `docs/AGENT-ADAPTER.md`。这里的失败一律如实返回：
-超时 rc=124、结果坏 rc=1、停止 rc=-1，不伪装成功。
+超时 rc=124、结果坏 rc=1、停止 rc=-1，失败就报失败。
 """
 from __future__ import annotations
 
@@ -125,7 +125,7 @@ def write_task(channel_root: Path, task: dict, prompt: str) -> Path:
     prompt_file = _inbox(channel_root) / f"{task_id}.prompt.txt"
     prompt_file.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     # O_EXCL|O_NOFOLLOW：预植符号链接不能把 prompt 写到信箱外。
-    # 写字节而不是文本：Windows 文本模式会改写换行。
+    # 写字节，不写文本：Windows 文本模式会改写换行。
     flags = (os.O_WRONLY | os.O_CREAT | os.O_EXCL
              | getattr(os, "O_NOFOLLOW", 0))
     fd = os.open(prompt_file, flags, 0o600)

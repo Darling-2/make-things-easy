@@ -755,7 +755,7 @@ def _ensure_reverse_plan(ctx: QuadContext, u: QuadUnit,
     """父级容器在子 Unit 交付后动态生成反向整合 executor 任务。
 
     正向 C1 允许只规划探索任务；当所有子 Unit 交付、父级被唤醒进入反向
-    阶段时，引擎看着子节点的真实产出补出父级整合 executor，而不是让模型
+    阶段时，引擎看着子节点的真实产出补出父级整合 executor，无需让模型
     在还不知道子节点拆出什么时提前写死。已有 executor 的旧计划保持不变。
     返回是否新生成了任务。
     """

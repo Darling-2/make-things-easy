@@ -193,6 +193,7 @@ class TaskPackTest(unittest.TestCase):
         self.assertNotIn("判不准时给 revise", C.GATE_SYS)
         self.assertIn("uncertainties", C.GATE_SYS)
         self.assertIn("不要仅因计划里有未知/假设而打回", C._GATE_ASK["plan"])
+        self.assertIn("restate", C._GATE_ASK["plan"])
         self.assertIn("不要把“执行中可以再探索", C._GATE_ASK["macro"])
         self.assertIn("evidence_coverage", C._GATE_HELP)
         self.assertIn("0.75", C._GATE_HELP)
@@ -210,6 +211,32 @@ class TaskPackTest(unittest.TestCase):
             self.assertNotIn("DELEGATION_JSON", task_md)
             self.assertNotIn("## 父树契约", task_md)   # 空契约/空上下文不写噪音小节
             self.assertNotIn("## 继承上下文", task_md)
+
+    def test_time_budget_guidance_optional(self):
+        with tempfile.TemporaryDirectory() as td:
+            base = PP.task_markdown(
+                role="executor", unit_id="u1", unit_goal="g",
+                task=self._task(), context_json="{}")
+            self.assertNotIn("本会话时间上限", base)
+            timed = PP.task_markdown(
+                role="executor", unit_id="u1", unit_goal="g",
+                task=self._task(), context_json="{}", time_budget_s=900)
+            self.assertIn("本会话时间上限约 900 秒", timed)
+            self.assertIn("落盘", timed)
+            pack = PP.write_task_pack(
+                td, pack_name="task-timed", role="executor", unit_id="u1",
+                unit_goal="g", task=self._task(), context_json="{}",
+                time_budget_s=900)
+            self.assertIn("900 秒",
+                          Path(pack["TASK.md"]).read_text(encoding="utf-8"))
+            prompt = PP.task_pointer_prompt(
+                role="executor", task=self._task(), pack=pack,
+                time_budget_s=900)
+            self.assertIn("时间上限约 900 秒", prompt)
+            inline = PP.task_inline_fallback(
+                role="executor", unit_id="u1", unit_goal="g",
+                task=self._task(), context_json="{}", time_budget_s=900)
+            self.assertIn("时间上限约 900 秒", inline)
 
 
 class SiblingContractsAndManifestTest(unittest.TestCase):
@@ -504,6 +531,49 @@ class QuadRunnerPromptDeliveryTest(unittest.TestCase):
                if '"unit.task_prompt.delivered"' in x][-1]
         self.assertEqual(row["mode"], "inline")
 
+
+    def test_prompt_carries_session_time_budget(self):
+        from agent_stack.flow import quad_runner as QR
+        ctx, u, task = self._build()
+        self.assertEqual(int(getattr(ctx, "session_timeout_s", 0)), 900)
+        os.environ["AGENT_STACK_PROMPT_FILES"] = "1"
+        prompt = QR._task_prompt(ctx, u, "executor", task, "")
+        self.assertIn("时间上限约 900 秒", prompt)
+        os.environ["AGENT_STACK_PROMPT_FILES"] = "0"
+        prompt2 = QR._task_prompt(ctx, u, "executor", task, "")
+        self.assertIn("时间上限约 900 秒", prompt2)
+        self.assertIn("已完成/未完成部分", prompt2)
+
+    def test_prompt_references_dead_attempt_snapshot(self):
+        from agent_stack.flow import quad_runner as QR
+        ctx, u, task = self._build()
+        node = ctx.topics.dir(ctx.topic) / "nodes" / "root"
+        snap = node / "dead_attempts" / "t1-e0-20261231-010203"
+        (snap / "files").mkdir(parents=True)
+        (snap / "files" / "tool.txt").write_text("partial\n", encoding="utf-8")
+        (snap / "manifest.json").write_text(json.dumps({
+            "task_id": "t1", "unit_id": "root", "epoch": 0,
+            "reason": "session timeout", "copied": ["tool.txt"],
+            "skipped": [], "bytes": 8, "created_at": "20261231-010203",
+        }), encoding="utf-8")
+        os.environ["AGENT_STACK_PROMPT_FILES"] = "1"
+        prompt = QR._task_prompt(ctx, u, "executor", task, "")
+        self.assertIn("DEAD_ATTEMPT.md", prompt)
+        pack_dir = node / "prompts" / "task-t1"
+        text = (pack_dir / "DEAD_ATTEMPT.md").read_text(encoding="utf-8")
+        self.assertIn("session timeout", text)
+        self.assertIn("tool.txt", text)
+        self.assertIn("不是已通过验收", text)
+        self.assertTrue((pack_dir / "dead_attempt" / "tool.txt").is_file())
+        os.environ["AGENT_STACK_PROMPT_FILES"] = "0"
+        inline = QR._task_prompt(ctx, u, "executor", task, "")
+        self.assertIn("上一次中断/超时 attempt 的产物快照", inline)
+        self.assertIn("session timeout", inline)
+        self.assertIn("tool.txt", inline)
+        task2 = {**task, "id": "t2"}
+        os.environ["AGENT_STACK_PROMPT_FILES"] = "1"
+        prompt2 = QR._task_prompt(ctx, u, "executor", task2, "")
+        self.assertNotIn("DEAD_ATTEMPT.md", prompt2)
 
     def test_c3_material_clarifies_stage_report_vs_task_deliverable(self):
         from agent_stack.flow.quad_runner import _C3_MATERIAL_CONTRACT
@@ -1046,6 +1116,17 @@ class ReviewMaterialCompactionTests(unittest.TestCase):
             self.assertIn("goal", t)
             self.assertIn("deliverable", t)
 
+    def test_compact_plan_keeps_restate_but_caps_fields(self):
+        plan = {"restate": {"goal": "目标复述 " * 100, "success": "成功判据 " * 100,
+                            "gaps": ["缺口" * 50, "缺口二" * 30, "缺口三"]},
+                "tasks": []}
+        text = PP.compact_plan_json(plan, 2000)
+        data = json.loads(text)
+        self.assertIn("restate", data)
+        self.assertLessEqual(len(data["restate"]["goal"]), 240)
+        self.assertLessEqual(len(data["restate"]["success"]), 240)
+        self.assertEqual(len(data["restate"]["gaps"]), 3)
+
     def test_compact_document_keeps_limits_section(self):
         report = ("# 报告\n\n## 结论\n" + "结论内容\n" * 400
                   + "\n## 交付物\n" + "- f\n" * 500
@@ -1090,6 +1171,120 @@ class ReviewMaterialCompactionTests(unittest.TestCase):
         text = PP.compact_json(value, 500)
         parsed = json.loads(text)
         self.assertIsInstance(parsed, dict)
+
+
+class AnchorRetryAndPriorDefectQuoteTests(unittest.TestCase):
+    @staticmethod
+    def _ctx(checker):
+        events = []
+        ctx = SimpleNamespace(
+            checker=checker,
+            store=SimpleNamespace(
+                append_event=lambda uid, ev: events.append((uid, ev))))
+        return ctx, events
+
+    def test_anchor_retry_asks_for_reanchor_and_returns_retry(self):
+        calls = []
+
+        def checker(material, **kw):
+            calls.append(material)
+            return {"verdict": "revise", "defects": [
+                {"where": "src/app.py:12", "what": "真实问题", "fix": "改"}]}
+
+        ctx, events = self._ctx(checker)
+        u = SimpleNamespace(unit_id="root")
+        verdict = {"verdict": "revise", "defects": [
+            {"where": "src/ghost.py:99", "what": "编造", "fix": "改"}]}
+        from agent_stack.flow import quad_runner  # noqa: F401 绑定 quad_flow_bridge
+        from agent_stack.flow import quad_runner_check as CQ
+        out, retried = CQ._anchor_retry_once(
+            ctx, u, "E1", "材料：src/app.py:12 通过", "", {}, verdict)
+        self.assertTrue(retried)
+        self.assertEqual(len(calls), 1)
+        self.assertIn("锚点复核", calls[0])
+        self.assertEqual(out["defects"][0]["where"], "src/app.py:12")
+        self.assertTrue(out["anchor_retry"]["recovered"])
+        self.assertTrue(any(ev.get("event") == "unit.rework.defect_anchor_retry"
+                            for _uid, ev in events))
+
+    def test_anchor_retry_skipped_for_f1_and_all_anchored(self):
+        calls = []
+        ctx, _events = self._ctx(
+            lambda material, **kw: calls.append(material) or {})
+        u = SimpleNamespace(unit_id="root")
+        from agent_stack.flow import quad_runner  # noqa: F401 绑定 quad_flow_bridge
+        from agent_stack.flow import quad_runner_check as CQ
+        verdict = {"verdict": "revise", "defects": [
+            {"where": "src/ghost.py:99", "what": "x", "fix": "y"}]}
+        out, retried = CQ._anchor_retry_once(ctx, u, "F1", "材料", "", {}, verdict)
+        self.assertFalse(retried)
+        self.assertIs(out, verdict)
+        self.assertEqual(calls, [])
+        ok = {"verdict": "pass", "reasons": []}
+        out2, retried2 = CQ._anchor_retry_once(ctx, u, "E1", "材料", "", {}, ok)
+        self.assertFalse(retried2)
+        self.assertIs(out2, ok)
+        self.assertEqual(calls, [])
+
+    def test_prior_defect_section_is_quote_only(self):
+        from agent_stack.flow import quad_runner_check as CQ
+        u = SimpleNamespace(
+            checks={"E1": {"issues": [
+                {"where": "a.py:12", "what": "缺少边界用例",
+                 "fix": "补充断言", "severity": "blocker"}]}},
+            rounds={"E1": 2})
+        text, ann = CQ._prior_defects_section(u, "E1")
+        self.assertEqual(len(ann), 1)
+        self.assertIn("原始记录", text)
+        self.assertIn("a.py:12", text)
+        self.assertIn("缺少边界用例", text)
+        self.assertNotIn("修复要求", text)
+        self.assertNotIn("补充断言", text)
+        self.assertNotIn("blocker", text)
+        self.assertIn("withdrawn", text)
+
+
+class VerifyAuthorityTests(unittest.TestCase):
+    """验收命令引用被本任务修改的测试/判据文件：软信号进检查材料。"""
+
+    def test_judgment_path_classification(self):
+        from agent_stack.ops import checker as C
+        for rel in ("tests/unit/test_x.py", "./pkg/test_a.py",
+                    "src/foo_test.py", "conftest.py", "pytest.ini",
+                    "web/app.test.tsx", "web/a.spec.js"):
+            self.assertTrue(C.is_judgment_path(rel), rel)
+        for rel in ("src/app.py", "docs/guide.md", "testdata/sample.txt"):
+            self.assertFalse(C.is_judgment_path(rel), rel)
+
+    def test_verify_edits_own_tests_marks_only_referenced_test_files(self):
+        from agent_stack.ops import checker as C
+        cmds = ["python3 -m pytest -q tests/unit/test_x.py",
+                "python3 -m py_compile src/app.py"]
+        changed = ["tests/unit/test_x.py", "src/app.py", "tests/unit/test_other.py"]
+        self.assertEqual(C.verify_edits_own_tests(cmds, changed),
+                         ["tests/unit/test_x.py"])
+        self.assertEqual(C.verify_edits_own_tests(cmds, ["src/app.py"]), [])
+        self.assertEqual(C.verify_edits_own_tests([], changed), [])
+        plain = C.describe_evidence(cmds)
+        self.assertNotIn("被本任务修改", plain)
+        flagged = C.describe_evidence(cmds, changed_files=changed)
+        self.assertIn("判据/测试文件被本任务修改", flagged)
+        self.assertIn("tests/unit/test_x.py", flagged)
+        self.assertIn("独立性存疑", flagged)
+
+    def test_verify_output_surfaces_self_modified_test_signal(self):
+        from agent_stack.flow import quad_verify_view as QVV
+        spec = {"id": "t1", "kind": "executor",
+                "verify_commands": ["python3 -m pytest -q tests/test_a.py"]}
+        row = {"task_id": "t1", "kind": "executor", "status": "completed",
+               "verify_ok": True, "committed": True,
+               "verify": "passed", "changed_files": ["tests/test_a.py"]}
+        text = QVV._verify_output([row], [spec])
+        self.assertIn("判据/测试文件被本任务修改", text)
+        self.assertIn("tests/test_a.py", text)
+        row2 = {**row, "changed_files": ["src/app.py"]}
+        text2 = QVV._verify_output([row2], [spec])
+        self.assertNotIn("判据/测试文件被本任务修改", text2)
 
 
 if __name__ == "__main__":

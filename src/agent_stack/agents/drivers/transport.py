@@ -32,7 +32,7 @@ def _retry_after_s(headers) -> int:
 
     三种真实形态：秒数、`Retry-After-ms`（毫秒）、HTTP-date。与
     `gateways/model/gateway.py::_retry_after_s` 同一口径，只把"厂商真的
-    说了"变成 `cool=N` 写进错误串，让重试等待遵守上游而非盲等。
+    说了"变成 `cool=N` 写进错误串，让重试等待遵守上游，避免盲等。
     """
     if headers is None:
         return 0

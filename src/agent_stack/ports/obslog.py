@@ -40,7 +40,7 @@ metrics 看得见，不靠改 systemd 单元设级别才可见。
 
 失败纪律
 --------
-日志绝不拖垮主流程：log_event / counter / 配置 / 写出任何一步失败
+日志不拖垮主流程：log_event / counter / 配置 / 写出任何一步失败
 都不抛异常。但失败不静默——统一计入
 ``agent_stack_obslog_failures_total`` 计数器，snapshot() 里可见，
 failures() 可直读。计数器本身是内存 dict，它再失败就无处可记，

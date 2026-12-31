@@ -55,7 +55,7 @@ def check(name: str, cond: bool, detail: str = "") -> None:
         print(f"  ✗ {name}" + (f"\n      {detail}" if detail else ""))
 
 
-# ── 面板沙箱：读写全指向临时文件，绝不碰生产 config/limits.json ────────────
+# ── 面板沙箱：读写全指向临时文件，不碰生产 config/limits.json ────────────
 _tmp = Path(tempfile.mkdtemp(prefix="unit-gate-"))
 _REAL = {a: getattr(L, a) for a in ("LIMITS_FILE", "AUDIT_LOG")}
 L.LIMITS_FILE = _tmp / "config" / "limits.json"

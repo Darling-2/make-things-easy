@@ -57,6 +57,103 @@ class DelegationPolicyTests(unittest.TestCase):
         self.assertGreater(decision.net_value, 0)
         self.assertEqual(decision.verification, "objective")
 
+    def test_pipeline_requires_net_above_threshold(self):
+        from agent_stack.flow.quad_delegation import assess
+        # 净收益为负：即使切片存在且强耦合，也不应接受 pipeline（solo 默认）
+        blocked = assess({
+            "independent_slices": 0.5, "coupling": 0.62,
+            "shared_state": 0.5, "interface_clarity": 0.65,
+            "budget_pressure": 0.5, "context_load": 0.1,
+            "uncertainty": 0.1, "latency_pressure": 0.0, "risk": 0.1,
+        })
+        self.assertLess(blocked.net_value, 0.02)
+        self.assertEqual(blocked.shape, "solo")
+        # 净收益过门槛：仍可选 pipeline（合法串行交接）
+        allowed = assess({
+            "independent_slices": 1.0, "coupling": 0.6,
+            "shared_state": 0.2, "interface_clarity": 0.7,
+            "budget_pressure": 0.0, "context_load": 1.0,
+            "uncertainty": 1.0, "latency_pressure": 1.0, "risk": 1.0,
+        })
+        self.assertGreater(allowed.net_value, 0.02)
+        self.assertEqual(allowed.shape, "pipeline")
+
+    def test_tournament_requires_isolatable_candidates(self):
+        from agent_stack.flow.quad_delegation import assess
+        coupled = assess({
+            "risk": 0.95, "verifiability": 0.2,
+            "interface_clarity": 0.2, "coupling": 0.9,
+            "shared_state": 0.9, "independent_slices": 0.1,
+            "budget_pressure": 0.2,
+        })
+        self.assertEqual(coupled.shape, "solo")
+
+        isolated = assess({
+            "risk": 0.95, "verifiability": 0.2,
+            "interface_clarity": 0.2, "coupling": 0.2,
+            "shared_state": 0.2, "independent_slices": 0.1,
+            "budget_pressure": 0.2,
+        })
+        self.assertEqual(isolated.shape, "tournament")
+
+    def test_dynamic_delegation_uses_grounded_workspace_signals(self):
+        from types import SimpleNamespace
+        from unittest import mock
+        from agent_stack.flow import quad_delegation_flow as QDF
+
+        children = [{
+            "name": name, "goal": f"完成 {name} 子目标", "kind": "build",
+            "deliverable": f"{name}.py", "acceptance": f"{name} 测试通过",
+            "interface": "实现指定模块接口",
+            "independence": "文件写集独立，可单独验证",
+            "write_set": [f"{name}.py"], "budget_share": 0.3,
+        } for name in ("alpha", "beta")]
+        request = {
+            "reason": "高风险方案需要并行比较不同实现",
+            "parent_retains": "整合并运行最终验收",
+            "signals": {
+                "risk": 0.95, "verifiability": 0.2,
+                "independent_slices": 1.0, "coupling": 0.0,
+                "shared_state": 0.0, "interface_clarity": 0.9,
+            },
+            "children": children,
+        }
+        output = "DELEGATION_JSON: " + json.dumps(request, ensure_ascii=False)
+        ctx = SimpleNamespace(topic="topic")
+        grounded = {
+            "coupling": 0.95, "shared_state": 0.9,
+            "interface_clarity": 0.3, "independent_slices": 0.1,
+            "_evidence": {"import_edges": 8},
+        }
+        with mock.patch(
+                "agent_stack.flow.planner_evidence.grounded_signals",
+                return_value=grounded.copy()), mock.patch(
+                "agent_stack.flow.workspace.topic_workspace",
+                return_value=Path(".")):
+            requests, problems = QDF._collect_delegation_requests(
+                ctx, [{"id": "build", "kind": "executor"}],
+                {"build": {"output": output}}, "完成产品")
+
+        self.assertEqual(requests, [])
+        self.assertTrue(any("工作形状不支持拆分" in p for p in problems), problems)
+
+    def test_guidance_text_carries_calibrated_effort_scaling(self):
+        from unittest import mock
+        from agent_stack.flow import quad_delegation as QDL
+        with mock.patch("agent_stack.flow.calibration.current",
+                        return_value={"delegation_net_threshold": 0.05,
+                                      "fanout_min_slices": 0.70}):
+            text = QDL.guidance_text()
+        self.assertIn("经验规模", text)
+        self.assertIn("0.70", text)
+        self.assertIn("0.05", text)
+        self.assertIn("solo", text)
+        with mock.patch("agent_stack.flow.calibration.current",
+                        side_effect=RuntimeError("boom")):
+            text2 = QDL.guidance_text()
+        self.assertIn("0.65", text2)
+        self.assertIn("0.02", text2)
+
     def test_role_only_and_parent_restatement_are_rejected(self):
         from agent_stack.flow.quad_delegation import validate_children
         problems = validate_children([{

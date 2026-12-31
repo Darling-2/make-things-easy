@@ -7,7 +7,7 @@
 任何业务测试变红——它只让闸门自己变绿。所以闸门必须自带负向测试：
 每一类"看起来像理由但其实不是"的写法，都要有一条用例证明它会被拦住。
 2026-11-15 加 dup-logic（逐字重复函数）后同样照此办理：真重复必须拦，
-形状相同但语义不同的绝不误伤。
+形状相同但语义不同的不误伤。
 """
 from __future__ import annotations
 
@@ -129,7 +129,7 @@ got = kinds("try:\n    a()\nexcept Exception:  # noqa: BLE001  # noqa: swallow�
 check("行内还有别的 noqa 时仍能找到理由", got == [], str(got))
 
 # ── 5. 逐字重复闸（dup-logic，2026-11-15 加）────────────────
-# 正反两个方向：真重复必须拦，"形状相同但语义不同"绝不误伤。
+# 正反两个方向：真重复必须拦，"形状相同但语义不同"不误伤。
 def _dup_worker(tag: str) -> str:
     # 一段 ≥40 节点的真实逻辑（两份逐字相同 → 归一化指纹一致）。
     # tag 只进函数名、不进 body：名字不是 body 指纹的一部分（这正是
@@ -201,7 +201,7 @@ with tempfile.TemporaryDirectory() as td:
     check("def 行带 noqa: dup（理由）→ 豁免",
           L.check_duplicates([fa, fc]) == [])
 
-    # 形状相同、语义不同（改常量/改分支）→ 绝不误伤
+    # 形状相同、语义不同（改常量/改分支）→ 不误伤
     fd = Path(td) / "d.py"
     fd.write_text(_dup_worker("a").replace('cfg["cap"]', 'cfg["limit"]')
                           .replace('"skip"', "'ignore'"),

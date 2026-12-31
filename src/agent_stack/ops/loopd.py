@@ -179,7 +179,7 @@ class Beat:
                 self._advance_locked(None)
 
     def write(self) -> bool:
-        """写一次。失败绝不抛——心跳写不下不该让推进器停。"""
+        """写一次。失败不抛——心跳写不下不该让推进器停。"""
         with self._lock:
             body = {
                 "ts": time.time(), "at": _now(), "pid": os.getpid(),

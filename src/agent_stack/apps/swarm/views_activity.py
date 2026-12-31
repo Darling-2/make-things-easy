@@ -732,7 +732,7 @@ def orca_tasks(*, enabled: bool | None = None, driver=None,
        构造、一条命令都不发，status=disabled、计数 None。
     2. **缺失明说 unavailable**：开关开了但 Orca 没装/没运行/编排
        未启用/返回形状坏，一律 status=unavailable + error 原文，
-       count/by_status/tasks/workers 全 None——绝不写 0 冒充
+       count/by_status/tasks/workers 全 None——不写 0 冒充
        「Orca 里没有任务」。
     3. **只读命令面**：task-list 全量计数（by_status 按文档词表
        补零，零是真数过的），worker 摘要只对 dispatched 的 task

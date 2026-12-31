@@ -39,6 +39,10 @@ import re
 
 from agent_stack.contracts import VERDICTS, DefectCategory, DefectSeverity
 from agent_stack.core import token_budget as _TB
+from agent_stack.core.workspace_paths import (  # noqa: F401  re-export for callers
+    is_judgment_path,
+    verify_edits_own_tests,
+)
 
 from .checker_gate_prompts import (
     GATE_SYS,
@@ -108,7 +112,7 @@ GATE_POLICY: dict[str, dict] = {
 # 闸门名只有一份真名：`contracts.ReviewGate` 的五个值 + v2 自改线的 `life`。
 # 键集与它是否一致由 `tests/test-checker.py` 锁住。原来这里写的是 `"explore"`，
 # 而 v3 的探索闸门叫 `ReviewGate.DISCOVERY = "discovery"`——两个名字都对不上，
-# 后果不是报错而是**静默落进 execute 档**：`GATE_POLICY.get(gate) or execute`，
+# 后果是**静默落进 execute 档**（连报错都没有）：`GATE_POLICY.get(gate) or execute`，
 # 40–43 恰好相同所以连档位都看不出差别，提示词却换成了"判产物对不对"。
 # `explore` 仍在 `GATE_ALIAS` 里，因为 v2 的调用方还在用这个名字。
 GATE_ALIAS: dict[str, str] = {"explore": "discovery"}
@@ -436,7 +440,8 @@ def evidence_strength(cmds: list[str] | None) -> str:
     return "ok"
 
 
-def describe_evidence(cmds: list[str] | None) -> str:
+def describe_evidence(cmds: list[str] | None, *,
+                      changed_files=None) -> str:
     """给裁判看的一句话。空声明必须说出来——不说等于默许。"""
     cmds = [str(c).strip() for c in (cmds or []) if str(c).strip()]
     s = evidence_strength(cmds)
@@ -444,7 +449,13 @@ def describe_evidence(cmds: list[str] | None) -> str:
         return "**未声明任何验证命令**（这次改动没有任何外部证据）"
     head = "；".join(cmds[:4])
     tag = {"weak": "证据偏弱（只证明文件存在，不证明行为对）", "ok": "有可执行验证"}[s]
-    return f"{tag}：{head}"
+    text = f"{tag}：{head}"
+    touched = verify_edits_own_tests(cmds, changed_files or [])
+    if touched:
+        text += ("；**注意：判据/测试文件被本任务修改："
+                 + "、".join(touched[:4])
+                 + "**（判据独立性存疑，请结合独立 holdout/复验判断）")
+    return text
 
 
 # ── 4. 裁决归类 ──────────────────────────────────────────────
@@ -658,10 +669,11 @@ GATE_SCHEMA = """只输出 JSON：
              "repro":{"cmd":"复现命令","steps":[],"expected":"期望","actual":"实际"}}],
  "suggestions":["能直接执行的优化建议：改哪个文件、补哪条命令、怎么验；第一条写下一回合最划算的那件事"],
  "rebuttal_rulings":[{"defect_id":"材料申辩段给的 id","ruling":"withdrawn|upheld","reason":"裁决理由"}],
- "prior_defect_status":[{"defect_id":"上一轮缺陷 id","status":"fixed|persistent","note":"核对依据"}]}
+ "prior_defect_status":[{"defect_id":"上一轮缺陷 id","status":"fixed|persistent|withdrawn","note":"核对依据"}]}
 条件字段：材料含「生产者申辩复核」段时必须给 rebuttal_rulings 逐条裁决；
-材料含「上一轮缺陷清单」时必须给 prior_defect_status 逐条标注
-fixed/persistent（已修不要再列入 defects，仍在的列入 defects 并标 persistent）。
+材料含「上一轮缺陷原始记录」时必须给 prior_defect_status 逐条标注
+fixed/persistent/withdrawn（已修不要再列入 defects，仍在的列入 defects 并标
+persistent；认为上轮缺陷不成立的标 withdrawn 并在 note 写理由）。
 口径（程序会按这个核对，不是装饰）：
 - `confidence` / `evidence_coverage` 取 0.0-1.0。程序阈值：常态 0.5，单家族降级审查 0.75。
   低于阈值 → 本轮 pass 被降级返工；单家族降级时**不给分数**等于不合格。
@@ -803,7 +815,7 @@ def _assembly_notes(deduped: list[str], truncated: list[str],
     if not notes:
         return ""
     return ("## 材料装配说明\n" + "\n".join(f"- {n}" for n in notes)
-            + "\n- 省略/截断不等于不存在；判据不足时写进 uncertainties，"
+            + "\n- 省略/截断的部分仍然存在；判据不足时写进 uncertainties，"
               "不要把没看到当成没做。")
 
 
@@ -867,7 +879,7 @@ def gate_prompt(material: str, *, gate: str = "execute", goal: str = "",
         m = "\n".join(f"- {str(x)[:180]}" for x in memory[:10])
         parts.append("## 你上次跟**这个人**说到哪儿了（同一会话的连续记录，"
                      "接着上次判，不要重复问已经答过的问题）\n" + m)
-    # 仲裁不能截掉末尾真实 verify 输出；上下文装不下应报 infra，而不是盲放行。
+    # 仲裁不能截掉末尾真实 verify 输出；上下文装不下应报 infra，不盲放行。
     # 非仲裁走章节预算装配：合同前置、evidence 去重、省略留痕。
     parts.append("## 材料\n" + (
         material if arbitration is not None
@@ -1008,7 +1020,7 @@ def judge(material: str, *, gate: str = "execute", producer_model: str = "",
     prompt = gate_prompt(material, gate=gate, goal=goal,
                          evidence=evidence, history=history, memory=memory,
                          arbitration=arbitration)
-    # 失败后**重新选一次人**，而不是只用第一轮的两个候选。
+    # 失败后**重新选一次人**，不局限于第一轮的两个候选。
     # 为什么：`model-rank.json` 的 `state` 是探测快照，可能已经过期——
     # 实测（22:05）rank 说 gemini-3.6-flash 可用，网关却回
     # `HTTP 503 No candidate model has a configured, usable provider key`。
@@ -1058,7 +1070,7 @@ def blocks(v: dict, *, on_infra: str = "block") -> bool:
 
     `infra`（裁判没跑成）默认**也拦**：没审过的东西不能当成"没问题"。
     但它不是失败——调用方要按"让路、稍后重试"处理（`infra` 在 `outcome` 里是
-    `NOT_FAILURE`，不计三振），而不是按"返工"处理。
+    `NOT_FAILURE`，不计三振），不按"返工"处理。
     只有"宁可放过也不能卡住"的场景（比如事后复核、文件已经合进去了）才传
     `on_infra="pass"`。
 
@@ -1083,7 +1095,7 @@ def decide(v: dict, round_no: int = 0, gate: str = "execute") -> str:
 
     `blocked` 是这里最容易被写歪的一个。返工预算（`rounds`）的唯一作用是
     **防止裁判反复挑刺**——同一个产物改三遍还在说"还能更好"，那是裁判的问题。
-    但预算用完**不等于产物合格**：它只意味着"自动返工到此为止"，
+    但预算用完**仍按不合格处理**：它只意味着"自动返工到此为止"，
     结论仍然是"不合格"，所以**不能放行**，只能交给人类（`manual`，不计三振）。
 
     写成"到点放行"就等于闸门没设——这条规则宁可让一件任务停下等人，
@@ -1139,7 +1151,7 @@ def discuss(material: str, *, gate: str = "execute", producer_model: str = "",
             timeout: int = 150, max_tokens: int = _TB.JUDGE_TOKENS) -> dict:
     """跟**这一个对象**讨论 N 回合：判定 → 追问 → 它回答 → 复判。
 
-    和 `judge()` 的区别不是"多问几句"，而是**三件具体的事**：
+    和 `judge()` 有三处具体区别：
 
     1. **连续**：把 `log` 里**这个 session** 的历史塞进材料。上次说过什么、
        它当时怎么答的，这一轮接着判，不重复问已经答过的。
@@ -1372,7 +1384,7 @@ def defect_anchors(material: str, verdict: dict) -> list[dict]:
       · **能判**：能取到文件路径时（`path:line` / `path`），该路径必须在
         裁判看到的文本里出现过。
       · **不能判**：行号本身是否属实，离线拿不到快照正文，判断不了就不判。
-        本函数只报路径级问题，绝不把猜测写成事实。
+        本函数只报路径级问题，猜测不写入结果。
 
     `material` 传裁判看到的**全部**文本（材料 + 验证证据）：真实 diff 与
     verify 输出是单独一节送进去的，只比对材料会把"引用了证据里的文件"

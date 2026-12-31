@@ -19,7 +19,7 @@
 2. 中英文分别走对应的索引；中文按 3 字滑窗切。
 3. 全失败就退回 LIKE（慢但一定有结果），再失败返回空——**永不抛异常**。
 
-只读：以 `mode=ro` 打开，绝不动 Hermes 的库。
+只读：以 `mode=ro` 打开，不动 Hermes 的库。
 """
 from __future__ import annotations
 

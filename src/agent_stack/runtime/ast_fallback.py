@@ -19,7 +19,7 @@
 默认关：双键缺任一，`try_run_python` 返回 None，调用方行为
 与接线前逐字节一致。启用后每次接管都发
 `sandbox.ast_fallback.degraded` 事件 + 计数，note 明说
-「AST 白名单降级（非真沙箱，未隔离）」，绝不冒充已隔离。
+「AST 白名单降级（非真沙箱，未隔离）」，不冒充已隔离。
 
 执行形态：子进程跑白名单求值（代码经 stdin JSON 传入），
 不污染宿主进程状态，cwd/超时真实生效；子进程与宿主同 uid，
@@ -48,7 +48,7 @@ FALLBACK_ENV = "AGENT_STACK_AST_FALLBACK"
 ACK_ENV = "AGENT_STACK_AST_FALLBACK_ACK"
 ACK_PHRASE = "not-a-sandbox"
 
-#: 降级 note 前缀。调用方按 degraded 标注，绝不出现「已隔离」字样。
+#: 降级 note 前缀。调用方按 degraded 标注，不出现「已隔离」字样。
 NOTE = "AST 白名单降级（非真沙箱，未隔离：bwrap 不可用，python 片段经白名单求值）"
 
 _PYTHON_WORDS = {"python", "python3", "py", "python.exe", "py.exe"}

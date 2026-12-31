@@ -15,7 +15,7 @@
       逗号串 / None / 空串五种形状全收敛为 list[str]
   [E] 预算帽默认值：BUDGET_TOKENS_DEFAULT == 5000000 == docstring 示例值
   [F] 数据不可用显式报错：未下载/被改动/形状异常 → DatasetNotAvailable
-      （绝不静默）
+      （不静默）
   [G] 验收命令生成：MBPP 测试文件落位名与 verify 引用一致、sha 防改卷校验
       与 artifact 内容吻合；生成的测试文件用合法 solution 真跑通过、坏
       solution 真跑红（子进程）；HumanEval check() 风格命令语义真跑通过

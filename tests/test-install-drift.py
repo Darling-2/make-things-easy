@@ -21,7 +21,7 @@
   6. `systemctl mask`（指向 /dev/null 的符号链接）算人为退役，不算失败。
 
 全程只跑 `--check`：那是只读模式，唯一副作用是 `mkdir -p $STACK/config`（已存在）。
-安装件一律落在临时 HERMES_HOME 里，绝不碰真机 `~/.hermes/plugins`；hermes 本体
+安装件一律落在临时 HERMES_HOME 里，不碰真机 `~/.hermes/plugins`；hermes 本体
 用一个桩，免得测试依赖具体版本。
 """
 from __future__ import annotations

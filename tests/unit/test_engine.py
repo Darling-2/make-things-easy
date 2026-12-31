@@ -23,7 +23,7 @@ topic。而"别让两个同时跑"原先只写在 `systemd/agent-flow.service` �
      见 [11] `unit_sources`）；而"精确"自己也有两种错法——仓库外那个**存在且读
      不动**的入口（Hermes 的二进制）不等于我们有抓不到的动态装载，`plugins/`
      也不是我们进程按名字找得到的包根（见 [11b] 与真仓库那几条）。
-     四种状态里"读不到"永远是 `unknown`，**绝不
+     四种状态里"读不到"永远是 `unknown`，**不
      退化成 current**——2026-11-04 那次切换就是被一个跑着旧代码的看门狗在
      1 秒内撤销的，而当时 `git diff` 干净、md5 一致、全量测试全绿。
 
@@ -398,7 +398,7 @@ check("问不到 MainPID（rc≠0）→ unknown，不冒充 stopped",
 # 判不了的两条路：**读不到进程年龄**和**认不出入口脚本**。
 r = EN.running_stale(WD, run=fake_show(4242, DUMP),
                      proc=Path(tempfile.mkdtemp(prefix="engine-empty-")), now=NOW)
-check("/proc 里没有这个 pid → unknown，绝不退化成 current",
+check("/proc 里没有这个 pid → unknown，不退化成 current",
       r["state"] == "unknown", json.dumps(r, ensure_ascii=False))
 if sys.platform == "win32":
     # Windows 无 /proc，且显式 proc 根之外也没有 ps 兜底：真实 pid 的年龄

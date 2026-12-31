@@ -1,7 +1,7 @@
 # 入口清单（manifest）
 
 新增/删除入口必须同步本表；`python3 scripts/entrypoint-check.py` 校验。
-核对基线：2026-12-30（v6.87.0）；校验范围含 manifest 条目
+核对基线：2026-12-31（v6.88.0）；校验范围含 manifest 条目
 is_file、`bin/agent-stack` 与 `launchd/` plist、`systemd/` 单元的反向引用
 登记、pyproject `[project.scripts]` 入口可解析且登记、脚本 `src` 路径引导。
 本机专属引用（发布副本排除）登记在 entrypoint-check 的 `LOCAL_ONLY_REFS`
@@ -106,6 +106,6 @@ is_file、`bin/agent-stack` 与 `launchd/` plist、`systemd/` 单元的反向引
 
 - `bin/agent-stack.py` 是跨平台 Python 启动器（macOS/Linux 也可直接 `python bin/agent-stack.py`）：注入 `PYTHONPATH=<root>/src`、`AGENT_STACK_PYSRC`、`AGENT_STACK_ROOT`，保留调用方的 `AGENT_STACK_HOME`，并把 `result/brief/status/flow/setup` 等核心命令原样委托给 `scripts/flow.py` 等现有 Python 入口；`version/tasks/keys/unit/tools/inbox/agents/task` 委托给 `src/agent_stack/apps/stack_cli.py`，退出码透传。
 - `bin/agent-stack.cmd` / `bin/agent-stack.ps1` 是薄包装：分别用 `py -3`（不可用时回退 `python`）运行上述启动器，路径统一加引号、参数原样透传（`%*` / `@args`）。
-- 形态边界：`bin/` 与 `scripts/` 不进 wheel（`pyproject.toml` 仅注册 `agent-stack-bootstrap` console script，`packages.find` 只收 `src`）。因此 `result/brief/flow` 等源码入口在**源码检出**中可用；pip 安装形态只有 `agent-stack-bootstrap` 与 `python -m agent_stack.apps.*`，启动器在缺 `scripts/flow.py` 时会明确报错而非伪造成功。
+- 形态边界：`bin/` 与 `scripts/` 不进 wheel（`pyproject.toml` 仅注册 `agent-stack-bootstrap` console script，`packages.find` 只收 `src`）。因此 `result/brief/flow` 等源码入口在**源码检出**中可用；pip 安装形态只有 `agent-stack-bootstrap` 与 `python -m agent_stack.apps.*`，启动器在缺 `scripts/flow.py` 时会明确报错。
 - 仍由 POSIX bash、`scripts/` 或平台服务后端承载的命令包括完整 `doctor` 配置/profile 体检、`install`、`loop/halt/resume`、`supervisor`、`tiers`、`dash/console open`、`platform`、`needs-human` 等；Windows 原生启动器尚未迁移这些命令时会明确提示改用 Git Bash/WSL，不把已迁移的只读命令夸大成“全量 Windows 兼容”。
 - `.cmd` 为线性脚本（无 label/goto/括号块）以兼容 LF 检出；若 Windows 真机出现批处理解析问题，持久修复是在 `.gitattributes` 为 `*.cmd` 增加 `text eol=crlf`（该文件不在本入口 owner 改动范围）。Windows 真机行为由 CI 的 `cmd /c bin\agent-stack.cmd --help` 与 PowerShell 用例验证。

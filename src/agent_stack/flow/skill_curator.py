@@ -13,7 +13,7 @@
    （审查后草稿被改过 → 拒绝，必须重新审查）。策展归档提案同样必须由
    非提议者的检查者放行。
 2. **程序负责落权**：版本号、归档、回滚由本模块写盘并落事件账；不是模型
-   自报"已发布"。**绝不自动删**：所有旧版与归档都进 `.archive/`，任何
+   自报"已发布"。**不自动删**：所有旧版与归档都进 `.archive/`，任何
    归档/回滚前先把当前版本再存一份，所以回滚本身也可撤销。
 3. **失败不是成功 / 不绕开 F1**：坏技能文件在扫描时隔离进 `errors`，不砖
    库；发布只写技能目录（名称白名单正则 + 目标非符号链接 + 必须在技能根
@@ -798,7 +798,7 @@ def _do_archive(root: Path, name: str, st: dict | None, *,
 def archive(name: str, *, actor: str, reason: str = "",
             skills_dir: Path | str | None = None,
             now: float | None = None) -> dict:
-    """人工归档（移入 `.archive/`，绝不删除）。自动策展走提案 + 审查。"""
+    """人工归档（移入 `.archive/`，不删除）。自动策展走提案 + 审查。"""
     root = skills_root(skills_dir)
     nm = _check_name(name)
     who = str(actor or "").strip()

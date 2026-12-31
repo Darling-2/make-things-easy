@@ -364,7 +364,7 @@ def _replan_evidence(ctx: QuadContext, u: QuadUnit, plan: dict
 
 
 def _maybe_replan_after_exploration(ctx: QuadContext, u: QuadUnit) -> bool:
-    """探索证据必须能改变 executor 计划，而不是只走完仪式。
+    """探索证据必须能改变 executor 计划，避免只走完仪式。
 
     触发条件是证据驱动的：计划声明了 unknowns，或 explorer 明确输出
     PLAN_CHANGE。没有未知、探索也没推翻计划时不额外调用 planner，

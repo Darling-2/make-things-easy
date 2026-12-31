@@ -120,7 +120,7 @@ def ensure_enabled_plugins(text: str, names: list[str]) -> str:
 
     用户插件是 opt-in 的：`plugins.enabled` 缺失时视为"一个都不启用"，
     插件装到 ~/.hermes/plugins/ 也不会加载。
-    这里做**合并**而不是整段替换，保留 plugins 段里的其它设置。
+    这里做**合并**，不整段替换，保留 plugins 段里的其它设置。
     """
     m = re.search(r"^plugins:\s*$", text, re.M)
     if m is None:

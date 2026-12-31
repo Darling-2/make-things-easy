@@ -14,7 +14,7 @@
 文档 `docs/AGENT-ADAPTER.md` 给示例。
 
 失败语义：HTTP 非 2xx / 网络错误 / JSON 坏 → rc=1 并带状态码；
-停止信号 → stopped，不伪装成 agent 失败。
+停止信号 → stopped，不记为 agent 失败。
 """
 from __future__ import annotations
 

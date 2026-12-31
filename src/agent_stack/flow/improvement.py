@@ -58,10 +58,6 @@ def _clean_tags(tags) -> list[str]:
     return out
 
 
-def _project_path(store: TopicStore, topic: str) -> Path:
-    return store.dir(PL.project_of(store, topic))
-
-
 def load_project(store: TopicStore, topic_or_project: str) -> dict:
     """读项目配置；没有则返回空 dict。支持传迭代 topic 或项目名。"""
     base = PL.project_of(store, topic_or_project)
@@ -290,7 +286,7 @@ def schedule_next(store: TopicStore, project: str, prev_topic: str, *,
         if str(link.get("project") or "") == base and \
                 int(link.get("iteration") or 0) == next_idx:
             return {"skipped": f"版本 {candidate} 已存在", "topic": candidate}
-        # 已有同名别的东西：换确定性后缀，绝不覆盖
+        # 已有同名别的东西：换确定性后缀，不覆盖
         candidate = f"{base}-{version}-{int(now_ts())}"
     target = str(data.get("target") or "").strip()
     prev_delivery = delivery_dir(prev_topic)

@@ -16,7 +16,7 @@ Topic/Unit 的推进是"读状态 → 调模型 → 写状态"。如果 CLI、�
   "谁是司机"。
 - `agent-flow.service` 是默认 driver；CLI 的 `flow run` 只问引擎，不自行裁决。
 - 控制台/外部工具只读或写"请求"，不直接 step Topic。
-- 服务 active 不等于新代码生效：`agent-stack doctor` 用 `running_stale` 和源码
+- 服务 active 只说明进程在跑；新代码是否生效看 `agent-stack doctor` 的 `running_stale` 与源码
   哈希判断部署是否真的生效。
 
 ## 后果

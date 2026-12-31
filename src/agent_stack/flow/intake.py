@@ -349,7 +349,7 @@ def _submit_container(store: TopicStore, goal: str, *, origin: str,
     from agent_stack.store.quad import QuadStore
     tag = tag_for(origin, submitted_by=submitted_by, channel=channel, note=note)
     # 撞名保护：显式 name 撞不同目标 → ValueError；自动 slug 撞不同目标
-    # （24 字截断等）→ 稳定后缀另开新 topic，绝不覆盖已有 goal。
+    # （24 字截断等）→ 稳定后缀另开新 topic，不覆盖已有 goal。
     # 调用方已持候选名提交锁，这里的 resolve/exists 判定不会被并发改写。
     tname = resolve_topic_name(store, goal, name)
     if force_new and store.exists(tname) \
@@ -370,7 +370,7 @@ def _submit_container(store: TopicStore, goal: str, *, origin: str,
     _ensure_intake_workspace(store, tname)
     if created and not existed:
         # 只给真正新建的 topic 盖 received；崩溃续提时 topic 可能已被
-        # runner 推进，绝不能 set_phase 打回起点。
+        # runner 推进，不能 set_phase 打回起点。
         topic = store.set_phase(tname, TopicPhase.RECEIVED.value)
     cur = store.load(tname)
     if cur.phase != TopicPhase.RECEIVED.value:

@@ -2,7 +2,7 @@
 // 谁在做什么（角色 + 标题）、到哪一步（已开始 / 已完成 / 失败 / 待开始）、
 // 最近进展一行；耗时 / 轮次 / token / 时间收成第三行，原始 key / 会话 id 折叠进「详情」。
 // card 字段由服务端 console_sessions.py 派生（GET /api/console/topic、quad-unit、
-// session 消息接口都带）；旧响应没有 card 时这里按裸 key 兜底，不伪装完成态。
+// session 消息接口都带）；旧响应没有 card 时这里按裸 key 兜底，不标完成态。
 import { h, fmtDuration, fmtTokens, relTime } from '../dom.js';
 import { parseSessionKey } from './transcript.js';
 

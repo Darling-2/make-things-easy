@@ -205,7 +205,7 @@ def _phase_no_tasks(ctx: QuadContext, u: QuadUnit, label: str):
 
 def _write_verification_feedback(node: Path, role: str, stage_rows: list,
                                  runs: dict) -> None:
-    """objective verify 证据**合并**进已有 task_feedback，绝不覆盖。
+    """objective verify 证据**合并**进已有 task_feedback，不覆盖。
 
     此前这里整文件覆盖 _schedule_task_rework 刚写好的反馈：策略阶梯
     guidance、attempt_level、fresh_session、defect_ids 全部丢失，

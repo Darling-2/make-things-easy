@@ -7,7 +7,7 @@
   · 指纹绑定：审查后改草稿 → publish/review 拒绝（必须重新起草/审查）；
   · 版本与撤销：旧版进 `.archive/`、回滚逐字节还原、回滚也可撤销；
   · pinned 保护（账本 pin 与 frontmatter pinned 都生效）；
-  · 归档绝不删除、坏文件隔离不砖库；
+  · 归档不删除、坏文件隔离不砖库；
   · 策展：stale → 提案（不自动归档）→ 独立审查 → apply；未批准/自审/指纹变拒绝；
   · 发布只写技能根内（不触碰 Topic 状态、拒绝符号链接目标）；混合存根 get。
 """
@@ -133,7 +133,7 @@ class SkillCuratorTests(unittest.TestCase):
         self.assertTrue(prov_path.is_file())
         self.assertIn('"checker": "checker-2"',
                       prov_path.read_text(encoding="utf-8"))
-        # v2 发布：旧版先归档（绝不删除）。
+        # v2 发布：旧版先归档（不删除）。
         self._approved(V2)
         p2 = SC.publish("demo-skill", version="1.1.0", actor="human",
                         skills_dir=self.root)

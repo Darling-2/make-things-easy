@@ -346,7 +346,7 @@ def terminate(pid: int, *, force: bool = False,
     if os.name == "nt":
         from . import exec as _PEXEC
         # /T 连同子进程树一起结束；expect_identity 已在上方复核，
-        # 身份不符时直接抛错，绝不拿 taskkill 去收一个可能被复用的 PID。
+        # 身份不符时直接抛错，不拿 taskkill 去收一个可能被复用的 PID。
         argv = ["taskkill", "/PID", str(pid), "/T"]
         if force:
             argv.append("/F")

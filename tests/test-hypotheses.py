@@ -5,7 +5,7 @@
 
 重点：
   1. 没命令 → no-cmd（**不是失败**，是"这条假设目前不可测"）
-  2. 特权命令 → refused（模型写的字符串绝不能直接执行）
+  2. 特权命令 → refused（模型写的字符串不能直接执行）
   3. 跑通 → ran，再交给判读；跑挂 → failed，**不判读**
      （让模型对着一堆报错猜结论，只会得到一段编出来的因果）
   4. 超时 → timeout，不卡死整条链路
@@ -72,7 +72,7 @@ try:
     check("no-cmd 带原因", bool(r.get("why")))
     check("已记录的不会被重复挑", [h["id"] for h in H.pending(9, HYP)] == [])
 
-    print("\n[3] 特权命令 → refused（模型字符串绝不直接执行）")
+    print("\n[3] 特权命令 → refused（模型字符串不直接执行）")
     r = H.run_one({"id": "c", "hypothesis": "拿 root",
                    "test_cmd": "sudo -n id > /tmp/pwn.txt"}, None, hyp_path=HYP)
     check("verdict=refused", r["verdict"] == "refused", str(r))

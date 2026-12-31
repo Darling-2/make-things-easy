@@ -15,7 +15,7 @@ config.yaml、兜底副本 config/life.json）也一样被 redirect 拦住——
 覆盖：
   [A] 面板元数据自洽：LABELS 里的每个旋钮都可校验；可校验的每个旋钮都在面板上
   [B] 没有"假旋钮"：每个面板路径都能追到一个真实消费者（overlay 或代码引用）
-  [C] set_value 拒绝越界/未知路径、绝不悄悄夹取；get() 对间隔类套地板
+  [C] set_value 拒绝越界/未知路径、不悄悄夹取；get() 对间隔类套地板
   [D] 列表型阶梯：字符串解析、越界拒绝、预设整体写入
   [E] overlays 真的把面板值覆盖到旧键名上（消费者仍在读旧键）
   [F] limits.json 被写坏时 load() restrictive 回退，不抛异常、不提权
@@ -50,7 +50,7 @@ def check(name: str, cond: bool, detail: str = "") -> None:
         print(f"  ✗ {name}" + (f"\n      {detail}" if detail else ""))
 
 
-# ── 把读写口整体搬到临时目录，绝不碰生产文件 ────────────────────────────
+# ── 把读写口整体搬到临时目录，不碰生产文件 ────────────────────────────
 #
 # 面板的写路径现在会连带下发两处下游（set_value/apply_preset 里的
 # _sync_downstream）：turns.* → Hermes 的 4 份 config.yaml，影子键 →

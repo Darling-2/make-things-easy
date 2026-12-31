@@ -4,7 +4,7 @@
 钉住：命令解析同 session 口径（env HERMES_BIN > runtime.json
 bin > ~/.local/bin/hermes）；在场跑带超时 --version 报版本，
 解析不出/非零退出报 unknown 不猜；缺失明说且 engine=hermes
-进 warnings、engine=command 不警告；probe 关时绝不执行 CLI
+进 warnings、engine=command 不警告；probe 关时不执行 CLI
 （控制台纪律）；render 带引擎/来源/版本/状态。
 假 CLI 脚本，不碰真 Hermes。
 """
@@ -119,7 +119,7 @@ def main() -> int:
         check("版本 unknown 进 warnings",
               "hermes_version_unknown" in codes, str(codes))
 
-        # ── probe 关绝不执行（控制台纪律）──
+        # ── probe 关不执行（控制台纪律）──
         marker = tmp / "ran.txt"
         fake_mark = _fake_cli(
             tmp / "bin" / "hermes-mark",

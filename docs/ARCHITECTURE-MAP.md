@@ -1,6 +1,6 @@
 # 架构地图（Architecture Map）
 
-> 核对基线：agent-stack v6.87.0（2026-12-30 复核）；模块登记与当前 `src/agent_stack/` 文件由 `scripts/arch-map.py --check` 与 `tests/test-architecture.py` 校验。本轮新增 `contracts/values.py`、`ops/model_provenance.py`、`apps/config_table_checks.py`，均落在既有层内，未新增顶层模块或反向依赖。
+> 核对基线：agent-stack v6.88.0（2026-12-31 复核）；模块登记与当前 `src/agent_stack/` 文件由 `scripts/arch-map.py --check` 与 `tests/test-architecture.py` 校验。本轮新增 `contracts/values.py`、`ops/model_provenance.py`、`apps/config_table_checks.py`，均落在既有层内，未新增顶层模块或反向依赖。
 
 > 这是**企业级结构说明**：哪个域负责什么、依赖往哪走、新代码放哪里。
 > 运行细节看 [ARCHITECTURE_ZH.md](ARCHITECTURE_ZH.md)；操作看
@@ -63,7 +63,7 @@ contracts → ports → runtime → gateways → agents → flow → apps
 | `contracts/unit_spec.py、contracts/port.py` | typed Unit spec 归一化（deliverable/acceptance/interface/budget/risk/ports） |
 | `flow/unit_tasks.py` | Unit 内 task DAG、wave、write-set 冲突分组 |
 | `flow/orca_bridge.py` | Orca 编排桥：Topic↔Run/Unit↔Task/attempt↔Dispatch 幂等映射、`prepare_dispatch`（只建 Run+Task）/`create_dispatch`/`wait_for_done`、check 收件箱事件归一化与游标、worker_done 只作证据、question/escalation 建 gate、alive/exited/unknown 存活语义与 divergence 对账；`quad_runner._maybe_orca_dispatch` 默认关闭接线 |
-| `flow/skill_curator.py` | 技能生命周期：草稿→独立审查（禁自审+指纹绑定）→版本发布/旧版归档→回滚逐字节还原→pinned 保护→策展提案须独立审查；只追加事件账，绝不自动删 |
+| `flow/skill_curator.py` | 技能生命周期：草稿→独立审查（禁自审+指纹绑定）→版本发布/旧版归档→回滚逐字节还原→pinned 保护→策展提案须独立审查；只追加事件账，不自动删除 |
 | `flow/roles.py` | 可派角色注册表（`_RUNNABLE`） |
 
 ### 控制面 · 状态与治理
@@ -187,7 +187,7 @@ contracts → ports → runtime → gateways → agents → flow → apps
 | 你要加 | 放哪 | 规则 |
 |---|---|---|
 | 新角色 | `agents/<role>.py` + `roles/<role>.md` + `flow/roles.py::_RUNNABLE` | 角色不知道流程；流程里不出现 `if role ==` |
-| 新执行后端 | `agents/drivers/<name>.py` + `agents/drivers/__init__.py` 注册 + `config/agents.example.json` | 实现 `Driver.run(RunRequest) -> RunResult`；失败如实、停止不伪装 |
+| 新执行后端 | `agents/drivers/<name>.py` + `agents/drivers/__init__.py` 注册 + `config/agents.example.json` | 实现 `Driver.run(RunRequest) -> RunResult`；失败与停止如实上报 |
 | 新壳规则 | `agents/shell.py` | 壳只回答“这一轮谁执行”；未知/空配置 fail-closed，不静默换人 |
 | 新阶段/检查 | `flow/` 对应域 + `contracts/` 数据形状 | 先定合约，再写状态机；配负向测试 |
 | 新模型策略 | `gateways/model/policy.py` 或 `supply.py` | 只通过 ports 发请求；不绕过额度账本 |

@@ -10,7 +10,7 @@
 > 拆分/预算/验证/合并/交付权威，模型只负责生产；运行期零第三方依赖，
 > 外部成熟实现走可选依赖/外部进程/协议适配层隔离，核心不 import。
 > 许可证硬线：MIT/Apache 等宽松许可可复用代码并保留署名；
-> GPL/AGPL/无许可证只能学设计，绝不抄代码。
+> GPL/AGPL/无许可证只能学设计，不抄代码。
 
 ## 结论先行
 
@@ -52,7 +52,7 @@
 | CAMEL | Apache-2.0 | 约 18.1k★，稳定 release 停在 2026-03 | Reject 依赖，Adapt 一点 | Workforce 树形分解+质量阈值思想 |
 | smolagents | Apache-2.0（LICENSE 原文已核） | v1.26.1（2026-12-16），约 30.9k★ | **Vendoring 已落地** | AST 白名单 LocalPythonExecutor（1831 行、纯标准库）移植为 runtime/ast_executor.py，默认关+显式 opt-in，仅作无 bwrap 降级层，官方明说非安全边界 |
 | Desplega agent-swarm | MIT | 约 1,240★，v2.21.1，TypeScript | Adapt 形态 | 形态最同构（lead 分派 CLI worker、Docker 隔离、review gate）；TS 代码不可复用 |
-| EOS / farhanic017 agent-swarm | **AGPL-3.0 / GPL-3.0** | — | Reject 代码 | 硬线：只能学设计（worktree 锁、council voting），绝不抄 |
+| EOS / farhanic017 agent-swarm | **AGPL-3.0 / GPL-3.0** | — | Reject 代码 | 硬线：只能学设计（worktree 锁、council voting），不抄 |
 
 ## 功能面级对照（本项目 → 外部参照 → 方式 → 状态）
 
@@ -73,7 +73,7 @@
 | 状态持久化 | 文件 JSON+CAS/epoch/outbox | LangGraph checkpoint+serde 白名单 | 审计：src 无 pickle/marshal/yaml.load/eval/exec，动态 import 均固定表；contracts/serde.py 类型白名单信封 + jsonio typed 读（第三批）；store 逐面 typed 迁移：topic/workstream/quad_unit（第八批）+ outbox/external_requests/handoff/feature-list/transcripts（第九批），带内 _record_type 标记、旧格式兼容读过校验、坏账 fail-closed 不覆盖 | 已销账（第十二批旧形状样本模拟验证：无 phase/executing/ws done·failed/rounds 双形/各面无标记均兼容读，坏账批量隔离不砖全表；真生产账本仍未拿来验） |
 | 可观测 | 手写 OTel 形状翻译，无真管线 | Agents SDK span 树；OTel SDK | apps/otel_pipeline.py：可选 extras `otel` 真管线（BatchSpanProcessor+OTLP/HTTP，惰性 import），endpoint 显式配置才发、缺 SDK 降级 JSONL 不变、失败有界重试不阻塞；span 类型 agent/generation/function/guardrail/handoff 映射账本/护栏/交接事件，账本仍是事实源；apps/otel_metrics.py metrics 面（unit 终态计数/耗时直方图/guardrail 命中/checker 面板+分歧率，MeterProvider+PeriodicExportingMetricReader，属性低基数）；apps/otel_logs.py logs 面（纯 stdlib OTLP/HTTP JSON，把 llm calls、attempt/事件与 transcripts 审计派生为 resourceLogs/scopeLogs/logRecords，复用认证头/超时/有界重试/ack 失败语义） | 第五批落地、第六批接交付关闭导出 hook、第二十七批 metrics 面（`AGENT_STACK_OTEL_METRICS_ENDPOINT` 独立显式开关，trace 不派生；随关闭 hook 派生发送、marker 分面去重）、第二十八批 span 生产面补齐（spans_from_topic 修 nodes/ 事件目录、topic panel 事件成 checker span 带 disagreement_rate、unit 记录终态补产按 (unit,outcome) 去重，metrics 派生真覆盖）、2026-12-30 logs 面增量（`AGENT_STACK_OTEL_LOGS_ENDPOINT`/标准 logs endpoint 独立开关，`logs_status` marker 分面去重，本地 fake collector 覆盖形状/关联/重试/失败）；同日 opt-in 真机测试用 otelcol-contrib 0.142.0 验证 logs 经 `/v1/logs` 被 file exporter 落盘，真实非 2xx/宕机关闭失败不写 marker。生产外部 collector、TLS/鉴权、高吞吐与 partialSuccess 仍未联调 |
 | 沙箱执行 | bwrap default-deny 本体 | smolagents AST 执行器；E2B | runtime/ast_executor.py vendoring（第二批）+ runtime/ast_fallback.py 双键 opt-in 降级层（AGENT_STACK_AST_FALLBACK=1 且 ACK=not-a-sandbox，required/strict 永不降级，第九批）；未接 sandbox.py 本体 | 已销账（降级层默认关；非安全边界） |
-| 模型供应 | 自研 policy/rateplan + external_gateway 只探测 | LiteLLM/magpie 聚合 | 外部进程接入，接通而非再写路由 | 其他线在做 |
+| 模型供应 | 自研 policy/rateplan + external_gateway 只探测 | LiteLLM/magpie 聚合 | 外部进程接入，接通即可，不再写路由 | 其他线在做 |
 | A2A / agent card | 原缺失 | A2A 协议 | gateways/external/agent_card.py 投影不编造（第二批）+ GET /.well-known/agent-card.json 路由（同鉴权，缺 AGENT_STACK_CARD_DESCRIPTION/URL 回 503，第四批）+ gateways/external/a2a_client.py client 侧（第十三批）：fetch_card 形状从严校验、按 card skill 发 message/send（未声明 skill 联网前拒）、tasks/get、结果归一化进 NormalizedRequest 走 api.submit；显式调用才联网、AGENT_STACK_A2A_CLIENT=off 硬拉闸、超时/HTTP/RPC error 明确报错不伪造；flow/a2a_delegate.py 编排接线（第十四批）：config/a2a-delegates.json 声明 card URL+skill+匹配条件、AGENT_STACK_A2A_DELEGATE 开关默认关、远端结果进 phase2 材料过既有 C2/E1 checker 不直信、失败 fallback_local/fail 策略留痕、有界轮询 | 已销账（真远端 A2A agent 未联调，本地假服务器钉形状；message/stream SSE 流式第十六批落地：未声明 streaming 联网前拒、增量回调、断流/超时带已收事件数；push notification 第十八批落地：send_task 带 pushNotificationConfig（url+token_env，card 未声明 pushNotifications 联网前拒）、gateway POST /v1/a2a/push 回调接收同鉴权归一化进账本（重放幂等、文本脱敏）；OAuth2 client-credentials 第二十一批落地：card securitySchemes 声明 oauth2 时按 tokenUrl 取 token（凭据只读环境变量、缓存到过期前、401 刷新一次重试、未声明不走 OAuth、失败明确报错不降级匿名、authorizationCode-only 报 unsupported），delegate 配置可点名 oauth 凭据环境变量；agent card 服务端 securitySchemes 声明第二十二批落地：`AGENT_STACK_CARD_SECURITY=bearer/oauth2` 声明才发射、未声明形状逐字节不变，声明与 gateway 鉴权不一致拒绝发射回 503 留痕，前置层终止鉴权须 `AGENT_STACK_CARD_SECURITY_EXTERNAL=1` 显式断言，gateway 本体不验 OAuth JWT） |
 | 多触发源 intake | 原只有外部 submit 单入口 | Orca Bots（webhook/定时/issue/文件投递） | gateways/external/triggers.py 四类归一化/幂等/HMAC fail-closed（第五批）+ webhook 路由、supervisor 巡检泵（第六批）+ 五字段 cron 求值器 cron_expr.py（第七批）+ 签名变体第二十六批：`signature_scheme=github/slack/linear` 按源声明、头形状从严不跨变体兜底（GitHub `sha256=`、Slack `v0=`+timestamp 5 分钟窗、Linear 裸 hex+webhookTimestamp 60 秒窗），声明 scheme 没配 secret_env 配置期拒绝，gateway 按 scheme 选签名头；无 triggers 配置文件零行为变化 | 已销账（真平台未联调；第二十七批 payload 归一化随 scheme 选平台形状：Slack event_callback app_mention/message + url_verification challenge 应答、Linear Issue create/update、GitHub issues/pull_request/push，通用形状喂平台源明确拒绝，结构合法不受理事件过滤 202；第二十八批 `slack_events` 独立开关 app_mention/message，默认两类都受理，关掉走 202 且 note 明说，未知/空集/非 slack 源声明配置期拒绝；第二十九批 Linear Comment/Project 与 GitHub workflow_run 归一化补全，`linear_events`/`github_events` 开关同构 slack_events、新增类型默认过滤配置开启才受理，workflow_run 只受理 completed+失败结论，Comment 只受理 create，202 note 经 filter_reason 明说；第三十一批 Slack blocks 富文本提取：rich_text/section/header/context 拼正文优先于 text 兜底、纯 blocks 无 text 受理、已知形状坏掉明确拒绝、未知类型跳过不编造、meta.body_source 留痕；第三十一批 Slack slash command：`slack_slash_commands` 命令白名单默认关，form-encoded 验签同 v0、归一化 command/text/user/channel、幂等键 trigger_id、response_url 不回发不落账、ephemeral 应答明说，未开启/不在白名单/空 text 过滤明说未建 topic；第三十二批 Slack attachments 附件面提取：pretext/title/text/fields 与内嵌 blocks、fallback 只作无其它文本时摘要、正文优先链 blocks > attachments > text、纯 attachments 无 text 受理、坏形状明确拒绝；第三十二批 Linear Cycle/Document 归一化：`linear_events` 扩域 cycle/document 默认过滤配置开启才受理，Cycle 受理 create 与带 completedAt 的 update（进度类 update 过滤防噪音）、Document 只受理 create（编辑过滤），开启后关键字段缺失/类型不对明确拒绝不编造，202 note 经 filter_reason 明说；第三十三批 GitHub release/discussion 归一化：`github_events` 扩域 release/discussion 默认过滤配置开启才受理，release 只受理 published 正式发布、discussion 只受理 created 新建，开启后关键字段缺失/类型不对/draft 与 published 矛盾明确拒绝不编造，202 note 经 filter_reason 明说；第三十四批受理账本：每次 dispatch 结果（受理 created/duplicate、过滤、验签/形状/intake 拒绝、未预期异常）只追加 `~/life/trigger-dispatch-events.jsonl`（trigger_ledger.py，脱敏不存正文/goal/meta，原因文本 redact 截断，幂等键留痕、topic 只存指纹不存原名），gateway 已知源验签预检拒绝同账，账本写失败明确抛错走重试幂等（gateway 500），控制台 triggers 面与 swarm doctor 读三态/逐源计数（关闭/读不出计数 null 不写 0，坏行计数、窗口截断明说）；第三十六批 dashboard 触发源卡渲染账本子面（三态/逐源/最近行，关闭/读不到/子面缺失计数未知不写 0，真零明说，尝试数口径与截断/封顶明说）；第三十七批账本轮转：受理账本与 A2A push 账本共用 ledger_rotation（写前 ≥10000 行/≥8 MiB 归档、保留 3 段、env 可关可调、轮转/配置失败不丢新行、读面跨保留段计数口径明说、push 判重跨段）） |
 | 配置校验 | 16 个 JSON 手写读，无 schema | pydantic/jsonschema | 不引依赖：validate_json_schema 子集补全（additionalProperties/pattern/数值与长度界/const/type 列表），config_cli 有 config/schemas/*.schema.json 才校验（已附 runtime.schema.json） | 第三批落地 |
@@ -101,8 +101,8 @@
 ## 未证明项
 
 - 真 Orca 桌面端、真 Agents SDK 均未在本环境联调（无 Orca 运行时、
-  未装 SDK）；driver 契约由假 CLI/假模块测试钉住形状，不等于
-  真后端跑通。
+  未装 SDK）；driver 契约由假 CLI/假模块测试钉住形状，真后端
+  联调未做。
 - kyegomez/swarms LICENSE 已直读核实（2026-12-22，第十一批）：
   shallow clone HEAD `ede948e`（2026-12-21）根目录 `LICENSE` 为
   Apache License 2.0 全文（200 行），附录版权行
@@ -112,7 +112,7 @@
   元数据为过期标注，现行许可 Apache-2.0 无冲突，宽松许可下
   vendoring 法律上可行（保留 LICENSE/署名即可）。
   vendoring 评估（只评估未抄）：`swarms/structs/agent_rearrange.py`
-  1275 行是执行引擎而非解析器，深绑 Conversation/遥测/workspace/
+  1275 行是执行引擎，内嵌解析逻辑，深绑 Conversation/遥测/workspace/
   comms 等十余个内部模块，搬入等于引入其运行时形态，与程序权威
   冲突；纯流语法解析仅 `_split_steps`+`validate_flow` 约 50 行
   （`->` 分段、`,` 分名、名字注册校验），表达力弱于已落
@@ -430,7 +430,7 @@ ast_executor vendoring 占 +1876）。
   （`write_trend_export_file` / CLI `--trend --trend-export
   csv|jsonl --trend-export-file <path>`：同目录临时文件
   0600 写满 fsync 后 os.link 到终名，终名已存在（普通
-  文件/目录/符号链接含断链）明确失败绝不覆盖、不跟随
+  文件/目录/符号链接含断链）明确失败，不覆盖、不跟随
   链接，并发同写只有一份能落；父目录不存在不创建，格式
   须 `--trend-export` 明示不按后缀猜；落盘成功 stdout
   不打导出、确认与告警闸注走 stderr，落盘失败退出 1
@@ -594,7 +594,7 @@ ast_executor vendoring 占 +1876）。
   （分类词表收口 flows 单一事实源，控制台复核同口径）、
   脱敏截断理由、正文 sha256 指纹+字符数；轮转共用
   ledger_rotation 写前归档/保留段跨段读。落账失败不掩盖
-  拒绝：挂 CommunicationDenied.ledger_error 照常抛、绝不
+  拒绝：挂 CommunicationDenied.ledger_error 照常抛，不
   放行入队，计数是下限读面明说。控制台 handoff 面
   comm.denial_ledger 真账汇总与存量复核 denied 并列明说
   不相加，矩阵未启用 denied 写未知、真账照常给，账本
@@ -841,7 +841,7 @@ doctor snapshot 与控制台 overview 均带顶层 `schema_version=1`
   0.142.0 做本地 file exporter 真机联调，但生产外部 collector/后端、
   TLS/鉴权、高吞吐、批量与 partialSuccess 仍未证明；HTTP 5xx、
   重试与 partialSuccess 语义仍由本地 fake HTTP 测试钉住。契约由假
-  CLI/假模块/本地假服务器/真 HMAC 测试钉形状，不等于真后端跑通。
+  CLI/假模块/本地假服务器/真 HMAC 测试钉形状，真后端联调未做。
   Orca 编排层实验性、命令面快速变动，
   升级前先跑契约测试并 pin 版本（第四十七批 pin/漂移警告已落地，
   真 `--version` 输出形状未联调、探不到报 unknown 不误判 match；
@@ -857,7 +857,7 @@ doctor snapshot 与控制台 overview 均带顶层 `schema_version=1`
   token 记账仍估算预留，calls 维已记实。工具审批动词分类对
   未知工具默认需审批，真 MCP server 工具面未联调校准。
 - serde 校验器对出现字段从严：真实历史账本若有类型漂移字段，
-  load/list 会明确报错而非降级——刻意 fail-closed；第十二批旧
+  load/list 会明确报错，不降级（刻意 fail-closed）；第十二批旧
   形状样本模拟已过，真生产账本副本仍须验一遍；`_record_type`
   防串文件/形状漂移，不防伪造。
 - supervisor 巡检泵与 push hints 未在真 systemd 长跑；webhook/push

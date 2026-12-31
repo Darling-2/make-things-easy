@@ -3,7 +3,7 @@
 定位
 ----
 模型 / agent 供应不是主备关系，而是**同时在场的多路产能**：
-  · 所有可用供应按有效权重 × 在途负载抽样，没有主次、绝不阻塞等某一路；
+  · 所有可用供应按有效权重 × 在途负载抽样，没有主次、不阻塞等某一路；
   · 临时 429 / 忙 / 静默挂死只短暂降权（2~10s）与降权，成功或闲置后
     自动回补；只有鉴权 / 额度 / 下线这类硬证据才暂停（30s 起指数递增）；
   · 会话亲和是加分不是锁；全员暂停时按权重 panic 兜底，不整体断供；
@@ -15,7 +15,7 @@
 亲和只作偏好；全熔断必须旁路。
 
 边界：零第三方依赖、纯决策 + 进程内状态、不写盘不发 HTTP（持久化由
-`agents/supply_pool.py` 负责）；`UNKNOWN` / 上下文超长绝不记到供应头上。
+`agents/supply_pool.py` 负责）；`UNKNOWN` / 上下文超长不记到供应头上。
 """
 from __future__ import annotations
 
@@ -443,7 +443,7 @@ class ConcurrentPool:
         paused = [s for s in rows
                   if _is_paused(self.states[s.name], now)]
         if len(paused) == len(rows):
-            # 全员暂停 → panic 兜底（按权重放一路，绝不整体断供）
+            # 全员暂停 → panic 兜底（按权重放一路，不整体断供）
             pinned = self._pins.get(self.pin_key(key)) if key else ""
             pick = self._pick_weighted(rows, now, pinned)
             if reserve:

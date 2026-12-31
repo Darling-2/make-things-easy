@@ -697,7 +697,7 @@ def process_peak_reading(pid: int,
     """读取一个进程的峰值/当前常驻内存；取不到时 ``peak_mb=None``。
 
     与 :func:`process_peak_mb` 的区别：这里能区分“进程已退出/无权限/平台
-    不支持”等未知情况并给出原因，绝不伪造 0。
+    不支持”等未知情况并给出原因，不伪造 0。
     """
     name = platform_name or sys.platform
     try:
@@ -727,7 +727,7 @@ def process_peak_mb(pid: int) -> float:
 
     兼容旧 float 接口：**测不到时返回 0.0**。这个 0.0 是历史沿用的
     “无样本”哨兵（见 :func:`process_peak_reading` 的 ``known``），调用方
-    （admission/liveness/local）据此先跑 1 路取样，绝不能当成真实 0MB。
+    （admission/liveness/local）据此先跑 1 路取样，不能当成真实 0MB。
     新代码需要区分未知时请用 :func:`process_peak_reading`。
     """
     reading = process_peak_reading(pid)

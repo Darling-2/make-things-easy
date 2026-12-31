@@ -26,7 +26,7 @@ from agent_stack.store.topic import TopicPhase, TopicStore, now
 # flow 层不能反向 import apps（arch-map 分层锁），所以这里只提供注册表：
 # 组合根（scripts/flow.py 等入口）在配置了外部后端时把适配器注册进来
 # （如 apps.otel_pipeline.register_export_hook）。未注册任何 hook 时
-# finalize_topic 行为与接线前逐字节一致；hook 失败只留痕、绝不阻塞交付、
+# finalize_topic 行为与接线前逐字节一致；hook 失败只留痕、不阻塞交付、
 # 不写 pending、不改收口结论。hook 签名 fn(store, topic) -> dict|None，
 # 返回 dict 的 status/reason/spans/error 字段进事件账。
 _TOPIC_CLOSED_HOOKS: list = []

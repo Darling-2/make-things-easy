@@ -15,7 +15,7 @@ python3 scripts/flow.py run --topic my-task
 ```
 
 bootstrap 做三件事：探测能力矩阵（平台/已装 agent/本地网关/MCP 声明/
-配置状态）、按探测结果生成 config/agents.json（已存在绝不覆盖，
+配置状态）、按探测结果生成 config/agents.json（已存在不覆盖，
 `--force` 先备份）、config/private/secrets.env 只增不删合并模板键。
 它不装 Hermes、不 enable 自治、不假设 bash/systemd，Windows 同样可跑。
 `install.sh` 是给已装 Hermes 的老部署重新应用定制的脚本，不是新用户
@@ -40,7 +40,7 @@ Agent 层（claude/codex/hermes/gemini/opencode/aider/任意 CLI·HTTP·信箱·
 - **每 Unit 选 agent**：`spec.agent` 指定，优先级 Unit > 角色 >
   `fallbacks` > 默认，经 `registry.route()` 路由；指定者不可用时
   显式降级（`degraded` + `tried` 链进转录），无 fallback 时
-  fail-closed 点名，绝不静默换人。例：第一个 Unit 用 claude、
+  fail-closed 点名，不自动换人。例：第一个 Unit 用 claude、
   第二个用 codex、checker 用 hermes——三者 argv 形状各走各的
   manifest（见下），不是同一个引擎换名字。
 - **供应层外包聚合**：模型池化/协议翻译/额度/故障转移交给成熟项目——
@@ -93,7 +93,7 @@ Agent 层（claude/codex/hermes/gemini/opencode/aider/任意 CLI·HTTP·信箱·
   参数 schema 摘要；发现缓存键含声明哈希，改配置立即失效；
   每次调用过控制面审计。生态 `.mcp.json` 可一键导入：
   `python3 scripts/bootstrap.py --import-mcp <path>` 合并声明
-  但一律 `enabled: false`（导入外部代码声明不等于授权运行，
+  但一律 `enabled: false`（导入外部代码声明需显式授权运行，
   审查后人工启用），同名冲突跳过不覆盖，env/headers 里的
   明文密钥警告点名（只报字段不报值），`--check` 可先预演。
 - **配置 schema 版本与迁移**：agents.json 带 `schema_version`
@@ -121,7 +121,7 @@ Agent 层（claude/codex/hermes/gemini/opencode/aider/任意 CLI·HTTP·信箱·
 配置打包单个 JSON（`export_version=1`、导出时间、来源平台）：
 agents.json 全文、config/agents.d/ 全部用户 manifest、
 secrets.env **键名清单**、已发现 agent/网关能力矩阵摘要。
-密钥**值**绝不导出（配置里误放的明文密钥字段导出时抹掉并
+密钥**值**不导出（配置里误放的明文密钥字段导出时抹掉并
 点名）、绝对路径脱敏（配置根→`<config-root>`、家目录→`~`，
 不带用户名）。新设备 `python3 scripts/bootstrap.py --import
 bundle.json` 落盘：已有文件不覆盖、冲突逐项报告跳过
@@ -141,7 +141,7 @@ fallbacks 显式降级或改 default）。`--check` 只预演；导入包
 （只回复 OK，不含用户数据）、每个活网关选第一个模型发一条
 最小 chat、每个已启用 MCP server 数工具，结果进能力矩阵
 `smoke` 分区（rc/耗时/回复摘录封顶 200 字/成败跳过汇总）。
-冒烟费 token、起进程，所以默认绝不跑——未显式 `--smoke` 时
+冒烟费 token、起进程，所以默认不跑——未显式 `--smoke` 时
 分区如实标 skipped。单项超时 `--smoke-timeout`（默认 60 秒，
 超时杀进程组、不重试）；`--smoke-out <path>` 存留证 JSON
 （平台 + smoke 分区，无密钥、无完整输出，给了即隐含

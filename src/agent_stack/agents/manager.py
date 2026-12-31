@@ -124,7 +124,7 @@ def parse_governance_decision(raw) -> dict:
 
 def parse_flow_report(raw: str) -> dict:
     """解析管理者报告。解析不了返回 `{"verdict": "unknown"}`——
-    **不返回 healthy**：解析失败不等于系统健康。"""
+    **不返回 healthy**：解析失败说明不了系统健康。"""
     from agent_stack.core.jsonx import find_json_object
     body = find_json_object(raw)
     if not body:
@@ -242,7 +242,7 @@ def to_findings(report: dict, *, author: str = "manager") -> list[Finding]:
     具体问题于是只留在报告里，不会进入"探索 → 检查 → 立项"的改进回路。
     这里把两类都转，总数仍封顶 3 条——一次体检提太多等于没有优先级。
 
-    转的时候**保留原证据**但不假装已验证：`author="manager"` 让下游知道
+    转的时候**保留原证据**但不标记为已验证：`author="manager"` 让下游知道
     这是"提议"不是"调研结论"。探索者的工作是去核实它。
     """
     out: list[Finding] = []

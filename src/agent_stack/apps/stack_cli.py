@@ -120,7 +120,7 @@ def _run_module(module: str, args: list[str], root: Path) -> int:
 
 
 def version(_args: list[str] | None = None) -> int:
-    """保留原 bash 的引号输出：``agent-stack "6.87.0"``。"""
+    """保留原 bash 的引号输出：``agent-stack "6.88.0"``。"""
     path = stack_root() / "pyproject.toml"
     try:
         text = path.read_text(encoding="utf-8")

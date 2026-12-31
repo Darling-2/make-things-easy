@@ -761,7 +761,7 @@ def _handle_loaded_unit_shim(unit: str, root: Path, base: Path,
         return False
     # 外部入口（hermes）真正吃进去的是这个 shim，它再 sys.path.insert(STACK/"src")。
     # shim 不在（还没装、或装在别处）时**退回全集**：入口在仓库外，看不见它
-    # import 了什么，这时"判不出"绝不能被写成"是新的"。
+    # import 了什么，这时"判不出"不能被写成"是新的"。
     shim = root / "plugins" / "agent_stack" / "__init__.py"
     if shim.is_file():
         _seed_in_repo(shim, base, queue)
@@ -875,7 +875,7 @@ def running_stale(unit: str, run=_sh, proc: Path | None = None,
       · `current`  —— 进程比文件新；
       · `stopped`  —— 没有主进程，谈不上新旧；
       · `unknown`  —— 问不到 MainPID，或读不到进程年龄/入口脚本。
-                       **绝不把"读不到"说成"是新的"**。
+                       **不把"读不到"说成"是新的"**。
 
     比较的基准是**这个单元真正 import 的那些文件里最新的一个**（见
     `unit_sources`）：只看入口脚本时，改在 `src/agent_stack/**` 里的东西

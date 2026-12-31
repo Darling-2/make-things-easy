@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # reuse-gate.sh — pre_tool_call hook：写新文件前，先把"现成的东西"摆到桌上
 #
-# 为什么用 hook 而不是提示词
+# 为什么用 hook、不用提示词
 # --------------------------
 # 提示词是建议，agent 会绕过（和防递归那次的教训一样）。这个 hook 是
 # Hermes 原生的 pre_tool_call，能直接拦下工具调用。

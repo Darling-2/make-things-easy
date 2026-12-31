@@ -1,6 +1,6 @@
 # Make Things Easy 桌面端（desktop/）
 
-面向本机多智能体交付系统（agent-stack v6.87.0）的**原生桌面工作台**：独立窗口、
+面向本机多智能体交付系统（agent-stack v6.88.0）的**原生桌面工作台**：独立窗口、
 原生菜单/快捷键/Dock 角标/托盘/系统通知、本地文件预览与 Finder 集成。界面参考
 [stablyai/orca](https://github.com/stablyai/orca) 的 `monochrome & quiet` 设计语言——
 中性灰阶承载外壳、颜色只留给状态（选中 / Needs you / 成败）、句子式排版、pill 标签页、
@@ -58,7 +58,7 @@ npm run pack:uninstall      # 把已安装 .app 移到废纸篓（保留用户�
 ## macOS 打包、签名、安装与卸载
 
 `npm run pack` 输出 `desktop/dist/Make Things Easy-darwin-arm64/Make Things Easy.app`。
-打包不是“整个 `desktop/` 加 ignore 正则”，而是**显式 staging 白名单**：只把
+打包使用**显式 staging 白名单**（不按目录加 ignore 正则）：只把
 `main.js`、`preload.js`、精简运行期 `package.json`、`src/**`、`renderer/**` 与
 `assets/` 里的图标打进 `Contents/Resources/app.asar`（当前 27 个条目）；`scripts/`、
 `tests/`、`docs/`、`README`、`package-lock.json`、`node_modules/`、`.smoke/`、
@@ -90,8 +90,8 @@ plutil -lint "<App>.app/Contents/Info.plist"
 ```bash
 npm run pack:release
 # 输出到 desktop/dist/release/：
-#   Make-Things-Easy-6.87.0-macOS-arm64.zip
-#   Make-Things-Easy-6.87.0-macOS-arm64.dmg
+#   Make-Things-Easy-6.88.0-macOS-arm64.zip
+#   Make-Things-Easy-6.88.0-macOS-arm64.dmg
 ```
 
 归档后会回读 zip/挂载 dmg 重新扫描，并打印文件大小与 SHA-256；zip 不包含
@@ -191,7 +191,7 @@ macOS 菜单栏托盘数字与「需要你决定」列表、新的待决定事�
 - **标题**：任务 goal 去掉套话后的第一个实义分句（超长在分句处收口加 `…`）；无任务时
   `角色动作 · 单元`（如「汇总交付 · 根单元」）。
 - **状态药丸**：`已开始`（蓝）/`已完成`（绿）/`失败`（红）/`待开始`（灰），由该会话
-  session_id 的转录末轮判定（退出码 0 且无 error 才算完成），绝不把没记录的槽位画成完成。
+  session_id 的转录末轮判定（退出码 0 且无 error 才算完成）；没记录的槽位不画成完成。
 - **一行摘要**：末轮输出/错误首行，未跑时退回任务目标；`轮次 · 用时 · 入/出 token · 相对时间`。
 - **详情折叠**：会话键 / 会话 id / 完整目标 / 模型 / 执行者 收进 `<details>`；会话转录里
   超长任务指令默认折叠成两行（「展开全文 · N 字」）。

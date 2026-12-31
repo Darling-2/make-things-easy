@@ -1,6 +1,6 @@
 # 完善路线图
 
-> 更新：2026-12-30 · 对应版本 **6.87.0**（`pyproject.toml`）。
+> 更新：2026-12-30 · 对应版本 **6.88.0**（`pyproject.toml`）。
 > 本文件是当前路线口径；现状细节见 [STATUS_ZH.md](STATUS_ZH.md)，版本历史见 [CHANGELOG.md](../CHANGELOG.md)。
 > 6.54–6.71 的历史更新记录已归档到 [archive/ROADMAP_UPDATE_LOG_ZH.md](archive/ROADMAP_UPDATE_LOG_ZH.md)；阶段定义与验收标准保留在文末供追溯。
 
@@ -48,7 +48,7 @@
 
 ## 阶段 3：上下文和工件可扩展
 
-1. 父级收到固定 token 预算的子结果摘要，而不是无限堆叠原始长报告。
+1. 父级收到固定 token 预算的子结果摘要，不无限堆叠原始长报告。
 2. 大文件、长日志、探索记录进入 Artifact Store；父级获得 URI、hash、来源 Unit、验证状态、权限和保留期。
 3. 建立“摘要必含字段”schema：结论、证据引用、未解决问题、假设、风险、下游动作。
 4. 记录每个 Unit 的 prompt/context/token 使用和丢弃/摘要轨迹，防止关键信息压缩丢失。

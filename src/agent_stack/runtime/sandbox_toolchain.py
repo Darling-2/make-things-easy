@@ -258,7 +258,7 @@ def _toolchain_closure(argv: list[str], wd: Path,
     `TOOLCHAIN_RO_ENV` 显式点名的只读路径。解析不了/不存在/点名
     根目录都不放宽可见性：跳过该项并记一条降级警告，由调用方
     进 note 与 obslog 事件——agent 可能因此起不来，但失败是显式
-    的，绝不静默回退全盘只读。
+    的，不静默回退全盘只读。
     """
     warnings: list[str] = []
     paths: list[tuple[Path, Path]] = []

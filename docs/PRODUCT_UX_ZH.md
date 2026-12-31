@@ -66,7 +66,7 @@ remedy 纪律推广为机制。人读与 JSON 双渲染同源；traceback 不进
 结论先行、只给一条下一步、红项必带修法；ready 时直接给示例
 任务命令。默认只读探测；`setup --init` 接 bootstrap 发现逻辑
 （2026-12-30 批2）：探测 PATH 上 agent CLI 与活网关，生成
-default 指向可用后端的 agents.json（已存在绝不覆盖、不碰
+default 指向可用后端的 agents.json（已存在不覆盖、不写
 密钥）；探测不到任何后端不生成假配置、如实报阻塞给安装
 指引。此前复制样例生成 hermes 配置的假向导已退役。深度
 体检仍走 `agent-stack doctor` / diagnostics，四者分工见

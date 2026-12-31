@@ -159,7 +159,7 @@ def _is_action(s: str) -> bool:
 
 
 # "这条已完成是在说**产出**了某个文件"。只认产出类动词：探索者常写
-# "读取并分析了 X"，那种句子提到写集里的文件不代表文件已经存在，
+# "读取并分析了 X"，那种句子提到写集里的文件不说明文件已经存在，
 # 把它判成虚假完成会把正确的交接包改坏。
 _WRITE_PAT = re.compile(
     r"创建|新建|建了|写入|写了|写好|落成|生成|产出|输出|撰写|整理出|"
@@ -223,7 +223,7 @@ def _self_summary(resume, session_id: str, *, role: str, task_id: str,
             log("  · 交接摘要：旧会话自总结，程序只递话与搬运")
             return body, True
         log("  · 旧会话自总结不可用（不是可执行的交接包），退回读库压缩")
-    except Exception as exc:  # noqa: swallow（自总结失败只多走一条退路：读库+内联压缩与事实层兜底仍在，交接绝不因此失败）
+    except Exception as exc:  # noqa: swallow（自总结失败只多走一条退路：读库+内联压缩与事实层兜底仍在，交接不因此失败）
         log(f"  ! 旧会话自总结失败（退回读库压缩）：{type(exc).__name__}: {exc}")
     return {}, False
 
@@ -441,7 +441,7 @@ def handoff_count(store, topic: str, key: str) -> int:
     worktree 重建（fresh_reason）、续会话失败换新（resume 失败）也会记新
     会话，但它们的 note 不是 "handoff"，不该算进交接次数。调用方
     （`base.act`）拿它对 `flow.max_handoffs` 闸：一个槽位反复交接说明任务
-    本身在膨胀，到顶就该转人工而不是无限滚。
+    本身在膨胀，到顶就该转人工，不无限滚。
     """
     from agent_stack.ports import session as PSESSION
     st = PSESSION.as_session_store(store)

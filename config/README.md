@@ -10,7 +10,7 @@
 6. Hermes 会话 profile：从 `hermes-profiles.example.json` 复制为本机 `hermes-profiles.json`（已被 Git 忽略）改 `execution_profile`；缺文件固定跑出厂 `worker`。按目标部署补齐模型路由与 Hermes profile 配置。不要直接复制另一台设备的个人配置。
 7. 运行配置检查和离线测试，再进行受限的 Hermes 联调。
 
-当前代码对缺失 JSON 配置有部分回退，但这不代表空配置能完成模型路由或自主运行。Provider 注册表和模型路由基线是无密钥的通用配置；外部 Gateway、模型凭据、Hermes profile 仍需在本机设置。
+当前代码对缺失 JSON 配置有部分回退，但空配置无法完成模型路由或自主运行。Provider 注册表和模型路由基线是无密钥的通用配置；外部 Gateway、模型凭据、Hermes profile 仍需在本机设置。
 
 ## 文件地图
 

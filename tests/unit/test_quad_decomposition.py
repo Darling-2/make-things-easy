@@ -118,6 +118,25 @@ def test_tree_legacy_decision_without_schema_is_untouched():
     assert QD.tree_problems({"subdivide": True, "children": [{"name": "a"}]}) == []
 
 
+def test_micro_restate_is_soft_warning():
+    tasks = [task("a", "executor", writes=["a.txt"])]
+    plan = {"schema": QD.MICRO_SCHEMA, "tasks": []}
+    warnings = []
+    assert QD.micro_problems(plan, tasks, warnings=warnings) == []
+    assert any("restate" in x for x in warnings), warnings
+    plan["restate"] = {"goal": "产出可验收的 a.txt 交付物", "success": "check a 通过",
+                       "gaps": ["是否需要兼容旧格式"]}
+    warnings2 = []
+    assert QD.micro_problems(plan, tasks, warnings=warnings2) == []
+    assert not any("restate" in x for x in warnings2), warnings2
+    plan["restate"] = {"goal": "短", "success": "", "gaps": "not-a-list"}
+    warnings3 = []
+    QD.micro_problems(plan, tasks, warnings=warnings3)
+    assert any("restate.goal" in x for x in warnings3), warnings3
+    assert any("restate.success" in x for x in warnings3), warnings3
+    assert any("restate.gaps" in x for x in warnings3), warnings3
+
+
 def test_micro_unexplained_serialization_is_warning_only():
     tasks = [task("a", "executor", writes=["a.txt"]),
              task("b", "executor", writes=["b.txt"])]

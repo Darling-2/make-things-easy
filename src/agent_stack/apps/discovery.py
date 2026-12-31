@@ -14,7 +14,7 @@ Ollama 网关活没活（带鉴权探测，密钥只报有无）、agents.json �
 冒烟（``smoke=True``，CLI ``--smoke``）是 opt-in 的真机留证：
 逐个已发现 CLI agent 用 manifest 模板跑最小提示、每个活网关发
 一条最小 chat、每个已启用 MCP server 数工具，结果进
-``matrix["smoke"]``。它费 token、起进程，所以默认绝不跑——
+``matrix["smoke"]``。它费 token、起进程，所以默认不跑——
 未显式开启时 smoke 分区如实标 skipped，不伪装已验证。内置
 manifest 模板的 ``builtin-unverified`` 与真网关/MCP 实连，
 靠用户在自己机器上跑一次冒烟留证（``--smoke-out`` 存 JSON）。

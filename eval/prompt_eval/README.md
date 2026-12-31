@@ -32,7 +32,7 @@ conda run -n make-things-easy python eval/prompt_eval/replay.py
 # 2) 只看汇总并落 JSON
 conda run -n make-things-easy python eval/prompt_eval/scorer.py --json /tmp/prompt-eval.json
 
-# 3) 单家族降级口径（阈值 0.75 而不是 0.5）
+# 3) 单家族降级口径（阈值 0.75，非 0.5）
 conda run -n make-things-easy python eval/prompt_eval/scorer.py --degraded
 
 # 4) 四份 schema 副本一致性闸（负向自测用合成基线，不依赖当前仓库是否漂移；

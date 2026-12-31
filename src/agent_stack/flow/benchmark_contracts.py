@@ -96,6 +96,27 @@ def non_control_usage_rows(rows: list[dict]) -> list[dict]:
     return bad
 
 
+def integrity_violations(paths) -> list[str]:
+    """从变更路径里挑出会在 Python 启动期自动执行的钩子文件。
+
+    与判分隔离共用同一份口径（``INTEGRITY_FILE_NAMES`` /
+    ``INTEGRITY_SUFFIXES``）：这类文件能拦截、弱化验收命令或伪造通过，
+    正常任务产物不需要它们，因此验前与落盘前都要拒绝。
+    """
+    hits: list[str] = []
+    for raw in paths or []:
+        rel = str(raw or "").replace("\\", "/").strip()
+        if rel.startswith("./"):
+            rel = rel[2:]
+        if not rel:
+            continue
+        name = rel.rsplit("/", 1)[-1]
+        if (name in INTEGRITY_FILE_NAMES
+                or Path(name).suffix.lower() in INTEGRITY_SUFFIXES):
+            hits.append(rel)
+    return sorted(set(hits))
+
+
 def find_integrity_files(root: str | Path) -> list[str]:
     """返回工作区内会在 Python 启动/路径初始化时执行的可疑文件相对路径。"""
     base = Path(root)

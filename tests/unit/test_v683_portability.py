@@ -442,7 +442,7 @@ def test_packaging_resources_and_entry_point(tmp: Path) -> None:
         {"AGENT_STACK_HOME": str(tmp / "iso-home")})
     check("会话条目默认根认 AGENT_STACK_HOME",
           str(sip).startswith(str(tmp / "iso-home")), str(sip))
-    # 物化：补齐缺失、绝不覆盖已有改动、--check 不写
+    # 物化：补齐缺失、不覆盖已有改动、--check 不写
     user_root = tmp / "usercfg"
     (user_root / "config").mkdir(parents=True)
     (user_root / "config" / "limits.json").write_text(

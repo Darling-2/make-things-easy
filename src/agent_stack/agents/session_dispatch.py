@@ -673,8 +673,8 @@ def _run_supply_pool(role: str, prompt: str, cwd: Path | str, *,
                      role_prompt: bool, extra_read_only: tuple[Path, ...],
                      supply_key: str, log: Callable[[str], None],
                      ) -> _S.SessionResult:
-    # 多路并发供应：当轮失败（429/忙/静默/硬失败/垃圾回答）时**不把失败
-    # 交回上层等下一轮**，而是在剩余预算内立刻改派给池中另一路，最多 3 路；
+    # 多路并发供应：当轮失败（429/忙/静默/硬失败/垃圾回答）时**不交回上层
+    # 等下一轮**，在剩余预算内立刻改派给池中另一路，最多 3 路；
     # 原路已由供应池软降权，稍后自动回轮转。启动前用 reserve() 原子占一个
     # 供应商在途位（受自适应并发/供应商节奏/设备容量约束），结束即释放；
     # 池满则暂缓（deferred）交回调度，不超发。未点名 agent + 开启池才生效。

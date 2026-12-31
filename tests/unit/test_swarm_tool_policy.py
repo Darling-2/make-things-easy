@@ -7,7 +7,7 @@
     同列表首条命中，allow 放行写工具 / ask 拦只读 / deny 直接拒；
   · 模式 fnmatch 大小写不敏感，全名与 MCP 短名都可命中；
   · 坏配置（坏 JSON/动作/模式/未知字段/角色重名）当场 PolicyError，
-    审批路径 fail-closed 不执行，绝不降级为无配置；
+    审批路径 fail-closed 不执行，不降级为无配置；
   · 改配置按 mtime+size 缓存失效，下一次调用即生效；
   · policy_source 进 outcome 与 decision gate 账本 external。
 真配置文件（临时目录）+ 真 gate 账本，不测替身。

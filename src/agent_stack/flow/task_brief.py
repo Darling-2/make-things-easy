@@ -324,7 +324,7 @@ def ensure_brief(store, topic: str, *, goal: str = "", delivery=None,
     t = store.load(topic) if store.exists(topic) else None
     if delivery is None:
         delivery = dict(t.delivery or {}) if t else {}
-    # holdout 先落私有区再建任务书；且从 delivery 摘掉，绝不进 brief。
+    # holdout 先落私有区再建任务书；且从 delivery 摘掉，不进 brief。
     ensure_holdout(store, topic, delivery, log=log)
     delivery = {k: v for k, v in dict(delivery or {}).items()
                 if k != "holdout_commands"}

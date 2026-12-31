@@ -5,7 +5,7 @@
   （``agents/manifests.py``，内置 + ``config/agents.d/`` 用户文件）
   在 PATH 上发现，不假设厂商、不假设设备、不假设操作系统；
 - 每个 Unit 可指定 agent（spec.agent），优先级：Unit > 角色 > 默认；
-  指定者不可用时按显式 fallback 链降级并记录，绝不静默换人；
+  指定者不可用时按显式 fallback 链降级并记录，不静默换人；
 - 能力分两层且不混：manifest 声明的能力（provenance 标注来源）与
   探测结果（``probe``：二进制在不在、版本读不读得到）。探测只证明
   "装了且能报版本"，不证明 flag 语义或登录态——报告如实分开；
@@ -208,10 +208,10 @@ def _acp_available(name: str, opts: dict, which) -> tuple[bool, str]:
 
 def _configured_available(kind: str, opts: dict, which,
                           name: str = "") -> tuple[bool, str]:
-    """配置驱动的可用性廉价判定：声明了不等于可用。
+    """配置驱动的可用性廉价判定：声明了未必可用。
 
     cli 看二进制在不在；api/http 看 endpoint；mailbox 看 root。
-    判不了的（外部 worker 是否在监听）标 unverified 不假装。
+    判不了的（外部 worker 是否在监听）标 unverified，不猜。
     """
     if kind in ("cli", "hermes", "command"):
         return _cli_available(opts, which)

@@ -4,7 +4,7 @@
 等回复）；这里给的是**给 agent 用的工具**：模型自己决定先列 App、看 UI 树、
 点哪个 ref、往哪个输入框写什么、按什么键、何时读窗口文本、何时拍工作区
 快照/diff。这样项目里的 agent（ApiAgent 等）才是真正“去使用这些桌面
-agent”，而不是被写死的脚本替代。
+agent”，不必被写死的脚本替代。
 
 工具清单（OpenAI function calling schema 同形状，Anthropic 模式自动转换）：
   desktop_apps / desktop_open / desktop_ui / desktop_click / desktop_type

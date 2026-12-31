@@ -36,7 +36,7 @@ def check(name: str, cond: bool, detail: str = "") -> None:
         print(f"  ✗ {name}" + (f"\n      {detail}" if detail else ""))
 
 
-# 用临时状态文件，绝不碰生产状态
+# 用临时状态文件，不碰生产状态
 tmp = Path(tempfile.mkdtemp(prefix="pol-"))
 _real_state, _real_lock = P._state_path, P._lock_path
 P._state_path = lambda: tmp / "state.json"
@@ -374,7 +374,7 @@ try:
     P.release("c10-impossible")
     _imp = LLM.acquire("c10-impossible", max_score=-1.0)
     # role_routed（magpie 主供）豁免难度上限：-1 的"不可能上限"里它仍然可达，
-    # 放宽路径可能不再被触发——契约退化为"绝不返回 None"。
+    # 放宽路径可能不再被触发——契约退化为"不返回 None"。
     check("上限内为空时向上放宽（不返回 None）",
           _imp is not None and (_imp.get("within_cap") is False
                                 or _imp.get("role_routed") is True),

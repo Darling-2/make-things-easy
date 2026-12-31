@@ -73,7 +73,7 @@ for c in MUST_ALLOW:
 if SBX.BWRAP:
     argv, _note = SBX.wrap("echo hi", STACK, writable_wd=False)
     check("P2 bwrap 生效时 argv 以 bwrap 开头", Path(argv[0]).name == "bwrap")
-    # 默认拒绝/最小可见：tmpfs 根 + 系统必需路径只读，绝不全盘只读绑定
+    # 默认拒绝/最小可见：tmpfs 根 + 系统必需路径只读，不全盘只读绑定
     _root_binds = [(argv[i + 1], argv[i + 2]) for i, a in enumerate(argv)
                    if a in ("--ro-bind", "--bind", "--ro-bind-try")
                    and i + 2 < len(argv)]

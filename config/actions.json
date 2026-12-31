@@ -143,7 +143,7 @@
       "sudo": true,
       "risk": "guarded",
       "timeout": 120,
-      "why": "给容器降内存上限（128MiB..2GiB，九档枚举，不接受任意值）。走 priv-exec 而不是直接 docker：它是特权动作的唯一入口，自带参数校验并记 /var/log/priv-exec.log，比绕过它直接 sudo docker 多一层审计。这不是扩权——sudoers 和 priv-exec 里本来就有这个能力，只是从来没登记进白名单。"
+      "why": "给容器降内存上限（128MiB..2GiB，九档枚举，不接受任意值）。走 priv-exec，不直接 docker：它是特权动作的唯一入口，自带参数校验并记 /var/log/priv-exec.log，比绕过它直接 sudo docker 多一层审计。这不是扩权——sudoers 和 priv-exec 里本来就有这个能力，只是从来没登记进白名单。"
     },
     "user-service-status": {
       "cmd": [
@@ -215,7 +215,7 @@
       "sudo": true,
       "risk": "guarded",
       "timeout": 600,
-      "why": "自主装系统包。用户 2026-11-02 明确要求给它这个权限：原来白名单只认 8 个预批准包，遇到缺库只能判 manual 交给人，等于把人变成包管理器。放开的方式不是把 slots 改成通配，而是**两层**：这一层只校验包名形状（Debian 合法字符，防注入/防被当成 apt 选项），真正拦『装了会搞坏机器』的是 priv-exec 的 denylist（内核/glibc/init/sudo/ssh/docker），并且 priv-exec 在动手前先把精确回滚命令写进 ~/life/apt-rollback.log。"
+      "why": "自主装系统包。用户 2026-11-02 明确要求给它这个权限：原来白名单只认 8 个预批准包，遇到缺库只能判 manual 交给人，等于把人变成包管理器。放开的方式分**两层**（不改 slots 通配）：这一层只校验包名形状（Debian 合法字符，防注入/防被当成 apt 选项），真正拦『装了会搞坏机器』的是 priv-exec 的 denylist（内核/glibc/init/sudo/ssh/docker），并且 priv-exec 在动手前先把精确回滚命令写进 ~/life/apt-rollback.log。"
     },
     "apt-remove": {
       "cmd": [

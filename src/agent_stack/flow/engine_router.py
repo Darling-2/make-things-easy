@@ -1,7 +1,7 @@
 """Quad 唯一引擎路由。
 
 legacy Unit 引擎（unit_runner）与经典相位机均已删除（用户确认无在跑任务）。
-非 Quad Topic 不再被任何推进器接管：step/tree_view 明确抛错，绝不静默
+非 Quad Topic 不再被任何推进器接管：step/tree_view 明确抛错，不静默
 当作完成或空树——账本保留，推进拒绝，原因写清。
 """
 

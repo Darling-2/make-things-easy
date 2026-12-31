@@ -5,7 +5,7 @@
 | 模式 | 有工具 | 用在哪 | 为什么 |
 |---|---|---|---|
 | `judge()` | 无 | 工作流内循环、规划审查 | 判"这份产物对不对"。给工具会让它去替生产者重做一遍，判断被过程污染 |
-| `inspect()` | 快照内可执行；无快照只读 | 终审、管理者复核 | 核对系统事实和验证，绝不在真实目录执行 |
+| `inspect()` | 快照内可执行；无快照只读 | 终审、管理者复核 | 核对系统事实和验证，不触碰真实目录 |
 
 v2 只有 `judge` 一种，于是终审也只能看材料——实测形态：终审说"未见冲突"，
 而实际上新增的函数名与已有模块重名。它没工具，查不了。
@@ -129,7 +129,7 @@ def to_verdict(raw: dict, *, gate: str = "execute", round_no: int = 0) -> Verdic
     list，元素可能是 dict 也可能是 str）。流程层需要**可断言**的东西——
     "这条缺陷有没有位置"必须是一个属性，不是一段正则。
 
-    **`error ⇒ infra` 这条不变式装在这里，而不是装在调用方**：
+    **`error ⇒ infra` 这条不变式装在这里，不依赖调用方**：
     `ops/checker.normalize()` 里有同样的规则，但走会话的复核（`inspect()`）
     不经过 normalize——它自己拼一个 `{"verdict": "error"}` 就进来了。2026-11-04
     实测：终审裁判答了一段 `<audio controls src="https://www.openai.fm/...">`，
@@ -276,8 +276,8 @@ def _git_state(cwd) -> tuple:
 def _session_effort(session_id: str) -> dict:
     """评审会话的投入（从会话库读，不采信模型自述）。
 
-    `found=False` = 哪个库里都没有这条会话，**投入不可核**——不可核不等于
-    很浅。判浅会重派一整条会话（实测 9–18 分钟墙钟 + 一整套上游配额），
+    `found=False` = 哪个库里都没有这条会话，**投入不可核**，不能据此判浅。
+    判浅会重派一整条会话（实测 9–18 分钟墙钟 + 一整套上游配额），
     拿"我量不到"当"他偷懒"的证据，就是把测量故障记在评审者头上。
 
     为什么要遍历全部 profile 库：会话记在**所属 profile** 的库里，而终审
@@ -364,7 +364,7 @@ def _verdict_obj(res, log) -> dict:
 
 
 def _judged(obj: dict) -> bool:
-    """这一条会话**判成了**没有（跑成了 ≠ 判过了，也不等于判过了）。"""
+    """这一条会话**判成了**没有（跑成了 ≠ 判过了）。"""
     return str(obj.get("verdict") or "") not in ("", VerdictKind.ERROR.value)
 
 
@@ -456,7 +456,7 @@ class Checker(Agent):
             "- 结论必须有出处：`文件:行号` 或一条你实际读到的内容\n"
             "- 缺陷必须给 `where` 与 `fix`，没有位置的不算缺陷\n"
             "- **blocker/major 必须附 repro**（cmd + 步骤 + 期望 vs 实际），"
-            "仅在快照可用时控制面重放；不可重放不代表问题不存在\n"
+            "仅在快照可用时控制面重放；无法重放的问题仍按缺陷处理\n"
             + ("- 仅在当前快照中用命令验证产物行为，不得修复后判过\n"
                if executable else "- 只读核对给定 verify 输出；需要执行但证据不足就 reject\n")
             + "- 没有已知 blocker/major 且满足目标才给 pass；minor 只作建议\n"
@@ -540,7 +540,7 @@ class Checker(Agent):
             # 会话槽交接已达上限（max_handoffs 闸；交接计数是**槽位终身账**，
             # 见 agents/handoff.py handoff_count）。续槽在预算闸处必然再封，
             # 返回 rc=1 空输出。审查者判的是**当下的材料**，没有必须继承的
-            # 记忆——就地重开一条新会话重跑（同一裁判），而不是把空输出上交
+            # 记忆——就地重开一条新会话重跑（同一裁判），不把空输出上交
             # 流程层被当"上游抖动"pause/resume 空转（实测 2026-11-12
             # replay-wp7e 终审槽封死后空转 5+ 个周期）。只重试一次：新会话
             # 自身再撞闸就照常上交，由 FinalRetry 的下一轮 fresh 兜底。
@@ -602,8 +602,8 @@ class Checker(Agent):
           · 没判成（verdict=error，多半是上游不可用）时不查深度：那条会话
             根本没评审过任何东西，再为"浅"重派是把 infra 故障按两遍钱，
             而 `_infra_gate` 已经在管这类重来了。
-          · 库里查不到这条会话（found=False）时也不判浅：测量不可核不等于
-            评审者偷懒。
+          · 库里查不到这条会话（found=False）时也不判浅：量不到投入时
+            不归因于评审者偷懒。
         """
         effort = _session_effort(res.session_id)
         shallow = _judged(obj) and _is_shallow(effort, _lg,
@@ -723,7 +723,7 @@ class Checker(Agent):
     def _stamp_provenance(v: Verdict, *, auditor: str, producer: str) -> Verdict:
         """把"谁判的、判的是谁写的"盖进裁决。`Verdict` 是 frozen，所以 replace。
 
-        为什么由运行时盖而不是让模型自报：`inspect()` 走的是会话，模型输出里
+        为什么由运行时盖、不靠模型自报：`inspect()` 走的是会话，模型输出里
         的 `auditor_model` 是它**抄提示词抄来的**——网关换了模型、降级、交接给
         新会话，它都不知道。只有 `AgentResult.model`（网关回报实际用了谁）算数。
         没有这一签，"终审跨家族"就无法事后核对：账本上只会写 `cross_family=False`，

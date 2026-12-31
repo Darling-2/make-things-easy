@@ -76,7 +76,7 @@ flowchart TB
 **架构亮点**
 - **依赖方向由机器锁定**：`contracts → ports → runtime → gateways → agents → flow → apps`，`scripts/arch-map.py --check` 与 `tests/test-architecture.py`（45/0）双向校验；10 份 ADR 记录关键权衡。
 - **生产与判断分离**：检查者由控制面调起，生产者不能自审；单家族时显式降级并把阈值抬到 0.75（`flow/quad_runner.py:1088-1116`）。
-- **状态合法性矩阵**：9×4×6=216 组合正向/负向枚举（`tests/unit/test_quad_unit.py`），状态不是字符串约定而是可验证合约。
+- **状态合法性矩阵**：9×4×6=216 组合正向/负向枚举（`tests/unit/test_quad_unit.py`），状态是可验证合约。
 - **安全纵深**：沙箱 `--clearenv` + 路径规范化 + 预算租约 + 哈希链审计 + `privacy-scan.py` CI 门禁；历史 P0 见 `docs/RELIABILITY_SECURITY_ZH.md`。
 
 **架构异味（量化）**
@@ -109,7 +109,7 @@ flowchart TB
 |---|---|---|---|
 | 🔴 阻断级 | **CI 长期红且 README 徽章无警示**：GitHub API 显示 `main` 上最近 5 次已完结运行全部 `failure`（2026-12-25/26/27），4/5 矩阵在「全量回归」失败、macOS 在「文档一致性」失败；最新一次仍在跑 | 新贡献者与引入方无法获得可验证的绿色基线，README 徽章与实际状态背离 | 先修跨平台失败与 docscheck，再要求 main 连续 N 次绿；CI 未绿期间在 README 明示状态 |
 | 🔴 阻断级 | **无 tag / 无 release**：版本声称 6.85.0，但 `git tag` 为空、无 GitHub Release、无发布工作流 | 外部无法按版本安装/审计/升级，SemVer 承诺无法兑现 | 已补 `.github/workflows/release.yml`（tag→版本校验→全量门禁→build→Release）；需打 `v6.85.0` 并验证 |
-| 🟡 需缓解 | **macOS 进程身份指纹依赖外部 `ps`**：`ports/process.py::_ps_identity` 在受限沙箱里 `ps` 被拦（EPERM），`identity()` 返回 None，导致 `test_execution_adapter.py` 失败；退化后 `terminate` 失去 pid 复用保护 | 基线 323/1/31，与文档宣称 324/0/31 不符；误杀风险上升 | **已修复**：新增 libproc `proc_pidinfo` 原生通道（微秒级、不启子进程），`ps` 仅作兜底；新增独立回归测试 |
+| 🟡 需缓解 | **macOS 进程身份指纹依赖外部 `ps`**：`ports/process.py::_ps_identity` 在受限沙箱里 `ps` 被拦（EPERM），`identity()` 返回 None，导致 `test_execution_adapter.py` 失败；退化后 `terminate` 失去 pid 复用保护 | 基线 323/1/31，与文档所写 324/0/31 不符；误杀风险上升 | **已修复**：新增 libproc `proc_pidinfo` 原生通道（微秒级、不启子进程），`ps` 仅作兜底；新增独立回归测试 |
 | 🟡 需缓解 | **零覆盖率统计**：324 条测试全绿也无法回答「核心链路覆盖多少」 | 回归保护强度不可量化，删代码无门禁 | 在单一 CI 矩阵腿引入 `coverage` + 子进程采集，设保守棘轮阈值 |
 | 🟡 需缓解 | **6 个上帝模块 + 139 处复杂度热点** | 修改 `quad_runner.py` / `doctor.py` 的风险与认知成本持续上升 | 已在 `hygiene.py` 增加复杂度侦察；按 Top 3 函数逐步拆分，新增函数设复杂度棘轮 |
 | 🟡 需缓解 | **巴士系数 1**：`Darling-2` 占 69.2% 提交，`TRAE` 38.5%（含跨分支），外部贡献者 0 | 单人精力变化即停滞 | 补齐 GOVERNANCE / CODEOWNERS、good first issue、可复现的本地开发一键脚本 |
@@ -152,7 +152,7 @@ flowchart TB
 
 ## 八、面向高星项目的传播改造（第二轮，同日）
 
-> 定位从「生产引入评估」切换为「个人开源项目成长为高星项目」后，补充了以**首次体验与传播**为核心的改造。高星项目的第一瓶颈不是机制数量，而是陌生人能否在 30 秒内看到价值。
+> 定位从「生产引入评估」切换为「个人开源项目成长为高星项目」后，补充了以**首次体验与传播**为核心的改造。高星项目的第一瓶颈在于陌生人能否在 30 秒内看到价值，机制数量在此之后。
 
 | 改造 | 解决什么 | 证据 |
 |---|---|---|

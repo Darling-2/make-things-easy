@@ -14,17 +14,17 @@
 `ports.liveness.ActivityMonitor` 做事件级判活：
 
   · `AGENT_STACK_SESSION_STALL_S > 0` 时启用空闲看门狗：长时间没有任何
-    输出（推理信号走推理下限）就杀整棵树回报 rc=124，而不是干等到总超时；
+    输出（推理信号走推理下限）就杀整棵树回报 rc=124，避免干等到总超时；
   · 环境里有 `AGENT_STACK_LIVE_LEDGER` 时，周期把 `session.activity`
     （状态/最后活动类型/安静秒数/字节数/pid）追加到主题的
     `session_live.jsonl`，控制台据此展示「思考中 / 输出中 / 无进展」；
-  · 写账本失败一律 fail-open，绝不影响命令执行与返回。
+  · 写账本失败一律 fail-open，不影响命令执行与返回。
 
 诚实的边界
 ----------
 Windows 没有进程组信号；超时时先用 `taskkill /T /F` 杀整棵树，失败再
 `Popen.kill()`。POSIX 用 `start_new_session` + `killpg`。两者都会把
-"超时"如实报成 rc=124，不伪装成正常退出。
+"超时"如实报成 rc=124，不报成正常退出。
 """
 from __future__ import annotations
 
@@ -56,7 +56,7 @@ def _sample_rss(proc: subprocess.Popen, stop: threading.Event,
     拿不到样本 → configured_ceiling() 恒为 1，并发被锁死在 1 路。
 
     采样失败（platform_resources 返回 None/0 或抛异常）是"没测到"，
-    绝不能把 None 当数值比较而让采样线程死掉，也不能写入伪 0 峰值。
+    不能把 None 当数值比较而让采样线程死掉，也不能写入伪 0 峰值。
     """
     while not stop.is_set():
         try:

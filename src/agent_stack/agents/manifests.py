@@ -16,7 +16,7 @@ manifest 把"这个 CLI 怎么启动"变成数据：
 - 内置模板标注 ``template_source="builtin-unverified"``：非交互形态
   按各工具公开的 headless 用法写，但未经真机逐家验证——探测
   （``registry.probe_cli``）只证明二进制在、版本可读，不证明 flag
-  语义；``agent-stack agents`` 报告如实标注，不伪装已实连。
+  语义；``agent-stack agents`` 报告如实标注，不标为已实连。
 
 argv_template 占位变量与 ``core.execution`` 同口径：
 ``{prompt} {prompt_file} {model} {provider} {resume} {profile} {tools}``；
@@ -256,7 +256,7 @@ def _validate(name: str, m: dict) -> dict:
 def _user_manifests(root: Path | None = None) -> dict[str, dict]:
     """config/agents.d/*.json 用户 manifest（文件名即 agent 名）。
 
-    坏文件点名报错而不是静默跳过——用户写了 manifest 却不生效，
+    坏文件点名报错，不静默跳过——用户写了 manifest 却不生效，
     比报错更糟。目录不存在 = 没声明，返回 {}。
     """
     base = root or _paths_stack_root()

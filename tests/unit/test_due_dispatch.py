@@ -257,7 +257,7 @@ finally:
 
 print("\n[3] 到期表的口径（doctor 的新闸门靠这些字段判红）")
 # 账本、事件目录和工作目录都换成临时目录：这一节会真写 due.json、真起一个
-# 子进程，绝不碰生产那份。`STACK` 不换的话 fixture 会 `cwd=~/agent-stack`
+# 子进程，不碰生产那份。`STACK` 不换的话 fixture 会 `cwd=~/agent-stack`
 # ——在没有那个目录的机器上 rc=126，看起来像"维护跑失败了"，其实是没目录。
 _real_state, _real_events, _real_stack = DUE.STATE, DUE.EVENTS, DUE.STACK
 DUE.STATE = tmp / "due.json"
@@ -287,7 +287,7 @@ try:
           json.dumps(nr, ensure_ascii=False))
 
     # 派发路径就是 `force <name> --reason …`；用的是 fixture 任务，
-    # 绝不真跑备份/队列 GC。rc 必须是 0：这一条同时证明"账本写的是真跑完的结果"。
+    # 不真跑备份/队列 GC。rc 必须是 0：这一条同时证明"账本写的是真跑完的结果"。
     rc, _ = _due_main(["force", "fixture", "--reason", "推进器派发"])
     rec = json.loads(DUE.STATE.read_text(encoding="utf-8"))["fixture"]
     check("force --reason 把派发原因写进账本（否则事后全是'手动'）",

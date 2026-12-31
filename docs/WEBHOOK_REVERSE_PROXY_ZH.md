@@ -75,7 +75,7 @@ GitHub/Slack/Linear ──HTTPS──▶ 反代（公网域名，TLS 终止）
 - **调用方鉴权只剩平台 HMAC 签名。** 每个暴露的触发源必须配
   `secret_env`（+ 对应 `signature_scheme`）。gateway 对未配
   secret 的源按配置显式选择不验签——这种源经反代等于任何人
-  POST 即可建 topic，绝不能暴露。签名校验仍在 gateway 内从严
+  POST 即可建 topic，不能暴露。签名校验仍在 gateway 内从严
   执行，四变体口径不变（`gateways/external/triggers.py` 单一
   事实源，声明了 scheme 就只认该平台的头，不跨头兜底）：
 

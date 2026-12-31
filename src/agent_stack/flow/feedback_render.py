@@ -18,7 +18,7 @@ where/what/fix/severity/repro 全部丢弃；task 级返工把全部缺陷原样
   与 write_set 做边界精确匹配（``a.py`` 不误命中 ``xa.py``）；无归属
   缺陷发给所有 target 并显式标注「未归属」。
 - REBUTTAL_JSON 解析+结构校验：未知 defect_id / 无证据一律拒绝留痕；
-  校验通过也只是「待 checker 复核」，绝不直接放行——验证权威在控制面。
+  校验通过也只是「待 checker 复核」，不直接放行——验证权威在控制面。
 """
 from __future__ import annotations
 
@@ -382,7 +382,7 @@ def parse_rebuttals(output: str) -> tuple[list[dict], list[dict]]:
 
 def validate_rebuttals(entries: list[dict], known_ids: set[str],
                        parse_errors: list[dict] | None = None) -> list[dict]:
-    """申辩结构校验。校验通过 = 待 checker 复核，绝不等于缺陷撤回。
+    """申辩结构校验。校验通过 = 待 checker 复核，不等于缺陷撤回。
 
     拒绝情形：缺 defect_id、未知 defect_id（伪造/过期）、claim 为空、
     evidence 为空。全部留痕，调用方落事件。

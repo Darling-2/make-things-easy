@@ -5,7 +5,7 @@
   1. 默认关：双键缺任一不启用，try_run_python 返回 None（行为不变）。
   2. 只接管形状确定的 `python -c` 片段，其余命令不猜、不接管。
   3. 启用后白名单放行算术/print，拒绝 open/import os 等越界；
-     note 明说非真沙箱未隔离，绝不冒充已隔离。
+     note 明说非真沙箱未隔离，不冒充已隔离。
   4. api_agent 接线：bwrap 缺失默认 fail-closed 拒绝（AST 双键
      不单独构成裸跑授权）；运维 ALLOW_UNSANDBOXED_SHELL opt-in
      后 AST 关时裸跑原路径、AST 双键开时片段走 AST 层；

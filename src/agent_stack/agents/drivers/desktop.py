@@ -1,6 +1,6 @@
 """desktop —— 桌面 GUI agent 壳：像人一样打开 App、输入提示词、读回复、看文件改动。
 
-为什么在项目里做（而不是依赖某个外部 computer-use）
+为什么在项目里做（不依赖外部 computer-use）
 --------------------------------------------------
 厂商桌面 agent（Trae CN / 豆包 / MiniMax Code 等）往往只有 GUI，没有
 headless CLI/API。项目自己的壳要能把角色交给它们，就必须自己具备桌面
@@ -13,7 +13,7 @@ headless CLI/API。项目自己的壳要能把角色交给它们，就必须自�
 ----------
 - macOS 需要给运行 agent-stack 的宿主进程授予「辅助功能」权限（系统设置 →
   隐私与安全性 → 辅助功能）。未授权时 `check()` 立即 fail-closed 报错并给
-  指引，不假装执行。
+  指引，不执行。
 - 只操作配置指定的 App 窗口；不读取密码框/不点系统弹窗；回复文本取自
   AXStaticText，输入框只写 AXTextArea/AXTextField。
 - 文件改动由项目自己算：运行前后对 `req.cwd` 做 sha256 快照对比（跳过

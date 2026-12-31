@@ -78,7 +78,7 @@ def _verify_word_step(s: str, i: int,
 def _normalize_verify_command(c: str) -> str:
     """把模型判据里作为命令调用的 ``python`` / ``pytest`` 归一为本机可用形式。
 
-    只改 shell 命令位上的可执行词：绝不改引号字符串、参数或 heredoc 正文。
+    只改 shell 命令位上的可执行词：不改引号字符串、参数或 heredoc 正文。
     旧版对整个命令串做 `re.sub(r"\\bpython\\b(?!3)", "python3", c)`，会把
     内联验收脚本里的字面量 `'python'` 改成 `'python3'`，导致判据自伤、任务
     被误判失败并空转返工（真实 e2e-multi 已踩中）。Windows 不归一。

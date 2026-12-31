@@ -122,7 +122,7 @@ OK
 | `conda run -n make-things-easy python tests/test-worktree-roots.py` | `通过 19 / 失败 0`，exit=0 | worktree 创建/提交/merge 根路径与清理 |
 | `conda run -n make-things-easy python tests/unit/test_swarm_serde_store.py` | `通过 28 / 失败 0`，exit=0 | Unit 标记/旧格式/坏类型/坏 unit 隔离不砖树 |
 
-> 这些测试用于区分“仓库已有测试真的覆盖”与“原矩阵虚构的 `test_fault_injection_reliability.py::A1.2` 等断言编号”；不声称这些测试覆盖了 A1 的 kill-9 半写窗口（该窗口由 §3 新探针覆盖）。
+> 这些测试用于区分“仓库已有测试真的覆盖”与“原矩阵虚构的 `test_fault_injection_reliability.py::A1.2` 等断言编号”；这些测试未覆盖 A1 的 kill-9 半写窗口（该窗口由 §3 新探针覆盖）。
 
 ### 5.1 本目录 Markdown 相对链接解析检查
 

@@ -65,6 +65,16 @@ def _active_units(topics, topic: str) -> list:
             if u.control_state != "retired" and not str(u.superseded_by or "")]
 
 
+def _task_changed_files(tdir: Path, unit_id: str, task_id: str) -> list[str]:
+    """从 task_runs.json 取某任务真实改动清单（读不到返回空）。"""
+    data = read_json(tdir / "nodes" / unit_id / "task_runs.json", {})
+    tasks = data.get("tasks") if isinstance(data, dict) else None
+    row = tasks.get(task_id) if isinstance(tasks, dict) else None
+    if not isinstance(row, dict):
+        return []
+    return [str(x) for x in (row.get("changed_files") or []) if str(x).strip()]
+
+
 def collect_verify_commands(topics, topic: str) -> list[dict]:
     """全树 executor verify_commands + holdout，去重带归属。
 
@@ -74,7 +84,10 @@ def collect_verify_commands(topics, topic: str) -> list[dict]:
     与 plan 命令重复时该命令保留 plan 归属（可见判据不由 holdout 仲裁，
     也不因失败误删）；其余 holdout 行的序号必须按原始列表对齐，不能按
     去重后的行序重编号，否则仲裁会删错命令。
+    plan 行若引用了被同任务修改的测试/判据文件，带 ``judgment_edited``
+    路径（供 F1 复验摘要提示判据独立性存疑；不自动判失败）。
     """
+    from agent_stack.core.workspace_paths import verify_edits_own_tests
     tdir = topics.dir(topic)
     out: list[dict] = []
     by_command: dict[str, dict] = {}
@@ -113,8 +126,16 @@ def collect_verify_commands(topics, topic: str) -> list[dict]:
                 continue
             if str(task.get("kind") or "") != "executor":
                 continue
+            tid = str(task.get("id") or "")
+            changed = _task_changed_files(tdir, unit.unit_id, tid)
             for cmd in task.get("verify_commands") or []:
-                add(cmd, unit.unit_id, str(task.get("id") or ""), "plan")
+                add(cmd, unit.unit_id, tid, "plan")
+                row = by_command.get(str(cmd or "").strip())
+                if row is not None and changed:
+                    hits = verify_edits_own_tests([cmd], changed)
+                    if hits:
+                        row["judgment_edited"] = sorted(set(
+                            (row.get("judgment_edited") or []) + hits))
 
     from agent_stack.flow import task_brief as TB
     holdout = TB.load_holdout(topics, topic)
@@ -487,6 +508,10 @@ def _public_row(cmd: dict) -> dict:
     idx = cmd.get("holdout_index")
     if isinstance(idx, int) and not isinstance(idx, bool):
         row["holdout_index"] = idx
+    edited = sorted({str(x) for x in (cmd.get("judgment_edited") or [])
+                     if str(x).strip()})
+    if edited:
+        row["judgment_edited"] = edited
     return row
 
 
@@ -595,6 +620,10 @@ def _format_command_row(r) -> str | None:
             f"{_command_label(r)}")
     if r.get("rc") is not None:
         line += f" rc={r.get('rc')}"
+    edited = [str(x) for x in (r.get("judgment_edited") or []) if str(x).strip()]
+    if edited:
+        line += ("；注意：判据/测试文件被同任务修改（"
+                 + "、".join(edited[:3]) + "），独立性存疑")
     return line
 
 
@@ -603,11 +632,14 @@ def prompt_text(result: dict) -> str:
     if not isinstance(result, dict) or not result:
         return "干净快照复验：未执行"
     rows = result.get("commands") or []
+    edited_rows = sum(
+        1 for r in rows if isinstance(r, dict) and r.get("judgment_edited"))
     lines = [
         f"干净快照复验：{'全过' if result.get('ok') else '未全过'}"
         f"（{_passed_count(rows)}/{len(rows)} 条，"
         f"holdout {result.get('holdout_count') or 0} 条"
         + _summary_suffix(result)
+        + (f"，判据被同任务修改 {edited_rows} 条" if edited_rows else "")
         + "）——控制面确定性重跑，任一产物失败不得 accept。"
     ]
     for r in rows[:12]:

@@ -30,7 +30,7 @@ session/request_permission 进 mte 自己的 tool approval。
 
 启动命令：opts.command（字符串或 argv 数组）+ opts.args；缺省按
 驱动名查 PRESETS（Alma 的 ACP 预设表形状）或 manifest 的
-acp_command。绝不自动下载/执行 vendor installer（npx -y 拉包
+acp_command。不自动下载/执行 vendor installer（npx -y 拉包
 同理）：adapter 没装就明确报错并给 install hint。
 """
 from __future__ import annotations
@@ -79,7 +79,7 @@ _MAX_STDERR = 8000
 
 
 class AcpError(RuntimeError):
-    """ACP 协议/传输错误：如实失败，不伪装成 agent 产物缺陷。"""
+    """ACP 协议/传输错误：如实失败，不归为 agent 产物缺陷。"""
 
 
 def preset_argv(name: str) -> list[str] | None:

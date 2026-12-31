@@ -376,7 +376,7 @@ def report_text(anoms: list[dict]) -> str:
              "当前不该动的 watch。escalate **只用于需要用户授权的步骤**"
              "（上传视频/对外发布/花钱/动账号），其余异常一律不许交人——"
              "修不了就 watch 留证。一次最多 3 条非 watch 决策。"
-             "绝不建议触碰 paused_by=manual 的 topic。")
+             "不建议触碰 paused_by=manual 的 topic。")
     return "\n".join(L)
 
 

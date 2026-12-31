@@ -63,7 +63,7 @@ def fsync_dir(path: Path | str) -> None:
 
     失败**raise**（fail-closed）：调用方要么在各自的失败路径里把这次写
     报成失败（JsonState 返回 False / 轮转吞掉继续记账），要么让异常向上
-    传。绝不在这里静默吞——"看起来写成功了其实没落盘"比失败更糟。
+    传。不在这里静默吞——"看起来写成功了其实没落盘"比失败更糟。
     """
     if os.name == "nt":
         # Windows 不能以 O_RDONLY 打开目录，也没有等价的目录 fsync；

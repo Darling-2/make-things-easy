@@ -283,6 +283,39 @@ class QuadStepTests(unittest.TestCase):
                             self.home, "")
         self.assertEqual(observed["timeout"], 900)
 
+    def test_run_shared_task_blocks_startup_hook_before_verify(self):
+        from agent_stack.flow import quad_runner as QR
+        from agent_stack.flow import workspace as WS
+        name = self.topic("hook-guard")
+        u = self.executing(name)
+        wt = WS.ensure_project_workspace(name)
+        base = subprocess.run(
+            ["git", "rev-parse", "HEAD"], cwd=wt,
+            capture_output=True, text=True, check=True).stdout.strip()
+        task = {"id": "build", "kind": "executor", "purpose": "build",
+                "goal": "root", "deliverable": "root.txt",
+                "write_set": ["root.txt", "sitecustomize.py"],
+                "verify_commands": ["test -s root.txt"]}
+        ctx = self.context(name)
+        def session(role, prompt, cwd, **kw):
+            cwd = Path(cwd)
+            (cwd / "root.txt").write_text("ok\n", encoding="utf-8")
+            (cwd / "sitecustomize.py").write_text("import sys\n", encoding="utf-8")
+            return 0, "DONE"
+        ctx.session = session
+        node = self.store.dir(name) / "nodes" / "root"
+        with patch("agent_stack.runtime.sandbox.require_quad_sandbox"), \
+                patch.object(WS, "verify",
+                             side_effect=AssertionError("verify must not run")):
+            result = QR._run_shared_task(
+                ctx, u, "executor", task, base, node, wt)
+        self.assertFalse(result["verify_ok"])
+        self.assertIn("启动钩子", result["verify"])
+        self.assertIn("sitecustomize.py", result["verify"])
+        self.assertFalse((wt / "sitecustomize.py").exists())
+        events = (node / "events.jsonl").read_text(encoding="utf-8")
+        self.assertIn("unit.task.integrity_hook_blocked", events)
+
     def test_planner_error_payloads_are_infra_not_product_decisions(self):
         from agent_stack.flow import quad_runner as QR
         name = self.topic("micro-error")
@@ -2103,7 +2136,7 @@ class QuadStepTests(unittest.TestCase):
         from agent_stack.flow import quad_runner
         from agent_stack.flow.quad_runner import QuadContext
         name = self.topic()
-        # planner + C1 checker 无 usage 时按估算 8000/次入账（绝不记 0），
+        # planner + C1 checker 无 usage 时按估算 8000/次入账（不记 0），
         # 帽设为 16005：两次估算后剩 5，会话实际 6 顶破硬上限暂停。
         self.store.set_phase(name, "received", budget={"max_calls": 0,
                              "topic_max_tokens": 16005,
@@ -3161,6 +3194,65 @@ class CheckerUnitGoalScopeTests(unittest.TestCase):
         text = QR._checker_unit_goal(huge, "root")
         self.assertIn("当前 Unit 目标：", text)
         self.assertLess(len(text), 1300)
+
+
+class DeadAttemptSnapshotTests(unittest.TestCase):
+    """超时/异常中断前的工作区快照：产物不再随 worktree 清理一起消失。"""
+
+    @staticmethod
+    def _ctx(td: Path):
+        events = []
+        topics = SimpleNamespace(dir=lambda topic: td / topic)
+        ctx = SimpleNamespace(
+            topics=topics, topic="t1",
+            store=SimpleNamespace(
+                append_event=lambda uid, ev: events.append((uid, ev))))
+        return ctx, events
+
+    def test_preserve_dead_attempt_copies_changed_files_and_manifest(self):
+        from agent_stack.flow import quad_runner as QR
+        from agent_stack.flow import workspace as WS
+        with tempfile.TemporaryDirectory() as td:
+            td = Path(td)
+            wd = td / "wd"
+            (wd / "sub").mkdir(parents=True)
+            (wd / "a.txt").write_text("partial-output", encoding="utf-8")
+            (wd / "sub" / "b.txt").write_text("more", encoding="utf-8")
+            ctx, events = self._ctx(td)
+            u = SimpleNamespace(unit_id="u1", epoch=2)
+            with patch.object(WS, "changed_files",
+                              return_value=["a.txt", "sub/b.txt", "missing.txt"]):
+                dest = QR._preserve_dead_attempt(
+                    ctx, u, {"id": "t1"}, wd, isolated=True, reason="QueryTimeout: 900s")
+            self.assertIsNotNone(dest)
+            dest_path = Path(dest)
+            self.assertIn("dead_attempts", str(dest_path))
+            self.assertEqual((dest_path / "files" / "a.txt").read_text(
+                encoding="utf-8"), "partial-output")
+            self.assertEqual((dest_path / "files" / "sub" / "b.txt").read_text(
+                encoding="utf-8"), "more")
+            manifest = json.loads((dest_path / "manifest.json").read_text(
+                encoding="utf-8"))
+            self.assertEqual(manifest["task_id"], "t1")
+            self.assertIn("QueryTimeout", manifest["reason"])
+            self.assertIn("a.txt", manifest["copied"])
+            self.assertIn("missing.txt", manifest["skipped"])
+            self.assertTrue(any(ev.get("event") == "unit.task.dead_attempt.preserved"
+                                for _uid, ev in events))
+
+    def test_preserve_dead_attempt_no_changes_returns_none(self):
+        from agent_stack.flow import quad_runner as QR
+        from agent_stack.flow import workspace as WS
+        with tempfile.TemporaryDirectory() as td:
+            td = Path(td)
+            wd = td / "wd"
+            wd.mkdir()
+            ctx, events = self._ctx(td)
+            u = SimpleNamespace(unit_id="u1", epoch=0)
+            with patch.object(WS, "changed_files", return_value=[]):
+                dest = QR._preserve_dead_attempt(ctx, u, {"id": "t1"}, wd)
+            self.assertIsNone(dest)
+            self.assertEqual(events, [])
 
 
 if __name__ == "__main__":

@@ -15,12 +15,12 @@
   workspace/             项目共享工作区（既有）
 ```
 
-**为什么子 Unit 文件夹并行放在 `units/` 而不是嵌套在父 Unit 下**：
+**子 Unit 文件夹并行放在 `units/`（不按父 Unit 嵌套）的原因**：
 1. Unit 身份是稳定 id；父级可能 retired/superseded/替换（replaces_unit_id）、
    子节点可能重挂/补丁，嵌套路径会随树变化搬家，破坏引用、写集锁、索引与审计；
 2. 并行同级路径深度固定，避免多层嵌套在 Windows 上的长路径问题；
 3. 控制面（QuadStore/artifacts/locks）与交付包都按 unit_id 平铺查找，保持同一口径；
-4. 层级关系是数据（parent_id/children_ids）而不是目录嵌套，`PROJECT.md` 与
+4. 层级关系是数据（parent_id/children_ids），不靠目录嵌套表达，`PROJECT.md` 与
    `units/tree.json` 按树缩进展示，人读清晰。
 """
 from __future__ import annotations
@@ -155,21 +155,8 @@ def _collect_versions(store, project_path: Path) -> list[dict]:
     return out
 
 
-def sync_topic_layout(store, topic: str, *, project: str = "",
-                      version: str = "", log=None) -> dict:
-    """把 topic 的 Unit 交付物同步到项目文件夹 `units/<unit_id>/`。
-
-    同一项目多个迭代共享一个 `units/`（unit_id 唯一）；并生成
-    `PROJECT.md`、`units/tree.json` 与 `versions/vN/` 摘要。
-    """
-    from agent_stack.store.quad import QuadStore
-    log = log or (lambda m: None)
-    project = project or project_of(store, topic)
-    pdir = store.dir(project)
-    pdir.mkdir(parents=True, exist_ok=True)
-    uroot = units_root(pdir)
-    uroot.mkdir(parents=True, exist_ok=True)
-    manifest = load_manifest(topic) or {}
+def _manifest_by_unit(manifest: dict) -> dict[str, list[dict]]:
+    """按 unit_id 归组交付清单里的文件条目。"""
     by_unit: dict[str, list[dict]] = {}
     for entry in manifest.get("files") or []:
         if not isinstance(entry, dict):
@@ -183,70 +170,80 @@ def sync_topic_layout(store, topic: str, *, project: str = "",
                 "bytes": int(entry.get("bytes") or 0),
                 "sha256": str(entry.get("sha256") or ""),
             })
-    out_units = []
+    return by_unit
+
+
+def _live_units(store, topic: str, log) -> list:
+    """当前树上的 Unit（排除 retired 与被替代的）。"""
+    from agent_stack.store.quad import QuadStore
     try:
         units = QuadStore(store, topic).list()
     except Exception as exc:  # noqa: BLE001 # noqa: swallow（读不到单位不阻断项目总览）
-        units = []
         log(f"  ! 项目布局读取 Unit 失败：{type(exc).__name__}: {exc}")
-    version = version or "v1"
-    for unit in units:
-        if unit.control_state == "retired" or str(unit.superseded_by or "").strip():
+        return []
+    return [u for u in units
+            if u.control_state != "retired"
+            and not str(u.superseded_by or "").strip()]
+
+
+def _sync_unit_folder(store, topic: str, unit, rows: list[dict], *,
+                      uroot: Path, project: str, version: str) -> dict:
+    """把一个 Unit 的交付物快照与清单同步到 `units/<unit_id>/`。"""
+    spec = dict(unit.spec or {})
+    folder = uroot / unit.unit_id
+    folder.mkdir(parents=True, exist_ok=True)
+    fdir = folder / "files"
+    keep = set()
+    src_base = delivery_dir(topic) / "files" / "units" / unit.unit_id
+    for row in rows:
+        rel = row["rel"]
+        if not rel or ".." in Path(rel).parts:
             continue
-        spec = dict(unit.spec or {})
-        rows = by_unit.get(unit.unit_id, [])
-        folder = uroot / unit.unit_id
-        folder.mkdir(parents=True, exist_ok=True)
-        fdir = folder / "files"
-        keep = set()
-        src_base = delivery_dir(topic) / "files" / "units" / unit.unit_id
-        for row in rows:
-            rel = row["rel"]
-            if not rel or ".." in Path(rel).parts:
-                continue
-            src = src_base / rel
-            if _link_or_copy(src, fdir / rel):
-                keep.add(rel)
-        _prune_tree(fdir, keep)
-        meta = {
-            "schema": LAYOUT_SCHEMA,
-            "project": project,
-            "version": version,
-            "unit_id": unit.unit_id,
-            "parent_id": unit.parent_id or "",
-            "children": list(unit.children_ids or []),
-            "kind": str(spec.get("kind") or ""),
-            "name": str(spec.get("name") or ""),
-            "goal": str(unit.goal or ""),
-            "phase": unit.phase,
-            "deliverable": str(spec.get("deliverable") or ""),
-            "acceptance": str(spec.get("acceptance") or ""),
-            "files": [{"path": r["rel"], "bytes": r["bytes"],
-                       "sha256": r["sha256"]} for r in rows if r["rel"] in keep],
-            "layout": "parallel",
-        }
-        atomic_json(folder / "manifest.json", meta, indent=2, sort_keys=True,
-                    trailing_newline=True)
-        atomic_text(folder / "README.md",
-                    _unit_readme(unit, project=project, version=version,
-                                 files_count=len(keep)))
-        out_units.append({
-            "unit_id": unit.unit_id, "parent_id": unit.parent_id or "",
-            "children": list(unit.children_ids or []),
-            "kind": str(spec.get("kind") or ""), "phase": unit.phase,
-            "goal": str(unit.goal or ""), "version": version,
-            "folder": f"{UNITS_DIR}/{unit.unit_id}",
-            "files": len(keep)})
-    # 写版本摘要（只放小文档；大文件在 units/ 与交付包）
-    vdir = pdir / "versions" / version
-    vdir.mkdir(parents=True, exist_ok=True)
-    ddir = delivery_dir(topic)
+        if _link_or_copy(src_base / rel, fdir / rel):
+            keep.add(rel)
+    _prune_tree(fdir, keep)
+    meta = {
+        "schema": LAYOUT_SCHEMA,
+        "project": project,
+        "version": version,
+        "unit_id": unit.unit_id,
+        "parent_id": unit.parent_id or "",
+        "children": list(unit.children_ids or []),
+        "kind": str(spec.get("kind") or ""),
+        "name": str(spec.get("name") or ""),
+        "goal": str(unit.goal or ""),
+        "phase": unit.phase,
+        "deliverable": str(spec.get("deliverable") or ""),
+        "acceptance": str(spec.get("acceptance") or ""),
+        "files": [{"path": r["rel"], "bytes": r["bytes"],
+                   "sha256": r["sha256"]} for r in rows if r["rel"] in keep],
+        "layout": "parallel",
+    }
+    atomic_json(folder / "manifest.json", meta, indent=2, sort_keys=True,
+                trailing_newline=True)
+    atomic_text(folder / "README.md",
+                _unit_readme(unit, project=project, version=version,
+                             files_count=len(keep)))
+    return {
+        "unit_id": unit.unit_id, "parent_id": unit.parent_id or "",
+        "children": list(unit.children_ids or []),
+        "kind": str(spec.get("kind") or ""), "phase": unit.phase,
+        "goal": str(unit.goal or ""), "version": version,
+        "folder": f"{UNITS_DIR}/{unit.unit_id}",
+        "files": len(keep)}
+
+
+def _write_version_docs(ddir: Path, vdir: Path) -> None:
+    """版本摘要只放小文档；大文件在 units/ 与交付包。"""
     for name in ("README.md", "RESULT.md", "report.md", "scorecard.json",
                  "BRIEF.md"):
         src = ddir / name
         if src.is_file():
             _link_or_copy(src, vdir / name)
-    # 整棵树（合并同项目其他版本的旧节点，按 unit_id 去重）
+
+
+def _merge_tree(uroot: Path, out_units: list[dict], project: str) -> Path:
+    """整棵树：合并同项目其他版本的旧节点，按 unit_id 去重。"""
     tree_path = uroot / "tree.json"
     old = read_json_object(tree_path) or {}
     nodes: dict[str, dict] = {}
@@ -263,6 +260,32 @@ def sync_topic_layout(store, topic: str, *, project: str = "",
             nodes.values(), key=lambda x: (str(x.get("version")), str(x.get("unit_id")))),
     }
     atomic_json(tree_path, tree, indent=2, sort_keys=True, trailing_newline=True)
+    return tree_path
+
+
+def sync_topic_layout(store, topic: str, *, project: str = "",
+                      version: str = "", log=None) -> dict:
+    """把 topic 的 Unit 交付物同步到项目文件夹 `units/<unit_id>/`。
+
+    同一项目多个迭代共享一个 `units/`（unit_id 唯一）；并生成
+    `PROJECT.md`、`units/tree.json` 与 `versions/vN/` 摘要。
+    """
+    log = log or (lambda m: None)
+    project = project or project_of(store, topic)
+    pdir = store.dir(project)
+    pdir.mkdir(parents=True, exist_ok=True)
+    uroot = units_root(pdir)
+    uroot.mkdir(parents=True, exist_ok=True)
+    by_unit = _manifest_by_unit(load_manifest(topic) or {})
+    version = version or "v1"
+    out_units = [
+        _sync_unit_folder(store, topic, unit, by_unit.get(unit.unit_id, []),
+                          uroot=uroot, project=project, version=version)
+        for unit in _live_units(store, topic, log)]
+    vdir = pdir / "versions" / version
+    vdir.mkdir(parents=True, exist_ok=True)
+    _write_version_docs(delivery_dir(topic), vdir)
+    tree_path = _merge_tree(uroot, out_units, project)
     _write_project_md(store, project)
     return {"project": project, "version": version, "units": len(out_units),
             "unit_root": str(uroot), "tree": tree_path.as_posix()}

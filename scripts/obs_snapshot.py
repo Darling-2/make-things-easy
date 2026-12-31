@@ -22,7 +22,7 @@ v2 是个孤儿分支（与 main 无共同祖先），所以主线的看板还�
    AGENT_STACK_DATA / AGENT_STACK_LIFE_DIR 完整隔离；
 2. 不写任何文件、不 import agent_stack；
 3. job id 只认白名单，job/topic 目录与数据文件遇到符号链接一律拒绝；
-4. 坏线程行只跳过计数，绝不让一条坏数据拖垮整页。
+4. 坏线程行只跳过计数，不让一条坏数据拖垮整页。
 """
 from __future__ import annotations
 
@@ -134,7 +134,7 @@ def cached(key: str, ttl: float, fn):
 #      AGENT_STACK_DATA / AGENT_STACK_LIFE_DIR 完整隔离；
 #   2. 不写任何文件、不 import agent_stack，避免把生产初始化带进来；
 #   3. job id 只认白名单，job/topic 目录与数据文件遇到符号链接一律拒绝；
-#   4. 坏线程行只跳过计数，绝不让一条坏数据拖垮整页。
+#   4. 坏线程行只跳过计数，不让一条坏数据拖垮整页。
 OBS_JOB_LIMIT = 20
 OBS_NODE_LIMIT = 300
 OBS_EVIDENCE_LIMIT = 8

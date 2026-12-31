@@ -6,15 +6,14 @@
 “这个拆法比 solo / 另一种拆法更好”——经济学闸门不在主拆分
 路径、planner/checker 成本记 0、校准分组键恒空、单 agent
 基线臂已退役。本批把计量、接地信号、经济学、校准、对照实验
-五条线接进主路径；**系统优于单 agent 仍未证明**，真实 pilot
-跑完前不许宣称。
+五条线接进主路径；**系统优于单 agent 尚待测量**，真实 pilot
+完成后再下结论。
 
 ## 本批落地
 
 1. **统一计量缝**：网关每次真实 HTTP 调用往 `attempts.Meter`
    累加 in/out token；planner/checker/交接摘要结算按实际入账，
-   上游不回 usage 按预留估算收费并标注 estimated——未知不等于
-   免费。此前规划与审查恒记 0，硬预算闸只约束会话 token，
+   上游不回 usage 按预留估算收费并标注 estimated——未知用量按估算计费。此前规划与审查恒记 0，硬预算闸只约束会话 token，
    equal-budget 在计量层就不成立。
 2. **接地信号**：`planner_evidence` 升级为相关性排名索引 +
    Python 导入耦合图（hub = 共享状态热点）；`grounded_signals`
@@ -69,7 +68,7 @@ python3 scripts/eval_paper.py pilot --executor live --yes-live
 #    隐藏验收），供给快照 sha 与 plan/review 模型跑前预注册进报告，
 #    账本行带 supply_snapshot 供审计对账。
 
-# 管道自检（fake，capability_claim=false，不代表能力）
+# 管道自检（fake，capability_claim=false（非能力结论））
 python3 scripts/eval_paper.py pilot --executor fake --k 1 --out /tmp/smoke.jsonl
 
 # 已有账本单独判读
@@ -103,7 +102,7 @@ python3 scripts/eval_paper.py collect --runs ~/life/eval/pilot.jsonl \
 
 ## 未证明 / 已知限制
 
-- 真实 pilot 未跑（本环境无真实模型供给）；fake 结果不代表能力。
+- 真实 pilot 未跑（本环境无真实模型供给）；fake 结果仅验证管道。
   live 一键路径的接线阻塞已修（双臂矩阵 preflight、顶层 budget
   保留、wall/tool 贯通、verdict 与 equal_budget_audit 取严合一、
   供给快照一致性替代单模型字符串闸）；无密钥环境实测
@@ -187,7 +186,7 @@ python3 scripts/eval_paper.py collect --runs ~/life/eval/pilot.jsonl \
   成本比 + capability_claim 门槛（全 live/用量全已知/配对
   ≥10 题/两臂格子齐/供给 sha 一致），输出 go/no-go/
   inconclusive/not_claimable 与分 family 差。门槛不满足只报
-  数字不许宣称。
+  数字、不下结论。
 - fake 一键 smoke 实测：20 格跑通、报告 not_claimable、重跑
   断点续跑 0 新跑。真实 pilot 仍未跑（本环境无供给，preflight
   live 如实拒绝）——在用户机器一条命令即可。
@@ -393,9 +392,9 @@ test_quad_sandbox 5 项与 test_unit_aggregation 1 项在 origin/main
 - `flow/task_brief.py`（+176/−5）：holdout 私有区承诺+sha256+
   quality 持久化，用户判据不被生成判据偷换。
 - capability_claim 单一源：`scripts/eval_paper.py` pilot 判读
-  为宣称口径（全 live/用量已知/配对≥10/供给一致才 claimable），
+  为能力结论口径（全 live/用量已知/配对≥10/供给一致才 claimable），
   `flow/quad_bench.py` 的 `_claim` 为 bench 行级门槛；两者若与
-  其它线冲突，保留 eval_paper 判读为唯一宣称源，quad_bench
+  其它线冲突，保留 eval_paper 判读为唯一能力结论来源，quad_bench
   只作行级标注。
 - 其余新模块（tree_surgery/plan_scoring/evidence_ledger/
   critical_path/verify_tier/recovery_policy/context_allocation/

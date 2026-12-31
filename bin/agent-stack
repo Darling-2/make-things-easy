@@ -87,7 +87,7 @@ ok() { printf '  %s✓%s %s\n' "$c_g" "$c_0" "$*"; }
 warn() { printf '  %s!%s %s\n' "$c_y" "$c_0" "$*"; }
 bad() { printf '  %s✗%s %s\n' "$c_r" "$c_0" "$*"; }
 
-# 本机主 IP（只用于打印看板访问地址）：跨平台回退，绝不把平台命令错误
+# 本机主 IP（只用于打印看板访问地址）：跨平台回退，不把平台命令错误
 # 泄漏到 stderr。旧版直接 `hostname -I`，macOS 上该选项不存在，连
 # `dash token` / `console token` 这类不需要 IP 的命令都会打印 usage 噪音，
 # 打印出的地址也是空的 `http://:9200`。
@@ -1705,7 +1705,7 @@ agent-stack — 多智能体系统
 
   技能 · 检索 · 记忆（R4/R5/R7；默认不花 token）
     skills list|get|draft|review|publish|rollback|archive|pin|unpin|curate|status
-                           技能生命周期：草稿→独立审查→版本发布→回滚→归档（绝不自动删）
+                           技能生命周期：草稿→独立审查→版本发布→回滚→归档（不自动删）
     search [关键词]        跨 Topic 只读 FTS5 检索（--index 重建，--json 机器读）
     memory status|get|write 有界用户画像/长期记忆（USER.md ≤1375 / MEMORY.md ≤2200 字符）
     flow [run|status|topics|workstreams|delivery|deliveries|handoff|phases]

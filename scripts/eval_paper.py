@@ -67,7 +67,7 @@ E2 扩展（在 run/collect/annotate 之上，不改既有行为）
 ----------------------------------------------------
 run-matrix：全矩阵驱动（tasks×arms×k 笛卡尔积）——①断点续跑：读已有
   runs.jsonl 的 (task,arm,k) 格，已完成的跳过（R6 失败不重跑：续跑只补
-  没跑过的格，已跑过的格哪怕失败也绝不重试）；②每 run 独立子进程失败
+  没跑过的格，已跑过的格哪怕失败也不重试）；②每 run 独立子进程失败
   隔离（一格崩不炸矩阵，崩格记缺）；③逐格进度到 stderr；④结束打汇总。
   R0 臂保持 run 子命令同语义（NotImplementedError → rc=2）。
 统计扩展（collect 内）：①配对置换检验（同题跨臂配对、符号翻转置换、
@@ -130,7 +130,7 @@ fake 模式同走该路径；测试另有进程内 run_one() 直调（隔离靠�
 "不限/靠 limits 默认"）、每题隐藏验收存在且未泄漏进 goal、token usage
 接缝可用（usage.token_mark/tokens_since_mark/tokens_known 形状自检）、
 供给 config 文件齐。executor=fake 时明确标注 mode=fake /
-live_ready=false / capability_claim=false，绝不冒充 live 就绪。
+live_ready=false / capability_claim=false，不冒充 live 就绪。
 `run`/`run-matrix`/`run_one` 的 live 路径强制先过 preflight，不过不跑
 （父进程过一遍并把结果嵌进 spec，子进程校验嵌套结果与臂/任务/预算匹配；
 直调 run_one 无嵌套结果时自己跑一遍）。

@@ -109,7 +109,7 @@ main{padding:24px 22px 80px}.grid2,.grid3,.diff{grid-template-columns:1fr}}
 
 <main>
 <h1>agent-stack 系统深度解读</h1>
-<p class="lead">这份文档不复述 README / AGENTS.md，而是从 <b>233 个 Python 源文件、约 11.5 万行真实实现</b>回溯整理：它到底做什么、怎么跑、哪些地方文档已经落后于代码。重点深讲主控链路与五道闸门，外围模块一笔带过。</p>
+<p class="lead">这份文档从 <b>233 个 Python 源文件、约 11.5 万行真实实现</b>回溯整理（不复述 README / AGENTS.md）：它到底做什么、怎么跑、哪些地方文档已经落后于代码。重点深讲主控链路与五道闸门，外围模块一笔带过。</p>
 <div class="meta">
   <span class="chip">真实版本 <b>6.85.0</b>（pyproject.toml / __init__.py）</span>
   <span class="chip">纯 Python 标准库 · <b>零运行期依赖</b></span>
@@ -120,7 +120,7 @@ main{padding:24px 22px 80px}.grid2,.grid3,.diff{grid-template-columns:1fr}}
 
 <h2 id="s0">00 · 先看结论：用大白话讲清楚它是什么</h2>
 <div class="card">
-<p>把一句话目标（比如「给仓库加一个登录功能」）交给它，它不会直接让一个模型从头干到尾，而是像一个<b>有项目经理、有独立质检员、有版本库的工程团队</b>：</p>
+<p>把一句话目标（比如「给仓库加一个登录功能」）交给它，它像一个<b>有项目经理、有独立质检员、有版本库的工程团队</b>，不会让一个模型从头干到尾：</p>
 <ol>
   <li><b>先把目标写成合同</b>（<code>brief.json</code>：要交付什么、怎么算验收）；</li>
   <li><b>建一个"工作包树"</b>（Topic 下挂根 Unit，Unit 可以一层层拆成子 Unit）；</li>
@@ -135,7 +135,7 @@ main{padding:24px 22px 80px}.grid2,.grid3,.diff{grid-template-columns:1fr}}
 <ol style="margin:4px 0">
   <li><b>生产与判断分离</b>：干活的 agent 不能给自己判合格；检查者由控制面调用，默认要求跨模型家族盲审。</li>
   <li><b>程序负责落权</b>：状态转移、提交/合并、评分卡、关单都由控制面程序执行；模型自报"我完成了"不算证据。</li>
-  <li><b>失败不是成功</b>：有界返工/救援后仍无进展就隔离、升级、归档；读不到的数据写 <code>null</code>，绝不写 <code>0</code> 冒充通过。</li>
+  <li><b>失败不是成功</b>：有界返工/救援后仍无进展就隔离、升级、归档；读不到的数据写 <code>null</code>，不写 <code>0</code> 冒充通过。</li>
 </ol>
 </div>
 
@@ -203,7 +203,7 @@ main{padding:24px 22px 80px}.grid2,.grid3,.diff{grid-template-columns:1fr}}
 </figure>
 
 <h2 id="s1">01 · 项目现状：从代码盘点出来的真实家底</h2>
-<p>先看"它现在到底是什么状态"，而不是它宣称是什么。以下命令是对工作区的真实统计：</p>
+<p>先看"它现在到底是什么状态"，不看它自我描述是什么。以下命令是对工作区的真实统计：</p>
 <table>
 <tr><th>维度</th><th>真实数据</th><th>代码出处</th></tr>
 <tr><td>版本</td><td><code>6.85.0</code>（注意：<code>AGENTS.md</code> 仍写 v6.80）</td><td><code>pyproject.toml</code>、<code>src/agent_stack/__init__.py</code></td></tr>
@@ -326,7 +326,7 @@ main{padding:24px 22px 80px}.grid2,.grid3,.diff{grid-template-columns:1fr}}
 
   <rect x="34" y="296" width="872" height="140" rx="10" fill="#eff6ff" stroke="#bfdbfe"/>
   <text x="50" y="320" font-weight="700" fill="#1e40af">每拍里最关键的三个程序化保护</text>
-  <text x="50" y="346" font-size="12">· <tspan font-weight="700">CAS + rev</tspan>：update/transition 全部带 expected_rev，并发写冲突失败而不是静默覆盖；成功/失败写入都先重读最新记录。</text>
+  <text x="50" y="346" font-size="12">· <tspan font-weight="700">CAS + rev</tspan>：update/transition 全部带 expected_rev，并发写冲突直接失败，不静默覆盖；成功/失败写入都先重读最新记录。</text>
   <text x="50" y="370" font-size="12">· <tspan font-weight="700">epoch fence</tspan>：长会话/检查返回后校验 Unit epoch 没被返工推进，过期结论直接丢弃（_attempt_fenced）。</text>
   <text x="50" y="394" font-size="12">· <tspan font-weight="700">树指纹防空转</tspan>：_tree_fingerprint 汇总树状态 + 投影 + 用量；STAY 且指纹完全不变 → run_once 立即 break，不空烧 max_steps 次。</text>
   <text x="50" y="418" font-size="12">· <tspan font-weight="700">异常隔离</tspan>：单 Unit 异常只记该 Unit 的 step_error / infra_streak；连续触顶才暂停整个分支并唤醒治理。</text>
@@ -497,7 +497,7 @@ COMPLETED / FAILED → 终态</code></pre>
 <h3>5.1 <code>agents/shell.py</code> —— 唯一决策点</h3>
 <p><code>resolve(role, agent="") -> ShellDecision(kind, driver, meta)</code>：</p>
 <ul>
-  <li><code>agent</code> 非空（Unit 的 <code>spec.agent</code> 指定）时走 <code>agents/registry.py::route</code>：Unit 指定 &gt; 角色 &gt; 配置 <code>fallbacks</code> &gt; 默认；可用且本机已发现则零配置可用；显式降级会在 <code>meta.degraded / tried</code> 留痕；无 fallback 时 <b>fail-closed</b>，绝不静默换人。</li>
+  <li><code>agent</code> 非空（Unit 的 <code>spec.agent</code> 指定）时走 <code>agents/registry.py::route</code>：Unit 指定 &gt; 角色 &gt; 配置 <code>fallbacks</code> &gt; 默认；可用且本机已发现则零配置可用；显式降级会在 <code>meta.degraded / tried</code> 留痕；无 fallback 时 <b>fail-closed</b>，不静默换人。</li>
   <li><code>type: "shell"</code> 配置可指定 <code>agent</code>（CLI 后端）或 <code>api</code>（默认 agent 包住模型 API）；<b>禁止套娃</b>。</li>
   <li>驱动类型：<code>cli</code>（默认，Hermes / argv 模板）、<code>http</code>、<code>mailbox</code>、<code>api</code>（<code>api_agent.py</code> 多步工具循环）、<code>orca</code>、<code>openai_agents</code>、<code>scripted</code>（测试桩）。</li>
   <li>选择结果写进日志与转录 <code>meta.shell / meta.backend</code>。</li>
@@ -577,7 +577,7 @@ COMPLETED / FAILED → 终态</code></pre>
 </div>
 <p><code>runtime/capacity.py::system_slots(requested)</code> 是三层（多 Topic / 同 Topic 多 Unit / 同 Unit 多 task）<b>唯一的准入函数</b>，规则按优先级：</p>
 <ol>
-  <li><b>会话槽总量</b>：<code>min(设计上限, 硬件额度)</code>；设计上限 = <code>system_budget_mb / 实测会话峰值 EMA</code>，<b>无实测样本时只放 1 路取样</b>（绝不拿常量冒充实测），硬上限 64。</li>
+  <li><b>会话槽总量</b>：<code>min(设计上限, 硬件额度)</code>；设计上限 = <code>system_budget_mb / 实测会话峰值 EMA</code>，<b>无实测样本时只放 1 路取样</b>（不拿常量冒充实测），硬上限 64。</li>
   <li><b>MemAvailable ≤ 300MB</b> → 0（已有会话继续，不新增，防 OOM）。</li>
   <li><b>API 观测饱和</b> → 0（已有会话继续）。</li>
   <li><b>CPU ≥ 90%</b> → 维持当前数量不新增；若当前 0 活跃，允许起 1 路探活避免永久停摆。</li>
@@ -615,7 +615,7 @@ COMPLETED / FAILED → 终态</code></pre>
 <p>当预算逼近软上限，<code>_convergence_state</code> + <code>critical_path.analyze</code> 做确定性降级：把并行波压成串行（<code>wave_cap</code>）并只跑关键路径，把剩余预算留给整合与 F1；越过硬上限则 <code>_pause_for_budget</code> 暂停派发，不发新会话。</p>
 
 <h2 id="s9">09 · 失败、返工与治理：为什么它不会"卡死"也不会"假装成功"</h2>
-<p>这套系统把失败分成多种明确类型，每种走不同处置，绝不混成一句「失败」：</p>
+<p>这套系统把失败分成多种明确类型，每种走不同处置，不混成一句「失败」：</p>
 <table>
 <tr><th>失败类型</th><th>代码判定</th><th>处置</th></tr>
 <tr><td>返工（缺陷）</td><td>checker <code>reject</code> + 结构化 <code>issues/categories/severity</code></td><td><code>_schedule_task_rework</code> 把反馈写进 <code>task_feedback</code>；F1/子级缺陷走 <code>quad_rework.reject_child</code> <b>严格逐层打回直接子节点</b>，深层目标逐层传导；同指纹/超次 → 软挂起 + 通知 Topic Manager</td></tr>
@@ -647,7 +647,7 @@ COMPLETED / FAILED → 终态</code></pre>
   <text x="48" y="212" font-size="11.5" fill="#475569">arbitrate_contract（接口拍板）· rebalance_shares · prune_subtree · reparent_subtree · merge_siblings</text>
   <text x="48" y="234" font-size="11.5" fill="#64748b">仅当 Manager 也无解或全局预算熔断（budget_circuit_open）时才停机上报；其余不直接判整棵树死刑。</text>
 </svg>
-<figcaption>图 8 · 失败不是成功：有界返工 → 软挂起 → 树外治理，而不是无限重试或伪装交付</figcaption>
+<figcaption>图 8 · 失败如实处置：有界返工 → 软挂起 → 树外治理，不无限重试、不假交付</figcaption>
 </figure>
 
 <h3>崩溃一致性与安全点</h3>
@@ -705,7 +705,7 @@ COMPLETED / FAILED → 终态</code></pre>
 <tr><td>1</td><td><code>AGENTS.md</code> 标题写 <b>agent-stack v6.80</b></td><td><code>pyproject.toml</code> 与 <code>__init__.py</code> 均为 <b>6.85.0</b></td><td>版本口径以代码为准</td></tr>
 <tr><td>2</td><td>并发准入：「设计上限 ÷ 实测会话峰值；设备紧时按可用内存减 300MB 的 75% 收紧」</td><td><code>capacity.plan()</code> 明确改为「利用率闸」：<b>不按每会话预估 MB 折算</b>；真闸只有 MemAvailable≤300MB、CPU≥90%、API 饱和、PSI 高压。75% 仍在 <code>hardware_allowance_mb()</code> 中，但不再单独决定并发</td><td><b>最关键差异</b>：设备上的实际并行度会比文档描述更激进</td></tr>
 <tr><td>3</td><td>九态线性顺序 <code>INIT → MICRO_PLANNING → EXPLORING → AGGREGATING → MACRO_PLANNING → EXECUTING → WAITING_CHILDREN</code></td><td><code>ALLOWED_TRANSITIONS</code> 中 <code>EXECUTING → AGGREGATING|WAITING_CHILDREN</code>，<code>AGGREGATING → MACRO_PLANNING</code>，<code>MACRO_PLANNING → WAITING_CHILDREN|EXECUTING|COMPLETED</code>，<code>WAITING_CHILDREN → EXECUTING</code>；<code>MICRO_PLANNING</code> 可直跳 <code>EXECUTING</code></td><td>C4 的「拆/转执行/收尾」落地在 <code>MACRO_PLANNING</code> 的出边上；父级整合发生在 <code>WAITING_CHILDREN → EXECUTING</code></td></tr>
-<tr><td>4</td><td>「<code>direct</code> 跳过 C2/C3 冗余审查」</td><td>更精确：C1 通过后直接 <code>EXECUTING</code>（跳过 EXPLORING/C2）；执行时跳过 E1 模型审查；汇总时跳过 C3 模型审查（<code>_aggregating</code> 的 <code>if direct</code>）；<b>客观 <code>verify_commands</code> 与产物落盘始终保留</b>。此外 <code>standard</code> 单任务且客观验收通过也跳 C3 模型审查</td><td>fast path 比文档描述更果断，但并非「没有验收」</td></tr>
+<tr><td>4</td><td>「<code>direct</code> 跳过 C2/C3 冗余审查」</td><td>更精确：C1 通过后直接 <code>EXECUTING</code>（跳过 EXPLORING/C2）；执行时跳过 E1 模型审查；汇总时跳过 C3 模型审查（<code>_aggregating</code> 的 <code>if direct</code>）；<b>客观 <code>verify_commands</code> 与产物落盘始终保留</b>。此外 <code>standard</code> 单任务且客观验收通过也跳 C3 模型审查</td><td>fast path 比文档描述更果断，但仍有验收</td></tr>
 <tr><td>5</td><td>「<code>human</code> 独占 P0」的注释仍留在 <code>enums.py</code></td><td><code>PRIORITY_OF</code> 中 <code>human=0</code>、<code>external=0</code> <b>同档 P0</b>（2026-11-05 改）</td><td>外部提交与人提交进同一优先队列</td></tr>
 <tr><td>6</td><td>「standard/full 默认要求跨模型家族盲审，单家族明确降级并提高阈值」</td><td>属实，且具体阈值和档位为：单家族降级 <code>confidence/evidence_coverage ≥ 0.75</code>（正常 0.5）；<code>GATE_POLICY</code> 中段 36–43（rounds=2）、final 44–100（rounds=1）、life 36–43</td><td>补充了文档没写的量化口径</td></tr>
 <tr><td>7</td><td>「非 Linux 的 <code>sandbox:auto</code> 会显式关闭 OS 隔离」</td><td>属实，但策略已抽象为 <code>core/sandbox_policy.py</code> 的 <code>auto/required/off</code> 三档，<code>required</code> 在任何平台无 bwrap 都 fail-closed</td><td>可按需强制沙箱</td></tr>

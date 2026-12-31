@@ -9,8 +9,8 @@
 
 控制面（`flow/`）只认角色：可派工作流角色为 `explorer / planner / executor /
 assembler`（`flow/roles.py::_RUNNABLE`），`checker` 由控制面调用，`manager` 做巡检/提议，
-`handoff` 是程序化交接。角色只产出提示词。系统**不再直接使用 Hermes**，而是使用一个
-统一的“壳”（`agents/shell.py`）：
+`handoff` 是程序化交接。角色只产出提示词。系统通过一个
+统一的“壳”（`agents/shell.py`）调用 agent（不再直接使用 Hermes）：
 
 | 壳 / 驱动 | 壳里是谁 | 说明 |
 |---|---|---|
@@ -149,8 +149,8 @@ JSON 决策、holdout 生成）与 `ctx.checker`（C1/C2/E1/C3/C4/F1 闸门判�
 模型名并标注 `auditor_route: "shell-cli"`。未配置本机 CLI manifest 时逐
 参数转回原网关函数，既有部署零变化。此时同一 CLI agent family 既是生产者
 又是审查者：`flow/quad_runner._available_model_families` 如实只报该单一
-family，`_check` 走既有单家族降级（`family_degraded` + 阈值 0.75），不伪装
-跨家族盲审。CLI agent 自带启动+推理时延（thinking 模型单次可达数分钟），
+family，`_check` 走既有单家族降级（`family_degraded` + 阈值 0.75），标记
+跨家族盲审未启用。CLI agent 自带启动+推理时延（thinking 模型单次可达数分钟），
 控制面走壳调用的有效超时取调用方值与下限的较大者，下限默认 420 秒，可用
 env `AGENT_STACK_SHELL_CLI_TIMEOUT` 覆盖（模型网关路径不受影响）。
 
@@ -410,8 +410,8 @@ python3 scripts/agent-inbox.py complete <task_id> --channel worker \
 
 边界：默认转录是**轮级**的（提示词 + 最终输出 + 产物 + 用量），不是工具调用
 级的逐条轨迹。外部 agent 可以把完整对话放进 `conversation` 一并纳入；需要
-工具级证据时，把摘要放进 `output`、`conversation` 或 `meta`。系统不假装自己
-看见了对端的每一次工具调用。
+工具级证据时，把摘要放进 `output`、`conversation` 或 `meta`。系统只读取对端写进摘要的内容，
+不追踪每一次工具调用。
 
 ## 6. 平台矩阵（诚实的边界）
 

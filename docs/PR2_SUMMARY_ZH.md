@@ -41,10 +41,10 @@ Quad 唯一引擎、默认拒绝沙箱、探索者向外/管理者向内自进�
 ### v6.78 删除旧件 + 协议复用 + 硬闸
 - **删不修**：omniroute-shim、个人残留、legacy unit 引擎与孤儿
   模块、经典 pipeline（净删约 1.5 万行）。Quad 唯一引擎；
-  legacy topic 明确拒绝（`LegacyEngineRetiredError`），不假装执行；
+  legacy topic 明确拒绝（`LegacyEngineRetiredError`）；
   自治落地改走 Quad intake。
 - OTel gen_ai span 导出；agent/gateway 发现接线（registry discover +
-  magpie/LiteLLM probe，本机未响应时如实标注，不声称联调成功）。
+  magpie/LiteLLM probe，本机未响应时如实标注）。
 - MCP stdio JSON-RPC client（initialize/tools/list/tools/call，
   超时与结构化错误，纯 stdlib）。
 - checker 跨家族独立默认要求：单家族明确降级事件 + 阈值提高；
@@ -89,7 +89,7 @@ Quad 唯一引擎、默认拒绝沙箱、探索者向外/管理者向内自进�
   只读路径、Hermes installs（只读）与 profile 分区、workspace
   （.git 只读）。闭包解析不了或点名路径不存在/为根目录时明确
   降级：note 明示 + obslog `sandbox.strict.degraded` 事件 + 计数，
-  仍最小可见，绝不静默回退全盘。bwrap/userns 不可用仍 fail-closed。
+  仍最小可见，不回退全盘。bwrap/userns 不可用仍 fail-closed。
 
 ## 验证证据
 
@@ -105,9 +105,9 @@ Quad 唯一引擎、默认拒绝沙箱、探索者向外/管理者向内自进�
 - 分支每批推送后 GitHub Actions 三平台（Ubuntu/Windows/macOS，
   Python 3.12）CI 全绿，以 PR 页面最新 head 的 check-runs 为准。
 - 本地 VM 全量套件有环境基线失败（bwrap proc 挂载、git autocrlf
-  等），不声称本地全绿；CI 是全绿证据。
+  等），本地未全绿；CI 是全绿证据。
 
-## 诚实限制（合并后仍成立）
+## 已知限制（合并后仍成立）
 
 1. **价值未证明**：Q1 只有 fake executor 数据；真实 agent 同预算
    pilot（Quad vs 单 agent、隐藏验收）未跑，优越性未测量。

@@ -44,7 +44,7 @@
     AGENT_STACK_A2A_OAUTH_TOKEN_AUTH_METHOD=basic|post 显式指定。
     card 未声明 oauth2 不走 OAuth（显式传 oauth 参数也明确
     报错）；声明了却取不到 token/凭据缺失一律明确报错，
-    **绝不降级匿名或静态 token 裸发**。authorizationCode 等
+    **不降级匿名或静态 token 裸发**。authorizationCode 等
     其它 flow 不支持，声明了就明确报 unsupported，不假装。
     tokenUrl/metadata 默认必须与 card 同 origin；真实 IdP 独立
     域名须由用户把 IdP origin 显式列入环境变量

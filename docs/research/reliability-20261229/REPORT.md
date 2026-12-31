@@ -28,7 +28,7 @@
 
 6. **交付收集与关单收口存在崩溃窗口（读码确认，未单独注入）。**
    - `flow/deliverables.py::finalize`（`:690`）在写新 `manifest.json`（`:729`）**之前**调用 `_prune`（`:727`）删除旧文件中不再交付的副本；若在 prune 后、manifest 原子替换前崩溃，旧 manifest 仍指向已被删除的文件。存在“清单与文件不一致”窗口。
-   - `flow/quad_schedule.py::_project_topic`（`:38`）先 `set_phase(closed)` 再调用 `DD.finalize_topic`（`:70`）；`retry_pending_finalize`（`delivery_dispatch.py:580`）只扫描 `delivery-finalize-pending.json`，而 `_mark_pending`（`:385`）只在 Python 异常路径写入；**进程被 kill -9 时不会留下 pending 标记**，tick 顶部对终态 Topic 又直接 return（`quad_schedule.py:39-43`），因此崩溃在关单投影之后、收口完成之前时，不会自动重试收口。现有 `test_crash_after_reopen_cas_is_recoverable` 覆盖的是 reopen 后的恢复，不等于这个 finalize 窗口。
+   - `flow/quad_schedule.py::_project_topic`（`:38`）先 `set_phase(closed)` 再调用 `DD.finalize_topic`（`:70`）；`retry_pending_finalize`（`delivery_dispatch.py:580`）只扫描 `delivery-finalize-pending.json`，而 `_mark_pending`（`:385`）只在 Python 异常路径写入；**进程被 kill -9 时不会留下 pending 标记**，tick 顶部对终态 Topic 又直接 return（`quad_schedule.py:39-43`），因此崩溃在关单投影之后、收口完成之前时，不会自动重试收口。现有 `test_crash_after_reopen_cas_is_recoverable` 覆盖的是 reopen 后的恢复，未覆盖这个 finalize 窗口。
 
 7. **LCA 契约与子 Unit 创建之间也有半成品窗口（读码确认）。**
    `store/quad_children.py::create_children` 在 `:299` 调用 `_persist_children_locked`（`：200`，内部 marker 在提交后删除），随后 `:300` 才 `_merge_lca_contracts`；若崩在两者之间，子 Unit 已入账但 `contracts/current.json` 尚未写入跨分支 LCA 契约。原矩阵 E7 的推测成立；消费方是否早发布取决于导出路径，但树/契约不一致真实存在。
@@ -88,7 +88,7 @@
 
 ### 3.2 子 Unit 事务创建（L4）——已有正确范式
 
-`store/quad_children.py:200` `_persist_children_locked` 先写 `.children-transaction.json`（含 parent_id/child_ids），再写子 Unit 文件，再更新父 `children_ids`；异常时 `_recover_children_transaction_locked()` 清理孤儿目录；正常结束才删 marker。`store/quad.py:177` 的恢复函数在 `list()`/`create_children()` 中调用，且对损坏 marker 会隔离而非砖死整树。本次补丁的 `_recover_batch_transaction_locked` 即对齐该范式。
+`store/quad_children.py:200` `_persist_children_locked` 先写 `.children-transaction.json`（含 parent_id/child_ids），再写子 Unit 文件，再更新父 `children_ids`；异常时 `_recover_children_transaction_locked()` 清理孤儿目录；正常结束才删 marker。`store/quad.py:177` 的恢复函数在 `list()`/`create_children()` 中调用，且对损坏 marker 会隔离，不会砖死整树。本次补丁的 `_recover_batch_transaction_locked` 即对齐该范式。
 
 ### 3.3 Topic 账本与事件账（L5/L6/L7/L8）
 
@@ -107,7 +107,7 @@
 
 **与外部模式对照**：
 - 结构符合 S8 transactional outbox：先持久化 outbox 行再投递；重复投递用 `duplicate_risk` + 外部按 id 幂等去重（S9）。
-- 租约 token 是每次 claim 的随机值，并非 Kleppmann S11 的单调递增数字，但对“同一行只认可当前 claim”的场景等价于 generation fencing：只要旧 holder 持有旧 token，新 holder claim 后 token 变化，旧回写被拒。局限是过期判定依赖 wall clock（S11 明确提醒时间/超时不是正确性基础）。
+- 租约 token 是每次 claim 的随机值，不是 Kleppmann S11 的单调递增数字，但对“同一行只认可当前 claim”的场景等价于 generation fencing：只要旧 holder 持有旧 token，新 holder claim 后 token 变化，旧回写被拒。局限是过期判定依赖 wall clock（S11 明确提醒时间/超时不是正确性基础）。
 - 退避是确定性的 capped exponential，没有 jitter（S10 建议对重试加 jitter 避免同步风暴）；对单机单行队列影响较小，但多 Topic/多 worker 同时失败时值得改进。
 
 **未做**：没有在本次运行真实外部 sink 的网络超时/重复回调；`test_v269_reliability.py`、`test_delivery_outbox.py`、`test_delivery_dispatch.py` 已做本地状态机/退避/幂等测试（见 VERIFY）。
@@ -190,7 +190,7 @@
 
 ## 7. 未验证项与适用边界
 
-1. **真实掉电/磁盘控制器缓存/fsync 硬件故障**：本机不可注入；只通过代码审阅、子进程 kill -9、异常回滚与现有单测覆盖，不代表真实掉电语义（参见 S3–S6：fsync 可能被硬件/文件系统虚报或返回 EIO/ENOSPC）。
+1. **真实掉电/磁盘控制器缓存/fsync 硬件故障**：本机不可注入；只通过代码审阅、子进程 kill -9、异常回滚与现有单测覆盖，不能代表真实掉电语义（参见 S3–S6：fsync 可能被硬件/文件系统虚报或返回 EIO/ENOSPC）。
 2. **系统时钟回拨/跳跃、PID 复用**：未修改系统时钟，也未伪造 PID 复用；仅有读码分析。
 3. **`reopen_many` / `resume_many` 的独立 kill-9 注入**：补丁让它们复用同一 `_commit_batch_locked`，但本次 kill-9 探针只直接打了 `_cas_many`；现有 `test_crash_after_reopen_cas_is_recoverable` 等测的是异常重试路径，不是进程被强杀的半写窗口，需后续补测。
 4. **`deliverables.collect` 崩溃、LCA 契约崩溃、outbox 与外部 sink 真网络故障**：未做端到端注入；结论基于代码顺序分析。

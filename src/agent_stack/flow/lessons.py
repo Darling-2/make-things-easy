@@ -170,7 +170,7 @@ def lessons_enabled() -> bool:
 def distill(store, name: str, *, kind: str, life_dir: Path,
             human_prompt: str = "", reason: str = "",
             llm=None, log=None, attempts: int = 2) -> dict:
-    """从一条 topic 的旅程提炼教训。**失败绝不抛**：教训是锦上添花，
+    """从一条 topic 的旅程提炼教训。**失败不抛**：教训是锦上添花，
     交付/重试/介入的主流程一格都不该被它拖住。"""
     log = log or (lambda m: None)
     out: dict = {"kind": kind, "topic": name, "ok": False}

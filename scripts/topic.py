@@ -159,7 +159,7 @@ def new(name: str, role: str = "worker", goal: str = "") -> tuple[int, str]:
         # （pipeline.py:1101）——于是**新建的 topic 在跑过一次流水线之前
         # 永远不会被自主复盘**，用户也没法手动声明目标。
         "goal": str(goal or "").strip()[:400],
-        # 闲时分支开关：false = 探索者绝不碰这个 topic 的目录
+        # 闲时分支开关：false = 探索者不碰这个 topic 的目录
         "idle_optimize": False,
     })
     _write_json(d / "ledger.json", {"version": 1, "topic": name, "tasks": {}})
@@ -387,7 +387,7 @@ def set_idle_optimize(name: str, on: bool) -> tuple[int, str]:
 def fork(name: str) -> tuple[int, str]:
     """为闲时优化开一个分支：把 workspace 复制到 forks/<ts>/。
 
-    **原目录只读、绝不自动合并。** 复制而不是原地改，是因为：
+    **原目录只读、不自动合并。** 复制而不是原地改，是因为：
     1. 原目录 md5 可以前后比对，证明"完全没被触碰"；
     2. 分支可以随时丢弃，不影响正在跑的任务；
     3. 采用与否由人决定（`topic adopt`），不是 agent 自己决定。
@@ -953,7 +953,7 @@ def sandbox_cmd(name: str, argv: list[str], workdir: str | None = None) -> list[
     只看得到当前 topic 一个名字，连其它 topic 的存在都读不到。
 
     没装 bwrap 时明确降级为不隔离并告警 + obslog 事件（与
-    life.sandboxed_cmd 同一口径），绝不静默回退全盘只读。
+    life.sandboxed_cmd 同一口径），不静默回退全盘只读。
     """
     d = topic_dir(name)
     ws = d / "workspace"

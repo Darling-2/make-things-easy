@@ -32,7 +32,7 @@ from agent_stack.ports.state import fsync_dir
 
 #: 记录类型标记（第九批 serde 逐面迁移）：新写带 ``_record_type``，
 #: 旧包无标记兼容读但同样过校验。load 的既有契约不变（读不到/
-#: 损坏返回 None 不抛）——校验失败同样返回 None：坏包绝不喂给
+#: 损坏返回 None 不抛）——校验失败同样返回 None：坏包不喂给
 #: 下一个 agent（fail-closed），只是不把恢复路径崩掉。
 HANDOFF_RECORD = "handoff.v1"
 
@@ -124,7 +124,7 @@ def save(pkg: HandoffPackage, base: Path | None = None) -> Path:
 
     seq 在 task 锁内分配：`pkg.seq<=0` 时取下一个空位；调用方预先
     填的 seq 若已被占用（并发交接先落了盘），顺延到下一个空位并
-    回写 `pkg.seq`，绝不覆盖已有交接包。调用方若在 save 后还要用
+    回写 `pkg.seq`，不覆盖已有交接包。调用方若在 save 后还要用
     seq（记 journal 等），以 `pkg.seq` 为准，不要用 save 前的旧值。
 
     同时写一份 `.md` 可读版：人排查时不用解析 JSON。两份都走
@@ -159,7 +159,7 @@ def load(task_id: str, seq: int = 0, base: Path | None = None) -> HandoffPackage
     `seq=0`（取最新）时最新一份损坏会逐级回退上一份可读的，并在
     返回包的 evidence 里明示回退了哪一 seq。
 
-    **给了明确 seq 却没有那一份时返回 None，绝不兜到"最新的一份"**：
+    **给了明确 seq 却没有那一份时返回 None，不兜到"最新的一份"**：
     兜过去的结果是——新 agent 读到**另一个 seq** 的交接包，里面的
     "未完成/下一步/失败尝试"全是旧的，它会照着做，而没有任何一处报错。
     "取最新"只能是 `seq=0` 这一个显式意图。
@@ -184,7 +184,7 @@ def load(task_id: str, seq: int = 0, base: Path | None = None) -> HandoffPackage
             continue
         try:
             SERDE.check_record(HANDOFF_RECORD, data, where=str(p))
-        except SERDE.SerdeError:  # noqa: swallow（类型漂移/标记串文件算损坏份：显式 seq 回 None，取最新则回退上一份，绝不喂坏包）
+        except SERDE.SerdeError:  # noqa: swallow（类型漂移/标记串文件算损坏份：显式 seq 回 None，取最新则回退上一份，不喂坏包）
             continue
         pkg = HandoffPackage.from_dict(data)
         if not seq and n != newest:

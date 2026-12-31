@@ -83,7 +83,7 @@ fail-closed 的（降级审查缺分数就判返工），逻辑没问题；但
 | 事实 | 来源 |
 |---|---|
 | MAST 用 1600+ 标注轨迹归纳出多 agent 系统的 14 类失败模式，分三大类：**系统设计缺陷**、**agent 间错位**、**任务验证（含提前终止）**；即便做了干预，任务完成率最高也只提升约 15.6%（v3 正文） | S6 |
-| 大量失败不是"模型不够强"，而是**规范本身写错/写漏**，或**验证环节名不副实** | S6 |
+| 大量失败来自**规范本身写错/写漏**，或**验证环节名不副实**，与模型强度无关 | S6 |
 | 长上下文里，信息位置决定可用性：开头与结尾最好，中间显著变差 | S9 |
 
 **对本仓库的含义**：S6 直接支持本报告的核心判断——**多 agent 系统失败的第一大类是"规范与系统设计"，
@@ -95,7 +95,7 @@ S9 则解释了 `ops/checker.py:779` 的 `MATERIAL_BUDGET = 12000` 与 `assemble
 
 | 事实 | 来源 |
 |---|---|
-| ALCE 证明"生成带引用的文本"是可独立评测的能力，需要 citation precision/recall 这类专门指标；生成得流畅不等于引用得对 | S8 |
+| ALCE 证明"生成带引用的文本"是可独立评测的能力，需要 citation precision/recall 这类专门指标；生成流畅与引用正确是两件事 | S8 |
 | 长上下文位置效应意味着：把证据放在材料的哪个位置，会改变裁判是否看见它 | S9 |
 
 **对本仓库的含义**：本仓库已有 `evidence_coverage`（有消费者：`flow/quad_verdict_rules.py:54`）与
@@ -206,7 +206,7 @@ self-consistency 的收益前提不成立；按 S6，MAS 的失败大头在规�
 
 - `assemble_material`（`ops/checker.py:806`）做的是**正确的事**：
   按 `_section_rank`（`ops/checker.py:789` 附近的 `_CONTRACT_HINTS`，`:781`）把合同排前面、
-  超预算按章节截断、显式列省略清单、绝不头部硬截断。
+  超预算按章节截断、显式列省略清单，不头部硬截断。
 - 但排序依据是**关键词启发**（"contract/合同/task specs/任务书…"）。
 
 后果：材料里的章节标题不含这些词时，合同会被排到后面并被截掉，
@@ -326,7 +326,7 @@ C1/C2 的裁判就只看到结论、看不到 Task Specs。这与 S9（位置效
 | 不采纳 | 理由 |
 |---|---|
 | 改模型路由（现在统一路由到 doubao） | 本方向的任务是"在给定路由下验证与改进提示词/评测"；改路由属于另一个方向，且会动 frozen 口径 |
-| 改单家族降级阈值 0.75 | 0.75 是 fail-closed 的保守选择，本次建议是**让裁判知道这个阈值**，而不是改它 |
+| 改单家族降级阈值 0.75 | 0.75 是 fail-closed 的保守选择，本次建议是**让裁判知道这个阈值**，不改它 |
 | 默认开启 multi-agent debate / self-consistency | 按 S11，代码审查不是"多解一解"的任务，收益前提不成立；按 S6，MAS 失败大头在规范侧；按 S12/S13，成本上升且收益依赖难度。仓库现有面板保持 opt-in |
 | 引入 constrained decoding / 结构化输出 SDK | 网关层不统一（HTTP/mailbox/api），收益不确定；现有 `core/jsonx` 已是确定性兜底 |
 | 把"缺陷位置不可定位"直接做成自动降级 | 会与材料截断/证据分节产生误判；先观测（见 P2-2） |
@@ -380,7 +380,7 @@ git apply --check docs/research/prompt-eval-20261229/changes.patch
   `eval/prompt_eval/` 与当前 `eval/` 的路径口径；行号全部按 `main` @ `7b7eeaf` 复核更新。
 - **补丁**：`changes.patch` 在原补丁基础上刷新到 `7b7eeaf` 并修正 3 处逻辑：
   `normalize` 同时归一 `uncertainties`；`to_verdict` 对 `questions/unresolved/uncertainties`
-  做并集而非 `or` 回退；`defect_anchors` 提取路径支持反引号/引号/括号/正文中文件名，
+  做并集，不用 `or` 回退；`defect_anchors` 提取路径支持反引号/引号/括号/正文中文件名，
   避免把段落句误当路径。`git apply --check` 通过（详见 VERIFY.md）。
 - **评测装置**：`scorer.py` 拆出低复杂度 helper（消除 Archify warning，行为与基线逐字节一致）；
   `schema_sync.py --self-test` 改为合成基线负向自测；`replay.py --live` 修正 `GATE_SYS` 重复发送，

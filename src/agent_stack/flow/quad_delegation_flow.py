@@ -13,8 +13,8 @@ from agent_stack.flow.quad_plan_views import _node_dir, _write_json
 from agent_stack.flow.quad_flow_bridge import QR
 from agent_stack.flow.quad_rebuttal import _sanitize_child_constraints
 
-def _collect_delegation_requests(tasks: list[dict], runs: dict,
-                                 parent_goal: str):
+def _collect_delegation_requests(ctx: QuadContext, tasks: list[dict],
+                                 runs: dict, parent_goal: str):
     requests: list[tuple[dict, dict]] = []
     problems: list[str] = []
     for task in tasks:
@@ -23,11 +23,38 @@ def _collect_delegation_requests(tasks: list[dict], runs: dict,
         row = runs.get(task["id"]) or {}
         if row.get("policy_rejected"):
             continue
+        output = row.get("output")
+        payload, _decode_problems = QDL.decode_delegation_json(output)
+        grounded = None
+        if payload is not None:
+            try:
+                from agent_stack.flow import planner_evidence as PE
+                from agent_stack.flow import workspace as WS
+                workspace = WS.topic_workspace(ctx.topic)
+                child_rows = payload.get("children")
+                grounded = PE.grounded_signals(workspace, child_rows)
+                boundary = PE.grounded_signals(
+                    workspace, [task, *(child_rows or [])])
+                for key in ("coupling", "shared_state", "independent_slices"):
+                    if key in boundary:
+                        grounded[key] = boundary[key]
+                evidence = {
+                    "children": grounded.pop("_evidence", {}),
+                    "task_boundary": boundary.pop("_evidence", {}),
+                }
+            except Exception as exc:  # noqa: BLE001  # noqa: swallow（证据不可读时拒绝委派，不信任自报信号）
+                problems.append(
+                    f"{task['id']}: 无法接地委派信号，拒绝本次拆分："
+                    f"{type(exc).__name__}: {exc}")
+                continue
         request, found = QDL.parse_delegation_request(
-            row.get("output"), parent_goal=parent_goal)
+            output, parent_goal=parent_goal, grounded_signals=grounded)
         if found:
             problems.extend(f"{task['id']}: {x}" for x in found)
         elif request is not None:
+            if grounded is not None:
+                request["grounded_evidence"] = evidence
+                request["decision"]["grounded_evidence"] = evidence
             requests.append((task, request))
     return requests, problems
 

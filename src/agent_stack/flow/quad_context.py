@@ -105,7 +105,7 @@ def _global_budgets() -> dict:
     """
     ul = _limits_unit()
     # env 覆盖优先（运维临时调额/测试隔离）：合法正数才生效，
-    # 坏值回退 limits/缺省，绝不因 env 写错变成不限量。
+    # 坏值回退 limits/缺省，不因 env 写错变成不限量。
     calls = (_valid_cap(os.environ.get("AGENT_STACK_GLOBAL_DAILY_MAX_CALLS"))
              or _valid_cap(ul.get("global_daily_max_calls")))
     tokens = (_valid_cap(os.environ.get("AGENT_STACK_GLOBAL_DAILY_MAX_TOKENS"))
@@ -168,7 +168,7 @@ def _extract_usage(result: object) -> tuple[int, int, int, bool]:
     dict 顶层 tokens_in/tokens_out、对象属性 usage/input_tokens/
     output_tokens；内部重试数认 attempts/attempt_count/internal_attempts
     （>1 的部分计 extra_calls）与 retries。形状不认/数值坏 → found=False，
-    调用方按预留估算入账并标注 estimated，绝不记 0。
+    调用方按预留估算入账并标注 estimated，不记 0。
     """
     def num(value: object) -> int | None:
         if isinstance(value, bool):

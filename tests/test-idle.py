@@ -32,7 +32,7 @@ def check(name: str, cond: bool, detail: str = "") -> None:
         print(f"  ✗ {name}" + (f"\n      {detail}" if detail else ""))
 
 
-# ── 用临时目录替换真实 topics / rotation / 产物路径，绝不污染生产数据 ──
+# ── 用临时目录替换真实 topics / rotation / 产物路径，不污染生产数据 ──
 tmp = Path(tempfile.mkdtemp(prefix="idle-test-"))
 _REDIRECT = ("TOPICS", "ROTATION", "SKILLS", "KNOWLEDGE", "ARCHIVE", "HERMES",
              "STATS")

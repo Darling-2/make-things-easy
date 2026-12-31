@@ -141,4 +141,4 @@ $ python3 eval/schema_sync.py --self-test
 ### 8.3 补丁副本与闸门复验
 - 打补丁副本（`/tmp/mte-prompt-eval-review`）相关测试：`tests/test_checker_readonly.py` 通过 40/0；`tests/test_checker_independence.py` 10 个测试通过；`tests/unit/test_explorer_recall.py` 在 macOS 按平台跳过，已模拟验证 R4 顶层键解析集合保持不变。
 - 主工作区最终闸门（本轮复核后重新执行）：`conda run -n make-things-easy python tests/test-architecture.py` → **通过 50 / 失败 0**；`conda run -n make-things-easy python scripts/lint.py` → **✓ 静态检查通过（417 个文件）**（exit 0）。Archify 复核：本目录 `eval/*.py` 不再产生 warning（原 `score_case` complexity 66 warning 已消除），全仓仅余 10 条既有 coupling/concentration warning。
-- 诚实限制：曾尝试在打补丁副本后台跑 `tests/run-local.py`，输出文件为空且进程已消失，未获得可用汇总结果；因此本目录只以上述已实际执行的相关测试与闸门结果为证，不把 run-local 记为通过。
+- 限制说明：曾尝试在打补丁副本后台跑 `tests/run-local.py`，输出文件为空且进程已消失，未获得可用汇总结果；因此本目录只以上述已实际执行的相关测试与闸门结果为证，不把 run-local 记为通过。

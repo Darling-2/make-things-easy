@@ -503,7 +503,7 @@ try:
           and _Direct.state["chat_hits"] == [] and budget.used == 1,
           f"{out} used={budget.used}")
 
-    # [H5] external_only：网关失败绝不回退直连（密钥不落本机语义）
+    # [H5] external_only：网关失败不回退直连（密钥不落本机语义）
     _set_caps("external_only")
     _reset_state()
     _Direct.state.update(chat_hits=[])

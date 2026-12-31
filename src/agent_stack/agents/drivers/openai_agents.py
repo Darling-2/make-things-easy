@@ -4,13 +4,13 @@
 可以跑在 Agents SDK（openai/openai-agents-python，MIT，OpenAI Swarm
 的官方生产后继）上。它是**可选依赖**：模块 import 时不 import SDK，
 核心零依赖定位不受影响；只有配置里显式选了这个 driver 且真正 run
-时才惰性 import，缺失就明确失败并给出安装命令，绝不静默换一家
-执行、绝不伪造结果。
+时才惰性 import，缺失就明确失败并给出安装命令，不静默换一家
+执行、不伪造结果。
 
 为什么只作 driver、不作编排层：SDK 的 handoff 是模型驱动的自由
 转移，本项目的权威在控制面（拆分/预算/验证/合并/交付）。所以
 handoff 在这里被关进一轮 driver 调用内部——转移只影响"这一轮
-谁在说话"，不等于 Unit 完成，更不等于交付；轮次结果仍要过
+谁在说话"，不表示 Unit 完成，更不表示交付；轮次结果仍要过
 确定性验证与独立 checker。配置了 handoffs 才建，不配就没有。
 
 第二十三批补全三面（都只在配置显式开启/声明时生效，缺 SDK 能力
@@ -349,7 +349,7 @@ class OpenAIAgentsDriver:
         """返回 (input_guardrails, output_guardrails, 状态说明)。
 
         SDK 无 guardrail 面：显式配置过 → _ConfigError 明确失败；
-        未显式配置 → 跳过并明说 unavailable，不假装已接。
+        未显式配置 → 跳过并明说 unavailable，不标为已接。
         """
         if not self.guardrails_mode:
             raise _ConfigError(

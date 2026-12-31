@@ -3,20 +3,20 @@
 # mte
 
 **Make Things Easy — 面向复杂任务的自托管多 agent 交付系统。**
-**拆分只在收益大于协调成本时发生，验证靠证据，绝不把失败说成成功。**
+**拆分只在收益大于协调成本时发生，验证靠证据，失败如实记录。**
 
 [![CI](https://github.com/Darling-2/make-things-easy/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/Darling-2/make-things-easy/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 [![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-3776AB?logo=python&logoColor=white)](pyproject.toml)
 [![Dependencies: none](https://img.shields.io/badge/dependencies-none-brightgreen)](#快速开始)
 [![Platforms](https://img.shields.io/badge/platform-Linux%20%7C%20macOS%20%7C%20Windows-lightgrey)](#平台支持)
-[![Version](https://img.shields.io/badge/version-6.87.0-informational)](CHANGELOG.md)
+[![Version](https://img.shields.io/badge/version-6.88.0-informational)](CHANGELOG.md)
 
 [English](README.md) · **简体中文**
 
 [![mte banner](docs/assets/banner.svg)](docs/ARCHITECTURE_ZH.md)
 
-[30 秒演示](#30-秒零密钥演示) · [为什么是 mte](#为什么是-mte) · [如何工作](#如何工作) · [快速开始](#快速开始) · [安全](#安全边界) · [边界](#诚实边界) · [文档](#文档)
+[30 秒演示](#30-秒零密钥演示) · [为什么是 mte](#为什么是-mte) · [如何工作](#如何工作) · [快速开始](#快速开始) · [安全](#安全边界) · [已知边界](#已知边界) · [文档](#文档)
 
 </div>
 
@@ -41,13 +41,13 @@ final_verify : True · scorecard: 100/100
 
 [![mte 30 秒零密钥演示](docs/assets/demo.svg)](docs/assets/demo.svg)
 
-演示中的 planner / agent / checker 是确定性剧本（`mode=fake`）；状态机、闸门、verify 执行、任务书、评分卡与交付收口全部是**生产代码**。它证明控制面真的在运转，不代表真实模型的产出质量。真实任务见[快速开始](#快速开始)。
+演示中的 planner / agent / checker 是确定性剧本（`mode=fake`）；状态机、闸门、verify 执行、任务书、评分卡与交付收口全部是**生产代码**，用来验证控制面的运转；真实模型产出质量的证据见[快速开始](#快速开始)。
 
 ## 这是什么
 
-mte 把一个目标变成 **Topic**：隔离工作区、递归 **Quad Unit** 树、任务书、预算、转录和交付包。确定性控制面拥有状态、调度、验证、合并与交付关闭权；模型只产出工作与判断，永远不拥有权威。模型自称“完成”不是证据。
+mte 把一个目标变成 **Topic**：隔离工作区、递归 **Quad Unit** 树、任务书、预算、转录和交付包。确定性控制面拥有状态、调度、验证、合并与交付关闭权；模型只产出工作与判断。模型自称“完成”不作为证据。
 
-它服务于长周期复杂开发、调研与运维任务——需要分解、上下文隔离、独立验证和审计轨迹的场景。它不是群聊，不是模拟岗位的固定流水线，也不是开箱 SaaS。
+它服务于需要分解、上下文隔离、独立验证和审计轨迹的长周期复杂开发、调研与运维任务。
 
 ## 为什么是 mte
 
@@ -62,7 +62,7 @@ mte 把一个目标变成 **Topic**：隔离工作区、递归 **Quad Unit** 树
 | 可审计性 | 任务书、转录、attempt 账本、评分卡、`RESULT.md` | 通常只有日志 | 会话历史 |
 | 运行依赖 | **仅 Python 标准库**，4GB 树莓派可跑 | 通常多依赖 | 原生二进制 + 云服务 |
 
-如果你要的是开箱 SaaS 或聊天式代码助手，它不是。如果你要的是一套自托管、可检查、能挑战长任务且**拒绝把失败伪装成成功**的运行时，请继续。
+如果你需要一套自托管、可检查、能承接长任务的运行时，请继续。
 
 ## 如何工作
 
@@ -85,12 +85,12 @@ Unit 阶段：`INIT → MICRO_PLANNING → EXPLORING → AGGREGATING → MACRO_P
 ## 设计哲学
 
 1. **默认一个能干的 lead agent。** 只有并行收益 + 上下文隔离收益 + 风险隔离收益 > 协调/交接/聚合/检查/token/延迟成本时才拆。
-2. **Unit 是工作合同**，不是人设：目标、交付物、验收、接口、独立性、写集、预算份额、类型化端口。
+2. **Unit 是工作合同**：目标、交付物、验收、接口、独立性、写集、预算份额、类型化端口。
 3. **先证据后分解。** 规划者先看确定性工作区索引，可请求有界只读摘录，再承诺计划。
 4. **生产与判断分离。** 检查者由控制面派发，生产者不能审自己。
 5. **程序拥有权威。** 验证命令、状态迁移、合并、交付都由确定性代码执行。
-6. **失败局部化，绝不伪装。** 失败子 Unit 被隔离给父级决策、替换或显式降级；部分交付不能以成功姿态过终审。
-7. **测量而非仪式。** attempt 账本、checker 置信与同预算基准的存在，是为了校准策略而非宣称策略。
+6. **失败局部化。** 失败子 Unit 被隔离，交给父级决策、替换或显式降级；部分交付在终审前如实标注。
+7. **校准靠测量。** attempt 账本、checker 置信与同预算基准用于校准策略。
 
 ## 核心机制
 
@@ -120,22 +120,22 @@ Unit 阶段：`INIT → MICRO_PLANNING → EXPLORING → AGGREGATING → MACRO_P
 
 ### 测量
 - Append-only attempt 账本（跨进程锁、字段有界、spec 哈希）+ `recommend()` 按成功率与单位成功成本校准；样本不足不下结论。
-- `scripts/quad-bench.py` 在同预算下比较 `single_lead` / `quad_direct` / `quad_adaptive` / `flat_fanout` / `Q1` 臂，hidden acceptance 对 adapter 不可见。Fake 模式只验 harness 形状；pilot 任务是校准占位，不是能力证据。
-- `scripts/eval_paper.py --arms Q1` 是当前 Quad 基准臂：在临时 store 提交 Quad topic、驱动执行、事后跑 hidden acceptance，并把 `tokens`/`wall_s`/`tool_calls` 记入同预算账本。Fake 行标记 `mode=fake`、`capability_claim=false`——是 harness 证据，不是能力分数。硬 token/wall 预算在派发前原子预留，超限 fail-closed，事后按实际结算。
+- `scripts/quad-bench.py` 在同预算下比较 `single_lead` / `quad_direct` / `quad_adaptive` / `flat_fanout` / `Q1` 臂，hidden acceptance 对 adapter 不可见。Fake 模式验证 harness 形状；pilot 任务是校准占位。
+- `scripts/eval_paper.py --arms Q1` 是当前 Quad 基准臂：在临时 store 提交 Quad topic、驱动执行、事后跑 hidden acceptance，并把 `tokens`/`wall_s`/`tool_calls` 记入同预算账本。Fake 行标记 `mode=fake`、`capability_claim=false`，属 harness 证据。硬 token/wall 预算在派发前原子预留，超限 fail-closed，事后按实际结算。
 
 ### 可插拔执行壳
 - 任意 CLI agent（argv 模板）、HTTP agent、文件 mailbox、内置 OpenAI 兼容 API agent 都可作为角色后端——换壳不改流程。每轮提示词、输出、用量与产物都会写入 `store/transcripts/`。
 
 ## 安全边界
 
-- 验证/假设命令与 agent 会话都在平台原生 OS 沙箱中运行：Linux bubblewrap、macOS Seatbelt（`sandbox-exec`）、Windows AppContainer + Job Object。三平台统一默认拒绝最小可见、系统/工具链只读白名单、只写工作区/显式可写路径、清空环境后按白名单注入、**默认无网络**（Seatbelt `deny network*`；AppContainer 默认无网络 capability SID；bwrap 用网络命名空间，不可用时显式 fail-closed/opt-in）。后端缺失或建不起来一律 fail-closed，`sandbox: auto` 在任一平台都不静默降级为无沙箱执行；需要模型 API 的会话显式 opt-in 联网。
+- 验证/假设命令与 agent 会话都在平台原生 OS 沙箱中运行：Linux bubblewrap、macOS Seatbelt（`sandbox-exec`）、Windows AppContainer + Job Object。三平台统一默认拒绝最小可见、系统/工具链只读白名单、只写工作区/显式可写路径、清空环境后按白名单注入、**默认无网络**（Seatbelt `deny network*`；AppContainer 默认无网络 capability SID；bwrap 用网络命名空间，不可用时显式 fail-closed/opt-in）。后端缺失或构造失败一律 fail-closed（`sandbox: auto` 在任一平台缺后端都如此，并留痕）；需要模型 API 的会话显式 opt-in 联网。
 - Frozen 区 fail-closed；委派不能绕策略拒绝；预算/深度/环/验收 fail-closed。
 - Gateway/dashboard 做 Host/Origin/Sec-Fetch/Content-Type 校验；转录捕获拒绝敏感路径、落盘前脱敏，副本 `0600`。
 - 密钥只在 gitignored 的 `config/private/`（0700/0600）或环境变量中，仓库不含任何密钥。
 
 ## 快速开始
 
-**要求：** Python ≥ 3.10，运行时仅标准库。安装器配置校验另需 PyYAML（`python3 -m pip install pyyaml`，跑 `install.sh` 或安装器测试时）。注意：`install.sh` 不是新用户安装入口——它把定制重新应用到已有 Hermes 部署；新用户走下面这条路。
+**要求：** Python ≥ 3.10，运行时仅标准库。安装器配置校验另需 PyYAML（`python3 -m pip install pyyaml`，跑 `install.sh` 或安装器测试时）。`install.sh` 用于把定制重新应用到已有 Hermes 部署；新用户按下面流程开始。
 
 一条路走到底——demo → 生成配置 → 体检确认 → submit → run →
 cockpit → result：
@@ -160,7 +160,7 @@ python3 tests/test-architecture.py
 
 ```bash
 python3 scripts/flow.py submit "做一个整理桌面文件的工具，必须跨平台" --origin human --name my-task
-python3 scripts/flow.py run --topic my-task   # 推进一轮——submit 只受理不推进（或 --loop 常驻自动接手）
+python3 scripts/flow.py run --topic my-task   # 推进一轮（submit 只受理；--loop 常驻自动接手）
 python3 scripts/flow.py brief my-task     # 看系统如何理解目标与验收标准
 python3 scripts/flow.py cockpit           # 驾驶舱：在干什么/卡在哪/花多少/需要你什么
 python3 scripts/flow.py result my-task    # 交付结果卡（--json 机器可读）
@@ -214,18 +214,18 @@ chmod 600 config/private/secrets.env
 
 **引擎说明：** Quad 是唯一交付引擎——legacy unit 引擎与经典 pipeline 已物理删除（清单见 `scripts/arch-map.py::RETIRED_LEGACY_MODULES`）；intake 显式拒绝 legacy topic，`scripts/legacy-drain.py` 只观测遗留 legacy 记录。模型供给数据带 provenance 清单（`scripts/model-provenance.py`）。
 
-## 当前状态（2026-12-30）
+## 当前状态（2026-12-31）
 
-- 版本 **6.87.0**；核心运行期保持 **零第三方依赖**。
-- 最新本地 macOS 复验：**378 通过 / 0 失败 / 4 跳过**（`tests/run-local.py`，4 项跳过均为仓库外 Hermes 外部依赖）；lint、docscheck、privacy-scan、arch-map、entrypoint-check、test-architecture 全绿。详细证据见 [docs/STATUS_ZH.md](docs/STATUS_ZH.md)。
+- 版本 **6.88.0**；核心运行期保持 **零第三方依赖**。
+- 最新本地 macOS 复验：**383 通过 / 0 失败 / 4 跳过**（`tests/run-local.py`，4 项跳过均为仓库外 Hermes 外部依赖）；lint、docscheck、privacy-scan、arch-map、entrypoint-check、test-architecture 全绿。详细证据见 [docs/STATUS_ZH.md](docs/STATUS_ZH.md)。
 - 近期版本：v6.87 深化交互协议（QUESTION 建决策门、返工收敛与缺陷记忆）；v6.86 收紧 agent 间反馈/交接保真、堵住工具审批绕过与 A2A 外发安全漏洞、物理删除 6 个 legacy 退役模块；v6.85 引入 A2A 客户端/服务端、多触发源、decision gate、护栏裁决与 OTel metrics。完整历史见 [CHANGELOG.md](CHANGELOG.md)。
 
-## 诚实边界
+## 已知边界
 
-- 尚无同预算单 agent 对照实测：机制设计有原理依据，优越性**尚未**被测量。先用真实 adapter 跑 bench pilot，再谈收益。
-- 规划调查是控制面摘录回读，不是自由工具会话；委派/调度/预算评分是待校准启发式。
-- 沙箱：verify 命令与 strict Quad agent 会话在 Linux 上同为默认拒绝最小可见（verify 在内核支持时无网络）；ApiAgent shell 模式与 scripts/ 旧 overlay 会话隔离仍较弱。
-- 这是自托管源码发布，不是开箱产品。当前边界以 [docs/STATUS_ZH.md](docs/STATUS_ZH.md) 与 [docs/ROADMAP_ZH.md](docs/ROADMAP_ZH.md) 为准；[docs/AUDIT_FINDINGS_ZH.md](docs/AUDIT_FINDINGS_ZH.md) 与 [docs/HEALTH_AUDIT_2026-12-28.md](docs/HEALTH_AUDIT_2026-12-28.md) 是带日期的历史快照，不代表当前状态。
+- 同预算单 agent 对照实测尚未运行：机制设计有原理依据，收益待真实 adapter 的 bench pilot 测量。
+- 规划调查走控制面摘录回读，不属于自由工具会话；委派/调度/预算评分是待校准启发式。
+- 沙箱：verify 命令与 strict Quad agent 会话在 Linux 上同为默认拒绝最小可见（verify 在内核支持时无网络）；ApiAgent shell 模式与 scripts/ 旧 overlay 会话隔离粒度较粗。
+- 这是自托管源码发布。当前边界以 [docs/STATUS_ZH.md](docs/STATUS_ZH.md) 与 [docs/ROADMAP_ZH.md](docs/ROADMAP_ZH.md) 为准；[docs/AUDIT_FINDINGS_ZH.md](docs/AUDIT_FINDINGS_ZH.md) 与 [docs/HEALTH_AUDIT_2026-12-28.md](docs/HEALTH_AUDIT_2026-12-28.md) 是带日期的历史快照。
 
 ## 参与共建
 

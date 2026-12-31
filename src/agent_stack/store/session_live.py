@@ -12,7 +12,7 @@
 会话层（`agents/session.py`）写开始/结束。读侧只读派生：
 
   · 写：`append_record` / `record_event` / `LiveWriter`（append-only，O_APPEND +
-    filelock；失败一律 fail-open，绝不影响会话主链路）；
+    filelock；失败一律 fail-open，不影响会话主链路）；
   · 读：`read_records` → `fold_records` → `topic_status`（按 key 折叠成当前
     状态：label/tone/detail/是否终态/是否新鲜）。
 
@@ -110,7 +110,7 @@ def live_path(root: Path | str, topic: str) -> Path:
 
 
 def append_record(ledger_path: Path | str, record: dict) -> bool:
-    """追加一行 JSON；任何失败返回 False，绝不抛出（fail-open）。"""
+    """追加一行 JSON；任何失败返回 False，不抛出（fail-open）。"""
     try:
         path = Path(ledger_path)
         path.parent.mkdir(parents=True, exist_ok=True)

@@ -222,7 +222,7 @@ doctor 趋势导出落文件（第六十一批）：`write_trend_export_file
 (trend, fmt, path)` / CLI `--trend --trend-export csv|jsonl
 --trend-export-file <path>` 原子落盘——同目录临时文件
 0600 写满 fsync 后 os.link 到终名，终名已存在（普通文件/
-目录/符号链接含断链）明确失败绝不覆盖、不跟随链接，父
+目录/符号链接含断链）明确失败不覆盖、不跟随链接，父
 目录不存在不创建（防路径写错静默落别处），格式须由
 `--trend-export` 明示不按文件后缀猜。落盘成功 stdout 不
 打导出（确认与告警闸注走 stderr）；落盘失败退出 1 且不
@@ -737,7 +737,7 @@ def _hermes_row(env: dict, config_dir: Path | None, *,
     engine=command 时 Hermes 非当前引擎（argv 模板才是），
     缺失只明说；engine 缺省/坏配置按出厂 hermes。版本只跑
     带超时的 `--version`（recover.py 同口径只读探测，不起
-    会话、不烧额度）；probe=False 只探在场绝不执行。
+    会话、不烧额度）；probe=False 只探在场不执行。
     """
     base = config_dir or _paths_config_dir()
     engine, cfg_bin = _hermes_runtime_settings(base)
@@ -882,7 +882,7 @@ def dependency_states(env: dict | None = None, *,
     version 块：默认跑 --version 探测与 pin 比对
     （probe_orca_version 单一事实源），未 pin/漂移/未知进
     warnings；probe_orca_version=False 时只 which 探命令
-    在场、绝不执行 CLI，version.status 写 not_probed、
+    在场、不执行 CLI，version.status 写 not_probed、
     detected 写 None（控制台查询开关关时走这条）。
     hermes_cli 行（第四十九批）同理带 version 块；
     probe_hermes_version 缺省跟随 probe_orca_version——

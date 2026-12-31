@@ -171,7 +171,7 @@ def health() -> dict:
 # services` 也会被 AST 抓到。因此这里不直接依赖 ops.services，而是：
 #   1. 上层装配（apps/console、入口）可通过 set_failed_units_provider 注入；
 #   2. 未注入时用 importlib 做**可选运行时定位**——ops 层不存在/后端不可用
-#      时返回 None，绝不直连 systemctl，也不伪造空列表。
+#      时返回 None，不直连 systemctl，也不伪造空列表。
 # 长期更干净的做法是 S3a 把只读服务探针下沉到 ports（rank0），或为该边补
 # 带理由的分层例外（需同时改 arch-map.py 与 test-architecture.py，超出 S3b
 # 文件范围）。

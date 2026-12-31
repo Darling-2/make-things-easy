@@ -47,7 +47,7 @@ def check(name: str, cond: bool, detail: str = "") -> None:
         print(f"  ✗ {name}" + (f"\n      {detail}" if detail else ""))
 
 
-# ── 全部路径重定向到临时目录，绝不读真实运行态 ──────────────────
+# ── 全部路径重定向到临时目录，不读真实运行态 ──────────────────
 tmp = Path(tempfile.mkdtemp(prefix="explorer-test-"))
 _IDLE_KEYS = ("STACK", "TOPICS", "ROTATION", "SKILLS", "KNOWLEDGE", "ARCHIVE",
               "HERMES", "STATS")
@@ -69,7 +69,7 @@ for d in (I.TOPICS, I.SKILLS, I.KNOWLEDGE, I.ARCHIVE, I.HERMES,
 # 而不是往 life.json 写数字——否则面板把这里盖掉，测的就成了 SAFE_FALLBACK
 # 里的默认门槛（这正是"面板成了唯一真值"之后原测试变味的原因）。
 # weights 不在 overlay_idle 里，仍走 life.json。
-# 全程用临时 LIMITS_FILE，绝不碰真实的 config/limits.json。
+# 全程用临时 LIMITS_FILE，不碰真实的 config/limits.json。
 import agent_stack.limits as L  # noqa: E402
 _REAL_LIMITS_FILE = L.LIMITS_FILE
 L.LIMITS_FILE = tmp / "limits.json"

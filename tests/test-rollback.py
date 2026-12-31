@@ -68,7 +68,7 @@ try:
     gone = L._drop_new_files(["scripts/new.py", "keep.txt", "nope.py", "~/x.py"])
     check("新建的未跟踪文件被删掉", gone == ["scripts/new.py"], str(gone))
     check("文件确实不在了", not (tmp / "scripts" / "new.py").exists())
-    check("已跟踪的文件绝不碰", (tmp / "keep.txt").exists()
+    check("已跟踪的文件不碰", (tmp / "keep.txt").exists()
           and (tmp / "keep.txt").read_text(encoding="utf-8") == "被改过\n")
     check("仓库外/不存在/绝对路径一律跳过", "nope.py" not in gone and "~/x.py" not in gone)
 

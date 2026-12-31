@@ -7,7 +7,7 @@
   [B] 映射冲突不静默覆盖（第一次登记的 id 为准）；
   [C] 事件消费归一化（output/question/escalation/blocked/worker_done）、
       游标幂等（重复投递只算 duplicate）、worker_done 只是证据不算交付、
-      question/escalation 建阻塞 gate 且绝不自动批准、写转录；
+      question/escalation 建阻塞 gate 且不自动批准、写转录；
   [D] 存活语义 alive/exited/unknown：只有 proven exit 才释放槽位，长静默/
       读不到 = unknown 不释放；
   [E] 对账只记 divergence 不改写我方状态；

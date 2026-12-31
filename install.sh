@@ -58,7 +58,7 @@ fi
 # Public release: read credentials only from explicit environment/config input.
 
 if [ -n "$GATEWAY_KEY" ]; then
-  # 打**指纹**而不是前 14 个字符：`due.py` 的 drift_check 每 12 小时就会把这份输出
+  # 打**指纹**，不用前 14 个字符：`due.py` 的 drift_check 每 12 小时就会把这份输出
   # 写进 journal 一次（以前只有人手动 install 时才打印，一天一两回）。密钥前缀和真
   # 密钥只差长度，而 journal 是会被日报、快照、`--user -u agent-due` 复制来复制去的地方。
   ok "网关密钥已读取（指纹 $(printf '%s' "$GATEWAY_KEY" | sha256sum | cut -c1-12)…）"
@@ -345,10 +345,10 @@ if [ "$NO_SYSTEMD" = "0" ] && [ "$CHECK_ONLY" = "0" ] && [ -d "$STACK/systemd" ]
   systemctl --user daemon-reload 2>/dev/null
   ok "已复制 $copied 个单元到 $UNIT_DIR"
   # 复制了 ≠ 复制对了：装完按内容复核，cp 半途失败（盘满、权限、目录不存在）
-  # 必须当场变成 ✗，而不是留到下次 --check 才说"没装"。
+  # 必须当场变成 ✗，不能留到下次 --check 才说"没装"。
   _check_units mark
 
-  # 复制不等于生效：不 enable 的话重启后整套定制就没了，
+  # 复制后还要 enable 才生效：不 enable 的话重启后整套定制就没了，
   # path unit 也不会开始监听。
   enabled=0
   # 2026-11-01：业务定时器全部退役（见 systemd/retired/README.md）。

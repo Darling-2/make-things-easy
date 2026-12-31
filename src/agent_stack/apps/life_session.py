@@ -580,7 +580,7 @@ def sandboxed_cmd(profile: str, prompt: str, model: str, workdir: Path) -> list[
                                pydeps）是真的可写
 
     没装 bwrap / 沙箱被关 / overlay 不受支持时明确降级（日志警告 +
-    obslog 事件），绝不静默回退全盘只读。
+    obslog 事件），不静默回退全盘只读。
     """
     hermes = str(_H().HOME / ".local" / "bin" / "hermes")
     inner = [hermes, "--profile", profile]

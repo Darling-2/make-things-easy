@@ -233,7 +233,7 @@ def pid_alive(pid: int) -> bool:
     """进程存在且不是僵尸。
 
     三平台统一走 :func:`agent_stack.ports.process.alive`：Windows 用
-    OpenProcess+GetExitCodeProcess（绝不用 kill(pid,0)，那在 Windows 是
+    OpenProcess+GetExitCodeProcess（不用 kill(pid,0)，那在 Windows 是
     TerminateProcess）；Linux 读 /proc 状态、macOS 用 libproc/ps 识别僵尸，
     避免仅靠 kill(pid,0) 把"已退出未回收"的僵尸误判成活着。
 
@@ -526,7 +526,7 @@ def session_state(profile: str, root_pid: int = 0,
         row = session_row(profile, since=since, cwd=cwd)
     if row is None and since is None and not session_id:
         # 一次性状态快照（没有本次启动的 pid / 时间锚点）就看该 profile 最新
-        # 一条会话。注意：**有 since 时绝不回退**——否则等待新会话时可能读到
+        # 一条会话。注意：**有 since 时不回退**——否则等待新会话时可能读到
         # 上一条已结束的会话，把刚启动的进程误判成 ended 而立即放行。
         row = session_row(profile)
     phase, why = classify(profile, row, lease, root_pid=root_pid)

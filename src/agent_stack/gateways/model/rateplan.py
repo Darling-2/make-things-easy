@@ -983,7 +983,7 @@ def _reserve_with_retry(model: str, provider: str, attempt_id: str,
     - 只对 OSError 做有界退避重试（0.05/0.1/0.2/0.4/0.8/1.5s，总 ≤3.05s）；
       高负载 Windows CI 上临时文件创建/替换可能被系统扫描等短暂占用，原
       0.5s 预算偶发仍不够；真正限额违规返回的 violations 列表原样立即返回，
-      绝不重试绕过限速；
+      不重试绕过限速；
     - 若上一次调用其实已把租约落盘、只是收尾 unlock/close 抛了 OSError，
       重试会撞 'duplicate attempt_id'：这是本次同一请求自己写的占位，
       视为已取得租约返回 []（attempt_id 由调用方按次新生成，不与他人撞）。

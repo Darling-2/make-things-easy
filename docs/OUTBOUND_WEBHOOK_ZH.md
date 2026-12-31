@@ -90,7 +90,7 @@
 
 配置期对**字面 IP** 立即分类（不做 DNS）；运行时每个端点的整轮投递在发送前
 **只做一次** DNS 解析（字面 IP 不解析），并对全部结果地址分类。DNS 解析失败/
-无可用地址属于可重试的网络错误，而不是策略拒绝。
+无可用地址属于可重试的网络错误（区别于策略拒绝）。
 
 > 连接层 IP 钉扎（关闭 DNS rebinding 的解析/连接 TOCTOU）：校验通过后，实际
 > TCP 连接直接落到本次解析出并校验过的具体 IP（多地址按解析顺序尝试，传输层
@@ -102,7 +102,7 @@
 >
 > 仍存在的边界（见 §7）：钉扎只消除「同一轮解析结果在连接时被替换」的窗口，
 > 不防御解析当下权威 DNS 本身返回恶意地址（那是 SSRF 策略/出口代理的信任边界）；
-> 也不做证书钉扎或 DoH。默认拒绝私网地址仍是缓解措施而非完整边界。
+> 也不做证书钉扎或 DoH。默认拒绝私网地址是缓解措施，完整边界需配合网络层控制。
 
 ### 2.4 密钥引用（禁止明文）
 
@@ -203,8 +203,7 @@ ok = verify_signature(
 `verify_signature` 用 `hmac.compare_digest` 常量时间比较，任何畸形输入返回 `False`，
 时间戳默认允许 ±300 秒窗口。**防重放只校验时间新鲜度**；窗口内同一 nonce 的
 一次性去重需要接收方自己维护（本通道不做服务端 nonce 存储）。重试会生成新的
-timestamp/nonce，但 body 与 `Idempotency-Key` 不变——接收方应以幂等键而非
-nonce 判定业务重复。
+timestamp/nonce，但 body 与 `Idempotency-Key` 不变——接收方以幂等键判定业务重复（重试会换 nonce）。
 
 ## 5. 重试、超时、重定向与代理
 
@@ -287,7 +286,7 @@ PYTHONPATH=src python3 tests/unit/test_outbound_webhook.py
 13. `default_sink` + outbox 端到端：成功 delivered 且记 `delivery.sent`，
     5xx 可重试留队，401 不可重试进 dead，关闭时不发请求；
 14. 连接层 IP 钉扎：每端点整轮仅一次解析（重试不重解析）、TCP 目标为已校验
-    IP 而非域名、解析后 DNS 变化不改变钉扎目标、被拒/DNS 失败在连接前抛出且
+    IP 地址、解析后 DNS 变化不改变钉扎目标、被拒/DNS 失败在连接前抛出且
     零 TCP 连接、Host 头与 HTTPS SNI/证书校验使用原 hostname、多已校验地址
     按序故障转移、字面 IPv6 与 `allowed_hosts` 解析钉扎共存。
 

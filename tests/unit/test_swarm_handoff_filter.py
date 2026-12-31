@@ -123,7 +123,7 @@ check("summary 截断标记在正文", "summary 截断" in cut.context)
 check("历史只留最近 N 条以内", len(cut.payload.history) <= 5)
 check("original_chars 如实", cut.original_chars > cut.rendered_chars)
 
-# 必留字段单独超预算：保留 + 显式 over_budget，绝不静默丢决策。
+# 必留字段单独超预算：保留 + 显式 over_budget，不静默丢决策。
 mandatory = payload(decisions=tuple("决策" + "d" * 200 for _ in range(10)))
 over = H.filter_handoff(mandatory, H.FilterPolicy(budget_chars=300))
 check("必留超预算保留决策", over.payload.decisions == mandatory.decisions)

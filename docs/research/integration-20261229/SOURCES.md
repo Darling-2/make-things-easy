@@ -1,6 +1,6 @@
 # 联网检索来源清单（SOURCES）
 
-访问日期：**2026-12-29**。以下均为本次任务中真实联网检索到的公开官方页面/规范/仓库页面；引用要点为短引或准确转述，原文以 URL 为准。凡属工程推断而非官方强制条款，在来源内或正文中明确标注「设计建议/推断」。
+访问日期：**2026-12-29**。以下均为本次任务中真实联网检索到的公开官方页面/规范/仓库页面；引用要点为短引或准确转述，原文以 URL 为准。凡属工程推断、非官方强制条款，在来源内或正文中明确标注「设计建议/推断」。
 
 编号在后文 `PROTOCOL_GAP.md` / `REPORT.md` 中作为引用标识（S1–S26）。
 
@@ -20,7 +20,7 @@
   - `supportedInterfaces` 为有序数组，首项首选；每项含 `url`、`protocolBinding`、`protocolVersion`；核心 binding 为 `JSONRPC`、`GRPC`、`HTTP+JSON`。
   - `capabilities` 必填对象，其 `streaming`/`pushNotifications`/`extensions`/`extendedAgentCard` 可选；缺失按 false/不支持处理（不支持时对应操作应返回不支持错误）。
   - 第 9.1 节要求 JSON-RPC 2.0 over HTTP(S)，v1.0 方法名 PascalCase：`SendMessage`、`SendStreamingMessage`、`GetTask`、`ListTasks`、`CancelTask`、`SubscribeToTask`、`CreateTaskPushNotificationConfig` 等；HTTP+JSON 绑定为 `POST /message:send`、`GET /tasks/{id}`、`POST /tasks/{id}:cancel` 等。
-  - Task：`id` 必填（服务端生成）；`status` 必填，`status.state` 必填；输出 SHOULD 放 Artifacts 而不是只靠 Message；`Artifact.artifactId` 与至少一个 `parts` 必填。
+  - Task：`id` 必填（服务端生成）；`status` 必填，`status.state` 必填；输出 SHOULD 放 Artifacts，不能只靠 Message；`Artifact.artifactId` 与至少一个 `parts` 必填。
   - v1.0.1 `TaskState` 枚举：`TASK_STATE_UNSPECIFIED`、`SUBMITTED`、`WORKING`、`COMPLETED`、`FAILED`、`CANCELED`、`INPUT_REQUIRED`、`REJECTED`、`AUTH_REQUIRED`；终态 COMPLETED/FAILED/CANCELED/REJECTED，中断态 INPUT_REQUIRED/AUTH_REQUIRED。规范未给完整状态迁移图。
   - 告终态任务不应再接受消息（应返回 UnsupportedOperationError）；流式订阅在终态关闭。
   - PushNotificationConfig：`url` 必填，`id`/`taskId`/`token`/`authentication` 可选；`AuthenticationInfo.scheme` 必填、`credentials` 可选。webhook payload 是 StreamResponse，恰好包含 `task`、`message`、`statusUpdate`、`artifactUpdate` 之一。
@@ -56,7 +56,7 @@
 - URL：https://a2a-protocol.org/v0.2.1/specification/
 - 访问日期：2026-12-29
 - 可核验要点：
-  - 旧版推荐发现路径为 `https://{server_domain}/.well-known/agent.json`（recommended location，而非唯一 well-known URI）。
+  - 旧版推荐发现路径为 `https://{server_domain}/.well-known/agent.json`（recommended location，不是唯一 well-known URI）。
   - 旧版 JSON-RPC 方法名为斜杠命名：`message/send`、`message/stream`、`tasks/get`、`tasks/cancel`、`tasks/pushNotificationConfig/set`、`tasks/pushNotificationConfig/get`、`tasks/resubscribe`。
   - 旧版状态为小写：`submitted`、`working`、`input-required`、`completed`、`canceled`、`failed`、`rejected`、`auth-required`、`unknown`。
   - 旧版 SSE 事件用 `kind` 判别 `status-update` / `artifact-update`，包含 `final` 字段；旧版 `Task.contextId` 必填。
@@ -186,7 +186,7 @@
   - 每个请求带 `X-Slack-Signature`；使用 HMAC-SHA256。
   - 待签名字符串为 `v0:<timestamp>:<raw_request_body>`，结果格式 `v0=<hex>`。
   - 防重放：时间戳与本地时间差超过 5 分钟拒绝（示例条件 `abs(time.time() - timestamp) > 60 * 5`）。
-  - 必须使用未反序列化的原始请求体；比较使用 HMAC compare 函数而非普通相等比较。
+  - 必须使用未反序列化的原始请求体；比较使用 HMAC compare 函数，不用普通相等比较。
   - 适用于 Events API、Slash Commands、Interactive Messages 等；旧 `token` 已废弃，应使用 Signing Secret。
 
 ### S15 — The Events API
@@ -283,7 +283,7 @@
 - 可核验要点：
   - 常见模式是指数退避：每次尝试后等待时间指数增加；同时应设最大退避上限和最大重试次数。
   - Jitter 给退避加入随机性，分散重试时刻，避免同步重试拥塞。
-  - 超时/失败不代表副作用未发生；最佳实践是 API 幂等、可安全重试。
+  - 超时/失败时副作用仍可能已发生；最佳实践是 API 幂等、可安全重试。
 
 ### S24 — The Idempotency-Key HTTP Header Field（IETF Internet-Draft）
 

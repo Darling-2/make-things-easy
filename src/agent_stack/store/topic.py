@@ -179,7 +179,7 @@ class StoreConflictError(RuntimeError):
     """CAS 冲突（修订版 R5）：expected 与账本实际状态不符。
 
     状态转移是乐观并发的：调用方带着自己看到的旧值来，锁内比对，
-    不符就拒——**绝不静默覆盖**。调用方（round2 的 unit_runner）收到
+    不符就拒——**不静默覆盖**。调用方（round2 的 unit_runner）收到
     它应该重读账本再决定，而不是重试硬塞。
     """
 
@@ -322,7 +322,7 @@ class TopicStore:
         """不存在 → default 深拷贝；存在但坏 → CorruptStoreError。
 
         坏的口径：读不了（权限/IO/是目录）、非 UTF-8、坏 JSON、
-        JSON 顶层非 dict。绝不把坏账伪装成空账——那正是 meta 一字节
+        JSON 顶层非 dict。不把坏账伪装成空账——那正是 meta 一字节
         损坏就被下一次 set_phase 整份抹掉的事故形状。
         """
         try:
@@ -847,7 +847,7 @@ class TopicStore:
                   file=sys.stderr, flush=True)
             return
         # F3 统一事件信封双写（store/event_envelope.py）：legacy 账本已是权威源，
-        # sidecar 只是派生投影——写不进去只留痕，绝不弄断/回滚 legacy 写入。
+        # sidecar 只是派生投影——写不进去只留痕，不弄断/回滚 legacy 写入。
         try:
             from agent_stack.store import event_envelope as _ENV
             _ENV.dual_write(p, row, topic=name)

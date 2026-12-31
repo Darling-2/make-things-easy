@@ -207,7 +207,7 @@ def _drop_new_files(applied: list[str]) -> list[str]:
     下一次集成发现 `dst.exists() and 内容相同`，会判成"什么都没改"，
     于是这次尝试既不落地也不报错——**静默失败**。
 
-    只删 applied 里列出的、且 git 里不存在的路径。已有文件绝不碰。
+    只删 applied 里列出的、且 git 里不存在的路径。已有文件不碰。
     """
     gone: list[str] = []
     for p in applied:

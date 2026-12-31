@@ -902,7 +902,7 @@ def _handle_apply_conflict(qs: QuadStore, path: Path, journal: dict,
                            request_id: str) -> dict:
     """CAS 冲突处置：部分提交则保留状态并拒绝放弃；零提交则标 abandoned 返回。"""
     if _has_partial_commit(qs, journal, request_id):
-        # 部分 Unit 已进入新 epoch，绝不能把 journal 标成
+        # 部分 Unit 已进入新 epoch，不能把 journal 标成
         # abandoned：剩余 COMPLETED Unit 会被调度器永久跳过，
         # 旧 manifest 也可能继续进入 F1。保留 prepared/committed
         # 状态，交给 step 显式失败升级或人工核对后恢复。

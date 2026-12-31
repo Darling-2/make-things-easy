@@ -1,4 +1,4 @@
-# ADR-0005：自适应 Unit 委派（活树而非静态 WBS）
+# ADR-0005：自适应 Unit 委派（活树替代静态 WBS）
 
 - 状态：Accepted
 - 日期：2026-12-18
@@ -28,7 +28,7 @@ direct+rubric 还存在无验证直通漏洞。
    `create_children(append=True)` 保留既有子树；默认幂等行为不变。
 4. **确定性策略先行**。`quad_delegation.assess/validate_children` 以透明
    信号决定 solo/scout/fanout/pipeline/tree/tournament，并校验重叠目标、
-   重叠写集与预算份额。启发式待真实任务校准，不声称最优。
+   重叠写集与预算份额。启发式待真实任务校准。
 5. **验证按证据定价**。direct 必须有可执行验收；rubric-only 升 standard。
    客观验收失败不调用无权豁免的 checker，直接返工并消耗轮次。
    `NO_CHANGE` 是合法结果，不逼文件 churn。
@@ -39,7 +39,7 @@ direct+rubric 还存在无验证直通漏洞。
 8. **探索证据改变计划**。`unknowns` 非空或 explorer 输出 `PLAN_CHANGE:`
    时，转执行前 confirm/revise executor；否则不付 replan 固定税。
 9. **typed spec/handoff**。`QuadUnit.spec/handoff` 保存工作契约与
-   决策/假设/风险/未决问题/证据，父级整合读结构化交接而非计数模板。
+   决策/假设/风险/未决问题/证据，父级整合读结构化交接。
 10. **失败局部化与验绿才合入**。隔离改动验收失败不进共享主线；子失败
     不熔断健康兄弟，父级以 `replaces_unit_id` 换策略重试并退役旧分支；
     未替代失败仍被 F1 拒绝。动态预算份额合计 ≤0.85。

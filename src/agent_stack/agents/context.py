@@ -46,7 +46,7 @@ def tracker(dbs: list[Path] | None = None) -> "ContextTracker":
     为什么必须**调用时**读：这两个数以前只在 import 时读环境变量——面板
     看不见、也就调不动，而"什么算会话过长"是成本与质量的核心取舍。挂在
     面板上之后，网页改完下一轮 act() 生效（与 runner.panel_limits 同一条
-    纪律）。面板读不到就退回环境变量/出厂值，绝不抛——预算判定是热路径。
+    纪律）。面板读不到就退回环境变量/出厂值，不抛——预算判定是热路径。
     """
     window, compress = DEFAULT_WINDOW, DEFAULT_COMPRESS_LIMIT
     try:
@@ -205,7 +205,7 @@ def transcript(session_id: str, dbs: list[Path] | None = None, *,
     `topic` 则回退读系统自己的转录账本 `<topics>/<topic>/transcripts/*.jsonl`
     中该 `session_id` 的轮次，不再让交接摘要拿不到非 Hermes 的对话事实。
 
-    截断策略：取**最后** `limit` 条而不是最前。交接要的是"干到哪了"，
+    截断策略：取**最后** `limit` 条，不取最前。交接要的是"干到哪了"，
     最早的寒暄与角色提示词对下一个 agent 没有价值。
     超 `max_chars` 时从头部丢整条，不切半条——切一半的 JSON 比没有更糟。
     """
@@ -216,7 +216,7 @@ def transcript(session_id: str, dbs: list[Path] | None = None, *,
     for db in dbs:
         try:
             con = sqlite3.connect(f"file:{db}?mode=ro", uri=True)
-        except sqlite3.Error:  # noqa: swallow（这个会话库打不开（被锁或损坏）就换下一个：拼不出上下文时返回空串，绝不编一段历史）
+        except sqlite3.Error:  # noqa: swallow（这个会话库打不开（被锁或损坏）就换下一个：拼不出上下文时返回空串，不编一段历史）
             continue
         try:
             rows = con.execute(
@@ -235,7 +235,7 @@ def transcript(session_id: str, dbs: list[Path] | None = None, *,
     if not rows:
         return ""
     # rows 是 timestamp desc（最新在前）。从最新整条往回选，超预算
-    # 丢的是最旧整条，绝不像旧实现那样 reverse 后从头累加、把最新
+    # 丢的是最旧整条，不像旧实现那样 reverse 后从头累加、把最新
     # 进展截掉。最新一条本身超限时保留其尾部（结论通常在尾部）并
     # 留截断标记，不返空串让交接误以为没有历史。
     if max_chars <= 0:
@@ -354,7 +354,7 @@ def record_turn_meter(*, session_id: str, topic: str,
                       output_tokens: int | None = None) -> None:
     """把本轮观测到的上下文占用/压缩遥测记到 `<topic>/session_meter.json`。
 
-    旁路观测账本：任何读写失败都只丢一次观测，绝不抛进会话主链路。
+    旁路观测账本：任何读写失败都只丢一次观测，不抛进会话主链路。
     """
     if not session_id or not topic:
         return

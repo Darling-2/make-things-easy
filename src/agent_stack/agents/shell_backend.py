@@ -21,7 +21,7 @@ Quad 控制面里有两类调用原本直连模型网关（``gateways.model.comp
 
 单家族说明：这些调用与生产者同一 CLI agent family 时，
 ``flow/quad_runner._available_model_families`` 只返回该 family，
-``_check`` 走既有单家族降级（``family_degraded`` + 阈值 0.75），不伪装跨家族。
+``_check`` 走既有单家族降级（``family_degraded`` + 阈值 0.75），不标为跨家族。
 """
 from __future__ import annotations
 
@@ -216,7 +216,7 @@ def gate_judge(material: str, *, gate: str = "execute", producer_model: str = ""
                           timeout=timeout, **kw)
     # CLI 路径不能静默吞掉独立性参数：调用方明确要求 require_independent
     # 时，本机 CLI checker 若与生产者同家族/在被排除家族内/家族不明，
-    # fail-closed 判 infra，不伪装成独立裁判（网关路径由 GATE.judge 自己
+    # fail-closed 判 infra，不当作独立裁判（网关路径由 GATE.judge 自己
     # 校验 avoid_family/exclude_family_extra）。
     if bool(kw.get("require_independent")):
         fam, producer_fam, excluded, conflict = \
@@ -232,7 +232,7 @@ def gate_judge(material: str, *, gate: str = "execute", producer_model: str = ""
         # 最后兜底（不假绿）：CLI checker 三次重问仍散文非 JSON → 换回非 CLI 的
         # 网关 checker 再判一次（与未配本机 CLI 时同一条 GATE.judge 路径，仍是
         # 控制面独立判，不是把散文当 accept）。结果里留下兜底标记与 CLI 失败
-        # 原因；连网关也判不了时由 GATE.judge 自己给 error/infra，绝不假绿。
+        # 原因；连网关也判不了时由 GATE.judge 自己给 error/infra，不假绿。
         return _gate_judge_via_gateway(
             material, gate=gate, producer_model=producer_model,
             evidence=evidence, goal=goal, history=history, memory=memory,

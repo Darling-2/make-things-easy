@@ -598,7 +598,7 @@ class DesktopReleasePrivacyTests(unittest.TestCase):
         package = json.loads((DESKTOP / "package.json").read_text(encoding="utf-8"))
         self.assertEqual(package["name"], "mte-desktop")
         self.assertEqual(package["productName"], "Make Things Easy")
-        self.assertEqual(package["version"], "6.87.0")
+        self.assertEqual(package["version"], "6.88.0")
         self.assertEqual(package["main"], "main.js")
         self.assertIn("pack:release", package["scripts"])
         self.assertIn("--archive", package["scripts"]["pack:release"])

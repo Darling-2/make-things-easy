@@ -226,7 +226,7 @@ def _panel(votes: list, topology: str, *, weighted: bool = False,
                              else valid)
     if not valid:
         # 全 infra / 无票：面板没判成。归 infra 让调用方走重试/降级，
-        # 绝不归 pass，也不伪装成 reject 让生产者白返工。
+        # 不归 pass，也不伪装成 reject 让生产者白返工。
         return PanelVerdict(conclusion="infra", topology=topology,
                             defects=defects, votes=list(votes),
                             valid_votes=0, infra_votes=infra,

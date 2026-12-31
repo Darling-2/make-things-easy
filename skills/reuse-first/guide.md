@@ -39,7 +39,7 @@ python3 ~/agent-stack/scripts/reuse-search.py "关键词1 关键词2"
 ```
 
 它按由近及远扫五个地方：已装 skill → 本项目 → 相邻项目 → Hermes 自带 → autonomous。
-关键词给**功能**而不是技术：「pdf 合并」比「pypdf」好，因为你还没决定用什么。
+关键词写**功能**，不写技术：「pdf 合并」比「pypdf」好，因为你还没决定用什么。
 
 ### 2. 往外找（本机没有才做）
 

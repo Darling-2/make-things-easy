@@ -5,7 +5,7 @@
 设计借两处成熟实现，stdlib 重写，无代码复制：
 
 * OpenAI Agents SDK（MIT）的 handoff ``input_filter``：交接时不把全量
-  历史原样塞给接收方，而是经一层显式过滤决定接收方看见什么。
+  历史原样塞给接收方，改经一层显式过滤决定接收方看见什么。
   本模块把这层过滤做成纯函数 + 保留策略，裁剪了什么必须在结果里
   列明，**不静默丢**——接收方（和审计）要知道自己没看见什么。
 * stablyai/orca（MIT）的 ``worker_done`` 语义：完成消息必须同时带
@@ -25,7 +25,7 @@
 
 落权不变：handoff 在本项目不是模型自由转移的工具。谁交接、交给谁、
 预算多少由控制面决定；本模块只保证交接内容形状合法、裁剪可审计、
-完成信号可去重。接收方拿到裁剪后上下文不等于任务完成，仍过
+完成信号可去重。接收方拿到裁剪后上下文不说明任务完成，仍过
 确定性验证与 checker。
 
 接线（第四批已落地）：``flow/quad_handoff.build_handoff`` 附加
@@ -161,7 +161,7 @@ def validate_payload(payload: HandoffPayload) -> list[str]:
         errors.append(f"outcome 不合法：{payload.outcome!r}"
                       f"（合法值 {OUTCOMES}）")
     # 双 ID 要么都给（完成信号）要么都不给（普通交接）；只给一个是
-    # 半成品信号，必须报错而不是当普通交接放行。
+    # 半成品信号，必须报错，不能当普通交接放行。
     has_task = bool(str(payload.task_id or "").strip())
     has_dispatch = bool(str(payload.dispatch_id or "").strip())
     if has_task or has_dispatch:
@@ -191,7 +191,7 @@ class WorkerDoneLedger:
     """worker_done 恰好一次账本（纯内存，落盘由调用方负责）。
 
     ``claim`` 首次返回 True，同一双 ID 重复投递返回 False——
-    调用方据此跳过重复处理，而不是重复合并/重复记账。
+    调用方据此跳过重复处理，避免重复合并/重复记账。
     """
 
     def __init__(self, seen=()):

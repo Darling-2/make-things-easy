@@ -35,7 +35,7 @@
   出口密钥）。overlay/闭包路径 canonicalize：symlink→`/`、writable
   symlink、HOME 本身、密钥分区全部拒绝。
 - 状态账：坏 meta/workstreams/outbox 行抛 `CorruptStoreError` +
-  隔离副本 + 原件保留，绝不静默覆盖；`_locked` 无变化不写回。
+  隔离副本 + 原件保留、不覆盖；`_locked` 无变化不写回。
   审批包单向状态机：已执行不可复活、重复 decide 报错、批准
   7 天过期转 `expired`、`decided_by` 落账、id 路径穿越堵死。
 - dashboard Host 白名单门（无 token 时 rebinding 也被挡）、gateway
@@ -47,7 +47,7 @@
 
 - 预算预留租约：票据带 id + owner pid + TTL，进程被杀后过期租约
   自动回收并按估算入账（不能靠反复崩溃绕上限），重复结算幂等。
-  LLM/checker 结算带实际 usage，拿不到按估算全额入账绝不记 0。
+  LLM/checker 结算带实际 usage，拿不到按估算全额入账（不记 0）。
   上限 0/缺失/NaN 回退 limits 永不不限量；跨 Topic 全局日账熔断
   （缺省 6000 calls / 2000 万 tokens 每日，limits 可配
   `global_daily_*`）；结算超限不再吞成功 verdict。
@@ -139,4 +139,4 @@
 - 并发/崩溃测试为同进程多线程 + journal 状态模拟，未做多进程
   并发与真实 kill -9 中途注入；Pi 实机未验证。
 - CI 三平台结果以 PR #5 为准；本地 VM 有已知 bwrap proc 环境
-  基线失败，不宣称本地全绿。
+  基线失败，本地结果不计全绿。

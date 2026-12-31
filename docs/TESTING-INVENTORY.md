@@ -114,7 +114,7 @@ python3 scripts/coverage-gate.py --update-baseline --from-json coverage.json
   （ubuntu-latest / Python 3.12，`pip install coverage pyyaml`），跑
   `python scripts/coverage-gate.py` 并上传报告 artifact；采集中该 job 只跑一份
   全量回归，不拖慢既有 5 路矩阵（矩阵各腿不装、不采样）。
-- **诚实边界**：只测行覆盖、以 `src/agent_stack` 为范围；采样依赖测试子进程继承
+- **适用范围**：只测行覆盖、以 `src/agent_stack` 为范围；采样依赖测试子进程继承
   环境变量（显式清 env 的测试采不到）；初始基线 80.0% 为本机 macOS 实测的保守整数
   下界（CI ubuntu 首次采集若有平台差异，用 artifact 里的 `coverage.json` 执行
   `--update-baseline --from-json` 刷新，默认拒绝下调）；基线与 CI job 首次跑通前
@@ -135,7 +135,7 @@ python3 scripts/coverage-gate.py --update-baseline --from-json coverage.json
   `host_statistics`/`sysctl`/`proc_pid_rusage`（macOS）与 `GlobalMemoryStatusEx`/`GetSystemTimes`（Windows），
   无原生等价物（如 Windows 无 loadavg）如实返回 `None`；入口在 Linux/macOS 用 `bin/agent-stack`，
   Windows 用 `bin\agent-stack.cmd` / `.ps1`（`bin/agent-stack.py` 跨平台 launcher）。
-- **诚实边界**：macOS Seatbelt 无原生 overlay 挂载，overlay 会话显式只读降级并记
+- **适用范围**：macOS Seatbelt 无原生 overlay 挂载，overlay 会话显式只读降级并记
   `sandbox.overlay.degraded`（`AGENT_STACK_REQUIRE_OVERLAY_DISCARD=1` 可改硬失败）；Windows AppContainer
   的 overlay 用每会话临时副本 + 静态路径改写（动态拼路径不保证被重定向）；`priv-exec` 特权 helper 仅 Linux，
   其他平台显式 `PrivilegeUnavailable` fail-closed；Windows 进程树用 `taskkill /T` + 启动令牌身份校验。
@@ -157,4 +157,4 @@ python3 scripts/coverage-gate.py --update-baseline --from-json coverage.json
 旧的 `LINUX_ONLY` / `POSIX_MODULE_MISSING` / `PLATFORM_SKIP` / `PORTABLE_TESTS` 文件级跳过已移除：
 测试必须跨平台可跑（平台专属机制段落用 `unittest.skipUnless(平台)` 在文件内显式限定，并由该平台
 CI 真机执行；例如 Windows-only 的 `LockFileEx`/Task Scheduler 真机段、macOS-only 的 Seatbelt 真机段）。
-测试内部 skip 不等于"该平台已验证"——以对应平台 CI 或本机真实执行输出为准。
+测试内部 skip 表示该平台未验证；以对应平台 CI 或本机真实执行输出为准。

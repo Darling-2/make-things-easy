@@ -140,7 +140,7 @@ finally:
     CK._policy.available = _real_avail
 
 check("优先选 ok 的", p1["model"] == "ok/model", p1["model"])
-check("绝不低于 no_key/gone",
+check("不低于 no_key/gone",
       p1["model"] not in ("dead/model", "gone/model"))
 check("整池只剩 busy 时降级用它（不停摆）", p2["model"] == "busy/model", p2["model"])
 check("全是死条目 → 明确返回无候选", p3["model"] == "" and p3["degraded"] is True)

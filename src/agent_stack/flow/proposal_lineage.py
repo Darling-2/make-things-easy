@@ -13,7 +13,7 @@ Darwin Gödel Machine 的教训（2026-11 业界调研）：自我改进系统�
 
 幂等：同一 (id, topic) 的 selected、同一 topic 的 outcome 各只落一次
 （追加前全扫，账本小，毫秒级）。所有失败都降级为"少一行账"——血统账
-是审计增强，不是流程依赖，绝不挡立项/关闭主流程。
+是审计增强，不是流程依赖，不挡立项/关闭主流程。
 """
 from __future__ import annotations
 

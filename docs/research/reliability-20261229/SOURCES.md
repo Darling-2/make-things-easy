@@ -29,7 +29,7 @@
   - 原子提交（atomic commit）意味着一个事务内全部修改**要么全生效、要么全不生效**，即使被操作系统崩溃或掉电打断。
   - SQLite rollback journal 模式在修改数据库文件前先把原页内容写入 journal，并在关键步骤执行 flush/fsync；journal 完整落盘前不改数据库文件，恢复时用 hot journal 回滚。
   - 文档明确指出 fsync/flush 在部分平台/版本可能不可靠；应用必须认识到持久化依赖底层文件系统与硬件的真实语义。
-- 对本报告的作用：直接支撑 `_cas_many` 多文件批量写需要“事务标记 + 可重放恢复”的设计（原型 `changes.patch` 即采用 marker + 幂等回滚）；也说明单文件 `atomic_text` 的 fsync+replace+fsync_dir 只是单文件一致性，不等于跨文件原子性。
+- 对本报告的作用：直接支撑 `_cas_many` 多文件批量写需要“事务标记 + 可重放恢复”的设计（原型 `changes.patch` 即采用 marker + 幂等回滚）；也说明单文件 `atomic_text` 的 fsync+replace+fsync_dir 只是单文件一致性，达不到跨文件原子性。
 
 ### S3 ★ fsync(2) — Linux manual page
 - URL：https://man7.org/linux/man-pages/man2/fsync.2.html
@@ -83,7 +83,7 @@
   - 问题：业务数据库更新与消息发送需要原子完成；不用 2PC 时，事务提交前发消息可能回滚，提交后发消息可能崩溃丢消息。
   - 解决：在**同一数据库事务**中把待发消息写入 outbox 表，由独立 Message Relay 读取并发送。
   - 文档明确指出 relay **可能重复发布**（发布后、记录完成前崩溃）；因此消费者必须幂等（如按消息 ID 去重）。
-- 对本报告的作用：对应本仓 `store/delivery_outbox.py` + `flow/delivery_dispatch.py` 的 outbox/relay 结构；说明 `duplicate_risk`、`idempotency_key` 与外部按 id 去重不是可选装饰，而是 outbox 语义的必要部分；同时指出本仓 outbox 与 Unit 状态文件不在同一事务，需靠“先持久化再投递/重试对账”补偿。
+- 对本报告的作用：对应本仓 `store/delivery_outbox.py` + `flow/delivery_dispatch.py` 的 outbox/relay 结构；说明 `duplicate_risk`、`idempotency_key` 与外部按 id 去重是 outbox 语义的必要部分，不是可选装饰；同时指出本仓 outbox 与 Unit 状态文件不在同一事务，需靠“先持久化再投递/重试对账”补偿。
 
 ### S9 ★ Idempotent requests — Stripe API Reference
 - URL：https://docs.stripe.com/api/idempotent_requests
@@ -101,7 +101,7 @@
   - 超时、重试、退避与 jitter 是防止瞬时故障放大为全局故障的三类工具；重试会增加被调用方负载，过载时可能加剧故障并延迟恢复。
   - 推荐 capped exponential backoff、限制重试次数、单层重试、token bucket 限流；jitter 用于打散同时重试，避免 correlation 导致的重试风暴。
   - 带副作用且非幂等的 API 不应盲目重试；应设计成幂等或提供 token 机制。
-- 对本报告的作用：对应 `delivery_outbox._mark_attempt` 的指数退避 + `max_attempts` + dead 终止；指出当前退避没有 jitter、且 `claim` 使用 `time.time()` wall clock，应在报告中标记为可改进点，而非“范式完整”。
+- 对本报告的作用：对应 `delivery_outbox._mark_attempt` 的指数退避 + `max_attempts` + dead 终止；指出当前退避没有 jitter、且 `claim` 使用 `time.time()` wall clock，应在报告中标记为可改进点，不能写成“范式完整”。
 
 ---
 
@@ -130,7 +130,7 @@
   - 混沌工程是通过受控实验建立系统承受湍流条件信心的学科。
   - 实验四步：定义可度量的 **steady state**；假设控制组与实验组都保持 steady state；注入真实世界变量（服务器崩溃、硬盘故障、网络断开等）；通过对比寻找反例。
   - 高级原则包括围绕 steady state 建假设、优先真实事件、生产环境优先、持续自动化、最小化爆炸半径。
-- 对本报告的作用：本报告在独立 `/tmp` 副本中注入“进程 kill -9 / OSError / 环境变量”并用不变量（全进或全不进、CAS 冲突、状态合法性）而非“没抛异常”作 steady state，符合该实验结构；同时明确未做生产环境注入，爆炸半径限制在临时目录与副本。
+- 对本报告的作用：本报告在独立 `/tmp` 副本中注入“进程 kill -9 / OSError / 环境变量”并用不变量（全进或全不进、CAS 冲突、状态合法性）作 steady state，不用“没抛异常”，符合该实验结构；同时明确未做生产环境注入，爆炸半径限制在临时目录与副本。
 
 ---
 

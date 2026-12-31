@@ -96,7 +96,7 @@ SWE-bench 评测偏差声明（进 EXPERIMENT-DESIGN 的原文口径，docstring
 tau2-bench 只交付 loader（集成缓行）
 --------------------------------------------------------------
   对话工具向任务需要 LLM 用户模拟器才能成跑，本工位只实现数据面：load_tau2_domain()
-  读 tasks.json+policy（缺数据时抛 DatasetNotAvailable，绝不静默），适配进统一 schema
+  读 tasks.json+policy（缺数据时抛 DatasetNotAvailable，不静默），适配进统一 schema
   的 select 不提供（cmd_select 显式报错）。
 
 难度分层（诚实声明）

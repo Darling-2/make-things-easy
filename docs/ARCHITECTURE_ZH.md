@@ -51,7 +51,7 @@ Object（纯 ctypes）。`auto` 在三平台都要求各自原生沙箱，后端
 即 `SandboxUnavailable` fail-closed（不返回 off、不静默裸跑）；`required`
 任何平台都要求；`off` 才是显式关闭并留痕（日志与转录记 `sandbox=off`）。
 `wrap*` 的 note 由 `runtime.sandbox.is_isolated_note()` 统一判断是否已隔离；
-降级/未隔离路径必须带明确 note 与 `sandbox.*.degraded` 事件。诚实边界：
+降级/未隔离路径必须带明确 note 与 `sandbox.*.degraded` 事件。边界：
 macOS overlay 会话无原生 overlay 挂载时显式只读降级并记事件
 （`AGENT_STACK_REQUIRE_OVERLAY_DISCARD=1` 改为硬失败）；`priv-exec` 特权层
 仅 Linux。完整契约见 [RUNTIME-ADAPTER.md](RUNTIME-ADAPTER.md)。
@@ -155,7 +155,7 @@ Quad 单元的主路径是 `INIT → MICRO_PLANNING → EXPLORING → AGGREGATIN
   跑完拿到真实峰值后自动扩，不拿默认 MB 冒充。
 - **真实硬件额度**：设备比设计上限宽裕时按设计上限；更紧时只拿
   “MemAvailable - 300MB 保留线”的 75%，给其他程序/OS 留余量
-  （可用 2GB → 系统最多约 1.3GB，而不是硬塞 4GB）。
+  （可用 2GB → 系统最多约 1.3GB）。
 - 当前活跃会话已占满 → 不新增；`MemAvailable ≤ 300MB`、API 饱和、
   CPU ≥ 90% 且已有活跃会话 → 不新增，已有会话继续；只有零活跃时才允许起
   1 路探活。
@@ -232,14 +232,13 @@ preload 窄 IPC 代理调用同一组 `/api/console/*` 只读数据层与既有�
 
 ## 可观测性：诊断页与深度追踪
 
-控制台第 06 页「诊断」回答的不是"现在在跑什么"（那是总览与运行逻辑），
-而是**"账本、转录、依赖树、交付包与准入是否还自洽，凭什么是这个结论"**。
+控制台第 06 页「诊断」回答的是**「账本、转录、依赖树、交付包与准入是否还自洽，凭什么是这个结论」**；「现在在跑什么」由总览与运行逻辑回答。
 
 - 数据层：`src/agent_stack/apps/diagnostics.py`（只读）；控制台入口
   `apps/console.diagnostics()`；HTTP `GET /api/console/diagnostics`。
 - 每项检查固定返回 `{id, area, title, level, summary, evidence[], paths[],
   topics[], remedy, source}`。`level` 只有四态：`ok / warn / error / unknown`。
-  **unknown = 判不了，不等于正常**；`warn/error` 必须带 `remedy`（数据层自查）。
+  **unknown = 判不了**，与 ok/warn/error 并列；`warn/error` 必须带 `remedy`（数据层自查）。
 - 九组检查：推进器（判定/租约/心跳/部署新鲜度）、服务、账本（meta/events/
   workstreams/sessions/孤儿目录/`.tmp` 残留/长时间无更新/本地备份）、依赖树（未知依赖、
   显式环、`depends_on + 父等子`合并图的隐式死锁、缺失父子、不可达 Unit）、
@@ -374,7 +373,7 @@ preload 窄 IPC 代理调用同一组 `/api/console/*` 只读数据层与既有�
   事件归一化为 `output/question/escalation/blocked/worker_done`，游标持久化
   （重复投递只计 duplicate）；`worker_done` 只是证据（`counts_as_delivery=False`），
   仍须我方 `verify_commands` / C/E 检查 / 验绿合并；question/escalation 建
-  阻塞 decision gate（**绝不自动 approve**）；存活语义只有 proven exit
+  阻塞 decision gate（**不自动 approve**）；存活语义只有 proven exit
   （Orca 明确终态或 worker_done）才释放槽位，长静默/读不到 = `unknown` 不释放；
   Orca 观测与我方状态不一致只记 divergence，不改写 Quad 状态。桥是可选执行
   路径（默认不启用），Orca 自身模型 coordinator 不参与拆分/规则决策。
@@ -415,7 +414,7 @@ preload 窄 IPC 代理调用同一组 `/api/console/*` 只读数据层与既有�
   若干条，消息一条不删），回不到阈值内才调摘要器；85% 卫生线即使冷却中也必须
   修剪。摘要保留头部系统提示 + 结构化摘要 + 受保护尾部（默认 20 条，工具调用
   与结果成对；尾部超窗口 40% 时收缩）；摘要预算 `clamp(window×5%, 2000, 10000)`；
-  摘要模型窗口小于主模型 / 窗口 < 4000 跳过。摘要失败/超时/空回复**绝不丢消息**
+  摘要模型窗口小于主模型 / 窗口 < 4000 跳过。摘要失败/超时/空回复都**保留原消息**
   （返回修剪后的消息）并按 (endpoint, model) 持久化冷却阶梯 60→300→900s；成功后
   清零。压缩后相邻同角色非 tool 消息合并，摘要不制造连续 user。主调用
   `input_tokens/output_tokens` 口径不变，摘要用量单列在 `meta.session_compress`。
@@ -425,7 +424,7 @@ preload 窄 IPC 代理调用同一组 `/api/console/*` 只读数据层与既有�
   拒绝 `checker == author`，结论绑定草稿指纹）→ 版本发布（`publish`，要求审查
   通过且指纹未变；旧版先存入 `.archive/<name>/` 并写 `PROVENANCE.json`）→ 回滚
   （`rollback`，逐字节还原归档版本，当前版本也先归档所以回滚可撤销）→ 归档
-  （移入 `.archive/`，**绝不自动删**）。`pin`（账本或 frontmatter `pinned: true`）
+  （移入 `.archive/`，不自动删除）。`pin`（账本或 frontmatter `pinned: true`）
   拒绝发布/回滚/归档。策展 `curate` 只对 stale 技能生成归档提案，执行
   `apply_archive` 必须经非提议者独立审查且指纹未变。事件账只追加
   （`<root>/.curator/ledger.jsonl`）；坏技能文件在 `scan` 里隔离进 `errors`；
@@ -529,7 +528,7 @@ preload 窄 IPC 代理调用同一组 `/api/console/*` 只读数据层与既有�
   项目工作区内选最多 4 个文本产物摘录前部（路径限制在工作区内、拒绝符号链接、
   文本大小上限、跳过 vendor/缓存/内部报告），非文本产物列路径+大小；结果注入
   `quad_runner_final._final_material` 的「主交付物正文摘录」章节，让 F1 直接核对
-  真实产物是否偏题、空泛或与合同矛盾，而不是只信生产者自述。
+  真实产物是否偏题、空泛或与合同矛盾，不依赖生产者自述。
 
 ## 附：独立测试与拼接
 
@@ -822,7 +821,7 @@ preload 窄 IPC 代理调用同一组 `/api/console/*` 只读数据层与既有�
 | `test_swarm_guardrail_adjudicate_batch.py` | 裁决批量面 |
 | `test_system_manager.py` | 系统 Manager 有界策略 |
 | `test_time_budget.py` | 时间预算进提示词 |
-| `test_token_budget.py` | token 预算单一事实源、EMPTY/TRUNCATED 区分、有界升/降档重试、驱动空响应不伪装 |
+| `test_token_budget.py` | token 预算单一事实源、EMPTY/TRUNCATED 区分、有界升/降档重试、驱动空响应如实上报 |
 | `test_platform_resources.py` | Windows/Linux/macOS 资源遥测、unknown 保守降级与统一槽位 |
 | `test_topic_tag_callback.py` | TopicTag 回执字段往返 |
 | `test_task_brief_delivery.py` | 任务书确定性构建/落盘幂等、交付标准评分卡（sha 篡改/缺节/未评估）、F1 确定性打回不烧模型、结果卡与交付包、CLI brief/result |

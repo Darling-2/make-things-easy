@@ -59,7 +59,7 @@ def _nproc_limit() -> int:
 def _desired_limits():
     import resource
     # 内存 2GB、CPU 600s、文件 512MB、进程数 4096（可按 UID 线程数调整）：
-    # 防 fork bomb/吃满；core=0：core dump 可能含密钥，绝不落盘；
+    # 防 fork bomb/吃满；core=0：core dump 可能含密钥，不落盘；
     # NOFILE 1024：防 fd 耗尽拖垮同机其它服务（子进程自己开的 fd 不该无上限）。
     return ((resource.RLIMIT_AS, 2 << 30),
             (resource.RLIMIT_CPU, 600),

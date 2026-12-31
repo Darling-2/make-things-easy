@@ -12,7 +12,7 @@ gen_ai span dict、JSONL、OTLP/HTTP JSON payload，纯 stdlib，账本仍是
   BatchSpanProcessor（批处理）+ OTLP/HTTP exporter。
 * 缺 SDK 时**行为不变**：不发送、不报错崩溃，返回 ``degraded`` 结果，
   调用方继续用 otel_export 的 JSONL/payload 导出。
-* endpoint 未配置时**绝不发送**（默认不上报任何外部后端）：返回
+* endpoint 未配置时**不发送**（默认不上报任何外部后端）：返回
   ``skipped/no_endpoint``，连 SDK 都不 import。
 * 发送失败有界重试（``max_retries`` 次 force_flush），最终失败不抛
   异常、不阻塞主流程，失败原因进返回结果并经 obslog 留痕计数。

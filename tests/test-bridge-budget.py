@@ -335,7 +335,7 @@ with patch.dict(sys.modules, modules), patch.object(subprocess, "Popen", forbidd
               and read_json(archived)["state"] == "submitted"
               and read_json(tdir / "ledger.json")["tasks"]["job"]["state"] == "submitted")
         event = read_json(tdir / "test-events.json")
-        check("只写 submitted 事件，绝不写 task.verified",
+        check("只写 submitted 事件，不写 task.verified",
               event["event"] == "task.state" and event["state"] == "submitted"
               and event["submitted_topic"] == read_json(archived)["submitted_topic"])
         check("源 topic 的 human 标签不会被继承",

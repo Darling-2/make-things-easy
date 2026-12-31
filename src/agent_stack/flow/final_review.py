@@ -17,7 +17,7 @@
 而实测形态是新增函数与已有模块重名，它查不了。给它 `file/web/search`
 （不含 terminal）就够核对事实，又不会让它去改东西。
 
-**打回给谁**：终审发现问题时，回给**汇总者**而不是各个工作流。
+**打回给谁**：终审发现问题时，回给**汇总者**，不直接回各个工作流。
 理由是终审看到的是整体，它判断不了"这个矛盾是哪个部分引入的"；
 让汇总者去定位并修，比让终审猜一个 workstream id 准确。
 汇总者修不了才会走 `rework` 清单回到具体工作流。
@@ -25,7 +25,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field, replace as _replace
+from dataclasses import dataclass, field, is_dataclass, replace as _replace
 from pathlib import Path
 
 from agent_stack.contracts import ReviewGate, Verdict, VerdictKind
@@ -47,7 +47,7 @@ class FinalResult:
     stopped: bool = False
     #: 会话**跑了、答了，但答的不是裁决**（`raw` 非空 + 没解析出 verdict）。
     #: 这段坏回答此刻正躺在那条会话的历史里，下一轮续它就是照着抄一遍。
-    #: 判"要不要换会话"用这一格，而不是按 `reasons` 的中文措辞猜：措辞一改
+    #: 判"要不要换会话"用这一格，不按 `reasons` 的中文措辞猜：措辞一改
     #: 账就记错（这在汇总者那条路上已经踩过一次）。
     unparseable: bool = False
     #: 评审两次都不达深度下限（V5-D3）：不合格的是评审者——不烧轮次、
@@ -104,7 +104,7 @@ def _delivery_contract_section(delivery: dict) -> str:
     if proj:
         lines.append(f"- 项目：{proj.get('name')} @ {proj.get('root')}")
     if delivery.get("open_ended"):
-        lines.append("- 开放性目标：需要判断是否真的达成现实结果，而不是只写了文件")
+        lines.append("- 开放性目标：需要判断是否真的达成现实结果，不只检查是否写了文件")
     if delivery.get("requires_sources"):
         lines.append("- 发现切片：需要项目身份卡 + 多来源外部基线 + 汇总")
     for r in reqs:
@@ -145,7 +145,7 @@ def build_material(*, topic: str, goal: str, workspace: Path,
 
     V5-D3 升级：加入 **git diff 结构化摘要**。原来终审只拿到"改了哪些文件"
     的清单，每个文件的内容要自己用 file 工具去读——实测 611 个会话中位
-    2 次工具调用，大部分预算花在"发现改了什么"而不是"分析改得好不好"。
+    2 次工具调用，大部分预算花在"发现改了什么"，留给"分析改得好不好"的很少。
     现在把 diff 直接给终审，让它把预算花在分析上。
     """
     parts = [
@@ -320,6 +320,42 @@ def _first_verdict_gate(v, raw: str, fams: list[str], floor: int, log):
     return None
 
 
+def _task_with_lens(task, suffix: str):
+    """返回 material 追加镜头段的任务副本（dataclass 走 replace，其余浅拷贝）。"""
+    material = str(getattr(task, "material", "") or "") + str(suffix or "")
+    if is_dataclass(task) and not isinstance(task, type):
+        return _replace(task, material=material)
+    import copy
+    cloned = copy.copy(task)
+    try:
+        cloned.material = material
+    except Exception:  # noqa: BLE001 # noqa: swallow（不可写副本时退回原任务，不阻断）
+        return task
+    return cloned
+
+
+def _intent_lens_suffix() -> str:
+    """第二裁判的独立镜头（与第一位裁判的代码/证据视角去相关）。
+
+    Cursor 多 agent 的 review lenses 经验：没有任何单一镜头能覆盖全部问题，
+    但去相关的镜头可以叠加。第一位裁判看完整材料（diff/验收/卫生），
+    第二位刻意只从「意图对齐与用户价值」发问，降低两位同质化的误判/漏判。
+    """
+    return (
+        "\n\n## 第二裁判独立镜头（意图与用户价值 · 与第一位裁判去相关）\n"
+        "第一位裁判已按完整材料（diff、验收证据、卫生扫描）审过一轮。"
+        "你作为第二位**独立**裁判，把判断集中在这三个问题（不必重复第一位裁判"
+        "可能已报的代码细节）：\n"
+        "1. 是否真正达成用户目标与任务书交付物：有没有偏题、主次颠倒、"
+        "把内部机制/免责说明当成主体，漏掉用户显式要求；\n"
+        "2. 质量/受众/体验类要求（若有 rubric）是否有**可复核的证据**"
+        "（不能只有格式/存在性）；\n"
+        "3. 声称「已验证/已完成」的地方是否有证据；未验证项与已知限制是否诚实披露。\n"
+        "只按你从该镜头看到的问题下判；没有发现问题就 pass，"
+        "不要把第一位裁判的结论当依据。\n"
+    )
+
+
 def _second_judge(checker, task, *, store, log, v, rep: str,
                   fams: list[str], floor: int):
     """开放性大型任务的第二独立裁判：返回 (v, early)；early 非 None 直接返回。"""
@@ -343,8 +379,9 @@ def _second_judge(checker, task, *, store, log, v, rep: str,
             note="终审面板候选不足，未放行", unparseable=True)
     log(f"  · 终审第二裁判={pick2['model']}"
         f"（家族={pick2['family']} rank={pick2['score']:.0f}）")
+    lens_task = _task_with_lens(task, _intent_lens_suffix())
     v2, raw2, exc = _inspect_final(
-        checker, task, store=store, log=log, model=pick2["model"],
+        checker, lens_task, store=store, log=log, model=pick2["model"],
         producer_model=rep, fresh_reason="终审第二独立裁判（开放性任务面板）")
     if exc is not None:
         log(f"  ! 终审第二裁判调用失败：{type(exc).__name__}: {exc}")
@@ -402,7 +439,7 @@ def run(*, topic: str, goal: str, workspace: Path, report: str = "",
     这一轮它不再被选中。为什么换会话不够：换会话换的是记忆，不换的是**答题
     那个人**——他把同一份提示词回成 `<audio …>` 一次，就会在新会话里回第二次
     （实测 2026-11-04 12:31 / 15:05 / 15:55 三轮同一个模型同一段标签）。
-    按家族排而不是按名字排：同家族的端点共用一套服务栈，换名不换病，
+    按家族排、不按名字排：同家族的端点共用一套服务栈，换名不换病，
     粒度也与下面的生产者家族排除一致。
 
     `producer_model` / `producer_models`：这一批产物的生产者（模型名）。
@@ -538,8 +575,9 @@ def _f1_panel_member(*, i: int, checker, task, store, log, rep: str,
             raw=raw, note="F1 面板候选不足，未放行",
             unparseable=True), None, 0
     try:
+        lens_task = _task_with_lens(task, _intent_lens_suffix())
         vi, raw_i = checker.inspect(
-            task, store=store, log=log, model=pick["model"],
+            lens_task, store=store, log=log, model=pick["model"],
             producer_model=rep,
             fresh_reason=f"F1 面板第 {i + 1} 位终审员")
     except Exception as exc:  # noqa: BLE001

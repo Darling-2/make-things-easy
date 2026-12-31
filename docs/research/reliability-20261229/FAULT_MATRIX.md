@@ -6,7 +6,7 @@
 > **审阅说明（2026-12-29，接续原外部调研草稿）**
 > 1. 原稿基线为 `f778345`，且引用不存在的 `test_fault_injection_reliability.py` 与 `A1.2/B1.1/D3.1/E1.1/G1.2` 等判定编号；本次按当前 HEAD 复核，把这些无法核验的“已验证”改为真实证据等级（本次实跑／现有单测／读码确认／未验证）。
 > 2. `flow/workspace.py` 行号因当前 HEAD 改动整体后移：`project_write_lock:210`、`commit_lock:272`、`repo_lock:300`、`make_worktree:537`、`commit_paths:963`、`merge:985`。
-> 3. L8 修正：`store/transcripts.py:327/_append_transcript` 当前已有 `os.O_APPEND + 文件锁 + fsync(:357)`，并非“无 fsync”；真正缺口仅 Topic 级 `store/topic.py:823::append_event`。
+> 3. L8 修正：`store/transcripts.py:327/_append_transcript` 当前已有 `os.O_APPEND + 文件锁 + fsync(:357)`，不存在“无 fsync”问题；真正缺口仅 Topic 级 `store/topic.py:823::append_event`。
 > 4. 修正 C6、E6 的原判断（见对应行）；所有相对链接均指向同目录真实文件。
 
 ## 0. 这张表怎么读
@@ -22,7 +22,7 @@
 | 判定 | 本次实际证据位置（脚本/单测/读码） |
 | 状态 | ✅ 已实跑／现有测试 ／ ⚠️ 读码或共享机制未单独注入 ／ ❓ 推测未验证 |
 
-**为什么用不变量而不是“没崩”**：本仓库三条不变量（生产与判断分离／程序负责落权／失败不是成功）都是**状态**命题，不是过程命题。`store/quad.py:418` 的 `_cas_many` 注释写着“全成功或全不变”，但原实现只对 Python 异常成立——A1 就是进程强杀导致半提交闭包的实证。
+**为什么用不变量，不用“没崩”**：本仓库三条不变量（生产与判断分离／程序负责落权／失败不是成功）都是**状态**命题，不是过程命题。`store/quad.py:418` 的 `_cas_many` 注释写着“全成功或全不变”，但原实现只对 Python 异常成立——A1 就是进程强杀导致半提交闭包的实证。
 
 **符号约定**：本文件所有 file:line 指向**未打补丁的当前基线** `7b7eeaf...`；本次原型 patch 后的行号见 [changes.patch](changes.patch) 的 diff 上下文。
 
@@ -109,7 +109,7 @@
 
 | # | 注入点 | 注入方式 | 期望不变量 | 基线行为 | 判定 | 状态 |
 |---|---|---|---|---|---|---|
-| F1 | L13 `merge` | 主线与分支改同一文件 → 冲突 | 判失败（不假装合上），主线不留 `MERGE_HEAD`，工作区干净 | ✅ 读码 + `tests/test-worktree-roots.py` 19 项通过（覆盖建 worktree/提交/merge） | `flow/workspace.py:985`、`tests/test-worktree-roots.py` | ✅ 现有测试 + 读码 |
+| F1 | L13 `merge` | 主线与分支改同一文件 → 冲突 | 判失败（不当作已合上），主线不留 `MERGE_HEAD`，工作区干净 | ✅ 读码 + `tests/test-worktree-roots.py` 19 项通过（覆盖建 worktree/提交/merge） | `flow/workspace.py:985`、`tests/test-worktree-roots.py` | ✅ 现有测试 + 读码 |
 | F2 | L13 `make_worktree` | worktree 目录被删，git 注册表还在 | 重建自愈，不永久 rc=128 | ✅ 现有 worktree 测试通过；读码检查 git 返回值/自愈路径 | `flow/workspace.py:537`、`tests/test-worktree-roots.py` | ✅ 现有测试 + 读码 |
 | F3 | L13 `merge` | 同一分支合两次 | 幂等，不产生重复提交 | 读码：merge 前检查是否已合并；未单独构造重复 merge | `flow/workspace.py:985` | ⚠️ 读码确认 |
 | F4 | L13 `commit_paths` | 残留 `.git/index.lock`（提交中途崩溃） | 判失败，文件内容不丢 | 读码：git 返回非零即失败并传播；`repo_lock` 串行避免自撞 index.lock；未单独注入 | `flow/workspace.py:300,963` | ⚠️ 读码确认 |

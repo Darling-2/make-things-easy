@@ -11,7 +11,7 @@ export function mount(ctx, container) {
   let error = null;
   let lastHash = '';
   let localSettings = { ...((ctx.state.info && ctx.state.info.settings) || {}) };
-  // 高级参数分组默认折叠；按稳定的分组名（而非会随 schema 顺序变化的下标）记录，
+  // 高级参数分组默认折叠；按稳定的分组名（不用会随 schema 顺序变化的下标）记录，
   // 轮询重绘 / 配置增删导致分组顺序变化时，用户展开的分组仍能正确保持。
   const openGroups = new Set();
   let activeNav = 'sec-desktop';

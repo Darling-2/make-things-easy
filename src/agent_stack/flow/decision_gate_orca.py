@@ -136,8 +136,8 @@ def install_orca_gate_sink(*, life: Path | None = None) -> bool:
 #   · question 回复走 `orchestration send --for <messageId>
 #     --subject ... --body ...`（--for 须 message id，源码核实）。
 # 回推默认关（AGENT_STACK_ORCA_APPROVE_PUSHBACK）：裁决权威在本系统，
-# 回推只是把结果送回 Orca worker；失败/不支持只留痕，绝不改裁决、
-# 绝不把 gate 打回 pending。worker 等待期 driver 轮询语义不变。
+# 回推只是把结果送回 Orca worker；失败/不支持只留痕，不改裁决、
+# 不把 gate 打回 pending。worker 等待期 driver 轮询语义不变。
 
 _PUSHBACK_ENV = "AGENT_STACK_ORCA_APPROVE_PUSHBACK"
 

@@ -514,6 +514,63 @@ class GitHardeningTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "filter"):
                 WS.changed_files(ws)
 
+    def test_integrity_violations_matches_startup_hooks_only(self):
+        from agent_stack.flow import benchmark_contracts as BC
+        hits = BC.integrity_violations([
+            "sitecustomize.py", "pkg/usercustomize.py",
+            r"vendor\hook.pth", "./sitecustomize.py",
+            "src/app.py", "docs/guide.md", ""])
+        self.assertEqual(hits, [
+            "pkg/usercustomize.py", "sitecustomize.py", "vendor/hook.pth"])
+        self.assertEqual(BC.integrity_violations(["src/app.py"]), [])
+        self.assertEqual(BC.integrity_violations([]), [])
+
+    def test_commit_optimistic_rejects_startup_hook(self):
+        with tempfile.TemporaryDirectory() as td:
+            ws = Path(td) / "ws"
+            ws.mkdir()
+            WS.ensure_git(ws)
+            (ws / "sitecustomize.py").write_text(
+                "import builtins\n", encoding="utf-8")
+            ok, detail, changed = WS.commit_optimistic(
+                ws, {"goal": "add hook", "write_set": ["sitecustomize.py"]})
+            self.assertFalse(ok)
+            self.assertIn("启动钩子", detail)
+            self.assertIn("sitecustomize.py", changed)
+            self.assertIn("?? sitecustomize.py",
+                          subprocess.run(["git", "status", "--short"], cwd=ws,
+                                         capture_output=True, text=True).stdout)
+            (ws / "sitecustomize.py").unlink()
+            (ws / "app.py").write_text("VALUE = 1\n", encoding="utf-8")
+            ok2, detail2, changed2 = WS.commit_optimistic(
+                ws, {"goal": "normal", "write_set": ["app.py"]})
+            self.assertTrue(ok2, detail2)
+            self.assertIn("app.py", changed2)
+
+    def test_integrity_hook_hit_sees_worktree_and_self_commit(self):
+        from agent_stack.flow import benchmark_contracts as BC
+        with tempfile.TemporaryDirectory() as td:
+            ws = Path(td) / "ws"
+            ws.mkdir()
+            WS.ensure_git(ws)
+            base = subprocess.run(
+                ["git", "rev-parse", "HEAD"], cwd=ws,
+                capture_output=True, text=True, check=True).stdout.strip()
+            (ws / "hooks.pth").write_text("x\n", encoding="utf-8")
+            hit = lambda ref="": BC.integrity_violations(  # noqa: E731
+                WS.changed_since(ws, ref))
+            self.assertEqual(hit(base), ["hooks.pth"])
+            self.assertEqual(hit(), ["hooks.pth"])
+            # 执行者自行 commit 的钩子同样能在 base..HEAD 里被看到
+            subprocess.run(["git", "add", "-A"], cwd=ws, check=True,
+                           capture_output=True)
+            subprocess.run(
+                ["git", "-c", "user.name=t", "-c", "user.email=t@local",
+                 "commit", "-qm", "hook"], cwd=ws, check=True,
+                capture_output=True)
+            self.assertEqual(hit(), [])
+            self.assertEqual(hit(base), ["hooks.pth"])
+
     def test_scripts_life_manager_git_paths_hardened(self):
         """scripts 收口后：life/manager 在 agent 可写仓库里跑的
         status/ls-files/diff 同样不执行预置 fsmonitor，filter 配置

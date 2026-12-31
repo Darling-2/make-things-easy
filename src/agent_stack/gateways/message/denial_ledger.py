@@ -24,7 +24,7 @@
     理由文本含发送/收件标注原文，过 obslog.redact。
   · **写失败不掩盖拒绝**：落账失败抛 OSError 给 queue.send，
     由它挂到 CommunicationDenied.ledger_error 上照常抛
-    拒绝——消息绝不因账本坏了就放行入队（fail-closed
+    拒绝——消息不因账本坏了就放行入队（fail-closed
     不变），也不把拒绝伪装成基础设施错误让调用方误判
     可重试入队。代价：账本写失败的那次拒绝不在账上，
     计数是下限，读面 note 明说。

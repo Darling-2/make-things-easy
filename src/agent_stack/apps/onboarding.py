@@ -17,7 +17,7 @@
 build_agents_config），探测到什么 agent 就把 default 指向什么；
 探测不到任何后端时**不生成配置**、如实报阻塞——旧版复制
 agents.example.json（default 落到 hermes）是「生成不可用配置
-冒充成功」，已退役。已有 agents.json 绝不覆盖，不碰密钥
+冒充成功」，已退役。已有 agents.json 不覆盖，不碰密钥
 （secrets.env 模板合并仍是 bootstrap.py 的事）。
 
 纪律：
@@ -232,7 +232,7 @@ def init_minimal(*, config_dir: Path | None = None,
                  topics_root: Path | None = None,
                  life_dir: Path | None = None,
                  which=None, opener=None) -> dict:
-    """最小配置向导（setup --init）：安全落盘，绝不覆盖/碰密钥。
+    """最小配置向导（setup --init）：安全落盘，不覆盖/碰密钥。
 
     - 数据目录不存在则创建；
     - agents.json 不存在时复用 bootstrap 发现/生成逻辑

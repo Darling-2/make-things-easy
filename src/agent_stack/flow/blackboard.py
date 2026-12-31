@@ -314,7 +314,7 @@ class Blackboard:
 
     def _verify_key_dir(self, kd_path: Path, canon: str) -> None:
         """碰撞守卫：sha256[:24] 只有 12 字节，理论上可撞；key.txt 存完整
-        canonical JSON，每次访问重算比对，不符即 StateError——绝不静默复用。"""
+        canonical JSON，每次访问重算比对，不符即 StateError——不静默复用。"""
         kt = kd_path / "key.txt"
         try:
             stored = kt.read_text(encoding="utf-8").strip()

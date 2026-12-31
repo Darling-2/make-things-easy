@@ -85,7 +85,7 @@ Quad 优于单 agent（题数不足，`capability_claim` 按既有口径
   |---|---|---|
   | 二进制缺 / agent 与 terminal 都没给 / 无 coordinator 身份 / cwd 不对 | 2 | 逐项补齐；缺二进制明确报缺，不回退别的 agent |
   | Orca 未运行/编排未启用（未派发） | 2 | 起桌面端或 headless serve 并启用编排后重跑 |
-  | outcome=failed/未知、超时、无标记 | 3 | worker 真失败或没按无害任务回话；notices 里的 escalation/question 需人处理，脚本绝不自动批准 |
+  | outcome=failed/未知、超时、无标记 | 3 | worker 真失败或没按无害任务回话；notices 里的 escalation/question 需人处理，脚本不自动批准 |
   | 版本 drift | 不拦 | checks 明示；真不兼容会在命令面如实失败 |
 
 ## 3. magpie 真账号 429 消化
@@ -108,7 +108,7 @@ Quad 优于单 agent（题数不足，`capability_claim` 按既有口径
   + `rests()` 取证 → 必要时 `failure_verdict` 判读。）
 - 通过判据（退出 0，严格）：HTTP 200 且内容非空，**且** route
   tries 含 429 尝试——即 429 真发生且被内部消化。没撞 429 的
-  成功只算管道通（退出 4），不许宣称消化已证明。
+  成功只算管道通（退出 4），消化能力仍待证明。
 - 证据落盘：`magpie-evidence.json`（探活、tries、rests、
   failure_verdict）、`result.json`；key 值不落盘。
 - 失败形态对照：

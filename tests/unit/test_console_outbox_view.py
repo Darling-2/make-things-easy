@@ -5,7 +5,7 @@
 - pending=queued+sending，sent=delivered+acked，failed=任务 outcome=failed，
   dead=state=dead；failed 与 dead 允许重叠（重试耗尽的失败行）。
 - 目录不存在是真零（root_exists=False）；stats/list 抛错时计数为 None，
-  绝不写成 0 冒充“没有死信”。
+  不写成 0 冒充“没有死信”。
 - 只走 store 的只读 API；HTTP 仅注册 GET 路由，不暴露任何写动作。
 """
 from __future__ import annotations

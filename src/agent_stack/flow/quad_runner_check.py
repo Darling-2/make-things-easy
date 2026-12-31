@@ -462,6 +462,67 @@ def _anchor_check_defects(ctx: QuadContext, u: QuadUnit, label: str,
     return out
 
 
+def _anchor_retry_material(material: str, unanchored: list[dict]) -> str:
+    """锚点复核材料：列出材料外定位，要求 checker 补锚或撤回该缺陷。"""
+    wheres = [str(x.get("where") or "") for x in (unanchored or [])
+              if str(x.get("where") or "").strip()]
+    lines = [
+        "",
+        "## 锚点复核（上一轮某些缺陷的 where 在材料/证据中定位不到）",
+        "下列位置在材料里找不到对应文件：",
+        *[f"- {w}" for w in wheres[:8]],
+        "请重新输出**完整**的判定 JSON：把对应 defect 的 where 改成材料里真实存在的"
+        " 文件:行号 / 段落标题 / 原文片段（不要编造），或撤回该 defect"
+        "（不再列入 defects 并在 reasons 说明）；其余结论保持与本轮材料一致。",
+    ]
+    return str(material or "") + "\n".join(lines) + "\n"
+
+
+def _anchor_retry_once(ctx: QuadContext, u: QuadUnit, label: str,
+                       material: str, evidence: str, kwargs: dict,
+                       verdict: dict, *, producer_model: str = "",
+                       exclude_family_extra: str = "") -> tuple[dict, bool]:
+    """有界补锚复核（至多一次）：where 失配时要求 checker 补锚或撤回。
+
+    依据「缺陷锚点必须能在材料中定位」与信息瀑布实验（只基于证据判断）。
+    F1 / 带 panel 的判定不重试（避免重烧一次面板）；重试失败或 infra 时保留
+    首轮结果，后续 `_anchor_check_defects` 仍会把未验锚点降为待补证。
+    """
+    if label == "F1" or not isinstance(verdict, dict):
+        return verdict, False
+    if verdict.get("infra") or verdict.get("panel"):
+        return verdict, False
+    try:
+        from agent_stack.ops import checker as _CHK
+        unanchored = _CHK.defect_anchors(
+            str(material or "") + "\n" + str(evidence or ""), verdict)
+    except Exception:  # noqa: swallow（锚点预检失败交回原流程，不阻断）
+        return verdict, False
+    if not unanchored:
+        return verdict, False
+    wheres = [str(x.get("where") or "") for x in unanchored][:8]
+    try:
+        retried = _QR._dispatch_checker(
+            ctx, u, label, _anchor_retry_material(material, unanchored),
+            kwargs, producer_model=producer_model,
+            exclude_family_extra=exclude_family_extra)
+    except Exception as exc:  # noqa: BLE001 # noqa: swallow（重试失败保留首轮结果）
+        ctx.store.append_event(u.unit_id, {
+            "event": "unit.rework.defect_anchor_retry", "gate": label,
+            "wheres": wheres, "recovered": False,
+            "why": f"{type(exc).__name__}: {exc}"[:200]})
+        return verdict, False
+    ok = isinstance(retried, dict) and not retried.get("infra")
+    ctx.store.append_event(u.unit_id, {
+        "event": "unit.rework.defect_anchor_retry", "gate": label,
+        "wheres": wheres, "recovered": bool(ok)})
+    if not ok:
+        return verdict, False
+    out = dict(retried)
+    out["anchor_retry"] = {"wheres": wheres, "recovered": True}
+    return out, True
+
+
 def _check_normalize(verdict: dict, *, family_degraded: bool,
                      tier_name: str, verify_tier: dict | None,
                      confidence_threshold, evidence_threshold):
@@ -524,12 +585,16 @@ def _check_report(ctx: QuadContext, uid: str, u: QuadUnit, label: str,
 
 
 def _prior_defects_section(u: QuadUnit, label: str) -> tuple[str, list[dict]]:
-    """上一轮缺陷清单（checker 跨轮记忆）：防 target drift。
+    """上一轮缺陷原始记录（checker 跨轮记忆）：防 target drift，且只带证据不带结论。
 
     此前 checker 每轮全量重审、看不到上轮缺陷，旧问题修完新问题
     不断产生无机制抑制。现在把上轮 actionable 缺陷作为受保护小节
     放进 evidence 头部（不被材料装配省略），要求逐条标注
     fixed/persistent；控制面另行按内容键确定性算收敛指标。
+
+    防信息瀑布（引用 Anthropic 多 agent 治理实验的 quotes-only）：只列
+    上一轮的**位置与现象**（原始记录），不再带上轮的 severity/fix 结论；
+    严重度与修复方式要求本轮按材料独立判断，防止后来者照抄前轮判断。
     """
     prior = (u.checks or {}).get(label) or {}
     issues = [d for d in (prior.get("issues") or prior.get("defects") or [])
@@ -539,14 +604,16 @@ def _prior_defects_section(u: QuadUnit, label: str) -> tuple[str, list[dict]]:
     annotated = FR.annotate_defects(
         {"issues": issues}, gate=label,
         round_no=max(0, int((u.rounds or {}).get(label) or 1) - 1))
-    lines = ["## 上一轮缺陷清单（逐条核对 fixed/persistent）",
+    lines = ["## 上一轮缺陷原始记录（只列位置与现象，逐条核对 fixed/persistent）",
+             "以下是上一轮检查者记录的原始缺陷（位置 + 现象），不含严重度与修复建议；"
+             "请按本轮材料**独立判断**严重度与修法，不要照抄上轮结论。"
              "已修的不要再列入 defects；仍在的列入 defects 并在 "
-             "prior_defect_status 标 persistent。"]
+             "prior_defect_status 标 persistent；认为上轮缺陷不成立的填 "
+             "withdrawn 并在 note 写理由。"]
     for d in annotated[:12]:
         lines.append(
-            f"- [{d['defect_id']}] [{d.get('severity')}] "
-            f"{d.get('where') or '（无位置）'}：{d.get('what') or ''}"
-            f"（修复要求：{d.get('fix') or '未给出'}）")
+            f"- [{d['defect_id']}] {d.get('where') or '（无位置）'}："
+            f"{d.get('what') or ''}")
     return "\n".join(lines) + "\n\n", annotated
 
 
@@ -589,17 +656,29 @@ def _check(ctx: QuadContext, u: QuadUnit, label: str, gate: str,
     started = time.monotonic()
     meter: dict = {}
     verdict = None
+    anchor_retried = False
     try:
         with _metered() as meter:
             verdict = _QR._dispatch_checker(ctx, u, label, material, kwargs,
                                         producer_model=producer_model,
                                         exclude_family_extra=exclude_family_extra)
+            verdict, anchor_retried = _QR._anchor_retry_once(
+                ctx, u, label, material, evidence, kwargs, verdict,
+                producer_model=producer_model,
+                exclude_family_extra=exclude_family_extra)
     except Exception as exc:
         raise QuadInfra(f"{label} checker 没跑成：{type(exc).__name__}: {exc}") from exc
     finally:
         _settle_reservation(ctx, u, reservation,
                             active_s=time.monotonic() - started,
                             meter=meter, result=verdict)
+    if anchor_retried:
+        try:
+            ctx.store.adjust_usage(ctx.root_id, calls=1)
+            if u.unit_id != ctx.root_id:
+                ctx.store.adjust_usage(u.unit_id, calls=1)
+        except Exception:  # noqa: BLE001 # noqa: swallow（补锚额外调用记账失败不阻断判定）
+            pass
     verdict = _QR._check_apply_rebuttals(ctx, u, verdict)
     verdict = _QR._anchor_check_defects(ctx, u, label, material, evidence,
                                         verdict)
@@ -621,7 +700,7 @@ def _check(ctx: QuadContext, u: QuadUnit, label: str, gate: str,
                                             passed, count_round, epoch0)
     if fenced:
         # 旧 epoch 的判定不合并进新一轮 Unit、不进 attempt 账；
-        # 按 infra 返回，调用方走重试/恢复口径而不是采信过期结论。
+        # 按 infra 返回，调用方走重试/恢复口径，不采信过期结论。
         return ({"verdict": "error", "infra": True, "fenced": True,
                  "reasons": [f"attempt 已被 epoch fence："
                              f"stale={epoch0}，判定丢弃"]},

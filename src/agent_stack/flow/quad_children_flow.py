@@ -14,17 +14,18 @@ from agent_stack.limits import as_bool
 from agent_stack.ports import obslog as OBS
 
 
-from agent_stack.flow.quad_flow_bridge import QR
+import agent_stack.flow.quad_context as _Q_quad_context
+import agent_stack.flow.quad_runner_final as _Q_quad_runner_final
 
 def _promote_failed_children(ctx: QuadContext, u: QuadUnit,
                              failed: list[QuadUnit]):
-    if not (failed and as_bool(QR._unit_limits().get("adapt_promotion", True))):
+    if not (failed and as_bool(_Q_quad_context._unit_limits().get("adapt_promotion", True))):
         return None
     from agent_stack.flow.promotion import promote_failed_children
     try:
         promoted = promote_failed_children(
             ctx.store, u.unit_id, [x.unit_id for x in failed],
-            max_units=QR._unit_total_budget(ctx))
+            max_units=_Q_quad_context._unit_total_budget(ctx))
     except Exception as exc:  # noqa: BLE001  # noqa: swallow（提升失败不阻断部分交付，留痕后走原决策）
         ctx.store.append_event(u.unit_id, {
             "event": "unit.promotion.error",
@@ -107,7 +108,7 @@ def _attach_child_deliverables(ctx: QuadContext, u: QuadUnit,
 def _remaining_budget_ratio(ctx: QuadContext, u: QuadUnit):
     from agent_stack.flow import budget_envelope as BE
     try:
-        _budgets = QR._budgets(ctx)
+        _budgets = _Q_quad_context._budgets(ctx)
         _env = BE.envelope(ctx.store.list(), u.unit_id, {
             "calls": _budgets["topic_max_calls"],
             "tokens": _budgets["topic_max_tokens"],
@@ -233,7 +234,7 @@ def _integrate_child_results(ctx: QuadContext, u: QuadUnit,
         model for child in children for model in (child.producer_models or [])})
     # 收子树产物/索引工件期间可能有并发写入（介入请求等）：写回前按最新
     # rev 再校验一次，不用索引开始前的快照撞 CAS。
-    u = QR._ensure_running(ctx, ctx.store.load(u.unit_id))
+    u = _Q_quad_context._ensure_running(ctx, ctx.store.load(u.unit_id))
     merged_context = dict(u.inherit_context or {})
     merged_context.update(context)
     if not failed and merged_context.get("partial_delivery"):
@@ -243,7 +244,7 @@ def _integrate_child_results(ctx: QuadContext, u: QuadUnit,
                          inherit_context=merged_context,
                          producer_models=models)
     # 正向只规划探索任务的容器：现在看着子节点真实产出动态补反向整合 executor。
-    reverse_generated = QR._ensure_reverse_plan(ctx, u, children)
+    reverse_generated = _Q_quad_runner_final._ensure_reverse_plan(ctx, u, children)
     u = ctx.store.load(u.unit_id)
     u = ctx.store.transition(u.unit_id, QuadPhase.EXECUTING.value,
                              mode=QuadPhase.EXECUTING.value, phase_mode="REVERSE")

@@ -1,6 +1,6 @@
 """Quad runner C3 聚合、探索重规划、对账与第二候选辅助（从 quad_runner.py 拆出）。
 
-函数内对 quad_runner 自身编排函数/常量的调用统一经 quad_flow_bridge._QR
+函数内对 quad_runner 自身编排函数/常量的调用统一经 QuadContext hooks._QR
 解析，保证原模块 re-export 与测试 monkeypatch（patch.object(QR, ...)）语义不变。
 本文件由 quad_runner.py 原样搬出（逻辑未改）。
 """
@@ -31,7 +31,8 @@ from agent_stack.flow.quad_plan_views import (  # noqa: F401  再导出：既有
     _write_json,
     _write_text,
 )
-from agent_stack.flow.quad_aggregation_flow import (
+from agent_stack.flow.quad_aggregation_flow import (  # noqa: F401  runner re-export
+    _C3_MATERIAL_CONTRACT,
     _build_assembler_prompt, _collect_aggregation_manifest,
     _commit_staged_if_pending, _compact_aggregation_run_rows,
     _finalize_aggregation_report, _finish_simple_aggregation,
@@ -39,22 +40,8 @@ from agent_stack.flow.quad_aggregation_flow import (
 )
 from agent_stack.flow.quad_checker_material import _context_text  # noqa: F401  再导出：既有引用面不变（拆分 5）
 
-from agent_stack.flow.quad_flow_bridge import QR as _QR
-
-
-_C3_MATERIAL_CONTRACT = (
-    "## 材料口径（控制面）\n"
-    "- 上方 `report.md` 是本轮控制面汇总报告（位于 `nodes/<unit>/phase3_aggregated/`），"
-    "不是任务交付物，正常不登记进 manifest；manifest 只登记单元工作区的任务交付物。\n"
-    "- manifest 条目若带 `snapshot`（如 `path: REPORT.md`、`snapshot: _snapshot/REPORT.md`），"
-    "表示该任务交付物因与汇总保留名同名而被复制保全；核对其 bytes/sha256 应看 snapshot 文件，"
-    "`path` 仍是原始交付路径。阶段汇总 `report.md` 与任务交付物 `REPORT.md` 分处不同目录、"
-    "用途不同，不能据此判为覆盖或身份冲突。\n"
-    "- 对 d3 只需核对上方 `report.md` 正文是否包含四节且与 evidence/manifest 一致，"
-    "不要要求汇总报告本身登记进 manifest。\n\n"
-)
-
-
+import agent_stack.flow.quad_runner_planning as _Q_quad_runner_planning
+import agent_stack.flow.quad_runner_session as _Q_quad_runner_session
 
 
 def _commit_staged_report(ctx: QuadContext, u: QuadUnit, agg: Path,
@@ -72,10 +59,10 @@ def _commit_staged_report(ctx: QuadContext, u: QuadUnit, agg: Path,
     fresh = ctx.store.load(u.unit_id)
     fresh = ctx.store.update(fresh.unit_id, expected_rev=fresh.rev, handoff=handoff)
     evidence_text = (agg / "evidence.json").read_text(encoding="utf-8", errors="replace")
-    _QR._write_unit_zones(ctx, fresh, agg=agg, manifest=manifest, run_rows=run_rows,
+    _Q_quad_runner_planning._write_unit_zones(ctx, fresh, agg=agg, manifest=manifest, run_rows=run_rows,
                       report_text=canonical, evidence_text=evidence_text,
                       assembler_draft="")
-    _QR._feedback_path(ctx, fresh, QuadPhase.AGGREGATING.value).unlink(missing_ok=True)
+    _Q_quad_runner_planning._feedback_path(ctx, fresh, QuadPhase.AGGREGATING.value).unlink(missing_ok=True)
     _ensure_running(ctx, fresh)
     fresh = ctx.store.transition(fresh.unit_id, QuadPhase.MACRO_PLANNING.value)
     ctx.store.append_event(fresh.unit_id, {
@@ -87,15 +74,15 @@ def _commit_staged_report(ctx: QuadContext, u: QuadUnit, agg: Path,
 
 def _aggregating(ctx: QuadContext, u: QuadUnit) -> tuple[str, str]:
     node = _node_dir(ctx, u.unit_id)
-    if _QR._process_contract_cr(ctx, u):
+    if _Q_quad_runner_planning._process_contract_cr(ctx, u):
         return FlowAction.STAY.value, "兄弟契约已升级，本分支已按新版本刷新，重新规划"
     plan = _read_json(node / "phase1_plan.json", {})
-    tasks = _QR._tasks(plan)
+    tasks = _Q_quad_runner_planning._tasks(plan)
     # task 已在 _run_shared_task 里逐个提交到项目工作区；这里不再重复提交
     # 或合并 Unit 分支，只负责从工作区收产物、写 manifest/report。
     agg = node / "phase3_aggregated"
     agg.mkdir(parents=True, exist_ok=True)
-    wt = _QR._ensure_worktree(ctx, u)
+    wt = _Q_quad_runner_session._ensure_worktree(ctx, u)
     u = ctx.store.load(u.unit_id)
     manifest, missing = _collect_aggregation_manifest(ctx, u, tasks, agg, wt)
     phase2 = node / "phase2_deliverable.md"
@@ -109,7 +96,7 @@ def _aggregating(ctx: QuadContext, u: QuadUnit) -> tuple[str, str]:
                 "phase2": phase2.read_text(encoding="utf-8", errors="replace")[:16000]
                 if phase2.exists() else ""}
     _write_json(agg / "evidence.json", evidence)
-    completed_ids, pending_labels = _QR._task_boundary_lists(tasks, run_rows)
+    completed_ids, pending_labels = _Q_quad_runner_planning._task_boundary_lists(tasks, run_rows)
     has_pending = bool(pending_labels)
     direct = str(u.execution_mode or "standard") == "direct"
     staged = _commit_staged_if_pending(
@@ -117,12 +104,12 @@ def _aggregating(ctx: QuadContext, u: QuadUnit) -> tuple[str, str]:
         completed_ids, pending_labels, direct)
     if staged is not None:
         return staged
-    feedback = _QR._feedback_path(ctx, u, QuadPhase.AGGREGATING.value)
+    feedback = _Q_quad_runner_planning._feedback_path(ctx, u, QuadPhase.AGGREGATING.value)
     human = _human_text(ctx, "assembly")
     brief_block = _brief_text(ctx, limit=2200)
     feedback_text = (feedback.read_text(encoding="utf-8", errors="replace")
                      if feedback.exists() else "")
-    fact_boundary = _QR._assembler_fact_boundary(tasks, run_rows)
+    fact_boundary = _Q_quad_runner_planning._assembler_fact_boundary(tasks, run_rows)
     pending_note = (
         "事实边界（控制面 task_runs）：" + fact_boundary + "。\n"
         "这是当前真实完成范围：未运行/未完成的任务只能如实写在「限制」或「未决问题」里，"
@@ -149,7 +136,7 @@ def _aggregating(ctx: QuadContext, u: QuadUnit) -> tuple[str, str]:
         # assembler 曾复用旧幻觉草稿，把未执行的代码修改写成已完成）。
         for stale_name in ("report.md", "report.draft.md", "handoff.json"):
             (agg / stale_name).unlink(missing_ok=True)
-        out, model = _QR._run_session(
+        out, model = ctx.hooks.resolve("_run_session")(
             ctx, u, "assembler", assembler_prompt, agg,
             u.session_affinity, fresh=True, toolsets="file")
     u, report_text, evidence_text = _finalize_aggregation_report(
@@ -241,7 +228,7 @@ def _exploration_replan_prompt(ctx: QuadContext, u: QuadUnit,
         "EXPLORATION_REPLAN\n"
         "你是当前 Unit 的 lead planner。探索已经完成，请基于证据判断尚未执行的 executor 计划"
         "是否仍然成立：原计划还站得住就 confirm（不要为改而改）；证据改变了路线、接口、写集或验收时才 revise。\n"
-        + _QR._budget_envelope_text(ctx, u) + _planner_evidence_text(ctx, u) + QDL.guidance_text()
+        + _Q_quad_runner_planning._budget_envelope_text(ctx, u) + _planner_evidence_text(ctx, u) + QDL.guidance_text()
         + f"目标：{u.goal}\n继承约束：{_context_text(u)}\n"
         f"未知项：{json.dumps(unknowns, ensure_ascii=False)}\n"
         f"探索输出：{json.dumps(explorer_outputs, ensure_ascii=False)}\n"
@@ -293,7 +280,7 @@ def _apply_exploration_replan(ctx: QuadContext, u: QuadUnit, node: Path,
         "trigger": "plan_change" if plan_change else "unknowns",
     }
     try:
-        new_tasks = _QR._tasks(new_plan)
+        new_tasks = _Q_quad_runner_planning._tasks(new_plan)
     except Exception as exc:
         raise QuadInfra(f"探索后重规划 task DAG 不成立：{exc}") from exc
     problems = QD.micro_problems(new_plan, new_tasks)
@@ -333,10 +320,10 @@ def _replan_evidence(ctx: QuadContext, u: QuadUnit, plan: dict
                      ) -> tuple[list[dict], list[dict], dict, dict, list, bool] | None:
     """收集探索后 replan 的证据；无触发证据/不满足前置条件返回 None。"""
     try:
-        tasks = _QR._tasks(plan)
+        tasks = _Q_quad_runner_planning._tasks(plan)
     except Exception:  # noqa: BLE001  # noqa: swallow（损坏计划由 C1 路径处理）
         return None
-    runs = dict((_QR._load_task_runs(ctx, u).get("tasks") or {}))
+    runs = dict((_Q_quad_runner_planning._load_task_runs(ctx, u).get("tasks") or {}))
     explorers = [t for t in tasks if t.get("kind") == "explorer"]
     executors = [t for t in tasks if t.get("kind") == "executor"]
     if not explorers:
@@ -349,8 +336,8 @@ def _replan_evidence(ctx: QuadContext, u: QuadUnit, plan: dict
     # 文件化交付后，完整调查写在 write_set 指定的调查文档里；会话输出可能
     # 被截断（task_result 上限/本处 3000 字）或只留一句摘要。PLAN_CHANGE
     # 若只写在文件里而控制面只扫聊天输出，证据就改不了 executor 计划。
-    wt = _QR._ensure_worktree(ctx, u)
-    explorer_files = _QR._explorer_file_outputs(explorers, explorer_outputs, wt)
+    wt = _Q_quad_runner_session._ensure_worktree(ctx, u)
+    explorer_files = _explorer_file_outputs(explorers, explorer_outputs, wt)
     plan_change_texts = _flatten_plan_change_texts(
         explorer_outputs, explorer_files)
     unknowns = _plan_unknowns(plan)
@@ -377,7 +364,7 @@ def _maybe_replan_after_exploration(ctx: QuadContext, u: QuadUnit) -> bool:
     plan = _read_json(node / "phase1_plan.json", {})
     if not isinstance(plan, dict):
         return False
-    evidence = _QR._replan_evidence(ctx, u, plan)
+    evidence = _replan_evidence(ctx, u, plan)
     if evidence is None:
         return False
     (explorers, executors, explorer_outputs, explorer_files,
@@ -385,21 +372,21 @@ def _maybe_replan_after_exploration(ctx: QuadContext, u: QuadUnit) -> bool:
     report_path = node / "phase3_aggregated" / "report.md"
     report = (report_path.read_text(encoding="utf-8", errors="replace")[:5000]
               if report_path.is_file() else "")
-    prompt = _QR._exploration_replan_prompt(ctx, u, unknowns, explorer_outputs,
+    prompt = _exploration_replan_prompt(ctx, u, unknowns, explorer_outputs,
                                         explorer_files, report, executors)
     kw = {"kind": "plan", "agent": "planner", "timeout": 180,
           "max_tokens": QD.PLAN_MAX_TOKENS}
     if ctx.planner_model:
         kw["model"] = ctx.planner_model
     try:
-        decision = _QR._planner_call(ctx, u, prompt, **kw)
+        decision = ctx.hooks.resolve("_planner_call")(ctx, u, prompt, **kw)
     except (QuadPauseRequested, QuadInfra):
         raise
     except Exception as exc:
         raise QuadInfra(
             f"探索后重规划没答成：{type(exc).__name__}: {exc}") from exc
-    action, reason = _QR._validate_replan_decision(decision)
-    _QR._apply_exploration_replan(ctx, u, node, plan, decision, action, reason,
+    action, reason = _validate_replan_decision(decision)
+    _apply_exploration_replan(ctx, u, node, plan, decision, action, reason,
                               explorers, plan_change)
     fresh = _ensure_running(ctx, ctx.store.load(u.unit_id))
     # planner 调用期间 context 可能被干预/子结果更新；合并最新账本，
@@ -568,14 +555,14 @@ def _record_reconciliation(ctx: QuadContext, u: QuadUnit,
         score = decision.get("plan_score") or {}
         children = [c for c in (decision.get("children") or [])
                     if isinstance(c, dict)]
-        pred_tokens, pred_calls = _QR._reconciliation_predictions(children)
+        pred_tokens, pred_calls = _reconciliation_predictions(children)
         by_id = {x.unit_id: x for x in ctx.store.list()}
-        _, actual_tokens, actual_calls, rework = _QR._reconciliation_subtree_usage(
+        _, actual_tokens, actual_calls, rework = _reconciliation_subtree_usage(
             by_id, u.unit_id)
         shape = str((u.spec or {}).get("shape")
                     or econ.get("shape") or "")
-        regret = _QR._reconciliation_regret(ctx, u, outcome)
-        append_reconciliation(ctx.topics.dir(ctx.topic), _QR._reconciliation_row(
+        regret = _reconciliation_regret(ctx, u, outcome)
+        append_reconciliation(ctx.topics.dir(ctx.topic), _reconciliation_row(
             ctx, u, decision, econ, score, children, shape, outcome,
             pred_tokens, pred_calls, actual_tokens, actual_calls, rework,
             regret))
@@ -614,7 +601,7 @@ def _second_candidate_prompt(ctx: QuadContext, u: QuadUnit,
         "你是 Macro-Planner。已有一份细分方案（只给形状摘要，"
         "不要照抄），请用不同透镜独立再给一份细分方案供程序"
         "确定性评分二选一。\n"
-        + _QR._budget_envelope_text(ctx, u) + _planner_evidence_text(ctx, u)
+        + _Q_quad_runner_planning._budget_envelope_text(ctx, u) + _planner_evidence_text(ctx, u)
         + QDL.guidance_text()
         + f"目标：{u.goal}\n继承约束：{_context_text(u)}\n"
         + "【任务书】\n" + (brief_block or "（无）") + "\n"
@@ -736,7 +723,7 @@ def _second_candidate_generate(ctx: QuadContext, u: QuadUnit, prompt: str
     if ctx.planner_model:
         kw["model"] = ctx.planner_model
     try:
-        second = _QR._planner_call(ctx, u, prompt, **kw)
+        second = ctx.hooks.resolve("_planner_call")(ctx, u, prompt, **kw)
     except (QuadPauseRequested, QuadInfra):
         raise
     except Exception as exc:
@@ -784,7 +771,7 @@ def _maybe_second_candidate(ctx: QuadContext, u: QuadUnit,
     trigger = decision.get("second_candidate") or {}
     if not trigger.get("generate"):
         return decision
-    if not _QR._second_candidate_allowed(ctx, u):
+    if not _second_candidate_allowed(ctx, u):
         return decision
     from agent_stack.flow import plan_scoring as PS
     node = _node_dir(ctx, u.unit_id)
@@ -798,37 +785,37 @@ def _maybe_second_candidate(ctx: QuadContext, u: QuadUnit,
     shape = str((decision.get("economics") or {}).get("shape") or "")
     lens = _second_lens(shape)
     brief_block = _brief_text(ctx, limit=2000)
-    prompt = _QR._second_candidate_prompt(ctx, u, children, shape, lens, brief_block)
-    estimate, cap = _QR._second_candidate_cost_cap(ctx, u, prompt)
+    prompt = _second_candidate_prompt(ctx, u, children, shape, lens, brief_block)
+    estimate, cap = _second_candidate_cost_cap(ctx, u, prompt)
     record = {"first_hash": first_hash, "epoch": int(u.epoch),
               "trigger": trigger, "lens": lens,
               "candidate_cost_estimate_tokens": estimate,
               "candidate_cost_cap_tokens": cap or None}
     if cap and estimate > cap:
-        _QR._second_candidate_skip(
+        _second_candidate_skip(
             ctx, u, candidates_path, record, generated=False,
             why=f"预估成本 {estimate} 超封顶 {int(cap)}")
         ctx.store.append_event(u.unit_id, {
             "event": "unit.candidates.skipped", "why": record["why"]})
         return decision
-    second, cost, why = _QR._second_candidate_generate(ctx, u, prompt)
+    second, cost, why = _second_candidate_generate(ctx, u, prompt)
     if second is None:
-        _QR._second_candidate_skip(
+        _second_candidate_skip(
             ctx, u, candidates_path, record, generated=False,
             **({"candidate_cost_tokens": cost} if cost else {}), why=why)
         return decision
     if not isinstance(second, dict) \
             or second.get("subdivide") is not True:
-        _QR._second_candidate_skip(
+        _second_candidate_skip(
             ctx, u, candidates_path, record, generated=False,
             candidate_cost_tokens=cost, why="第二候选不是细分方案")
         return decision
     second["schema"] = QD.TREE_SCHEMA
-    problem = _QR._split_children_problem(ctx, u, second)
+    problem = _Q_quad_runner_planning._split_children_problem(ctx, u, second)
     grounded = (decision.get("economics") or {}).get("grounded_signals")
-    first_score, second_score, outcome = _QR._score_second_candidate(
+    first_score, second_score, outcome = _score_second_candidate(
         decision, second, problem, u, grounded, PS)
-    return _QR._second_candidate_commit(
+    return _second_candidate_commit(
         ctx, u, candidates_path, record, decision=decision, second=second,
         first_score=first_score, second_score=second_score, outcome=outcome,
         lens=lens, cost=cost)

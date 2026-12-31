@@ -1,6 +1,6 @@
 """Quad runner 检查/评审/返工判定辅助（从 quad_runner.py 拆出）。
 
-函数内对 quad_runner 自身编排函数/常量的调用统一经 quad_flow_bridge._QR
+函数内对 quad_runner 自身编排函数/常量的调用统一经 QuadContext hooks._QR
 解析，保证原模块 re-export 与测试 monkeypatch（patch.object(QR, ...)）语义不变。
 本文件由 quad_runner.py 原样搬出（逻辑未改）。
 """
@@ -38,7 +38,7 @@ from agent_stack.flow.quad_rebuttal import (  # noqa: F401  再导出：既有�
 )
 from agent_stack.flow.quad_checker_material import _checker_unit_goal  # noqa: F401  再导出：既有引用面不变（拆分 5）
 
-from agent_stack.flow.quad_flow_bridge import QR as _QR
+import agent_stack.flow.quad_runner_planning as _Q_quad_runner_planning
 
 
 def _primary_producer(models: list[str]) -> str:
@@ -245,7 +245,7 @@ def _check_policy(ctx: QuadContext, u: QuadUnit, label: str,
                   evidence: str, gate: str):
     """计算盲审独立性、阈值和 checker 调用参数（含降级事件）。"""
     mode = str(getattr(u, "execution_mode", "standard") or "standard")
-    families = _QR._available_model_families()
+    families = ctx.hooks.resolve("_available_model_families")()
     single_family = len(families) == 1
     want_independent = _want_independent_checker(
         ctx, mode, require_independent)
@@ -281,7 +281,7 @@ def _merge_check_record(ctx: QuadContext, uid: str, u: QuadUnit, label: str,
                         verdict: dict, infra: bool, passed: bool,
                         count_round: bool, epoch0: int):
     """把判定合并进最新 Unit 记录；返回 (更新后的 u, 是否被 fence 丢弃, streak)。"""
-    if _QR._attempt_fenced(ctx, uid, epoch0, f"check.{label}"):
+    if _attempt_fenced(ctx, uid, epoch0, f"check.{label}"):
         return None, True, 0
     streak = 0
     for attempt in range(4):
@@ -376,7 +376,7 @@ def _record_check_feedback(ctx: QuadContext, uid: str, label: str, u: QuadUnit,
             "spec": u.spec or {}})
     except Exception:  # noqa: swallow（attempt 账本失败不阻断判定落盘）
         pass
-    _QR._record_check_calibration(ctx, uid, label)
+    _record_check_calibration(ctx, uid, label)
 
 
 
@@ -500,7 +500,7 @@ def _anchor_retry_once(ctx: QuadContext, u: QuadUnit, label: str,
         return verdict, False
     wheres = [str(x.get("where") or "") for x in unanchored][:8]
     try:
-        retried = _QR._dispatch_checker(
+        retried = _dispatch_checker(
             ctx, u, label, _anchor_retry_material(material, unanchored),
             kwargs, producer_model=producer_model,
             exclude_family_extra=exclude_family_extra)
@@ -561,7 +561,7 @@ def _check_report(ctx: QuadContext, uid: str, u: QuadUnit, label: str,
                   family_degraded: bool, streak: int, tier_name: str,
                   started: float, meter: dict, epoch0: int,
                   defect_fp: str) -> None:
-    _QR._record_check_feedback(ctx, uid, label, u, mode, verdict, passed, infra,
+    _record_check_feedback(ctx, uid, label, u, mode, verdict, passed, infra,
                            tier_name, started, meter, epoch0, defect_fp)
     ctx.store.append_event(uid, {"event": f"check.{label}",
                                  "passed": passed, "infra": infra,
@@ -640,12 +640,12 @@ def _check(ctx: QuadContext, u: QuadUnit, label: str, gate: str,
     u = ctx.store.load(u.unit_id)
     epoch0 = int(u.epoch)
     # 上一轮缺陷 + 待复核申辩放 evidence 头部（受保护节，不被材料12K 章节装配省略）；
-    prior_section, prior_defects = _QR._prior_defects_section(u, label)
+    prior_section, prior_defects = _prior_defects_section(u, label)
     rebuttal_section = _rebuttal_material_section(
         _pending_rebuttals(ctx, u.unit_id))
     evidence = prior_section + rebuttal_section + str(evidence or "")
     (mode, family_degraded, confidence_threshold, evidence_threshold,
-     tier_name, kwargs) = _QR._check_policy(
+     tier_name, kwargs) = _check_policy(
         ctx, u, label, producer_model, require_independent, verify_tier,
         exclude_family_extra, evidence, gate)
     # 预留紧贴派发：预留与 try 之间不再有可抛错的裸奔窗口泄漏租约。
@@ -656,10 +656,10 @@ def _check(ctx: QuadContext, u: QuadUnit, label: str, gate: str,
     anchor_retried = False
     try:
         with _metered() as meter:
-            verdict = _QR._dispatch_checker(ctx, u, label, material, kwargs,
+            verdict = _dispatch_checker(ctx, u, label, material, kwargs,
                                         producer_model=producer_model,
                                         exclude_family_extra=exclude_family_extra)
-            verdict, anchor_retried = _QR._anchor_retry_once(
+            verdict, anchor_retried = _anchor_retry_once(
                 ctx, u, label, material, evidence, kwargs, verdict,
                 producer_model=producer_model,
                 exclude_family_extra=exclude_family_extra)
@@ -676,15 +676,15 @@ def _check(ctx: QuadContext, u: QuadUnit, label: str, gate: str,
                 ctx.store.adjust_usage(u.unit_id, calls=1)
         except Exception:  # noqa: BLE001 # noqa: swallow（补锚额外调用记账失败不阻断判定）
             pass
-    verdict = _QR._check_apply_rebuttals(ctx, u, verdict)
-    verdict = _QR._anchor_check_defects(ctx, u, label, material, evidence,
+    verdict = _check_apply_rebuttals(ctx, u, verdict)
+    verdict = _anchor_check_defects(ctx, u, label, material, evidence,
                                         verdict)
-    verdict, passed, infra = _QR._check_normalize(
+    verdict, passed, infra = _check_normalize(
         verdict, family_degraded=family_degraded, tier_name=tier_name,
         verify_tier=verify_tier, confidence_threshold=confidence_threshold,
         evidence_threshold=evidence_threshold)
     if prior_defects and isinstance(verdict, dict):
-        verdict = {**verdict, "convergence": _QR._convergence_metrics(
+        verdict = {**verdict, "convergence": _convergence_metrics(
             prior_defects, verdict)}
         ctx.store.append_event(u.unit_id, {
             "event": "unit.rework.convergence", "gate": label,
@@ -693,7 +693,7 @@ def _check(ctx: QuadContext, u: QuadUnit, label: str, gate: str,
     # 拿调用前的 rev 快照写回，期间任何并发写入（人类介入请求、记账等）
     # 都会 CAS 冲突，把已经花掉一次检查的判定整份丢掉并记成步骤异常。
     uid = u.unit_id
-    u, fenced, streak = _QR._merge_check_record(ctx, uid, u, label, verdict, infra,
+    u, fenced, streak = _merge_check_record(ctx, uid, u, label, verdict, infra,
                                             passed, count_round, epoch0)
     if fenced:
         # 旧 epoch 的判定不合并进新一轮 Unit、不进 attempt 账；
@@ -703,9 +703,9 @@ def _check(ctx: QuadContext, u: QuadUnit, label: str, gate: str,
                              f"stale={epoch0}，判定丢弃"]},
                 False, True)
     _write_json(_node_dir(ctx, uid) / "checks" / f"{label}.json", verdict)
-    defect_fp = _QR._check_defect_fp(verdict, passed=passed, infra=infra,
+    defect_fp = _check_defect_fp(verdict, passed=passed, infra=infra,
                                  label=label)
-    _QR._check_report(ctx, uid, u, label, verdict, passed=passed, infra=infra,
+    _check_report(ctx, uid, u, label, verdict, passed=passed, infra=infra,
                   mode=mode, family_degraded=family_degraded, streak=streak,
                   tier_name=tier_name, started=started, meter=meter,
                   epoch0=epoch0, defect_fp=defect_fp)
@@ -724,7 +724,7 @@ def _reject(ctx: QuadContext, u: QuadUnit, label: str, phase: str,
     feedback = FR.render_feedback(
         verdict, gate=label, round_no=round_no, defects=defects,
         extra=extra)
-    _write_text(_QR._feedback_path(ctx, u, phase), feedback)
+    _write_text(_Q_quad_runner_planning._feedback_path(ctx, u, phase), feedback)
     route, route_valid, _note = FR.route_note(verdict)
     if route:
         ctx.store.append_event(u.unit_id, {
@@ -746,7 +746,7 @@ def _reject(ctx: QuadContext, u: QuadUnit, label: str, phase: str,
         # 留痕，下一轮靠补材料/复判解决。退还有界（每 gate ≤2 次），
         # 防 checker 反复 vague/低分造成无限循环烧预算。阈值不降、
         # fail-closed 不变，只是不把无可行动降级算生产者的轮次。
-        refunded = _QR._refund_vague_round(ctx, u.unit_id, label)
+        refunded = _refund_vague_round(ctx, u.unit_id, label)
         if refunded:
             ctx.store.append_event(u.unit_id, {
                 "event": "unit.rework.vague_defect_refund", "gate": label,
@@ -945,13 +945,13 @@ def _schedule_task_rework(ctx: QuadContext, u: QuadUnit, verdict: dict,
     反馈按 task 过滤：归属本 task 的缺陷 + 未归属缺陷（显式标注）；
     仅因依赖连带重跑的下游只收到连带说明，不把上游缺陷冒充自己的。
     """
-    targets = _QR._review_targets(verdict, tasks, kind=kind)
+    targets = _review_targets(verdict, tasks, kind=kind)
     direct_ids = {task["id"] for task in targets}
     target_ids = set(direct_ids)
-    target_ids = _QR._expand_rework_targets(tasks, target_ids)
+    target_ids = _expand_rework_targets(tasks, target_ids)
     targets = [task for task in tasks if task["id"] in target_ids]
     node = _node_dir(ctx, u.unit_id)
-    state = _QR._load_task_runs(ctx, u)
+    state = _Q_quad_runner_planning._load_task_runs(ctx, u)
     runs = dict(state["tasks"])
     round_no = int((ctx.store.load(u.unit_id).rounds or {}).get(label) or 0)
     defects = FR.annotate_defects(verdict, gate=label, round_no=round_no)
@@ -971,7 +971,7 @@ def _schedule_task_rework(ctx: QuadContext, u: QuadUnit, verdict: dict,
         previous = dict(runs.get(tid) or {})
         if previous.get("base_ref") and not previous.get("original_base_ref"):
             previous["original_base_ref"] = previous["base_ref"]
-        task_defects, dependency_note = _QR._task_rework_note(
+        task_defects, dependency_note = _task_rework_note(
             task, tid, direct_ids, assigned, unassigned, target_ids)
         feedback = FR.render_feedback(
             verdict, gate=label, round_no=round_no, defects=task_defects,
@@ -979,6 +979,12 @@ def _schedule_task_rework(ctx: QuadContext, u: QuadUnit, verdict: dict,
         fp = FR.feedback_fingerprint(verdict, task_defects)
         history = list(previous.get("attempt_fingerprints") or [])
         strategy = AS.ladder(history.count(fp))
+        strategy_feedback = feedback + "\n【策略阶梯】" + strategy["guidance"]
+        if strategy["level"] == 1:
+            strategy_feedback += (
+                "\n如果本轮仍是同一缺陷且验收失败，先拆成独立根因；"
+                "在输出尾部给出 DELEGATION_JSON 原子子任务，系统会在本节点原地追加；"
+                "不要重复扩大当前 task 的抽象或 write_set。")
         history.append(fp)
         previous.update({"status": "needs_rework", "review_gate": label,
                          "attempt_fingerprints": history[-12:],
@@ -989,7 +995,7 @@ def _schedule_task_rework(ctx: QuadContext, u: QuadUnit, verdict: dict,
             "round": round_no,
             "defects": task_defects,
             "defect_ids": [d["defect_id"] for d in task_defects],
-            "feedback": feedback + "\n【策略阶梯】" + strategy["guidance"],
+            "feedback": strategy_feedback,
             "attempt_fingerprint": fp, "attempt_level": strategy["level"],
             "fresh_session": strategy["fresh_session"],
             "route_to": route,
@@ -997,7 +1003,7 @@ def _schedule_task_rework(ctx: QuadContext, u: QuadUnit, verdict: dict,
             and route != task.get("kind") else "",
             "route_to_consumed": False,
         })
-    _write_json(_QR._task_state_path(ctx, u), {"tasks": runs})
+    _write_json(_Q_quad_runner_planning._task_state_path(ctx, u), {"tasks": runs})
     return [t["id"] for t in targets]
 
 

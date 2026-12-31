@@ -49,6 +49,7 @@ BRIEF_SCHEMA = "task_brief_v1"
 TASK_TYPES = (
     "code_change",   # 改代码 / 修 bug / 重构 / 升级
     "build_tool",    # 做一个工具 / 应用 / 服务 / 系统
+    "perf",          # noqa: comment（语义由 _TYPE_KEYWORDS["perf"] 承载）
     "research",      # 调研 / 对比 / 评估 / 综述
     "analysis",      # 数据分析 / 指标 / 报表
     "doc",           # 文档 / 手册 / 教程
@@ -77,6 +78,10 @@ _TYPE_KEYWORDS: dict[str, tuple[str, ...]] = {
         "做一个", "做个", "开发一个", "开发", "构建一个", "搭建", "新建",
         "工具", "应用", "系统", "平台", "网站", "cli", "脚本", "机器人",
         "bot", "tool", "app", "service", "build", "create",
+    ),
+    "perf": (
+        "性能", "性能测试", "性能优化", "基准测试", "压测", "benchmark",
+        "performance", "throughput", "latency", "profiling",
     ),
     "research": (
         "调研", "研究", "对比", "比较", "评估", "综述", "论文", "调查",
@@ -171,6 +176,14 @@ _TYPE_DELIVERABLES: dict[str, list[dict]] = {
          "description": "结论、假设与数据局限",
          "acceptance": "汇总报告写明限制与未覆盖范围"},
     ],
+        "perf": [
+           {"id": "d1", "name": "同负载 before/after 测量", "required": True,
+            "description": "记录优化前后在相同输入、环境与测量窗口下的样本与指标",
+            "acceptance": "before/after 使用同一负载与条件，保存可复核的原始测量结果"},
+           {"id": "d2", "name": "性能结论与不确定性", "required": True,
+            "description": "给出差异、波动、测量边界与可复现步骤",
+            "acceptance": "样本不稳定或负载不可比时明确标为 inconclusive，不宣称提升"},
+        ],
     "doc": [
         {"id": "d1", "name": "文档产物", "required": True,
          "description": "完成目标所需的文档/手册/指南",
@@ -259,6 +272,10 @@ _TYPE_RUBRIC: dict[str, list[dict]] = {
     "analysis": [
         {"dimension": "reproducibility", "label": "可复现性",
          "bar": "口径、步骤与脚本足以复算同一结果"},
+    ],
+    "perf": [
+        {"dimension": "measurement_rigor", "label": "测量严谨性",
+         "bar": "before/after 使用同一负载与条件；波动无法区分时结论为 inconclusive"},
     ],
     "doc": [
         {"dimension": "accuracy", "label": "准确性",
@@ -356,6 +373,7 @@ class TaskBrief(Contract):
     decision_priority: list = field(default_factory=list)
     source: str = "deterministic"
     created_at: str = ""
+    source_policy: str = "internal_only"
 
 
 def _clean(text) -> str:
@@ -409,7 +427,7 @@ def extract_constraints(goal: str) -> list[str]:
 
 
 _DELIVERY_META_KEYS = {"intake_cutover", "source_epic", "milestone",
-                       "project", "open_ended"}
+                       "project", "open_ended", "source_policy"}
 
 
 def _goal_blocks(goal: str) -> list[tuple[str, str]]:
@@ -538,14 +556,32 @@ def _merge_delivery(deliverables: list[dict], delivery) -> list[dict]:
     return _append_external_rows(deliverables, rows)
 
 
+def _source_policy(goal: str, delivery) -> str:
+    raw = delivery.get("source_policy") if isinstance(delivery, dict) else None
+    if isinstance(raw, str) and raw in {"internal_only", "external_allowed"}:
+        return raw
+    return ("external_allowed" if "external_allowed" in str(goal or "").lower()
+            else "internal_only")
+
+
 def build_brief(goal: str, *, delivery=None, task_type: str = "",
                 now: str = "") -> dict:
     """确定性构建任务书（不调用模型、不读文件）。"""
     raw = str(goal or "").strip()
     kind = task_type if task_type in TASK_TYPES else detect_task_type(raw)
+    source_policy = _source_policy(raw, delivery)
     constraints = extract_constraints(raw)
     if not constraints:
         constraints = list(_DEFAULT_CONSTRAINTS)
+    required_constraints = [
+        "子单元 acceptance 是全部验收门槛；不得自加抽象或越出分配 write_set。",
+        ("source_policy=internal_only：优先复用 reuse-search.py 与 global_index；"
+         "不得默认访问外部来源。" if source_policy == "internal_only" else
+         "source_policy=external_allowed：允许外部来源，需记录可核对来源。"),
+    ]
+    for constraint in required_constraints:
+        if constraint not in constraints:
+            constraints.append(constraint)
     explicit = _explicit_deliverables(raw)
     deliverables = explicit or [dict(x) for x in _TYPE_DELIVERABLES.get(
         kind, _TYPE_DELIVERABLES["general"])]
@@ -581,6 +617,7 @@ def build_brief(goal: str, *, delivery=None, task_type: str = "",
         "definition_of_done": list(_DOD),
         "success_metrics": success_metrics,
         "decision_priority": decision_priority,
+        "source_policy": source_policy,
         "source": "deterministic+delivery" if (
             isinstance(delivery, dict) and delivery) else "deterministic",
         "created_at": created,
@@ -644,6 +681,9 @@ def validate_brief(brief) -> list[str]:
         bad.append("objective.empty")
     if _clean(brief.get("task_type")) not in TASK_TYPES:
         bad.append("task_type.invalid")
+    if brief.get("source_policy", "internal_only") not in {
+            "internal_only", "external_allowed"}:
+        bad.append("source_policy.invalid")
     bad.extend(_deliverable_problems(brief.get("deliverables")))
     bad.extend(_rubric_problems(brief.get("quality_rubric")))
     dod = brief.get("definition_of_done")
@@ -667,6 +707,7 @@ def brief_summary(brief) -> dict:
     return {
         "title": _clean(brief.get("title"))[:120],
         "task_type": _clean(brief.get("task_type")),
+        "source_policy": _clean(brief.get("source_policy") or "internal_only"),
         "source": _clean(brief.get("source")),
         "deliverable_count": len(brief.get("deliverables") or []),
         "deliverables": [
@@ -753,6 +794,7 @@ def brief_to_markdown(brief) -> str:
         f"# 任务书 · {_clean(b.get('title')) or '未命名目标'}",
         "",
         f"> 类型：`{_clean(b.get('task_type')) or 'general'}` ｜ "
+        f"来源策略：`{_clean(b.get('source_policy') or 'internal_only')}` ｜ "
         f"来源：{_clean(b.get('source')) or 'deterministic'} ｜ "
         f"生成：{_clean(b.get('created_at'))}",
         "",
@@ -930,6 +972,12 @@ def brief_prompt_text(brief, limit: int = 2200) -> str:
     if len(objective) > obj_budget:
         objective = objective[:obj_budget] + "…[objective 截断，完整见 BRIEF.md]"
     head = f"任务书 objective：{objective}\n{header}"
+    policy = _clean(brief.get("source_policy") or "internal_only")
+    policy_text = (
+        "优先复用 reuse-search.py 与 global_index，不默认访问外部来源。"
+        if policy == "internal_only" else
+        "允许外部来源，关键结论必须记录可核对来源。")
+    sections.append(("来源策略", f"{policy}：{policy_text}", 8))
     room = limit - len(head) - 20  # 换行/兜底余量（每节已保底可见，无省略清单）
     parts = [head] + _fit_prompt_sections(sections, room)
     text = "\n".join(parts)

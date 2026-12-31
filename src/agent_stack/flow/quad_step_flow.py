@@ -17,7 +17,9 @@ from agent_stack.ports import obslog as OBS
 from agent_stack.store.topic import TopicPhase, now
 
 
-from agent_stack.flow.quad_flow_bridge import QR
+import agent_stack.flow.quad_context as _Q_quad_context
+import agent_stack.flow.quad_runner_planning as _Q_quad_runner_planning
+import agent_stack.flow.quad_schedule as _Q_quad_schedule
 
 def _step_terminal_check(ctx: QuadContext, fresh):
     if fresh.phase not in TERMINAL_PHASES:
@@ -26,7 +28,7 @@ def _step_terminal_check(ctx: QuadContext, fresh):
     # 也不做投影。挂起的人工介入在这里拒掉落账——终态 Topic 等不到
     # "下一拍"来清队列，不能永远挂在待人工清单里。
     try:
-        QR.apply_pending_human(ctx.topics, ctx.topic)
+        _Q_quad_runner_planning.apply_pending_human(ctx.topics, ctx.topic)
     except Exception as exc:  # noqa: BLE001  # noqa: swallow（终态拒绝落账失败留痕，不阻返回 DONE）
         ctx.store.append_event(ctx.root_id, {
             "event": "intervention.apply_error",
@@ -38,7 +40,7 @@ def _step_apply_pending(ctx: QuadContext):
     from agent_stack.flow import cancel_queue as CQ
     CQ.consume_quad(ctx)
     try:
-        QR.apply_pending_human(ctx.topics, ctx.topic)
+        _Q_quad_runner_planning.apply_pending_human(ctx.topics, ctx.topic)
     except Exception as exc:  # noqa: BLE001（意见落账失败留痕，pending 留存下拍重试）
         ctx.store.append_event(ctx.root_id, {
             "event": "intervention.apply_error",
@@ -48,7 +50,7 @@ def _step_apply_pending(ctx: QuadContext):
     except QI.QuadInterventionError as exc:
         ctx.store.append_event(ctx.root_id, {"event": "unit.intervention.error",
                                              "error": str(exc)[:240]})
-        QR._project_topic(ctx)
+        _Q_quad_schedule._project_topic(ctx)
         return FlowAction.STAY.value, f"人工干预没停成：{exc}"
     try:
         governed = QI.apply_pending_governance(ctx.topics, ctx.topic)
@@ -59,7 +61,7 @@ def _step_apply_pending(ctx: QuadContext):
         ctx.store.append_event(ctx.root_id, {
             "event": "unit.governance.error",
             "why": f"{type(exc).__name__}: {exc}"[:240]})
-    QR._project_topic(ctx)
+    _Q_quad_schedule._project_topic(ctx)
     topic = ctx.topics.load(ctx.topic)
     if topic.phase == TopicPhase.PAUSED.value:
         return FlowAction.STAY.value, "Quad Unit 已暂停"
@@ -85,12 +87,12 @@ def _step_recover_rework(ctx: QuadContext, rework_errors: list[dict]):
                 resume_phase=QuadPhase.MACRO_PLANNING.value
                 if root.phase == QuadPhase.COMPLETED.value else "")
         except Exception as exc:  # noqa: BLE001（升级失败不能伪造 ABORT；journal 仍在，下拍继续恢复）
-            QR._project_topic(ctx)
+            _Q_quad_schedule._project_topic(ctx)
             return FlowAction.STAY.value, (
                 f"定向返工部分提交冲突且升级失败：{type(exc).__name__}: {exc}")
-        QR._project_topic(ctx)
+        _Q_quad_schedule._project_topic(ctx)
         return FlowAction.ABORT.value, failed.failure_reason
-    QR._project_topic(ctx)
+    _Q_quad_schedule._project_topic(ctx)
     return FlowAction.STAY.value, f"定向返工恢复未完成：{rework_errors[0]['error']}"
 
 
@@ -100,7 +102,7 @@ def _step_recover_pending(ctx: QuadContext):
     if recovery_errors:
         ctx.store.append_event(ctx.root_id, {"event": "unit.escalation.recovery_error",
                                              "errors": recovery_errors[:3]})
-        QR._project_topic(ctx)
+        _Q_quad_schedule._project_topic(ctx)
         return FlowAction.STAY.value, f"升级重开恢复未完成：{recovery_errors[0]['error']}"
     rework_errors = RW.recover_pending(ctx.store)
     if rework_errors:
@@ -111,30 +113,30 @@ def _step_recover_pending(ctx: QuadContext):
 def _step_select_ready(ctx: QuadContext):
     root = ctx.store.load(ctx.root_id)
     if root.terminal:
-        QR._project_topic(ctx)
+        _Q_quad_schedule._project_topic(ctx)
         return (FlowAction.DONE.value, f"Unit 根已终态：{root.phase}"), []
     # 结算熔断：上一拍实际用量越过硬上限时结果已落盘，这里暂停后续
     # 派发（新进程 ctx 无标记时按账面实际+预留复算，同样熔断）。
-    budget_why = QR._hard_budget_reason(QR._budgets(ctx), root.usage or {})
+    budget_why = _Q_quad_context._hard_budget_reason(_Q_quad_context._budgets(ctx), root.usage or {})
     if not budget_why:
         # 人工上调预算后旧熔断标记失效，不误暂停已放行的 Topic。
         ctx.budget_exceeded_reason = ""
     if budget_why:
-        QR._pause_for_budget(ctx, budget_why)
-        QR._project_topic(ctx)
+        _Q_quad_context._pause_for_budget(ctx, budget_why)
+        _Q_quad_schedule._project_topic(ctx)
         return (FlowAction.STAY.value, f"budget:suspended {budget_why}"), []
-    ok, why = QR._safe_refresh(ctx)
+    ok, why = _Q_quad_schedule._safe_refresh(ctx)
     if not ok:
         return (FlowAction.ABORT.value, why), []
     ready = []
-    for uid in QR._preorder(ctx, ctx.root_id):
+    for uid in _Q_quad_schedule._preorder(ctx, ctx.root_id):
         u = ctx.store.load(uid)
         if not u.terminal and u.schedule_state == ScheduleState.READY.value:
             ready.append(u)
-    ready = QR._ready_priority(ctx, ready)
-    ready, gate_blocked = QR._filter_decision_gated(ctx, ready)
+    ready = _Q_quad_schedule._ready_priority(ctx, ready)
+    ready, gate_blocked = ctx.hooks.resolve("_filter_decision_gated")(ctx, ready)
     if gate_blocked and not ready:
-        QR._project_topic(ctx)
+        _Q_quad_schedule._project_topic(ctx)
         detail = "；".join(
             f"{u.unit_id} 等 gate "
             + ",".join(str(g.get("gate_id") or "?") for g in gates)
@@ -156,16 +158,16 @@ def _step_prepare_wave(ctx: QuadContext, ready: list):
         ctx.store.append_event(ctx.root_id, {"event": "unit.capacity.probe_fallback",
                                              "why": why_capacity[:180]})
     if int(wave or 0) <= 0:
-        QR._project_topic(ctx)
+        _Q_quad_schedule._project_topic(ctx)
         return (FlowAction.STAY.value, f"资源闸门暂缓启动 Unit：{why_capacity}"), 0, why_capacity, ready
     wave = max(1, min(int(wave), len(ready)))
     try:
-        _budgets_now = QR._budgets(ctx)
+        _budgets_now = _Q_quad_context._budgets(ctx)
         _root_env = BE.envelope(ctx.store.list(), ctx.root_id, {
             "calls": _budgets_now["topic_max_calls"],
             "tokens": _budgets_now["topic_max_tokens"],
             "active_s": _budgets_now["topic_max_active_wall_h"] * 3600})
-        _conv = QR._convergence_state(ctx, _root_env)
+        _conv = _Q_quad_runner_planning._convergence_state(ctx, _root_env)
         # 收敛状态落账会 bump root rev；ready 里是旧快照，
         # 不刷新会在 step 内 CAS 冲突把预算暂停误报成异常。
         ready = [ctx.store.load(u.unit_id) for u in ready]
@@ -214,7 +216,7 @@ def _run_candidate(ctx: QuadContext, unit):
         # 同 Topic 内并行 Unit 的优先级高于其他 Topic；Unit 内部
         # 的 task 波次会在更内层覆盖成最高优先级。
         with CAP.priority_scope(CAP.PRIORITY_UNIT):
-            return uid, QR._step_unit(ctx, unit), ""
+            return uid, ctx.hooks.resolve("_step_unit")(ctx, unit), ""
     except QuadPauseRequested as exc:
         OBS.log_event(OBS.get_logger(__name__), "quad.unit.isolated",
                       level=OBS.WARNING, topic=ctx.topic,
@@ -285,28 +287,28 @@ def _execute_ready_wave(ctx: QuadContext, ready: list, wave: int) -> list:
 
 
 def _handle_fatal_outcome(ctx: QuadContext, outcomes: list, ready: list):
-    fatal_id, fatal_kind = QR._wave_fatal(outcomes)
+    fatal_id, fatal_kind = ctx.hooks.resolve("_wave_fatal")(outcomes)
     if fatal_kind == "pause":
         # 必须暂停**触发暂停的那个 Unit**：波里其他 Unit 的 ready[0]
         # 未必处于 requested/pausing 态，advance 会静默 no-op 并拖一拍。
         QI.advance(ctx.topics, ctx.topic, fatal_id or ready[0].unit_id)
-        QR._project_topic(ctx)
+        _Q_quad_schedule._project_topic(ctx)
         return FlowAction.STAY.value, "人工干预已到安全点，Unit 暂停"
     if fatal_kind == "budget":
-        QR._pause_for_budget(ctx, "并行 Unit 触发根预算硬闸")
-        QR._project_topic(ctx)
+        _Q_quad_context._pause_for_budget(ctx, "并行 Unit 触发根预算硬闸")
+        _Q_quad_schedule._project_topic(ctx)
         return FlowAction.STAY.value, "budget:suspended 并行 Unit 触发根预算硬闸"
     if fatal_kind == "infra_pause":
-        QR._pause_for_infra(ctx, fatal_id, ctx.store.load(fatal_id).infra_streak,
+        _Q_quad_context._pause_for_infra(ctx, fatal_id, ctx.store.load(fatal_id).infra_streak,
                             "并行 Unit 连续基础设施故障")
-        QR._project_topic(ctx)
+        _Q_quad_schedule._project_topic(ctx)
         return FlowAction.STAY.value, "infra:suspended 并行 Unit 连续基础设施故障"
     if fatal_kind == "error_pause":
         why = next((w for uid, (a, w), k in outcomes
                     if uid == fatal_id and k == "error_pause"), "")
-        QR._pause_for_error(ctx, fatal_id, why)
+        ctx.hooks.resolve("_pause_for_error")(ctx, fatal_id, why)
         if ctx.topics.load(ctx.topic).phase == TopicPhase.PAUSED.value:
-            QR._project_topic(ctx)
+            _Q_quad_schedule._project_topic(ctx)
         return FlowAction.STAY.value, (
             f"error:suspended Unit {fatal_id} 连续步骤异常，待人工 quad_resume")
     return None

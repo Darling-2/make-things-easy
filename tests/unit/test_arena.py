@@ -27,16 +27,30 @@ class ArenaPolicyTests(unittest.TestCase):
         self.assertEqual(AR.requested_k(
             {"verify_commands": ["pytest -q"], "arena_k": "x"}, "executor"), 1)
         self.assertEqual(AR.requested_k(
-            {"verify_commands": ["pytest -q"], "arena_k": 3}, "executor"), 3)
-        self.assertEqual(AR.requested_k(
-            {"verify_commands": ["pytest -q"], "arena_k": 99}, "executor"),
-            AR.MAX_K)
-        self.assertEqual(AR.requested_k(
             {"verify_commands": ["true"], "arena_k": 3}, "executor"), 1)
+        with mock.patch.dict(os.environ, {AR._EXPERIMENT_ENV: "1"}):
+            self.assertEqual(AR.requested_k(
+                {"verify_commands": ["pytest -q"], "arena_k": 3}, "executor"), 3)
+            self.assertEqual(AR.requested_k(
+                {"verify_commands": ["pytest -q"], "arena_k": 99}, "executor"),
+                AR.MAX_K)
         self.assertEqual(AR.requested_k(
             {"verify_commands": ["grep -q x a.md"]}, "executor",
-            environ={AR._K_ENV: "4"}), 4)
+            environ={AR._K_ENV: "4", AR._EXPERIMENT_ENV: "1"}), 4)
         self.assertEqual(len(AR.lenses(4)), 4)
+
+    def test_default_is_single_path_and_micro_plan_rejects_arena_k(self):
+        from agent_stack.flow import quad_decomposition as QD
+        task = {"id": "t1", "kind": "executor", "purpose": "build",
+                "deliverable": "source file", "write_set": ["src/app.py"],
+                "verify_commands": ["python -m unittest"], "arena_k": 2}
+        with mock.patch.dict(os.environ):
+            os.environ.pop(AR._EXPERIMENT_ENV, None)
+            self.assertFalse(AR.experiment_enabled())
+            self.assertEqual(AR.requested_k(task, "executor"), 1)
+            problems = QD.micro_problems(
+                {"schema": QD.MICRO_SCHEMA, "tasks": [task]}, [task])
+        self.assertTrue(any("arena_k>1" in problem for problem in problems))
 
     def test_blind_order_and_anonymous_view(self):
         labels = [f"c{i}" for i in range(1, 6)]
@@ -252,13 +266,36 @@ class ArenaRunnerTests(unittest.TestCase):
         task = {"id": "t3", "goal": "g",
                 "verify_commands": ["grep -q x a.md"]}
         sentinel = {"arena": True}
-        with mock.patch.dict(os.environ, {AR._K_ENV: "3"}), \
+        with mock.patch.dict(os.environ, {AR._K_ENV: "3",
+                         AR._EXPERIMENT_ENV: "1"}), \
              mock.patch.object(QR, "_run_arena_phase_task",
                                return_value=sentinel) as fake:
             out = QR._run_phase_task(ctx, u, "executor", task, Path("."),
                                      Path("."), 30, False)
         self.assertEqual(out, sentinel)
         self.assertEqual(fake.call_args.args[-1], 3)
+
+    def test_phase_task_forces_single_without_experiment_opt_in(self):
+        ctx, _ = self._ctx()
+        u = SimpleNamespace(unit_id="u1", epoch=0)
+        task = {"id": "t4", "goal": "g", "write_set": ["src/app.py"],
+                "verify_commands": ["grep -q x a.md"]}
+        sentinel = {"single": True}
+        with tempfile.TemporaryDirectory() as td, mock.patch.dict(os.environ):
+            os.environ.pop(AR._EXPERIMENT_ENV, None)
+            with mock.patch.object(AR, "requested_k", return_value=3), \
+                 mock.patch.object(QR, "_run_arena_phase_task") as arena, \
+                 mock.patch.object(QR, "_run_shared_task",
+                                   return_value=sentinel), \
+                 mock.patch.object(QR.GITCMD, "run", return_value=SimpleNamespace(
+                     returncode=0, stdout="base\n", stderr="")), \
+                 mock.patch("agent_stack.runtime.capacity.priority_scope",
+                            side_effect=lambda *a, **k: contextlib.nullcontext()):
+                out = QR._run_phase_task(
+                    ctx, u, "executor", task, Path(td) / "workspace",
+                    Path(td), 30, False)
+        self.assertEqual(out, sentinel)
+        arena.assert_not_called()
 
 
 if __name__ == "__main__":

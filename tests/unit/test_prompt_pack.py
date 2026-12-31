@@ -1195,7 +1195,6 @@ class AnchorRetryAndPriorDefectQuoteTests(unittest.TestCase):
         u = SimpleNamespace(unit_id="root")
         verdict = {"verdict": "revise", "defects": [
             {"where": "src/ghost.py:99", "what": "编造", "fix": "改"}]}
-        from agent_stack.flow import quad_runner  # noqa: F401 绑定 quad_flow_bridge
         from agent_stack.flow import quad_runner_check as CQ
         out, retried = CQ._anchor_retry_once(
             ctx, u, "E1", "材料：src/app.py:12 通过", "", {}, verdict)
@@ -1212,7 +1211,6 @@ class AnchorRetryAndPriorDefectQuoteTests(unittest.TestCase):
         ctx, _events = self._ctx(
             lambda material, **kw: calls.append(material) or {})
         u = SimpleNamespace(unit_id="root")
-        from agent_stack.flow import quad_runner  # noqa: F401 绑定 quad_flow_bridge
         from agent_stack.flow import quad_runner_check as CQ
         verdict = {"verdict": "revise", "defects": [
             {"where": "src/ghost.py:99", "what": "x", "fix": "y"}]}

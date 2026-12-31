@@ -1,6 +1,6 @@
 """Quad runner C4 宏观规划与再平衡辅助（从 quad_runner.py 拆出）。
 
-函数内对 quad_runner 自身编排函数/常量的调用统一经 quad_flow_bridge._QR
+函数内对 quad_runner 自身编排函数/常量的调用统一经 QuadContext hooks._QR
 解析，保证原模块 re-export 与测试 monkeypatch（patch.object(QR, ...)）语义不变。
 本文件由 quad_runner.py 原样搬出（逻辑未改）。
 """
@@ -46,7 +46,9 @@ from agent_stack.flow.quad_checker_material import (  # noqa: F401  再导出：
     _context_text,
 )
 
-from agent_stack.flow.quad_flow_bridge import QR as _QR
+import agent_stack.flow.quad_runner_aggregation as _Q_quad_runner_aggregation
+import agent_stack.flow.quad_runner_check as _Q_quad_runner_check
+import agent_stack.flow.quad_runner_planning as _Q_quad_runner_planning
 
 
 def _macro_prompt(ctx: QuadContext, u: QuadUnit, node: Path,
@@ -54,7 +56,7 @@ def _macro_prompt(ctx: QuadContext, u: QuadUnit, node: Path,
     """构建 Macro-Planner 提示词（含任务书、候选、C4 退回反馈与可见性）。"""
     report = node / "phase3_aggregated" / "report.md"
     try:
-        candidates = _QR._dependency_candidates(ctx, u)
+        candidates = _Q_quad_runner_planning._dependency_candidates(ctx, u)
     except Exception:  # noqa: BLE001  # noqa: swallow（候选读不到不挡规划，只是少了跨父级提示）
         candidates = []
     brief_block = _planner_brief_block(ctx, u, limit=2400)
@@ -65,7 +67,7 @@ def _macro_prompt(ctx: QuadContext, u: QuadUnit, node: Path,
         if report.exists() else "")
     prompt = (
         "你是 Macro-Planner，也是这棵项目结构树的架构师。"
-        + _QR._budget_envelope_text(ctx, u) + _planner_evidence_text(ctx, u)
+        + _Q_quad_runner_planning._budget_envelope_text(ctx, u) + _planner_evidence_text(ctx, u)
         + EL.ledger_text(_evidence_entries(ctx, u)) + QDL.guidance_text()
         + "决定当前 Unit 是否继续细分，以及整棵树下一步怎么走。\n"
         f"目标：{u.goal}\n继承约束：{_context_text(u)}\n"
@@ -116,7 +118,7 @@ def _macro_prompt(ctx: QuadContext, u: QuadUnit, node: Path,
     )
     if feedback.exists():
         prompt += "\n上一版被 C4 拒绝，必须修正：" + feedback.read_text(encoding="utf-8", errors="replace")
-    visibility = _QR._visibility(ctx, u, "forward", limit=2800)
+    visibility = _Q_quad_runner_planning._visibility(ctx, u, "forward", limit=2800)
     if visibility:
         prompt += "\n\n" + visibility
     return prompt
@@ -128,19 +130,19 @@ def _macro_decide(ctx: QuadContext, u: QuadUnit, node: Path,
                   decision_path: Path, feedback: Path) -> dict:
     """读取/生成/校验 Macro 决策文件。"""
     loaded = _read_json(decision_path, None)
-    if decision_path.exists() and not _QR._decision_valid(loaded):
+    if decision_path.exists() and not _Q_quad_runner_planning._decision_valid(loaded):
         # 损坏/半写完的决策不能当成 subdivide:false 悄悄跳过宏观决策。
         decision_path.unlink(missing_ok=True)
         ctx.store.append_event(u.unit_id, {
             "event": "unit.decision.corrupt", "path": decision_path.name})
     if not decision_path.exists() or feedback.exists():
-        prompt = _QR._macro_prompt(ctx, u, node, feedback)
+        prompt = _macro_prompt(ctx, u, node, feedback)
         try:
             kw = {"kind": "macro", "agent": "planner", "timeout": 180,
                   "max_tokens": QD.TREE_MAX_TOKENS}
             if ctx.planner_model:
                 kw["model"] = ctx.planner_model
-            decision = _QR._planner_call(ctx, u, prompt, **kw)
+            decision = ctx.hooks.resolve("_planner_call")(ctx, u, prompt, **kw)
         except (QuadPauseRequested, QuadInfra):
             # 同 Micro-Planner：控制信号原样上抛，预算硬闸不能被
             # 兜底改写成语义不同的普通 QuadInfra。
@@ -156,7 +158,7 @@ def _macro_decide(ctx: QuadContext, u: QuadUnit, node: Path,
         _ensure_running(ctx, u)
         _write_json(decision_path, decision)
     decision = _read_json(decision_path, {})
-    if not _QR._decision_valid(decision):
+    if not _Q_quad_runner_planning._decision_valid(decision):
         raise QuadInfra("Macro-Planner 决策文件不可用且未能重建")
     return decision
 
@@ -168,7 +170,7 @@ def _macro_check_reject(ctx: QuadContext, u: QuadUnit, decision: dict,
     """C4 审查未通过：按“怎么拆/产物不达标”分别路由回重规划或执行返工。"""
     # C4 是宏观决策检查（拆 / 执行 / 收尾），不是交付终审。缺陷仍然
     # 路由回执行、C3 和 C4；终审只在根节点交付前跑一次（F1）。
-    rejected = _QR._maybe_reject_child(ctx, u, verdict, "C4")
+    rejected = _Q_quad_runner_check._maybe_reject_child(ctx, u, verdict, "C4")
     if rejected is not None:
         return rejected
     if decision.get("subdivide"):
@@ -177,10 +179,10 @@ def _macro_check_reject(ctx: QuadContext, u: QuadUnit, decision: dict,
         # 是留在 MACRO_PLANNING，带着 C4 缺陷重新规划拆分。
         ctx.store.append_event(u.unit_id, {
             "event": "unit.subdivision.replanned", "gate": "C4"})
-        return _QR._reject(ctx, u, "C4", QuadPhase.MACRO_PLANNING.value, verdict)
+        return ctx.hooks.resolve("_reject")(ctx, u, "C4", QuadPhase.MACRO_PLANNING.value, verdict)
     plan = _read_json(_node_dir(ctx, u.unit_id) / "phase1_plan.json", {})
-    tasks = _QR._tasks(plan)
-    targets = _QR._schedule_task_rework(ctx, u, verdict, tasks,
+    tasks = _Q_quad_runner_planning._tasks(plan)
+    targets = _Q_quad_runner_check._schedule_task_rework(ctx, u, verdict, tasks,
                                     kind="executor", label="C4")
     _ensure_running(ctx, u)
     current = ctx.store.load(u.unit_id)
@@ -190,7 +192,7 @@ def _macro_check_reject(ctx: QuadContext, u: QuadUnit, decision: dict,
                                        phase_mode="REVERSE")
     ctx.store.append_event(current.unit_id, {"event": "unit.rework.scheduled",
                                               "gate": "C4", "targets": targets})
-    return _QR._reject(ctx, u, "C4", QuadPhase.MACRO_PLANNING.value, verdict)
+    return ctx.hooks.resolve("_reject")(ctx, u, "C4", QuadPhase.MACRO_PLANNING.value, verdict)
 
 
 
@@ -233,7 +235,7 @@ def _local_research_evidence(ctx: QuadContext, u: QuadUnit) -> bool:
                     and str(t.get("id") or "")}
     if not explorer_ids:
         return False
-    runs = (_QR._load_task_runs(ctx, u).get("tasks") or {})
+    runs = (_Q_quad_runner_planning._load_task_runs(ctx, u).get("tasks") or {})
     done = {"completed", "passed", "succeeded", "done"}
     return any(str((runs.get(tid) or {}).get("status") or "").lower() in done
                for tid in explorer_ids)
@@ -244,7 +246,7 @@ def _domain_branch_needs_grounding(ctx: QuadContext, u: QuadUnit) -> bool:
     if not u.parent_id:
         return False
     try:
-        depth = _QR._depth(ctx, u)
+        depth = _Q_quad_runner_planning._depth(ctx, u)
     except Exception:  # noqa: BLE001 # noqa: swallow（读父链失败按非领域分支）
         return False
     return QD.is_domain_branch(u.spec, depth)
@@ -289,7 +291,7 @@ def _grounding_reject(ctx: QuadContext, u: QuadUnit, feedback: Path,
     except OSError:  # noqa: swallow（事件文件不可读按 0 次重试）
         count = 0
     if count >= 3:
-        return _QR._macro_contract_reject(ctx, u, feedback, problem)
+        return ctx.hooks.resolve("_macro_contract_reject")(ctx, u, feedback, problem)
     try:
         feedback.write_text(problem, encoding="utf-8")
     except OSError:  # noqa: swallow（反馈落盘失败仍可凭事件状态重试）
@@ -322,7 +324,7 @@ def _macro_finish_unit(ctx: QuadContext, u: QuadUnit) -> tuple[str, str]:
                 and not any(str(t.get("kind") or "") == "executor"
                             for t in tasks)):
             fresh = _ensure_running(ctx, u)
-            _QR._settle_human(ctx, _human_scopes_for_surface("plan"))
+            _Q_quad_runner_planning._settle_human(ctx, _human_scopes_for_surface("plan"))
             try:
                 done = ctx.store.complete_unit(fresh.unit_id,
                                                expected_rev=fresh.rev)
@@ -330,24 +332,24 @@ def _macro_finish_unit(ctx: QuadContext, u: QuadUnit) -> tuple[str, str]:
                 return FlowAction.STAY.value, "完成前控制态已变化，等下一个安全点重试"
             ctx.store.append_event(done.unit_id, {"event": "unit.completed"})
             return FlowAction.DONE.value, "调研/设计叶子交付完成，Unit 完成"
-        _QR._maybe_replan_after_exploration(ctx, ctx.store.load(u.unit_id))
+        _Q_quad_runner_aggregation._maybe_replan_after_exploration(ctx, ctx.store.load(u.unit_id))
         _ensure_running(ctx, u)
         u = ctx.store.transition(u.unit_id, QuadPhase.EXECUTING.value,
                                  mode=QuadPhase.EXECUTING.value,
                                  phase_mode="REVERSE")
         ctx.store.append_event(u.unit_id, {"event": "unit.phase", "to": u.phase, "reason": "leaf execution"})
-        _QR._settle_human(ctx, _human_scopes_for_surface("plan"))
+        _Q_quad_runner_planning._settle_human(ctx, _human_scopes_for_surface("plan"))
         return FlowAction.ADVANCE.value, "C4 确认叶子，进入执行阶段"
     fresh = _ensure_running(ctx, u)
     if fresh.unit_id == ctx.root_id:
         # 全项目只有这里做“交付前终审”：根节点、所有子 Unit 都已完成、
         # 汇总材料已经齐了。非根 Unit 的 C4 只是普通宏观决策检查。
-        action, why = _QR._final_review(ctx, fresh)
+        action, why = ctx.hooks.resolve("_final_review")(ctx, fresh)
         if action != FlowAction.ADVANCE.value:
             return action, why
         fresh = ctx.store.load(fresh.unit_id)
     if fresh.unit_id != ctx.root_id:
-        _QR._settle_human(ctx, _human_scopes_for_surface("plan"))
+        _Q_quad_runner_planning._settle_human(ctx, _human_scopes_for_surface("plan"))
     try:
         u = ctx.store.complete_unit(fresh.unit_id, expected_rev=fresh.rev)
     except RuntimeError:
@@ -399,12 +401,12 @@ def _post_execution_finish(ctx: QuadContext, u: QuadUnit) -> bool:
 
 def _macro_planning(ctx: QuadContext, u: QuadUnit) -> tuple[str, str]:
     node = _node_dir(ctx, u.unit_id)
-    if _QR._process_contract_cr(ctx, u):
+    if _Q_quad_runner_planning._process_contract_cr(ctx, u):
         return FlowAction.STAY.value, "兄弟契约已升级，本分支已按新版本刷新，重新规划"
     decision_path = node / "phase4_subdivision.json"
-    feedback = _QR._feedback_path(ctx, u, QuadPhase.MACRO_PLANNING.value)
+    feedback = _Q_quad_runner_planning._feedback_path(ctx, u, QuadPhase.MACRO_PLANNING.value)
     if u.children_ids and not u.macro_subdivision_used:
-        return _QR._macro_recover_children(ctx, u)
+        return _Q_quad_runner_aggregation._macro_recover_children(ctx, u)
     if _post_execution_finish(ctx, u):
         decision = {
             "schema": QD.TREE_SCHEMA, "subdivide": False,
@@ -415,12 +417,12 @@ def _macro_planning(ctx: QuadContext, u: QuadUnit) -> tuple[str, str]:
             _write_json(decision_path, decision)
         except OSError:  # noqa: swallow（决策落盘失败不阻断收尾）
             pass
-        _QR._record_decision_shape(ctx, u, decision)
+        _Q_quad_runner_aggregation._record_decision_shape(ctx, u, decision)
         ctx.store.append_event(u.unit_id, {
             "event": "unit.check.skipped", "gate": "C4",
             "reason": "post_execution_finish_deterministic",
             "note": "已执行完成；跳过 Macro-Planner 与 C4 模型复审，直接收尾"})
-        return _QR._macro_finish_unit(ctx, ctx.store.load(u.unit_id))
+        return _macro_finish_unit(ctx, ctx.store.load(u.unit_id))
     if _inquiry_leaf_ready(ctx, u):
         decision = {
             "schema": QD.TREE_SCHEMA, "subdivide": False,
@@ -431,25 +433,25 @@ def _macro_planning(ctx: QuadContext, u: QuadUnit) -> tuple[str, str]:
             _write_json(decision_path, decision)
         except OSError:  # noqa: swallow（决策落盘失败不阻断收尾）
             pass
-        _QR._record_decision_shape(ctx, u, decision)
+        _Q_quad_runner_aggregation._record_decision_shape(ctx, u, decision)
         ctx.store.append_event(u.unit_id, {
             "event": "unit.check.skipped", "gate": "C4",
             "reason": "inquiry_leaf_deterministic",
             "note": "调研/设计叶子已完成本地调研，跳过 Macro-Planner 与 C4 模型"})
-        return _QR._macro_finish_unit(ctx, ctx.store.load(u.unit_id))
+        return _macro_finish_unit(ctx, ctx.store.load(u.unit_id))
     if u.macro_subdivision_used:
         decision = {"subdivide": False, "reason": "本轮已使用细分预算"}
     else:
-        decision = _QR._macro_decide(ctx, u, node, decision_path, feedback)
+        decision = _macro_decide(ctx, u, node, decision_path, feedback)
     material, macro_evidence, brief_block, report_text, evidence_text = \
-        _QR._macro_review_material(ctx, u, node, decision)
+        _macro_review_material(ctx, u, node, decision)
     if decision.get("subdivide") and not u.macro_subdivision_used:
         # 确定性契约先行（与 C1 对齐）：结构非法不先付模型审查费，
         # checker 只判语义覆盖，不重复判表格完整性。
-        problem = _QR._split_children_problem(ctx, u, decision)
+        problem = _Q_quad_runner_planning._split_children_problem(ctx, u, decision)
         if problem:
-            return _QR._macro_contract_reject(ctx, u, feedback, problem)
-        decision = _QR._maybe_second_candidate(ctx, u, decision)
+            return ctx.hooks.resolve("_macro_contract_reject")(ctx, u, feedback, problem)
+        decision = _Q_quad_runner_aggregation._maybe_second_candidate(ctx, u, decision)
     if decision.get("economics"):
         # 经济学闸门已把接地信号/净值/份额分配写进 decision；重建
         # checker 材料让审查者看见确定性证据，并落盘决策记录供
@@ -463,19 +465,19 @@ def _macro_planning(ctx: QuadContext, u: QuadUnit) -> tuple[str, str]:
     if grounding:
         return _grounding_reject(ctx, u, feedback, grounding)
     producer_models = [ctx.planner_model, *(u.producer_models or [])]
-    verdict, passed, infra = _QR._check(
-        ctx, u, "C4", "macro", material, _QR._primary_producer(producer_models),
+    verdict, passed, infra = ctx.hooks.resolve("_check")(
+        ctx, u, "C4", "macro", material, _Q_quad_runner_check._primary_producer(producer_models),
         exclude_family_extra=_producer_families(producer_models),
         evidence=macro_evidence)
     if infra:
         return FlowAction.STAY.value, "C4 没跑成（infra，不烧轮数）"
     if not passed:
-        return _QR._macro_check_reject(ctx, u, decision, verdict)
-    _QR._record_decision_shape(ctx, u, decision)
+        return _macro_check_reject(ctx, u, decision, verdict)
+    _Q_quad_runner_aggregation._record_decision_shape(ctx, u, decision)
     if decision.get("subdivide") and not u.macro_subdivision_used:
         _supersede_pending_executors(ctx, u, decision.get("children") or [])
-        return _QR._macro_spawn_children(ctx, u, decision)
-    return _QR._macro_finish_unit(ctx, u)
+        return ctx.hooks.resolve("_macro_spawn_children")(ctx, u, decision)
+    return _macro_finish_unit(ctx, u)
 
 
 

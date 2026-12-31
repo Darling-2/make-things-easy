@@ -771,6 +771,39 @@ def stray_files(changed: list[str], write_set: list[str]) -> list[str]:
     return out
 
 
+def write_scope_violations(changed: list[str], write_set: list[str], *,
+                           sibling_write_sets: list[list[str]] | None = None,
+                           locked_contract_paths: list[str] | None = None,
+                           strict: bool = False) -> list[str]:
+    try:
+        own = WP.normalize_write_set(write_set)
+        siblings = [WP.normalize_write_set(paths)
+                    for paths in (sibling_write_sets or [])]
+        locked = WP.normalize_write_set(locked_contract_paths or [])
+        files = [WP.normalize_write_path(path) for path in changed]
+    except ValueError as exc:
+        return [f"写集硬门禁拒绝非法路径：{exc}"]
+    out = []
+    guidance = (
+        " | 修复指引: 接口契约只读，请写 contract_cr.json 走契约变更流程")
+    for path in files:
+        if path == "contracts" or path.startswith("contracts/"):
+            out.append(f"修改 contracts/ 只读区：{path}{guidance}")
+            continue
+        if any(_within_write_set(path, [root]) for root in locked):
+            out.append(f"修改上游已锁定契约路径：{path}{guidance}")
+            continue
+        if any(_within_write_set(path, paths) and not _within_write_set(path, own)
+               for paths in siblings):
+            out.append(f"修改兄弟独占 write_set：{path}")
+            continue
+        if (strict and not _within_write_set(path, own)
+                and not _within_write_set(path, ["tests"])
+                and path not in EXECUTOR_JOURNAL):
+            out.append(f"修改本节点 write_set/tests/ 外路径：{path}")
+    return out
+
+
 def workspace_fingerprint(ws: Path) -> tuple[str, str] | None:
     """工作区的 (HEAD, status) 指纹。读不出来返回 None。
 
@@ -856,6 +889,14 @@ def commit_worktree(wd: Path, task: dict) -> tuple[bool, str]:
     # **add 前后各取一次清单**：执行者已经退出，但文件可能在这之后被
     # 钩子/并发写进来；而 `git add -A` 会把它们全部卷进这个 commit。
     before = changed_files(wd)
+    scope = task.get("_write_scope") or {}
+    violations = write_scope_violations(
+        before, task.get("write_set") or [],
+        sibling_write_sets=scope.get("sibling_write_sets"),
+        locked_contract_paths=scope.get("locked_contract_paths"),
+        strict=bool(scope.get("strict")))
+    if violations:
+        return False, "写集硬门禁：" + "；".join(violations[:3])
     stray = stray_files(before, task.get("write_set") or [])
     if stray:
         return False, f"越界修改：{stray[:3]}"
@@ -1001,6 +1042,14 @@ def commit_paths(wd: Path, paths: list[str], task: dict) -> tuple[bool, str]:
         return False, "执行者没有声明写集，拒绝空提交"
     changed = set(changed_files(wd))
     normalized_changed = {WP.normalize_write_path(p): p for p in changed}
+    scope = task.get("_write_scope") or {}
+    violations = write_scope_violations(
+        list(changed), paths,
+        sibling_write_sets=scope.get("sibling_write_sets"),
+        locked_contract_paths=scope.get("locked_contract_paths"),
+        strict=bool(scope.get("strict")))
+    if violations:
+        return False, "写集硬门禁：" + "；".join(violations[:3])
     targets = _collect_commit_targets(wd, allowed, changed,
                                        normalized_changed)
     if not targets:
@@ -1304,7 +1353,7 @@ def _stage_and_commit(wd: Path, *, before: list[str],
 
 def commit_optimistic(wd: Path, task: dict, *, base_ref: str = ""
                       ) -> tuple[bool, str, list[str]]:
-    """提交一个 task 的全部真实改动（write_set 仅软指引，不因越界拒绝）。
+    """提交一个 task 的真实改动并执行冻结区与三区写集校验。
 
     冻结区仍是硬闸：命中冻结区文件直接拒绝，不让自主循环改评判标准。
     返回 (ok, detail, changed_files)；允许执行者自行 commit，其改动同样
@@ -1322,6 +1371,14 @@ def commit_optimistic(wd: Path, task: dict, *, base_ref: str = ""
     normalized, bad_rel = _normalize_changed_paths(all_changed)
     if bad_rel:
         return False, f"改动路径非法：{bad_rel!r}", []
+    scope = task.get("_write_scope") or {}
+    violations = write_scope_violations(
+        normalized, task.get("write_set") or [],
+        sibling_write_sets=scope.get("sibling_write_sets"),
+        locked_contract_paths=scope.get("locked_contract_paths"),
+        strict=bool(scope.get("strict")))
+    if violations:
+        return False, "写集硬门禁：" + "；".join(violations[:3]), normalized
     hit = frozen_hit(normalized)
     if hit:
         return False, f"冻结区文件不许自主落地：{hit[:3]}", normalized

@@ -8,6 +8,7 @@ SCHEMA = "arena_v1"
 MAX_K = 5
 _K_ENV = "AGENT_STACK_ARENA_K"
 _JUDGE_ENV = "AGENT_STACK_ARENA_JUDGE"
+_EXPERIMENT_ENV = "AGENT_STACK_ARENA_ALLOW_EXPERIMENT"
 _LENSES = (
     "先写/复跑最小可失败验证，再做最小改动，最后用证据收口。",
     "先读现有实现与接口边界，尽量复用；只改必须改的地方并用 verify 自证。",
@@ -17,8 +18,16 @@ _LENSES = (
 )
 
 
+def experiment_enabled(env=None) -> bool:
+    environment = os.environ if env is None else env
+    return environment.get(_EXPERIMENT_ENV) == "1"
+
+
 def requested_k(task: dict, role: str, environ=None) -> int:
     """返回本 task 的候选数；不满足门槛时一律 1（不加 K）。"""
+    env = os.environ if environ is None else environ
+    if not experiment_enabled(env):
+        return 1
     if str(role or "") != "executor":
         return 1
     cmds = [str(c).strip() for c in (task.get("verify_commands") or [])
@@ -27,7 +36,6 @@ def requested_k(task: dict, role: str, environ=None) -> int:
         return 1
     raw = task.get("arena_k")
     if raw is None:
-        env = os.environ if environ is None else environ
         raw = env.get(_K_ENV, "")
     try:
         k = int(raw or 0)
@@ -164,6 +172,7 @@ def select(candidates: list[dict], *, judge=None, seed: str = "") -> dict:
     return result
 
 
-__all__ = ["SCHEMA", "MAX_K", "_K_ENV", "_JUDGE_ENV", "requested_k",
-           "lenses", "blind_order", "anonymous_view", "judge_enabled",
+__all__ = ["SCHEMA", "MAX_K", "_K_ENV", "_JUDGE_ENV", "_EXPERIMENT_ENV",
+           "experiment_enabled", "requested_k", "lenses", "blind_order",
+           "anonymous_view", "judge_enabled",
            "build_judge_prompt", "select"]

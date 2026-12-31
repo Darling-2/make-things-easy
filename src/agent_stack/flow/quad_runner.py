@@ -7,7 +7,6 @@
 from __future__ import annotations
 
 import json
-import sys
 import time
 import uuid
 from pathlib import Path
@@ -23,7 +22,7 @@ from agent_stack.ports import obslog as OBS
 from agent_stack.store.quad import QuadStore
 from agent_stack.store.topic import TopicPhase, TopicStore
 from agent_stack.flow.quad_context import (  # noqa: F401  再导出：既有引用面不变
-    QuadBudgetExceeded, QuadContext, QuadInfra, QuadPauseRequested,
+    QuadBudgetExceeded, QuadContext, QuadHooks, QuadInfra, QuadPauseRequested,
     _AGG_RESERVED, _DEFAULT_TOPIC_MAX_ACTIVE_WALL_H,
     _DEFAULT_TOPIC_MAX_CALLS, _DEFAULT_TOPIC_MAX_TOKENS,
     _EST_LLM_TOKENS, _EST_LLM_WALL_S, _EST_SESSION_TOKENS,
@@ -237,7 +236,7 @@ def _handle_commit_failure(ctx: QuadContext, u: QuadUnit, task: dict,
                           verify: str, detail: str, changed_files: list,
                           rebuttals: list) -> dict:
     """提交失败分流：冻结区回滚、无改动/无暂存按 no_change 判定，其余基础设施错。"""
-    if "冻结区" in detail:
+    if "冻结区" in detail or detail.startswith("写集硬门禁："):
         return _reset_shared_worktree(
             ctx, u, task, wt, base_ref, isolated, branch, out, model,
             detail, changed_files, rebuttals)
@@ -295,6 +294,36 @@ def _route_scout(ctx: QuadContext, u: QuadUnit, role: str, task: dict,
         "task_id": task.get("id"), "consumed": True})
     return (feedback_text + "\n\n【route_to 先遣侦察结论（"
             + route + "）】\n" + str(out or "")[:4000] + "\n")
+
+
+def _task_write_scope(ctx: QuadContext, u: QuadUnit) -> dict:
+    parent_id = str(u.parent_id or "").strip()
+    if not parent_id:
+        return {"strict": False, "sibling_write_sets": [],
+                "locked_contract_paths": []}
+    try:
+        parent = ctx.store.load(parent_id)
+        siblings = [ctx.store.load(uid) for uid in (parent.children_ids or [])
+                    if str(uid) != u.unit_id]
+    except Exception as exc:
+        raise QuadInfra(
+            f"读取兄弟写集/契约范围失败：{type(exc).__name__}: {exc}") from exc
+    sibling_write_sets = [
+        list((sibling.spec or {}).get("write_set") or [])
+        for sibling in siblings
+        if sibling.control_state != "retired"
+        and (sibling.spec or {}).get("write_set")]
+    context = u.inherit_context or {}
+    locked_contract_paths = []
+    for contract in context.get("sibling_contracts") or []:
+        if (isinstance(contract, dict)
+                and str(contract.get("provider_id") or "") != u.unit_id):
+            locked_contract_paths.extend(contract.get("provider_write_set") or [])
+    for export in context.get("ready_exports") or []:
+        if isinstance(export, dict) and export.get("artifact"):
+            locked_contract_paths.append(str(export["artifact"]))
+    return {"strict": True, "sibling_write_sets": sibling_write_sets,
+            "locked_contract_paths": sorted(set(locked_contract_paths))}
 
 
 def _run_shared_task(ctx: QuadContext, u: QuadUnit, role: str, task: dict,
@@ -366,7 +395,8 @@ def _run_shared_task(ctx: QuadContext, u: QuadUnit, role: str, task: dict,
             "branch": branch, "worktree_path": str(wt),
             "changed_files": changed}, rebuttals)
     task_commit = {"id": f"{u.unit_id}-e{u.epoch}-task-{task['id']}",
-                   "goal": task["goal"], "write_set": task.get("write_set") or []}
+                   "goal": task["goal"], "write_set": task.get("write_set") or [],
+                   "_write_scope": _task_write_scope(ctx, u)}
     # base_ref..HEAD + 工作区改动一起纳入真实变更清单（允许执行者自行 commit）。
     committed, detail, changed_files = WS.commit_optimistic(
         wt, task_commit, base_ref=base_ref)
@@ -739,6 +769,8 @@ def _run_phase_task(ctx: QuadContext, u: QuadUnit, role: str, task: dict,
     if role == "executor":
         from agent_stack.flow import arena as AR
         k = AR.requested_k(task, role)
+        if not AR.experiment_enabled():
+            k = 1
         if k > 1:
             return _run_arena_phase_task(ctx, u, role, task, wt,
                                          feedback_root, verify_timeout_s, k)
@@ -1375,12 +1407,5 @@ def tree_view(topic: str, *, topics: TopicStore | None = None,
 
 
 
-from agent_stack.flow import quad_flow_bridge as _QFB
-
-
-_QFB.bind(sys.modules[__name__])
-
-
-
-__all__ = ["QuadContext", "QuadInfra", "apply_pending_human", "default_context",
+__all__ = ["QuadContext", "QuadHooks", "QuadInfra", "apply_pending_human", "default_context",
            "step", "run_once", "tree_view"]

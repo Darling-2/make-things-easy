@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import json
 import re
+from pathlib import Path
 
 from agent_stack.core import token_budget as _TB
 from agent_stack.core import workspace_paths as WP
@@ -546,9 +547,138 @@ def _check_aspects(aspects: list, names: list[str], bad: list[str], warn) -> tup
     return aspect_kinds, verify
 
 
+def _copies_parent_scope(child_paths: list[str], parent_paths: list[str],
+                         directory_roots: list[str]) -> bool:
+    if set(child_paths) == set(parent_paths):
+        return True
+    if not directory_roots:
+        return False
+    parent_covered = all(
+        any(WP.path_contains(child_path, parent)
+            for child_path in child_paths)
+        for parent in directory_roots)
+    child_covered = all(
+        any(WP.path_contains(parent, child_path)
+            for parent in directory_roots)
+        for child_path in child_paths)
+    return parent_covered and child_covered
+
+
+def _write_set_shrinkage_issues(parent_write_set, children: list,
+                               bad: list[str]) -> None:
+    if not parent_write_set:
+        return
+    try:
+        parent_paths = WP.normalize_write_set(parent_write_set)
+    except ValueError as exc:
+        bad.append(f"父级 write_set 非法：{exc}")
+        return
+    directory_roots = [path for path in parent_paths if not Path(path).suffix]
+    builds: list[tuple[str, list[str]]] = []
+    for child in children:
+        if not isinstance(child, dict) or _text(child.get("kind")).lower() != "build":
+            continue
+        name = _text(child.get("name")) or "build 子单元"
+        try:
+            child_paths = WP.normalize_write_set(child.get("write_set") or [])
+        except ValueError as exc:
+            bad.append(f"{name} 的 write_set 非法：{exc}")
+            continue
+        if not child_paths:
+            bad.append(f"{name} 缺 write_set，无法证明子写集严格收缩")
+            continue
+        outside = [path for path in child_paths
+                   if path not in parent_paths and not any(
+                       WP.path_contains(parent, path)
+                       for parent in directory_roots)]
+        if outside:
+            bad.append(f"{name} 的 write_set 超出父级范围：{outside[:3]}")
+            continue
+        builds.append((name, child_paths))
+    non_build_siblings = any(
+        isinstance(child, dict)
+        and _text(child.get("kind")).lower() != "build"
+        for child in children)
+    for name, child_paths in builds:
+        if not _copies_parent_scope(child_paths, parent_paths, directory_roots):
+            continue
+        if len(builds) == 1 and non_build_siblings:
+            continue
+        bad.append(f"{name} 的 write_set 与父级相同，拒绝空套娃")
+
+
+def _u0_contracts_issues(children: list, contracts, ready_contracts,
+                          bad: list[str]) -> None:
+    if ready_contracts:
+        return
+    build_nodes: dict[str, dict] = {}
+    node_by_ref: dict[str, str] = {}
+    for child in children:
+        if not isinstance(child, dict):
+            continue
+        refs = {_text(child.get("name")), _text(child.get("unit_id"))} - {""}
+        node = _text(child.get("name")) or _text(child.get("unit_id"))
+        for ref in refs:
+            node_by_ref[ref] = node
+        if _text(child.get("kind")).lower() == "build":
+            build_nodes[node] = child
+    if len(build_nodes) < 2:
+        return
+    exported_keys: set[str] = set()
+    for child in children:
+        if not isinstance(child, dict):
+            continue
+        for row in child.get("exports") or []:
+            if isinstance(row, dict) and _text(row.get("key")):
+                exported_keys.add(_text(row.get("key")))
+    coupled: set[str] = set()
+    for child in children:
+        if not isinstance(child, dict) or _text(child.get("kind")).lower() != "build":
+            continue
+        node = _text(child.get("name")) or _text(child.get("unit_id"))
+        for row in child.get("consume_exports") or []:
+            if not isinstance(row, dict):
+                continue
+            src = node_by_ref.get(_text(row.get("from")), "")
+            key = _text(row.get("key"))
+            if (src in build_nodes and src != node and key
+                    and key not in exported_keys):
+                coupled.update((src, node))
+    for row in contracts or []:
+        if not isinstance(row, dict):
+            continue
+        provider = node_by_ref.get(_text(row.get("provider_id")), "")
+        consumer = node_by_ref.get(_text(row.get("consumer_id")), "")
+        key = _text(row.get("interface_name"))
+        if (provider in build_nodes and consumer in build_nodes
+                and provider != consumer
+                and not (key and key in exported_keys)):
+            coupled.update((provider, consumer))
+    if len(coupled) < 2:
+        return
+    contract_node = next((child for child in children
+                          if isinstance(child, dict)
+                          and _text(child.get("name")) == "u0_contracts"), None)
+    if contract_node is None or _text(contract_node.get("kind")).lower() != "design":
+        bad.append("跨 build 子单元接口耦合且无 READY 契约：必须新增 kind=design 的 u0_contracts")
+        return
+    contract_refs = {_text(contract_node.get("name")),
+                     _text(contract_node.get("unit_id"))} - {""}
+    if contract_node.get("depends_on"):
+        bad.append("u0_contracts 必须无前置依赖，作为第 0 波契约设计节点")
+    missing = sorted(
+        node for node in coupled
+        if not (set(map(_text, build_nodes[node].get("depends_on") or []))
+                & contract_refs))
+    if missing:
+        bad.append(f"耦合 build 子单元必须依赖 u0_contracts：{missing[:6]}")
+
+
 def tree_problems(decision: dict, *, parent_goal: str = "",
                   existing_unit_ids: set[str] | None = None,
                   allowed_unit_ids: set[str] | None = None,
+                  parent_write_set: list[str] | None = None,
+                  ready_contracts: list[dict] | None = None,
                   warnings: list[str] | None = None) -> list[str]:
     """C4 细分决策的确定性契约。返回问题列表；空列表 = 结构上可落地。
 
@@ -597,6 +727,9 @@ def tree_problems(decision: dict, *, parent_goal: str = "",
     _check_exports(children, known_refs, bad)
     _check_contracts(decision.get("contracts"), known_refs, bad)
     _check_dependency_cycles(children, deps_by_child, bad)
+    _write_set_shrinkage_issues(parent_write_set, children, bad)
+    _u0_contracts_issues(
+        children, decision.get("contracts"), ready_contracts, bad)
 
     aspects = decision.get("aspects")
     if not isinstance(aspects, list) or not aspects:
@@ -728,6 +861,14 @@ def _micro_verify_issues(tid: str, task: dict, bad: list[str]) -> None:
 
 def _micro_task_issues(task: dict, bad: list[str], soft: list[str]) -> None:
     tid = task["id"]
+    try:
+        arena_k = int(task.get("arena_k") or 0)
+    except (TypeError, ValueError):  # noqa: swallow（arena_k 脏值按未开启处理，退回单候选）
+        arena_k = 0
+    if arena_k > 1:
+        from agent_stack.flow.arena import experiment_enabled
+        if not experiment_enabled():
+            bad.append(f"{tid} 的 arena_k>1 仅允许显式实验模式")
     purpose = _text(task.get("purpose")).lower()
     allowed = (EXPLORER_PURPOSES if task["kind"] == "explorer"
                else EXECUTOR_PURPOSES)

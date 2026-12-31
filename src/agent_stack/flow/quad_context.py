@@ -15,7 +15,7 @@ import os
 import time
 import uuid
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Callable
 
 from agent_stack.contracts import PausedBy
@@ -592,6 +592,35 @@ def _pause_for_infra(ctx: QuadContext, unit_id: str, streak: int, why: str) -> N
 
 
 @dataclass
+class QuadHooks:
+    _filter_decision_gated: Callable | None = None
+    _pause_for_error: Callable | None = None
+    _step_unit: Callable | None = None
+    _wave_fatal: Callable | None = None
+    _macro_contract_reject: Callable | None = None
+    _macro_spawn_children: Callable | None = None
+    _commit_staged_report: Callable | None = None
+    _parent_brief: Callable | None = None
+    _run_session: Callable | None = None
+    _check: Callable | None = None
+    _reject: Callable | None = None
+    _record_forced_reject: Callable | None = None
+    _final_review: Callable | None = None
+    _planner_call: Callable | None = None
+    _session_store: Callable | None = None
+    _available_model_families: Callable | None = None
+
+    def resolve(self, name: str) -> Callable:
+        if name not in self.__dataclass_fields__:
+            raise AttributeError(name)
+        callback = getattr(self, name)
+        if callback is not None:
+            return callback
+        from agent_stack.flow import quad_runner
+        return getattr(quad_runner, name)
+
+
+@dataclass
 class QuadContext:
     topics: TopicStore
     topic: str
@@ -616,6 +645,7 @@ class QuadContext:
     #: 结算超限标记：派发结算（raise_on_exceed=False）落此标记，
     #: step 下一拍据此暂停后续派发（见 _record_usage）。
     budget_exceeded_reason: str = ""
+    hooks: QuadHooks = field(default_factory=QuadHooks)
 
     @property
     def store(self) -> QuadStore:

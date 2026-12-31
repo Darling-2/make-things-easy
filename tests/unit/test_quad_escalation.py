@@ -20,6 +20,7 @@ sys.path.insert(0, str(ROOT / "scripts"))
 
 from agent_stack.contracts.unit import ALLOWED_TRANSITIONS, ControlState, QuadPhase
 from agent_stack.flow import quad_escalation as QE
+from agent_stack.flow.quad_context import QuadHooks
 from agent_stack.store.quad import QuadStore
 from agent_stack.store.topic import TopicStore, tag_for
 
@@ -57,7 +58,7 @@ class QuadEscalationTests(unittest.TestCase):
 
     def context(self):
         return SimpleNamespace(store=self.qs, topics=self.store, topic=self.name,
-                               max_check_rounds=2)
+                               max_check_rounds=2, hooks=QuadHooks())
 
     def advance(self, unit_id, phase):
         current = self.qs.load(unit_id)

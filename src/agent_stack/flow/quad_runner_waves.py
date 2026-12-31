@@ -1,6 +1,6 @@
 """Quad runner 执行波次/阶段收尾辅助（从 quad_runner.py 拆出）。
 
-函数内对 quad_runner 自身编排函数/常量的调用统一经 quad_flow_bridge._QR
+函数内对 quad_runner 自身编排函数/常量的调用统一经 QuadContext hooks._QR
 解析，保证原模块 re-export 与测试 monkeypatch（patch.object(QR, ...)）语义不变。
 本文件由 quad_runner.py 原样搬出（逻辑未改）。
 """
@@ -30,7 +30,8 @@ from agent_stack.flow.quad_checker_material import (  # noqa: F401  再导出：
     _context_text,
 )
 
-from agent_stack.flow.quad_flow_bridge import QR as _QR
+import agent_stack.flow.quad_runner_check as _Q_quad_runner_check
+import agent_stack.flow.quad_runner_planning as _Q_quad_runner_planning
 
 
 def _phase_task_capacity(parallel_enabled: bool, max_parallel: int):
@@ -50,7 +51,7 @@ def _phase_task_capacity(parallel_enabled: bool, max_parallel: int):
 
 
 def _load_phase_runs(ctx: QuadContext, u: QuadUnit):
-    runs_doc = _QR._load_task_runs(ctx, u)
+    runs_doc = _Q_quad_runner_planning._load_task_runs(ctx, u)
     runs = dict(runs_doc["tasks"])
     completed = {task_id for task_id, row in runs.items()
                  if row.get("status") == "completed"}
@@ -70,7 +71,7 @@ def _record_wave_task_result(ctx: QuadContext, u: QuadUnit, wt: Path,
                              capacity_reason: str) -> None:
     ok = bool(result.get("verify_ok")) and bool(result.get("committed") or result.get("no_change"))
     status = "completed" if ok else "needs_review"
-    runs[task_id] = _QR._merge_task_result(runs.get(task_id), result, status)
+    runs[task_id] = _Q_quad_runner_check._merge_task_result(runs.get(task_id), result, status)
     if result.get("model"):
         producer_models.append(result["model"])
     event = "unit.task.completed" if ok else "unit.task.verify_failed"
@@ -106,7 +107,7 @@ def _record_wave_task_result(ctx: QuadContext, u: QuadUnit, wt: Path,
             ctx.store.append_event(u.unit_id, {
                 "event": "unit.export.publish_error",
                 "why": f"{type(exc).__name__}: {exc}"[:240]})
-    _write_json(_QR._task_state_path(ctx, u), {"tasks": runs})
+    _write_json(_Q_quad_runner_planning._task_state_path(ctx, u), {"tasks": runs})
 
 
 
@@ -118,7 +119,7 @@ def _record_wave_failures(ctx: QuadContext, u: QuadUnit, runs: dict,
             ctx.store.append_event(u.unit_id, {"event": "unit.task.infra",
                                                "task_id": task_id,
                                                "why": reason[:240]})
-        _write_json(_QR._task_state_path(ctx, u), {"tasks": runs})
+        _write_json(_Q_quad_runner_planning._task_state_path(ctx, u), {"tasks": runs})
 
 
 
@@ -243,10 +244,10 @@ def _finish_direct_phase(ctx: QuadContext, u: QuadUnit, node: Path,
             "direct 模式客观验收未通过：",
             *(f"{r['task_id']}: {runs.get(r['task_id'], {}).get('verify', '')}"
               for r in stage_rows if r.get("status") == "needs_review")]}
-        _QR._record_forced_reject(ctx, u, "E1", verdict)
-        _QR._schedule_task_rework(ctx, u, verdict, tasks, kind=role, label="E1")
-        _QR._write_verification_feedback(node, role, stage_rows, runs)
-        return _QR._reject(ctx, ctx.store.load(u.unit_id), "E1", u.phase, verdict)
+        ctx.hooks.resolve("_record_forced_reject")(ctx, u, "E1", verdict)
+        _Q_quad_runner_check._schedule_task_rework(ctx, u, verdict, tasks, kind=role, label="E1")
+        _write_verification_feedback(node, role, stage_rows, runs)
+        return ctx.hooks.resolve("_reject")(ctx, ctx.store.load(u.unit_id), "E1", u.phase, verdict)
     _ensure_running(ctx, u)
     u = ctx.store.transition(u.unit_id, QuadPhase.AGGREGATING.value)
     ctx.store.append_event(u.unit_id, {
@@ -270,12 +271,12 @@ def _finish_verified_phase(ctx: QuadContext, u: QuadUnit, node: Path,
             *(f"{r['task_id']}: {runs.get(r['task_id'], {}).get('verify', '')}"
               for r in stage_rows if r.get("status") == "needs_review")]}
         passed = False
-        _QR._record_forced_reject(ctx, u, label, verdict)
+        ctx.hooks.resolve("_record_forced_reject")(ctx, u, label, verdict)
         u = ctx.store.load(u.unit_id)
     else:
-        verdict, passed, infra = _QR._check(
+        verdict, passed, infra = ctx.hooks.resolve("_check")(
             ctx, u, label, gate, material,
-            _QR._primary_producer(producer_models),
+            _Q_quad_runner_check._primary_producer(producer_models),
             exclude_family_extra=_producer_families(producer_models),
             evidence=check_evidence,
             require_independent=(
@@ -285,13 +286,13 @@ def _finish_verified_phase(ctx: QuadContext, u: QuadUnit, node: Path,
         if infra:
             return FlowAction.STAY.value, f"{label} 没跑成（infra，不烧轮数）"
     if not passed:
-        rejected = _QR._maybe_reject_child(ctx, u, verdict, label)
+        rejected = _Q_quad_runner_check._maybe_reject_child(ctx, u, verdict, label)
         if rejected is not None:
             return rejected
-        _QR._schedule_task_rework(ctx, u, verdict, tasks, kind=role, label=label)
+        _Q_quad_runner_check._schedule_task_rework(ctx, u, verdict, tasks, kind=role, label=label)
         if verification_failed:
-            _QR._write_verification_feedback(node, role, stage_rows, runs)
-        return _QR._reject(ctx, u, label, u.phase, verdict)
+            _write_verification_feedback(node, role, stage_rows, runs)
+        return ctx.hooks.resolve("_reject")(ctx, u, label, u.phase, verdict)
     _ensure_running(ctx, u)
     u = ctx.store.transition(u.unit_id, QuadPhase.AGGREGATING.value)
     ctx.store.append_event(u.unit_id, {"event": "unit.phase", "to": u.phase})

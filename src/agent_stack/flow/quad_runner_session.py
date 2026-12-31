@@ -1,6 +1,6 @@
 """Quad runner 会话/交接/外部驱动与隔离合并辅助（从 quad_runner.py 拆出）。
 
-函数内对 quad_runner 自身编排函数/常量的调用统一经 quad_flow_bridge._QR
+函数内对 quad_runner 自身编排函数/常量的调用统一经 QuadContext hooks._QR
 解析，保证原模块 re-export 与测试 monkeypatch（patch.object(QR, ...)）语义不变。
 本文件由 quad_runner.py 原样搬出（逻辑未改）。
 """
@@ -37,7 +37,6 @@ from agent_stack.flow.quad_delegation_flow import (
 )
 from agent_stack.flow.quad_checker_material import _context_text  # noqa: F401  再导出：既有引用面不变（拆分 5）
 
-from agent_stack.flow.quad_flow_bridge import QR as _QR
 
 
 def _ensure_worktree(ctx: QuadContext, u: QuadUnit) -> Path:
@@ -125,7 +124,7 @@ def _adopt_legacy_session(store, topic: str, session: tuple[str, str], *,
     suffix = f":task:{task_id}" if task_id else ""
     prefix = f"{root_id}:{unit_id}:e"
     want = f"{role}{suffix}"
-    best = _QR._legacy_session_candidate(rows, prefix, want)
+    best = _legacy_session_candidate(rows, prefix, want)
     if best is None:
         return
     _best_epoch, _best_at, best_id, best_model, best_key = best
@@ -213,7 +212,7 @@ def _set_handoff(ctx: QuadContext, u: QuadUnit, status: str, **fields) -> QuadUn
 def _handoff_precheck(ctx: QuadContext, u: QuadUnit, store, session):
     from agent_stack import limits as LIMITS
     old_sid = store.get(*session)
-    count = _QR._handoff_count(store, *session)
+    count = _handoff_count(store, *session)
     cap = max(0, int(LIMITS.get("flow.max_handoffs", 3) or 0))
     if count >= cap:
         raise QuadBudgetExceeded(f"context_handoffs={count}/{cap}")
@@ -235,12 +234,12 @@ def _handoff_summarize(ctx: QuadContext, u: QuadUnit, *, role: str,
                        spec: dict, cwd: Path, budget, store, session,
                        model: str, toolsets: str | None, sandbox: bool):
     from agent_stack.agents import handoff as HF
-    _QR._set_handoff(ctx, u, "summarizing", old_sid=old_sid, seq=seq,
+    _set_handoff(ctx, u, "summarizing", old_sid=old_sid, seq=seq,
                  task_id=task_id, epoch=u.epoch)
 
     def _resume(sid: str, summary_prompt: str, timeout: int):
         _ensure_running(ctx, u)
-        baseline = _QR._usage_baseline(ctx, u, sid)
+        baseline = _usage_baseline(ctx, u, sid)
         reservation = _reserve_call(
             ctx, ctx.store.load(ctx.root_id), "handoff-summary")
         result = None
@@ -252,7 +251,7 @@ def _handoff_summarize(ctx: QuadContext, u: QuadUnit, *, role: str,
                 fresh=False, toolsets=toolsets, model=model)
         finally:
             if result is not None:
-                _QR._record_session_usage(ctx, u, sid, result, baseline,
+                _record_session_usage(ctx, u, sid, result, baseline,
                                       reservation=reservation)
             else:
                 _settle_reservation(
@@ -296,7 +295,7 @@ def _handoff_summarize(ctx: QuadContext, u: QuadUnit, *, role: str,
         cwd=cwd, seq=seq, reason="context", tokens_used=budget.input_tokens,
         window=budget.window, llm=_SummaryLLM(), resume=_resume, log=log)
     HF.save(pkg, base=base)
-    _QR._set_handoff(ctx, u, "saved", old_sid=old_sid, seq=seq,
+    _set_handoff(ctx, u, "saved", old_sid=old_sid, seq=seq,
                  task_id=task_id, epoch=u.epoch)
     return pkg
 
@@ -308,9 +307,9 @@ def _handoff_session(ctx: QuadContext, u: QuadUnit, role: str,
                      toolsets: str | None, budget):
     from agent_stack.agents import handoff as HF
 
-    store = _QR._session_store(ctx)
-    session = _QR._session_key(ctx, u, role, str((task or {}).get("id") or ""))
-    old_sid, journal, status, recover = _QR._handoff_precheck(ctx, u, store, session)
+    store = ctx.hooks.resolve("_session_store")(ctx)
+    session = _session_key(ctx, u, role, str((task or {}).get("id") or ""))
+    old_sid, journal, status, recover = _handoff_precheck(ctx, u, store, session)
     base = _node_dir(ctx, u.unit_id) / "handoffs"
     if recover:
         seq = int(journal.get("seq") or 0)
@@ -318,18 +317,18 @@ def _handoff_session(ctx: QuadContext, u: QuadUnit, role: str,
     else:
         task_id = f"{u.unit_id}-e{u.epoch}-{role}"
         seq = HF.next_seq(task_id, base=base)
-        _QR._set_handoff(ctx, u, "claimed", old_sid=old_sid, seq=seq,
+        _set_handoff(ctx, u, "claimed", old_sid=old_sid, seq=seq,
                      task_id=task_id, epoch=u.epoch)
     pkg = HF.load(task_id, seq, base=base) if status == "saved" or recover else None
-    sandbox = _QR._sandbox_requested(role)
+    sandbox = _sandbox_requested(role)
     if pkg is None:
-        pkg = _QR._handoff_summarize(
+        pkg = _handoff_summarize(
             ctx, u, role=role, old_sid=old_sid, task_id=task_id, seq=seq,
             base=base, spec=task or {}, cwd=cwd, budget=budget,
             store=store, session=session, model=model, toolsets=toolsets,
             sandbox=sandbox)
     _ensure_running(ctx, u)
-    _QR._set_handoff(ctx, u, "rotating", old_sid=old_sid, seq=seq,
+    _set_handoff(ctx, u, "rotating", old_sid=old_sid, seq=seq,
                  task_id=task_id, epoch=u.epoch)
     reservation = _reserve_call(ctx, ctx.store.load(ctx.root_id),
                                 "handoff-rotate")
@@ -345,14 +344,14 @@ def _handoff_session(ctx: QuadContext, u: QuadUnit, role: str,
         _settle_reservation(ctx, u, reservation,
                             active_s=time.monotonic() - started)
         raise
-    _QR._record_session_usage(ctx, u, str(getattr(result, "session_id", "") or ""),
+    _record_session_usage(ctx, u, str(getattr(result, "session_id", "") or ""),
                           result, (0, 0), reservation=reservation)
     _ensure_running(ctx, u)
     rc = int(result[0]) if isinstance(result, tuple) else int(getattr(result, "rc", 1))
     sid = str(getattr(result, "session_id", "") or "")
     if rc != 0 or not sid or store.get(*session) != sid:
         raise QuadInfra("交接轮换未确认成功（rc/session 槽不一致），拒绝重复开工")
-    _QR._set_handoff(ctx, u, "done", old_sid=old_sid, new_sid=sid, seq=seq,
+    _set_handoff(ctx, u, "done", old_sid=old_sid, new_sid=sid, seq=seq,
                  task_id=task_id, epoch=u.epoch)
     return result
 
@@ -384,7 +383,7 @@ def _sandbox_requested(role: str = "") -> bool:
     无 bwrap 的平台由 `agents/session.py` 按 `core/sandbox_policy` 统一降级，
     避免同一件事在 flow 与 agents 两层各判一次、说出不同的话。
     """
-    return not (role and _QR._external_driver(role))
+    return not (role and _external_driver(role))
 
 
 
@@ -491,8 +490,8 @@ def _maybe_orca_dispatch(ctx: QuadContext, u: QuadUnit, role: str, prompt: str,
                 "provider": str(binding.get("provider") or ""),
                 "reason": str(binding.get("reason") or "")[:200]})
         return None
-    raw = _QR._orca_binding_raw()
-    agent, opts = _QR._orca_dispatch_config(raw)
+    raw = _orca_binding_raw()
+    agent, opts = _orca_dispatch_config(raw)
     from agent_stack.agents.drivers.orca import OrcaDriver
     driver = OrcaDriver("orca", opts)
     task_id = str((task or {}).get("id") or "")
@@ -513,7 +512,7 @@ def _maybe_orca_dispatch(ctx: QuadContext, u: QuadUnit, role: str, prompt: str,
             raise QuadInfra(
                 f"Orca 派发失败（external_only）：{res.get('error')}")
         return None
-    output = _QR._orca_wait_worker(ctx, u, driver, root, res, role=role,
+    output = _orca_wait_worker(ctx, u, driver, root, res, role=role,
                                attempt_no=attempt, wave=wave, cwd=cwd)
     return (output, "")
 
@@ -534,7 +533,7 @@ def _accepts_param(fn, name: str) -> bool:
 
 
 def _session_budget(fn, sid: str, ctx: QuadContext):
-    if _QR._accepts_param(fn, "topic"):
+    if _accepts_param(fn, "topic"):
         return fn(sid, topic=ctx.topic, meter_root=ctx.topics.root)
     return fn(sid)
 
@@ -547,10 +546,10 @@ def _session_budget_handoff(ctx: QuadContext, u: QuadUnit, role: str,
                             sid: str) -> tuple[str, str] | None:
     """已有会话预算耗尽时转 handoff；未触发返回 None。"""
     from agent_stack.agents import context as CTX
-    budget = _QR._session_budget(CTX.tracker().budget, sid, ctx)
+    budget = _session_budget(CTX.tracker().budget, sid, ctx)
     if not budget.should_handoff:
         return None
-    result = _QR._handoff_session(ctx, u, role, cwd, model,
+    result = _handoff_session(ctx, u, role, cwd, model,
                               task, toolsets, budget)
     if isinstance(result, tuple):
         return str(result[1]), ""
@@ -573,9 +572,9 @@ def _session_kwargs(ctx: QuadContext, u: QuadUnit, role: str, *,
     if model:
         kw["model"] = model
     unit_agent = str((u.spec or {}).get("agent") or "")
-    if unit_agent and _QR._accepts_param(ctx.session, "agent"):
+    if unit_agent and _accepts_param(ctx.session, "agent"):
         kw["agent"] = unit_agent
-    if extra_read_only and _QR._accepts_param(ctx.session, "extra_read_only"):
+    if extra_read_only and _accepts_param(ctx.session, "extra_read_only"):
         kw["extra_read_only"] = tuple(extra_read_only)
     return kw
 
@@ -587,7 +586,7 @@ def _settle_session_result(ctx: QuadContext, u: QuadUnit, sid: str,
                            ) -> None:
     if result is not None:
         result_sid = str(getattr(result, "session_id", "") or sid)
-        _QR._record_session_usage(ctx, u, result_sid, result,
+        _record_session_usage(ctx, u, result_sid, result,
                               baseline if result_sid == sid else (0, 0),
                               reservation=reservation)
     else:
@@ -681,10 +680,10 @@ def _run_session(ctx: QuadContext, u: QuadUnit, role: str, prompt: str, cwd: Pat
             prompt = (str(prompt) + "\n\n" + snippet) if prompt else snippet
     except Exception:  # noqa: BLE001  # noqa: swallow（Field Guide 注入失败不阻断会话）
         pass
-    orca_result = _QR._maybe_orca_dispatch(ctx, u, role, prompt, cwd, model, task)
+    orca_result = _maybe_orca_dispatch(ctx, u, role, prompt, cwd, model, task)
     if orca_result is not None:
         return orca_result
-    external = _QR._external_driver(
+    external = _external_driver(
         role, str((u.spec or {}).get("agent") or ""))
     required = False if external else SPOLICY.decision()[1]
     if required:
@@ -693,25 +692,25 @@ def _run_session(ctx: QuadContext, u: QuadUnit, role: str, prompt: str, cwd: Pat
         except SANDBOX.SandboxUnavailable as exc:
             raise QuadInfra(f"Quad 沙箱不可用：{exc}") from exc
     _record_session_capabilities(ctx, u, role, toolsets, external)
-    store = _QR._session_store(ctx)
+    store = ctx.hooks.resolve("_session_store")(ctx)
     task_id = str((task or {}).get("id") or "")
-    session = _QR._session_key(ctx, u, role, task_id)
+    session = _session_key(ctx, u, role, task_id)
     if not fresh:
-        _QR._adopt_legacy_session(store, ctx.topic, session,
+        _adopt_legacy_session(store, ctx.topic, session,
                               root_id=ctx.root_id, unit_id=u.unit_id,
                               role=role, task_id=task_id)
     sid = "" if fresh else store.get(*session)
     if not fresh and sid:
-        handoff = _QR._session_budget_handoff(ctx, u, role, cwd, model,
+        handoff = _session_budget_handoff(ctx, u, role, cwd, model,
                                           task, toolsets, sid)
         if handoff is not None:
             return handoff
-    baseline = _QR._usage_baseline(ctx, u, sid)
+    baseline = _usage_baseline(ctx, u, sid)
     reservation = _reserve_call(ctx, u=ctx.store.load(ctx.root_id), role=role)
     result = None
     started = time.monotonic()
     try:
-        kw = _QR._session_kwargs(ctx, u, role, fresh=fresh, session=session,
+        kw = _session_kwargs(ctx, u, role, fresh=fresh, session=session,
                              store=store, toolsets=toolsets, model=model,
                              extra_read_only=extra_read_only,
                              external=external)
@@ -719,10 +718,10 @@ def _run_session(ctx: QuadContext, u: QuadUnit, role: str, prompt: str, cwd: Pat
     except Exception as exc:
         raise QuadInfra(f"{role} 会话没跑成：{type(exc).__name__}: {exc}") from exc
     finally:
-        _QR._settle_session_result(ctx, u, sid, baseline, result,
+        _settle_session_result(ctx, u, sid, baseline, result,
                                reservation, started)
     _ensure_running(ctx, u)
-    rc, out = _QR._session_outcome(result)
+    rc, out = _session_outcome(result)
     if rc != 0:
         raise QuadInfra(f"{role} 会话 rc={rc}：{out[:200]}")
     _record_agent_questions(ctx, u, role, task, out)
@@ -815,7 +814,7 @@ def _merge_isolated_result(ctx: QuadContext, u: QuadUnit, wt: Path,
             [*(result.get("changed_files") or []), *(merged.get("changed") or [])]))
         result["merged"] = True
         WS.remove_isolated_tree(wt, path, branch)
-        return _QR._reverify_merged(ctx, u, wt, result, pre_head)
+        return _reverify_merged(ctx, u, wt, result, pre_head)
     if merged.get("status") == "conflict":
         # 真撞车：保留冲突标记，交给单元内汇总 Agent（assembler）解决。
         left = WS.merge_isolated_branch(wt, branch, msg, leave_conflicts=True)
@@ -827,7 +826,7 @@ def _merge_isolated_result(ctx: QuadContext, u: QuadUnit, wt: Path,
             "保留双方有效改动，解决后输出 DONE。只处理冲突文件，不要引入无关改动。\n"
             f"目标：{u.goal}")
         try:
-            out, model = _QR._run_session(ctx, ctx.store.load(u.unit_id), "assembler",
+            out, model = ctx.hooks.resolve("_run_session")(ctx, ctx.store.load(u.unit_id), "assembler",
                                       prompt, wt, u.session_affinity, fresh=True)
             _ = out
             done, detail, changed = WS.finish_conflict_resolution(
@@ -843,7 +842,7 @@ def _merge_isolated_result(ctx: QuadContext, u: QuadUnit, wt: Path,
                     "event": "unit.task.merge_conflict_resolved",
                     "task_id": result.get("task_id"), "conflicts": conflicts[:12]})
                 WS.remove_isolated_tree(wt, path, branch)
-                return _QR._reverify_merged(ctx, u, wt, result, pre_head)
+                return _reverify_merged(ctx, u, wt, result, pre_head)
             detail = detail or "冲突未解决"
         except (QuadPauseRequested, QuadBudgetExceeded):
             WS.abort_conflict_merge(wt)
@@ -911,7 +910,7 @@ def _maybe_dynamic_delegation(ctx: QuadContext, u: QuadUnit, role: str,
     if recovered is not None:
         return FlowAction.ADVANCE.value, recovered
     wave = waves + 1
-    brief = _QR._parent_brief(ctx, fresh)
+    brief = ctx.hooks.resolve("_parent_brief")(ctx, fresh)
     specs = _build_delegation_specs(fresh, requests, children, wave, brief, ctx=ctx)
     _write_json(node / "delegations" / f"wave-{wave}.json",
                 _delegation_wave_payload(wave, requests, specs))

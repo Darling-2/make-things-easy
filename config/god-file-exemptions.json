@@ -1,1 +1,6 @@
-{}
+{
+  "src/agent_stack/flow/workspace.py": {
+    "max_lines": 1560,
+    "why": "2027-01-01 新增三区写集硬门禁（write_scope_violations 及 commit_worktree/commit_paths/commit_optimistic 三处接线，由 test_quad_kernel_v2 钉住）后 1540 行；属执行验收单一入口，拆分会割裂 commit 路径的一致性，先挂豁免并留 20 行余量"
+  }
+}

@@ -346,7 +346,6 @@
   "src/agent_stack/flow/quad_contracts.py": 19,
   "src/agent_stack/flow/quad_decomposition.py": 28,
   "src/agent_stack/flow/quad_delegation.py": 25,
-  "src/agent_stack/flow/quad_flow_bridge.py": 3,
   "src/agent_stack/flow/quad_governance.py": 13,
   "src/agent_stack/flow/quad_governance_queue.py": 3,
   "src/agent_stack/flow/quad_handoff.py": 23,

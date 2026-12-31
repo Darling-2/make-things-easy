@@ -1,6 +1,6 @@
 """Quad runner 规划视图与任务材料辅助（从 quad_runner.py 拆出）。
 
-函数内对 quad_runner 自身编排函数/常量的调用统一经 quad_flow_bridge._QR
+函数内对 quad_runner 自身编排函数/常量的调用统一经 QuadContext hooks._QR
 解析，保证原模块 re-export 与测试 monkeypatch（patch.object(QR, ...)）语义不变。
 本文件由 quad_runner.py 原样搬出（逻辑未改）。
 """
@@ -39,7 +39,6 @@ from agent_stack.flow.quad_plan_views import (  # noqa: F401  再导出：既有
 )
 from agent_stack.flow.quad_checker_material import _compact_unit_spec  # noqa: F401  再导出：既有引用面不变（拆分 5）
 
-from agent_stack.flow.quad_flow_bridge import QR as _QR
 
 
 def _convergence_state(ctx: QuadContext, env: dict) -> dict:
@@ -94,7 +93,7 @@ def _budget_envelope_text(ctx: QuadContext, u: QuadUnit) -> str:
     return (
         "【预算信封】" + quota +
         f"Unit 总预算={total or '未设硬上限'}，剩余可建={remaining if remaining is not None else '未设'}，"
-        f"当前深度={_QR._depth(ctx, u) if u.parent_id else 0}，"
+        f"当前深度={_depth(ctx, u) if u.parent_id else 0}，"
         f"已用 calls={usage.get('calls', 0)}，tokens_in={usage.get('tokens_in', 0)}，"
         f"tokens_out={usage.get('tokens_out', 0)}。拆分必须为父级整合、验证和返工"
         "预留预算；子任务 budget_share 合计不得超过 0.85，至少保留 15% "
@@ -121,7 +120,7 @@ def _split_basic_problem(ctx: QuadContext, u: QuadUnit, children) -> str:
         return "子目标 goal 重复，等于把同一件事拆成几份"
     if any(g == str(u.goal or "").strip() for g in goals):
         return "子目标不能与父目标完全相同（没有产生任何分解）"
-    if ctx.max_depth and _QR._depth(ctx, u) + 1 > ctx.max_depth:
+    if ctx.max_depth and _depth(ctx, u) + 1 > ctx.max_depth:
         return f"已达到显式树深上限 {ctx.max_depth}（这是运维止损覆盖，不是默认值）"
     share_problem = BE.children_share_problem(children)
     if share_problem:
@@ -283,19 +282,24 @@ def _split_children_problem(ctx: QuadContext, u: QuadUnit,
     是否有孤儿分支、是否交代了现状/环境/工具/参考项目与验证。
     """
     children = decision.get("children") if isinstance(decision, dict) else None
-    basic = _QR._split_basic_problem(ctx, u, children)
+    basic = _split_basic_problem(ctx, u, children)
     if basic:
         return basic
     from agent_stack.flow import quad_decomposition as QD
     try:
-        _rows, existing, allowed = _QR._dependency_scope(ctx, u)
+        _rows, existing, allowed = _dependency_scope(ctx, u)
     except Exception as exc:
         raise QuadInfra(f"读取 Unit 依赖上下文失败：{type(exc).__name__}: {exc}") from exc
     problems = QD.tree_problems(decision, parent_goal=str(u.goal or ""),
                                 existing_unit_ids=existing,
-                                allowed_unit_ids=allowed)
+                                allowed_unit_ids=allowed,
+                                parent_write_set=list(
+                                    (u.spec or {}).get("write_set") or []),
+                                ready_contracts=list(
+                                    (u.inherit_context or {}).get(
+                                        "ready_exports") or []))
     if not problems:
-        problems.extend(_QR._split_economics_problems(ctx, u, children, decision))
+        problems.extend(_split_economics_problems(ctx, u, children, decision))
     if len(problems) > 6:
         # 字段级问题可能很多；反馈要保留最关键的收口项（例如缺 aspects
         # 覆盖矩阵），否则模型每轮只修一批字段，问题被截断在后面看不见。
@@ -365,7 +369,7 @@ def _visibility(ctx: QuadContext, u: QuadUnit, phase: str,
     try:
         view = CB.assemble_visibility(
             ctx.topics.dir(ctx.topic), unit_id=u.unit_id,
-            ancestors=_QR._ancestor_ids(ctx, u),
+            ancestors=_ancestor_ids(ctx, u),
             children=list(u.children_ids or []) if phase == "reverse" else [],
             parent_id=str(u.parent_id or ""), phase=phase,
             model=str(ctx.planner_model or ""))
@@ -460,7 +464,7 @@ def _write_private_drafts(ctx: QuadContext, u: QuadUnit,
                           drafts: Path) -> None:
     """private/：各 executor task 原始输出草稿（截断 8000 字符，永不对外）。"""
     drafts.mkdir(parents=True, exist_ok=True)
-    runs = _QR._load_task_runs(ctx, u).get("tasks") or {}
+    runs = _load_task_runs(ctx, u).get("tasks") or {}
     for tid, row in runs.items():
         if not isinstance(row, dict):
             continue
@@ -614,7 +618,7 @@ def _dependency_scope(ctx: QuadContext, u: QuadUnit
 
 def _dependency_candidates(ctx: QuadContext, u: QuadUnit) -> list[dict]:
     """Macro-Planner 可引用的跨父级依赖候选：已有、非祖先、未失败/退役。"""
-    rows, _existing, allowed = _QR._dependency_scope(ctx, u)
+    rows, _existing, allowed = _dependency_scope(ctx, u)
     out = []
     for row in rows:
         if row.unit_id not in allowed:
@@ -766,7 +770,7 @@ def _task_state_path(ctx: QuadContext, u: QuadUnit) -> Path:
 
 
 def _load_task_runs(ctx: QuadContext, u: QuadUnit) -> dict:
-    data = _read_json(_QR._task_state_path(ctx, u), {"tasks": {}})
+    data = _read_json(_task_state_path(ctx, u), {"tasks": {}})
     return data if isinstance(data, dict) and isinstance(data.get("tasks"), dict) else {"tasks": {}}
 
 
@@ -842,7 +846,7 @@ def _supersede_pending_executors(ctx: QuadContext, u: QuadUnit,
 def _task_upstream(node: Path, task: dict) -> list[dict]:
     # 上游产出说明：depends_on 不只是 ID，下游要知道上游交什么、写哪。
     try:
-        plan_tasks = _QR._tasks(_read_json(node / "phase1_plan.json", {}))
+        plan_tasks = _tasks(_read_json(node / "phase1_plan.json", {}))
         by_id = {t["id"]: t for t in plan_tasks}
         return [by_id[d] for d in (task.get("depends_on") or [])
                 if d in by_id]
@@ -1023,13 +1027,13 @@ def _task_prompt(ctx: QuadContext, u: QuadUnit, role: str, task: dict,
     sibling_contracts = list(
         (u.inherit_context or {}).get("sibling_contracts") or [])
     brief, brief_path = _resolve_brief_path(ctx)
-    visibility = _QR._visibility(
+    visibility = _visibility(
         ctx, u, "forward" if role == "explorer" else "reverse", limit=3600)
     recalled = _recall_task_context(ctx, u, task)
     guidance = QDL.delegation_reference_text() if role == "executor" else ""
     node = _node_dir(ctx, u.unit_id)
     agent_override = str((u.spec or {}).get("agent") or "")
-    upstream = _QR._task_upstream(node, task)
+    upstream = _task_upstream(node, task)
     time_budget_s = int(getattr(ctx, "session_timeout_s", 0) or 0)
     dead_attempt, dead_dir = _dead_attempt_hint(node, task)
     pack = PP.write_task_pack(
@@ -1241,7 +1245,7 @@ def _assembler_fact_boundary(tasks: list[dict], run_rows: dict) -> str:
     控制面的 task_runs 事实明确标出未运行任务，让阶段报告只陈述已完成
     工作（真实 e2e 2026-12-28 暴露，C3 正确拦截但浪费一轮）。
     """
-    done, pending = _QR._task_boundary_lists(tasks, run_rows)
+    done, pending = _task_boundary_lists(tasks, run_rows)
     parts: list[str] = []
     if done:
         parts.append("已完成任务：" + "、".join(done))

@@ -10,8 +10,22 @@ from agent_stack.flow.quad_context import QuadContext
 from agent_stack.flow.quad_plan_views import _node_dir, _write_json
 
 
-from agent_stack.flow.quad_flow_bridge import QR
+import agent_stack.flow.quad_context as _Q_quad_context
+import agent_stack.flow.quad_runner_planning as _Q_quad_runner_planning
 from agent_stack.flow.quad_rebuttal import _sanitize_child_constraints
+
+
+def _retry_fission_eligible(row: dict) -> bool:
+    if not isinstance(row, dict):
+        return False
+    try:
+        level = int(row.get("attempt_level") or 0)
+    except (TypeError, ValueError):  # noqa: swallow（attempt_level 脏值按非裂变候选处理）
+        return False
+    return (level >= 1 and bool(row.get("attempt_fingerprints"))
+            and row.get("status") == "needs_review"
+            and row.get("verify_ok") is False)
+
 
 def _collect_delegation_requests(ctx: QuadContext, tasks: list[dict],
                                  runs: dict, parent_goal: str):
@@ -22,6 +36,12 @@ def _collect_delegation_requests(ctx: QuadContext, tasks: list[dict],
             continue
         row = runs.get(task["id"]) or {}
         if row.get("policy_rejected"):
+            continue
+        try:
+            attempt_level = int(row.get("attempt_level") or 0)
+        except (TypeError, ValueError):  # noqa: swallow（attempt_level 坏值按 0，跳过裂变判断）
+            attempt_level = 0
+        if attempt_level >= 1 and not _retry_fission_eligible(row):
             continue
         output = row.get("output")
         payload, _decode_problems = QDL.decode_delegation_json(output)
@@ -75,7 +95,7 @@ def _check_delegation_budget(ctx: QuadContext, fresh: QuadUnit,
                              problems: list[str]) -> int:
     waves = int((fresh.inherit_context or {}).get("delegation_waves") or 0)
     try:
-        budgets = QR._budgets(ctx)
+        budgets = _Q_quad_context._budgets(ctx)
         env = BE.envelope(ctx.store.list(), fresh.unit_id, {
             "calls": budgets["topic_max_calls"],
             "tokens": budgets["topic_max_tokens"],
@@ -96,9 +116,9 @@ def _check_delegation_budget(ctx: QuadContext, fresh: QuadUnit,
     if len(children) > QDL.MAX_DYNAMIC_CHILDREN:
         problems.append(
             f"本波合计 {len(children)} 个子 Unit，超过上限 {QDL.MAX_DYNAMIC_CHILDREN}")
-    if ctx.max_depth and QR._depth(ctx, fresh) + 1 > ctx.max_depth:
+    if ctx.max_depth and _Q_quad_runner_planning._depth(ctx, fresh) + 1 > ctx.max_depth:
         problems.append(f"已达到显式树深上限 {ctx.max_depth}")
-    remaining = QR._remaining_unit_budget(ctx)
+    remaining = _Q_quad_context._remaining_unit_budget(ctx)
     if remaining is not None and len(children) > remaining:
         problems.append(f"Unit 预算不足：剩余 {remaining}，本次要建 {len(children)}")
     return waves
@@ -132,8 +152,8 @@ def _reject_dynamic_delegation(ctx: QuadContext, fresh: QuadUnit, node,
                                requests: list[tuple[dict, dict]],
                                problems: list[str]):
     verdict = {"verdict": "reject", "reasons": problems[:6]}
-    QR._record_forced_reject(ctx, fresh, "DELEGATION", verdict)
-    state = QR._load_task_runs(ctx, fresh)
+    ctx.hooks.resolve("_record_forced_reject")(ctx, fresh, "DELEGATION", verdict)
+    state = _Q_quad_runner_planning._load_task_runs(ctx, fresh)
     state_runs = dict(state["tasks"])
     for task, _request in requests:
         row = dict(state_runs.get(task["id"]) or {})
@@ -144,10 +164,10 @@ def _reject_dynamic_delegation(ctx: QuadContext, fresh: QuadUnit, node,
             "feedback": "动态委派契约未通过：" + "；".join(problems[:6])
                         + "。修正契约后重新委派，或由你直接完成原任务。",
         })
-    _write_json(QR._task_state_path(ctx, fresh), {"tasks": state_runs})
+    _write_json(_Q_quad_runner_planning._task_state_path(ctx, fresh), {"tasks": state_runs})
     ctx.store.append_event(fresh.unit_id, {
         "event": "unit.delegation.rejected", "problems": problems[:6]})
-    return QR._reject(ctx, ctx.store.load(fresh.unit_id), "DELEGATION",
+    return ctx.hooks.resolve("_reject")(ctx, ctx.store.load(fresh.unit_id), "DELEGATION",
                       QuadPhase.EXECUTING.value, verdict)
 
 
@@ -159,7 +179,7 @@ def _recover_delegation_wait(ctx: QuadContext, fresh: QuadUnit,
     if (last_children and set(last_children).issubset(set(fresh.children_ids or []))
             and last_sources == {task["id"] for task, _ in requests}):
         with ctx.store.intervention_control_locked():
-            fresh = QR._ensure_running(ctx, ctx.store.load(fresh.unit_id))
+            fresh = _Q_quad_context._ensure_running(ctx, ctx.store.load(fresh.unit_id))
             fresh = ctx.store.wait_for_children(fresh.unit_id, expected_rev=fresh.rev)
         return "恢复已创建的动态委派子 Unit，直接等待"
     return None
@@ -231,7 +251,7 @@ def _commit_delegation_wave(ctx: QuadContext, fresh: QuadUnit,
                             specs: list[dict],
                             requests: list[tuple[dict, dict]], wave: int):
     with ctx.store.intervention_control_locked():
-        fresh = QR._ensure_running(ctx, ctx.store.load(fresh.unit_id))
+        fresh = _Q_quad_context._ensure_running(ctx, ctx.store.load(fresh.unit_id))
         existing_ids = set(fresh.children_ids or [])
         wanted_ids = [spec["unit_id"] for spec in specs]
         if set(wanted_ids).issubset(existing_ids):
@@ -241,7 +261,7 @@ def _commit_delegation_wave(ctx: QuadContext, fresh: QuadUnit,
         else:
             made = ctx.store.create_children(
                 fresh.unit_id, specs,
-                max_units=QR._unit_total_budget(ctx), append=True)
+                max_units=_Q_quad_context._unit_total_budget(ctx), append=True)
             # 动态委派与 Macro 共用契约 finalize（merge 不覆盖既有
             # 兄弟契约）：本波子 Unit 同样拿到 sibling contracts /
             # export promises / export deps，不再是二等公民。
@@ -273,7 +293,7 @@ def _commit_delegation_wave(ctx: QuadContext, fresh: QuadUnit,
         fresh = ctx.store.load(fresh.unit_id)
         fresh = ctx.store.update(
             fresh.unit_id, expected_rev=fresh.rev, inherit_context=context)
-        fresh = QR._ensure_running(ctx, fresh)
+        fresh = _Q_quad_context._ensure_running(ctx, fresh)
         fresh = ctx.store.wait_for_children(fresh.unit_id, expected_rev=fresh.rev)
     return fresh, made
 
@@ -281,7 +301,7 @@ def _commit_delegation_wave(ctx: QuadContext, fresh: QuadUnit,
 def _record_delegation_created(ctx: QuadContext, fresh: QuadUnit, node,
                                requests: list[tuple[dict, dict]], wave: int,
                                made: list[QuadUnit]) -> None:
-    state = QR._load_task_runs(ctx, fresh)
+    state = _Q_quad_runner_planning._load_task_runs(ctx, fresh)
     state_runs = dict(state["tasks"])
     for task, request in requests:
         row = dict(state_runs.get(task["id"]) or {})
@@ -300,7 +320,7 @@ def _record_delegation_created(ctx: QuadContext, fresh: QuadUnit, node,
                 "再继续并完成原 task；整合责任仍在你，不要原样转发子结果。"
                 f"父级保留责任：{request.get('parent_retains', '')}"),
         })
-    _write_json(QR._task_state_path(ctx, fresh), {"tasks": state_runs})
+    _write_json(_Q_quad_runner_planning._task_state_path(ctx, fresh), {"tasks": state_runs})
     ctx.store.append_event(fresh.unit_id, {
         "event": "unit.delegation.created",
         "wave": wave,

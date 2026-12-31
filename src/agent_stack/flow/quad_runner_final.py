@@ -1,6 +1,6 @@
 """Quad runner F1 终审与面板辅助（从 quad_runner.py 拆出）。
 
-函数内对 quad_runner 自身编排函数/常量的调用统一经 quad_flow_bridge._QR
+函数内对 quad_runner 自身编排函数/常量的调用统一经 QuadContext hooks._QR
 解析，保证原模块 re-export 与测试 monkeypatch（patch.object(QR, ...)）语义不变。
 本文件由 quad_runner.py 原样搬出（逻辑未改）。
 """
@@ -40,7 +40,9 @@ from agent_stack.flow.quad_plan_views import (  # noqa: F401  再导出：既有
 )
 from agent_stack.flow.holdout_arbitration import _maybe_arbitrate_holdout  # noqa: F401  再导出：既有引用面不变（F1 拆分 3）
 
-from agent_stack.flow.quad_flow_bridge import QR as _QR
+import agent_stack.flow.quad_runner_aggregation as _Q_quad_runner_aggregation
+import agent_stack.flow.quad_runner_check as _Q_quad_runner_check
+import agent_stack.flow.quad_runner_planning as _Q_quad_runner_planning
 
 
 # 阈值写死标注（未校准）：大树或降级交付才付双裁判成本，
@@ -62,10 +64,10 @@ def _panel_needed(*, unit_count: int, changed_files: int,
         return False, "final_verify_not_green"
     if scorecard.get("degraded") or scorecard.get("status") == "degraded":
         return True, "degraded_delivery"
-    if unit_count >= _QR._PANEL_MIN_UNITS:
-        return True, f"units>={_QR._PANEL_MIN_UNITS}"
-    if changed_files >= _QR._PANEL_MIN_CHANGED_FILES:
-        return True, f"changed_files>={_QR._PANEL_MIN_CHANGED_FILES}"
+    if unit_count >= _PANEL_MIN_UNITS:
+        return True, f"units>={_PANEL_MIN_UNITS}"
+    if changed_files >= _PANEL_MIN_CHANGED_FILES:
+        return True, f"changed_files>={_PANEL_MIN_CHANGED_FILES}"
     return False, "small_delivery"
 
 
@@ -81,7 +83,7 @@ def _panel_run(ctx: QuadContext, u: QuadUnit, producer_models: list[str],
             topic=ctx.topic, goal=str(u.goal or ""),
             workspace=WS.topic_workspace(ctx.topic), report=report,
             merged=merged, store=ctx.topics,
-            producer_model=_QR._primary_producer(producer_models),
+            producer_model=_Q_quad_runner_check._primary_producer(producer_models),
             producer_models=producer_models, human_note=human,
             panel=True)
     except (QuadPauseRequested, QuadBudgetExceeded):
@@ -223,16 +225,16 @@ def _panel_final_check(ctx: QuadContext, u: QuadUnit, *,
     crash = ""
     try:
         with _metered() as meter:
-            result, crash = _QR._panel_run(ctx, u, producer_models, report,
+            result, crash = _panel_run(ctx, u, producer_models, report,
                                        merged, human)
     finally:
         _settle_reservation(ctx, u, reservation,
                             active_s=time.monotonic() - started,
                             meter=meter, result=result)
-    verdict, passed, infra = _QR._panel_verdict(result, reason, crash)
+    verdict, passed, infra = _panel_verdict(result, reason, crash)
     uid = u.unit_id
-    streak = _QR._panel_store_verdict(ctx, uid, verdict, infra)
-    _QR._panel_ledger(ctx, u, verdict, passed, infra, meter, started)
+    streak = _panel_store_verdict(ctx, uid, verdict, infra)
+    _panel_ledger(ctx, u, verdict, passed, infra, meter, started)
     ctx.store.append_event(uid, {
         "event": "check.F1.panel", "passed": passed, "infra": infra,
         "reason": reason,
@@ -470,7 +472,7 @@ def _final_run_check(ctx: QuadContext, u: QuadUnit, *, producer_models,
                      report_text: str, brief_block: str, scorecard_text: str,
                      final_verify_text: str, human: str, final_verify: dict):
     """执行 F1 模型检查：符合条件走 panel，否则单裁判。"""
-    panel, panel_reason = _QR._panel_needed(
+    panel, panel_reason = _panel_needed(
         unit_count=len(units), changed_files=len(set(changed_files)),
         scorecard=scorecard, final_verify=final_verify)
     verdict, passed, infra = None, False, False
@@ -478,7 +480,7 @@ def _final_run_check(ctx: QuadContext, u: QuadUnit, *, producer_models,
         # 大树/degraded 交付：双独立家族裁判；panel 供给不可用
         # （infra）时回落单裁判独立终审并标注，不无限 STAY 挂死，
         # 也不降级放行——单裁判仍须独立家族且判定照常记账。
-        verdict, passed, infra = _QR._panel_final_check(
+        verdict, passed, infra = _panel_final_check(
             ctx, u, producer_models=producer_models,
             report=(report_text + "\n\n## 任务书\n" + (brief_block or "(none)")
                     + "\n\n## 交付标准评分卡\n" + scorecard_text
@@ -486,9 +488,9 @@ def _final_run_check(ctx: QuadContext, u: QuadUnit, *, producer_models,
             merged=sorted(set(changed_files))[:40], human=human,
             reason=panel_reason)
         if infra:
-            verdict, passed, infra = _QR._check(
+            verdict, passed, infra = ctx.hooks.resolve("_check")(
                 ctx, u, "F1", "final", material,
-                _QR._primary_producer(producer_models),
+                _Q_quad_runner_check._primary_producer(producer_models),
                 exclude_family_extra=_producer_families(producer_models),
                 evidence=final_evidence, count_round=False,
                 require_independent=True)
@@ -496,9 +498,9 @@ def _final_run_check(ctx: QuadContext, u: QuadUnit, *, producer_models,
                 verdict = dict(verdict)
                 verdict["panel_fallback"] = panel_reason
     else:
-        verdict, passed, infra = _QR._check(
+        verdict, passed, infra = ctx.hooks.resolve("_check")(
             ctx, u, "F1", "final", material,
-            _QR._primary_producer(producer_models),
+            _Q_quad_runner_check._primary_producer(producer_models),
             exclude_family_extra=_producer_families(producer_models),
             evidence=final_evidence, count_round=False,
             require_independent=True)
@@ -532,7 +534,7 @@ def _apply_f1_targeted_rework(ctx: QuadContext, u: QuadUnit, verdict: dict,
             request_id=QR.request_id_for(u, target, f1_round),
             consumed_f1_round=f1_round)
         if applied.get("escalated"):
-            _QR._bump_round(ctx, u.unit_id, "F1")
+            _Q_quad_runner_check._bump_round(ctx, u.unit_id, "F1")
             return FlowAction.STAY.value, (
                 "F1 打回触顶已软挂起并通知 Topic Manager："
                 + str(applied.get("reason") or "")[:160])
@@ -559,8 +561,8 @@ def _apply_f1_targeted_rework(ctx: QuadContext, u: QuadUnit, verdict: dict,
         ctx.store.append_event(u.unit_id, {
             "event": "unit.rework.target_rejected", "gate": "F1",
             "target_unit": target, "why": str(exc)[:300]})
-        _QR._bump_round(ctx, u.unit_id, "F1")
-        return _QR._reject(ctx, u, "F1", QuadPhase.MACRO_PLANNING.value, verdict)
+        _Q_quad_runner_check._bump_round(ctx, u.unit_id, "F1")
+        return ctx.hooks.resolve("_reject")(ctx, u, "F1", QuadPhase.MACRO_PLANNING.value, verdict)
 
 
 def _final_apply_rework(ctx: QuadContext, u: QuadUnit, verdict: dict,
@@ -578,8 +580,8 @@ def _final_apply_rework(ctx: QuadContext, u: QuadUnit, verdict: dict,
         # 终审预算是全局上限；即使缺陷指向叶子，也不能无限自动重开。
         # 根在 F1 前通常仍是 MACRO_PLANNING；若恢复夹具已 COMPLETED，
         # 失败记录必须显式指向可恢复的规划相位。
-        _QR._bump_round(ctx, u.unit_id, "F1")
-        _QR._record_reconciliation(ctx, u, "failed")
+        _Q_quad_runner_check._bump_round(ctx, u.unit_id, "F1")
+        _Q_quad_runner_aggregation._record_reconciliation(ctx, u, "failed")
         fresh = ctx.store.load(u.unit_id)
         if fresh.phase == QuadPhase.COMPLETED.value:
             failed, _ = QE.fail(
@@ -587,7 +589,7 @@ def _final_apply_rework(ctx: QuadContext, u: QuadUnit, verdict: dict,
                 reason="F1 终审轮次耗尽", verdict=verdict,
                 resume_phase=QuadPhase.MACRO_PLANNING.value)
             return FlowAction.ABORT.value, failed.failure_reason
-        return _QR._reject(ctx, u, "F1", QuadPhase.MACRO_PLANNING.value, verdict)
+        return ctx.hooks.resolve("_reject")(ctx, u, "F1", QuadPhase.MACRO_PLANNING.value, verdict)
     try:
         target = QR.target_from_verdict(verdict)
     except QR.TargetedReworkError as exc:
@@ -597,19 +599,19 @@ def _final_apply_rework(ctx: QuadContext, u: QuadUnit, verdict: dict,
         ctx.store.append_event(u.unit_id, {
             "event": "unit.rework.target_rejected", "gate": "F1",
             "why": str(exc)[:300]})
-        _QR._bump_round(ctx, u.unit_id, "F1")
-        return _QR._reject(ctx, u, "F1", QuadPhase.MACRO_PLANNING.value, verdict)
+        _Q_quad_runner_check._bump_round(ctx, u.unit_id, "F1")
+        return ctx.hooks.resolve("_reject")(ctx, u, "F1", QuadPhase.MACRO_PLANNING.value, verdict)
     if target:
         return _apply_f1_targeted_rework(
             ctx, u, verdict, target, f1_round)
     _ensure_running(ctx, u)
-    _QR._bump_round(ctx, u.unit_id, "F1")
+    _Q_quad_runner_check._bump_round(ctx, u.unit_id, "F1")
     plan = _read_json(node / "phase1_plan.json", {})
     try:
-        tasks = _QR._tasks(plan)
+        tasks = _Q_quad_runner_planning._tasks(plan)
     except Exception:  # noqa: swallow（无计划/空计划时无 task 可定向，整树返工）
         tasks = []
-    targets = _QR._schedule_task_rework(ctx, u, verdict, tasks,
+    targets = _Q_quad_runner_check._schedule_task_rework(ctx, u, verdict, tasks,
                                     kind="executor", label="F1")
     current = ctx.store.load(u.unit_id)
     if current.phase in {QuadPhase.AGGREGATING.value,
@@ -618,7 +620,7 @@ def _final_apply_rework(ctx: QuadContext, u: QuadUnit, verdict: dict,
                                        mode=QuadPhase.EXECUTING.value)
     ctx.store.append_event(current.unit_id, {
         "event": "unit.rework.scheduled", "gate": "F1", "targets": targets})
-    return _QR._reject(ctx, u, "F1", QuadPhase.MACRO_PLANNING.value, verdict)
+    return ctx.hooks.resolve("_reject")(ctx, u, "F1", QuadPhase.MACRO_PLANNING.value, verdict)
 
 
 
@@ -627,7 +629,7 @@ def _final_scorecard_reject(ctx: QuadContext, u: QuadUnit, scorecard: dict,
                             failures: set, final_verify: dict, FV,
                             tree_ids: set) -> dict:
     """确定性交付标准未达标：组装结构化 reject verdict 并落账（不烧模型轮）。"""
-    reasons, issues = _QR._final_scorecard_issues(
+    reasons, issues = _final_scorecard_issues(
         u, scorecard, failures, final_verify, FV, tree_ids)
     verdict = {
         "verdict": "reject",
@@ -638,7 +640,7 @@ def _final_scorecard_reject(ctx: QuadContext, u: QuadUnit, scorecard: dict,
                       "score": scorecard.get("score"),
                       "failures": sorted(failures)},
     }
-    _QR._record_verdict_no_round(ctx, u, "F1", verdict)
+    _Q_quad_runner_check._record_verdict_no_round(ctx, u, "F1", verdict)
     return verdict
 
 
@@ -656,7 +658,7 @@ def _final_unassessed_reject(ctx: QuadContext, u: QuadUnit,
                       "score": scorecard.get("score"),
                       "failures": ["not_evaluated"]},
     }
-    _QR._record_verdict_no_round(ctx, u, "F1", verdict)
+    _Q_quad_runner_check._record_verdict_no_round(ctx, u, "F1", verdict)
     return verdict
 
 
@@ -687,7 +689,7 @@ def _decide_final_outcome(ctx: QuadContext, u: QuadUnit, scorecard: dict,
         raise QuadInfra(
             "F1 干净快照复验环境失败（infra，不烧轮数）："
             + str(final_verify.get("detail") or "")[:160])
-    verdict, passed, infra = _QR._final_run_check(
+    verdict, passed, infra = _final_run_check(
         ctx, u, producer_models=producer_models, material=material,
         final_evidence=final_evidence, scorecard=scorecard, units=units,
         changed_files=changed_files, report_text=report_text,
@@ -708,14 +710,14 @@ def _final_review(ctx: QuadContext, u: QuadUnit) -> tuple[str, str]:
     from agent_stack.flow import final_verify as FV
     from agent_stack.flow import prompt_pack as PP
 
-    node, units, changed_files, report_text, evidence_text = _QR._final_collect(ctx, u)
+    node, units, changed_files, report_text, evidence_text = _final_collect(ctx, u)
     human = _human_text(ctx, "final")
     _ensure_brief(ctx)
     brief_block = _brief_text(ctx, limit=2400)
     # 干净快照复验和评分卡必须在 F1 检查前完成并落盘。
-    final_verify, final_verify_text = _QR._final_snapshot(ctx, u, FV)
-    scorecard, scorecard_text = _QR._final_scorecard(ctx, u, DS)
-    material, final_evidence = _QR._final_material(
+    final_verify, final_verify_text = _final_snapshot(ctx, u, FV)
+    scorecard, scorecard_text = _final_scorecard(ctx, u, DS)
+    material, final_evidence = _final_material(
         u, human=human, brief_block=brief_block, scorecard_text=scorecard_text,
         final_verify_text=final_verify_text, report_text=report_text,
         evidence_text=evidence_text, units=units, PP=PP)
@@ -741,10 +743,10 @@ def _final_review(ctx: QuadContext, u: QuadUnit) -> tuple[str, str]:
     if passed:
         # 根 F1 通过 = 整个 Topic 交付：所有面都已过完，人工意见清槽并
         # 全部记 delivered，账本不留悬账。
-        _QR._settle_human(ctx, {"plan", "assembly", "final", "topic"}, clear=True)
-        _QR._record_reconciliation(ctx, u, "completed")
+        _Q_quad_runner_planning._settle_human(ctx, {"plan", "assembly", "final", "topic"}, clear=True)
+        _Q_quad_runner_aggregation._record_reconciliation(ctx, u, "completed")
         return FlowAction.ADVANCE.value, "F1 终审通过"
-    return _QR._final_apply_rework(ctx, u, verdict, node)
+    return _final_apply_rework(ctx, u, verdict, node)
 
 
 
@@ -764,7 +766,7 @@ def _ensure_reverse_plan(ctx: QuadContext, u: QuadUnit,
     if not isinstance(plan, dict):
         plan = {}
     try:
-        tasks = _QR._tasks(plan) if plan.get("tasks") or plan.get("units") or plan.get("parts") else []
+        tasks = _Q_quad_runner_planning._tasks(plan) if plan.get("tasks") or plan.get("units") or plan.get("parts") else []
     except Exception:  # noqa: BLE001  # noqa: swallow（损坏计划会在 C1 重建；这里只判断是否需要补反向任务）
         tasks = []
     if any(t.get("kind") == "executor" for t in tasks):

@@ -532,7 +532,7 @@ preload 窄 IPC 代理调用同一组 `/api/console/*` 只读数据层与既有�
 
 ## 附：独立测试与拼接
 
-### 14.1 单测清单（312 个，[A14] 会核对这张表）
+### 14.1 单测清单（313 个，[A14] 会核对这张表）
 
 | 文件 | 钉住什么 |
 |---|---|
@@ -675,6 +675,7 @@ preload 窄 IPC 代理调用同一组 `/api/console/*` 只读数据层与既有�
 | `test_prompt_pack.py` | 能力感知提示词文件包：角色能力探测与环境覆盖、短提示词 + TASK.md/反馈/可见性/召回文件、内联回退、继承上下文去重截断、evidence 紧凑 JSON 与 Unit 树紧凑文本、角色模板收敛 |
 | `test_prompt_eval.py` | prompt-eval 装置回归：四份 checker schema 副本一致性闸与负向自测、阈值口径写进裁判提示词、unresolved/uncertainties 归一合并、defect_anchors 路径级位置校验、golden 案例基线 |
 | `test_quad_escalation.py` | Quad 升级/重开负向闸 |
+| `test_quad_kernel_v2.py` | Quad 拆桥收口：quad_* 模块独立进程导入、QuadHooks monkeypatch 兼容、C4 写集严格收缩（前置调研+单一构建收口放行）、跨 build 契约消费需 u0_contracts 或 READY exports、纯 depends_on 顺序链放行、三区写集边界、重试裂变追加建子 |
 | `test_quad_targeted_rework.py` | 任意层严格逐层 reject_child（禁止跨层穿透）、影响闭包、原子/幂等重开、崩溃恢复、旧证据失效与调度 |
 | `test_quad_intervention.py` | Quad 干预安全点/归档/级联、树外 Topic Manager 治理指令、ContractCR 协商与契约级早发布 |
 | `test_quad_sandbox.py` | Quad OS 隔离 fail-closed、strict 最小可见真实文件系统边界 |

@@ -503,6 +503,21 @@ preload 窄 IPC 代理调用同一组 `/api/console/*` 只读数据层与既有�
   - 停机：关闭标签/`--off`、达到 `max_iterations`（可调高继续）；「是否达到 AAA」
     不由程序伪判，靠标签/目标与上限控制。新版由 `agent-flow` 引擎正常调度执行。
 
+## Topic Field Guide（探索发现 → 下游共享上下文）
+
+- 探索者产出（`research.md` / `INVESTIGATION.md` 等自由文本）里常有后续必须复用的
+  实测事实：verify 沙箱可见路径、可用工具、许可/分发约束、推荐路线与对标基准。
+  没有确定性交接时，这些结论只能靠 FTS 碰运气，真实试跑出现过“探索已实测
+  `/opt/homebrew` 不可见、后续 verify 仍按裸命令规划”的断点。
+- `flow/field_guide.py` 确定性扫描所有 `nodes/*/phase1_plan.json` 中
+  `kind=explorer` 且 `task_runs.json` 已完成的交付（失败/未验产出不进入），从共享
+  工作区读取文本交付（限制在工作区内、限制类型与大小），按通用章节信号抽取有界摘要，
+  写 `<topic>/FIELD_GUIDE.md`（来源可见、内容稳定、无探索产出时为空，不预置领域事实）。
+- 注入面：`_context_text`（C1/C4 规划、汇总与 handoff 上下文）、
+  `_checker_contract_text`（C1/C2/E1/C3 检查材料）、`_run_session`（executor /
+  explorer / assembler 会话提示词）与 F1 终审材料。下游可据此采用已验证工具路径、
+  避开已知限制，并把探索建立的约束带进验收。
+
 ## 附：独立测试与拼接
 
 ### 14.1 单测清单（308 个，[A14] 会核对这张表）

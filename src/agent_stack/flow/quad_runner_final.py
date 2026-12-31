@@ -356,11 +356,19 @@ def _final_material(u: QuadUnit, *, human: str, brief_block: str,
                     report_text: str, evidence_text: str,
                     units: list[dict], PP) -> tuple[str, str]:
     """把 F1 材料压进 gate_prompt 的 12K 截断线；完整值在节点文件与 evidence= 节。"""
+    try:
+        from agent_stack.flow import field_guide as FG
+        guide = FG.for_workspace(getattr(u, "worktree", ""), limit=900)
+    except Exception:  # noqa: BLE001  # noqa: swallow（Field Guide 注入失败不阻断终审材料）
+        guide = ""
+    guide_block = (f"\n\n## Field Guide（探索已证实事实/约束）\n{guide}"
+                   if guide else "")
     material = (
         "# Final Delivery Review\n\n## Root Goal\n" + _cap(str(u.goal or ""), 900)
         + "\n\n## Human Directives\n" + (_cap(human, 1000) or "(none)")
         + "\n\n## 任务书（用户目标的可验收合同；逐条核对交付物与验收标准）\n"
         + (brief_block or "(none)")
+        + guide_block
         + "\n\n## 交付标准评分卡（控制面确定性检查）\n" + scorecard_text
         + "\n\n## 干净快照复验（控制面重跑判据）\n" + final_verify_text
         + "\n\n## 终审判据补充：必须逐条核对任务书的交付物与质量 rubric；"

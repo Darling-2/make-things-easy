@@ -672,6 +672,15 @@ def _run_session(ctx: QuadContext, u: QuadUnit, role: str, prompt: str, cwd: Pat
     from agent_stack.runtime import sandbox as SANDBOX
     from agent_stack.core import sandbox_policy as SPOLICY
     _ensure_running(ctx, u)
+    try:
+        from agent_stack.flow import field_guide as FG
+        ws = str(getattr(u, "worktree", "") or "").strip() \
+            or str(ctx.topics.dir(ctx.topic) / "workspace")
+        snippet = FG.for_unit(ctx.topics.dir(ctx.topic), ws, limit=1200)
+        if snippet and snippet not in str(prompt):
+            prompt = (str(prompt) + "\n\n" + snippet) if prompt else snippet
+    except Exception:  # noqa: BLE001  # noqa: swallow（Field Guide 注入失败不阻断会话）
+        pass
     orca_result = _QR._maybe_orca_dispatch(ctx, u, role, prompt, cwd, model, task)
     if orca_result is not None:
         return orca_result

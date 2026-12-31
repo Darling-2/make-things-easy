@@ -8,6 +8,8 @@
 
 from __future__ import annotations
 
+from pathlib import Path
+
 from agent_stack.contracts.unit import QuadUnit
 from agent_stack.flow.quad_context import QuadContext
 from agent_stack.flow.quad_human_text import _governance_text, _human_text
@@ -140,7 +142,13 @@ def _context_text(u: QuadUnit) -> str:
     完整值留在 unit.json/节点文件，可按引用读取，不靠全量复制传递。
     """
     from agent_stack.flow import prompt_pack as PP
-    return PP.compact_context(u, field_limit=2400, total_limit=8000)
+    base = PP.compact_context(u, field_limit=2400, total_limit=8000)
+    try:
+        from agent_stack.flow import field_guide as FG
+        guide = FG.for_workspace(getattr(u, "worktree", ""), limit=1200)
+    except Exception:  # noqa: BLE001  # noqa: swallow（Field Guide 注入失败不阻断上下文装配）
+        guide = ""
+    return f"{base}\n\n{guide}" if guide else base
 
 
 def _weak_acceptance_block(tasks: list[dict] | None) -> str:
@@ -201,6 +209,15 @@ def _checker_contract_text(ctx: QuadContext, u: QuadUnit,
     spec = _compact_unit_spec(u)
     if spec:
         parts.append("### Unit Spec\n" + PP.compact_json(spec, 1000))
+    try:
+        from agent_stack.flow import field_guide as FG
+        ws = str(getattr(u, "worktree", "") or "").strip()
+        guide = FG.for_unit(ctx.topics.dir(ctx.topic),
+                            Path(ws) if ws else None, limit=800)
+    except Exception:  # noqa: BLE001  # noqa: swallow（Field Guide 注入失败不阻断检查材料）
+        guide = ""
+    if guide:
+        parts.append("### Field Guide（探索已证实事实/约束）\n" + guide)
     human = _human_text(ctx, surface)
     if human:
         parts.append("### Human Directives\n" + _cap(human, 1000))

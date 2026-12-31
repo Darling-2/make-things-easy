@@ -6,6 +6,14 @@
 
 格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)。
 
+## [Unreleased] — 2026-12-31（Topic Field Guide：探索产出确定性交接下游）
+
+### Added
+- **Topic Field Guide**（`flow/field_guide.py` + `_context_text` / `_checker_contract_text` / `_run_session` / F1 材料注入）：确定性扫描所有已完成的 explorer 任务交付（`task_runs` 失败/未验不入、路径限制在工作区内、惰性文本类型与大小上限），按通用章节信号抽取有界摘要并写 `<topic>/FIELD_GUIDE.md`；下游 C1/C4 规划、C1/C2/E1/C3 检查、executor/explorer/assembler 会话与 F1 终审自动获得系统自己探索出的事实/约束/推荐路径（如 verify 可见工具路径、许可限制、对标基准）。内容完全来自运行期探索，不是预置项目事实；无探索产出时为空对既有流程零影响。
+
+### Tests
+- `tests/unit/test_quad_artifacts.py::FieldGuideTests`：有界摘要来自已完成 explorer、失败/未验/越界路径排除、`FIELD_GUIDE.md` 落盘稳定、`_context_text` 注入且保留继承契约。
+
 ## [Unreleased] — 2026-12-31（项目文件夹 Unit 视图 + 持续改进/自主 RSI 循环）
 
 ### Added

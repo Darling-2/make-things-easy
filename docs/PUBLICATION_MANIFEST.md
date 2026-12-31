@@ -38,7 +38,7 @@
   - 6.81：overlay/ApiAgent 沙箱默认拒绝、控制台入口统一。
   - 6.84：七线整合（一致性/能力上限/可移植/Swarm 复用/自进化/产品 UX/可靠性安全）。
   - 6.85：Swarm 批次 13–70 全量纳入（工具审批、A2A、多触发源 intake、decision gate、guardrail 闭环、账本轮转、控制台十五面、OTel metrics 等）；核心运行期仍零第三方依赖。
-  - 当前跟踪文件总数：**1159**（2026-12-31 新增项目文件夹布局 `flow/project_layout.py` 与持续改进/RSI 循环 `flow/improvement.py`；此前新增真实任务试跑记录 `docs/REAL_RUN_INTRO_VIDEO_2026-12-31.md` 与桌面发布隐私测试 `tests/unit/test_desktop_release_privacy.py`；2026-12-30 五条并行批整合入 main 后 `git ls-files` 实测：覆盖率棘轮 4 文件、出站 webhook 5 文件、OTel logs 2 文件、Python CLI 收敛第一批 2 文件、配置校验深化与工程卫生 4 文件；此前深度合并口径 1139，含 origin/main #13..#30、`feat/cross-platform` 三平台原生能力与本地桌面开发线；更早口径 1097 / 1082 / 1076 / 1064 / 1046 / 1035 … 见 git 历史）。
+  - 当前跟踪文件总数：**1160**（2026-12-31 新增 Topic Field Guide `flow/field_guide.py`（探索产出确定性交接给规划/执行/审查），此前新增项目文件夹布局 `flow/project_layout.py` 与持续改进/RSI 循环 `flow/improvement.py`；此前新增真实任务试跑记录 `docs/REAL_RUN_INTRO_VIDEO_2026-12-31.md` 与桌面发布隐私测试 `tests/unit/test_desktop_release_privacy.py`；2026-12-30 五条并行批整合入 main 后 `git ls-files` 实测：覆盖率棘轮 4 文件、出站 webhook 5 文件、OTel logs 2 文件、Python CLI 收敛第一批 2 文件、配置校验深化与工程卫生 4 文件；此前深度合并口径 1139，含 origin/main #13..#30、`feat/cross-platform` 三平台原生能力与本地桌面开发线；更早口径 1097 / 1082 / 1076 / 1064 / 1046 / 1035 … 见 git 历史）。
   - 2026-12-28 整理：移除内部 `analysis/` 工作分析、v7 设计草稿 `DESIGN-SPEC.md` / `DESIGN-PREVIEW.html`、内部清理计划文档；重写运行手册并同步全部文档与测试口径（`tests/unit` 275 个、`run-local` 325 通过 / 0 失败 / 31 跳过）。
 
 ## 排除

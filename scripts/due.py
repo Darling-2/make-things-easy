@@ -303,16 +303,21 @@ def run(task: dict) -> dict:
     cmd = list(task.get("cmd") or [])
     t0 = time.time()
     rc, out = 1, "没有命令"
-    try:
-        r = PEXEC.run(cmd, capture_output=True, text=True,
-                           timeout=int(task.get("timeout") or 1800),
-                           cwd=str(STACK))
-        rc = r.returncode
-        out = ((r.stdout or "") + (r.stderr or "")).strip()
-    except subprocess.TimeoutExpired:
-        rc, out = 124, f"超时（{task.get('timeout')}s）"
-    except Exception as exc:  # noqa: BLE001
-        rc, out = 1, f"{type(exc).__name__}: {exc}"
+    if len(cmd) > 1 and str(cmd[1]).endswith(".py") \
+            and not Path(str(cmd[1])).exists():
+        rc, out = 0, (f"跳过：{Path(str(cmd[1])).name} 不在发布树"
+                      "（本机诊断脚本缺席，clean-skip 不抛子进程缺失错误）")
+    else:
+        try:
+            r = PEXEC.run(cmd, capture_output=True, text=True,
+                          timeout=int(task.get("timeout") or 1800),
+                          cwd=str(STACK))
+            rc = r.returncode
+            out = ((r.stdout or "") + (r.stderr or "")).strip()
+        except subprocess.TimeoutExpired:
+            rc, out = 124, f"超时（{task.get('timeout')}s）"
+        except Exception as exc:  # noqa: BLE001
+            rc, out = 1, f"{type(exc).__name__}: {exc}"
     dur = round(time.time() - t0, 1)
 
     st = _load()

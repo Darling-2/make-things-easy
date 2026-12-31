@@ -394,10 +394,7 @@ def tools(_args: list[str] | None = None) -> int:
     lint.py                 静态检查（未定义名字 / 吞异常 / 语法）
 
   测试桩
-    fake-hermes.py          假模型桩：零 token 跑端到端
-
-  留档（已应用过的一次性补丁）
-    patch-rsi.py            给 rsi_loop.py 加事件驱动入口""")
+    fake-hermes.py          假模型桩：零 token 跑端到端""")
     return 0
 
 

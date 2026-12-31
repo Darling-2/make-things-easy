@@ -65,7 +65,7 @@
 
 ## 5. 开发 / 兼容 / 一次性工具
 
-`fake-hermes.py`（零 token 假模型桩）、`dash-shot.py`、`dash-text.py`、`patch-rsi.py`、
+`fake-hermes.py`（零 token 假模型桩）、`dash-shot.py`、`dash-text.py`、
 `patch-selfheal.py`、`propagate-soul.py`、`sync-profile.py`、`switch-tier.sh`、
 `safe_edit.py`（命中恰好一次的脚本化替换原语）、`recall_fts.py`（FTS5 历史会话检索）、
 `priv-exec`、`_shell.py`、`sandbox.py`、`priv.py`、`msgtypes.py` 等。

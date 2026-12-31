@@ -255,11 +255,6 @@ if [ "$CHECK_ONLY" = "0" ]; then
   chmod +x "$STACK/bin/agent-stack" 2>/dev/null
   ok "agent-stack → $HOME/.local/bin/agent-stack"
 
-  # RSI 事件驱动补丁（幂等；给 rsi_loop.py 加 review/plan 入口）
-  if [ -f "$STACK/scripts/patch-rsi.py" ]; then
-    python3 "$STACK/scripts/patch-rsi.py" 2>&1 | sed 's/^/  /'
-  fi
-
   # 程序化 profile（life/worker）关掉上下文压缩。
   #
   # 原因：这些会话是用 `-m <model>` 起的一次性任务，Hermes 对 `-m` 指定的模型

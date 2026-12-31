@@ -28,11 +28,14 @@ from __future__ import annotations
 
 import ast
 import builtins
+import io
 import json
 import py_compile
+import re
 import symtable
 import sys
 import tempfile
+import tokenize
 from pathlib import Path
 
 if hasattr(sys.stdout, "reconfigure"):
@@ -483,12 +486,16 @@ SWALLOW_BASELINE: dict[str, dict[str, int]] = {
 }
 
 
-def _baseline_for(p: Path) -> dict[str, int]:
+def _rel_in_stack(p: Path) -> str:
+    """仓库内相对 POSIX 路径；仓外文件返回空串（零容忍口径）。"""
     try:
-        rel = p.resolve().relative_to(Path(STACK).resolve()).as_posix()
+        return p.resolve().relative_to(Path(STACK).resolve()).as_posix()
     except (ValueError, OSError):  # noqa: swallow（仓外临时文件无基线，按零容忍查）
-        return {}
-    return SWALLOW_BASELINE.get(rel, {})
+        return ""
+
+
+def _baseline_for(p: Path) -> dict[str, int]:
+    return SWALLOW_BASELINE.get(_rel_in_stack(p), {})
 
 
 def check_baseline_total() -> list[dict]:
@@ -500,6 +507,162 @@ def check_baseline_total() -> list[dict]:
              "msg": f"吞异常棘轮基线总量 {total} > 天花板 "
                     f"{SWALLOW_BASELINE_TOTAL}（只许降：新站点贴标记写理由，"
                     "不要往基线里加条目）"}]
+
+
+EXCUSE_RE = re.compile(
+    r"(?i)\b(hack|workaround|kludge|temp\s*fix|todo\s*later)\b"
+    r"|(临时绕过|权宜之计|先凑合)")
+EXCUSE_BASELINE: dict[str, int] = {}
+EXCUSE_BASELINE_TOTAL = 0
+SLEEP_BASELINE: dict[str, int] = {
+    'src/agent_stack/agents/drivers/api_agent.py': 2,
+    'src/agent_stack/agents/drivers/http.py': 2,
+    'src/agent_stack/agents/drivers/local.py': 2,
+    'src/agent_stack/agents/drivers/mailbox.py': 1,
+    'src/agent_stack/agents/drivers/orca.py': 1,
+    'src/agent_stack/agents/gui_backend.py': 7,
+    'src/agent_stack/agents/session.py': 2,
+    'src/agent_stack/flow/autonomy.py': 1,
+    'src/agent_stack/flow/decision_gate.py': 1,
+    'src/agent_stack/flow/eval_paper_run.py': 1,
+    'src/agent_stack/flow/orca_bridge.py': 1,
+    'src/agent_stack/gateways/model/policy.py': 1,
+    'src/agent_stack/gateways/model/probe.py': 1,
+    'src/agent_stack/gateways/model/rateplan.py': 3,
+    'src/agent_stack/gateways/model/service.py': 1,
+    'src/agent_stack/ops/ledger_rotate.py': 1,
+    'src/agent_stack/ports/clock.py': 1,
+    'src/agent_stack/ports/exec.py': 2,
+    'src/agent_stack/ports/state.py': 1,
+    'src/agent_stack/runtime/capacity.py': 2,
+    'src/agent_stack/runtime/liveness.py': 1,
+}
+SLEEP_BASELINE_TOTAL = 35
+
+
+def check_shift_totals() -> list[dict]:
+    """EXCUSE/SLEEP 棘轮基线总量天花板核对（只许降，仿 SWALLOW_BASELINE_TOTAL）。"""
+    out: list[dict] = []
+    for label, base, ceiling, kind in (
+            ("借口注释棘轮基线", EXCUSE_BASELINE, EXCUSE_BASELINE_TOTAL,
+             "excuse_baseline_grew"),
+            ("裸 sleep 棘轮基线", SLEEP_BASELINE, SLEEP_BASELINE_TOTAL,
+             "sleep_baseline_grew")):
+        total = sum(base.values())
+        if total <= ceiling:
+            continue
+        out.append({"file": str(STACK / "scripts" / "lint.py"), "line": 0,
+                    "kind": kind,
+                    "msg": f"{label}总量 {total} > 天花板 {ceiling}（只许降）"})
+    return out
+
+
+def check_patch_excuses(p: Path, src: str, tree: ast.AST) -> list[dict]:
+    """借口注释与 src 层裸 time.sleep 的左移棘轮：基线外零容忍，超基线逐处报。"""
+    rel = _rel_in_stack(p)
+    out: list[dict] = []
+    counted = 0
+    try:
+        toks = tokenize.generate_tokens(io.StringIO(src).readline)
+        for tok in toks:
+            if tok.type != tokenize.COMMENT:
+                continue
+            text = tok.string.strip()
+            body = text.lstrip("#").strip()
+            if body.startswith("noqa") or body.startswith("type:") \
+                    or text.startswith("#!"):
+                continue
+            if "http://" in text or "https://" in text:
+                continue
+            if not EXCUSE_RE.search(body):
+                continue
+            counted += 1
+            if counted > EXCUSE_BASELINE.get(rel, 0):
+                out.append({"file": str(p), "line": tok.start[0],
+                            "kind": "patch_excuse",
+                            "msg": f"烂补丁借口注释：{body[:60]}"})
+    except (tokenize.TokenError, IndentationError, SyntaxError):  # noqa: swallow（窄捕获词法解析异常，交由语法检查分支兜底）
+        return []
+    if rel.startswith("src/agent_stack/"):
+        time_alias: set[str] = set()
+        sleep_alias: set[str] = set()
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for a in node.names:
+                    if a.name == "time":
+                        time_alias.add(a.asname or "time")
+            elif isinstance(node, ast.ImportFrom) and node.module == "time":
+                for a in node.names:
+                    if a.name == "sleep":
+                        sleep_alias.add(a.asname or "sleep")
+        sites = 0
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.Call):
+                continue
+            func = node.func
+            is_sleep = (
+                (isinstance(func, ast.Name) and func.id in sleep_alias)
+                or (isinstance(func, ast.Attribute) and func.attr == "sleep"
+                    and isinstance(func.value, ast.Name)
+                    and func.value.id in time_alias))
+            if not is_sleep:
+                continue
+            sites += 1
+            if sites > SLEEP_BASELINE.get(rel, 0):
+                out.append({"file": str(p), "line": node.lineno,
+                            "kind": "bare_sleep",
+                            "msg": "src 层非白名单模块出现裸 time.sleep"})
+    return out
+
+
+FIX_GUIDES: dict[str, str] = {
+    "syntax": "按报错行修语法后重跑本闸",
+    "undefined": "补上定义或改用真实存在的名字；确属运行时注入就显式声明豁免",
+    "swallowed": "贴 `# noqa: swallow（丢了什么、为什么可以丢）` 或改成真实处理",
+    "swallow_no_reason": "把标记补全成 `# noqa: swallow（丢了什么、为什么可以丢）`",
+    "swallow_pointer": "把理由换成本站点自己的话，别指向邻行",
+    "swallow_generic": "换成这一处真正丢掉的东西",
+    "swallow_thin": "一句话说清丢了什么、丢了会怎样",
+    "swallow_blanket": "每处各自说明丢了什么，别复用同一句",
+    "swallow_baseline_stale": "同步下调 scripts/lint.py SWALLOW_BASELINE 对应条目（只许降）",
+    "swallow_baseline_grew": "不要往基线里加条目：新站点贴标记写理由",
+    "dup-logic": "提取到共享模块；确需重复就对 def 行写 # noqa: dup（理由）",
+    "dup-ceiling": "消除一组重复或对 def 行写 # noqa: dup（理由），天花板不下调",
+    "patch_excuse": "请定位上游契约或状态根因修复；确系外部已知缺陷请附 Issue/文档 https:// 链接留证",
+    "bare_sleep": "编排与业务路径禁止用裸 time.sleep 等待状态或掩盖竞态，请改用锁/事件同步或通过 ports.clock 注入",
+    "excuse_baseline_grew": "不要往 EXCUSE_BASELINE 里加条目：借口注释全仓零容忍",
+    "sleep_baseline_grew": "不要往 SLEEP_BASELINE 里加条目：新模块一律零容忍",
+    "comment_debt": "先删；确需保留的语义挪进断言/单行 docstring/ADR，只留 noqa 与 https:// 链接",
+    "docstring_debt": "docstring 收成单行说明，其余挪进文档或删除",
+    "comment_debt_stale": "同步下调 config/comment-baseline.json 对应条目（只许降）",
+    "docstring_debt_stale": "同步下调 config/comment-baseline.json docstrings 对应条目（只许降）",
+}
+FIX_GUIDE_DEFAULT = "按 msg 定位根因修复，保持同类违规只降不升"
+
+
+def _with_guide(prob: dict) -> dict:
+    """违规项 msg 统一以「 | 修复指引: …」收尾；已有指引不重复拼接。"""
+    msg = str(prob.get("msg") or "")
+    if " | 修复指引: " in msg:
+        return prob
+    guide = FIX_GUIDES.get(str(prob.get("kind") or ""), FIX_GUIDE_DEFAULT)
+    prob["msg"] = msg + " | 修复指引: " + guide
+    return prob
+
+
+def check_file(p: Path) -> list[dict]:
+    """单文件全量检查（语法/未定义/吞异常/左移规则），msg 统一带修复指引。"""
+    out = check_syntax(p)
+    out += check_undefined(p)
+    out += check_swallowed(p)
+    src = p.read_text(encoding="utf-8", errors="replace")
+    try:
+        tree = ast.parse(src)
+    except SyntaxError:  # noqa: swallow（语法错已由 check_syntax 独立报出，这里跳过即可）
+        tree = None
+    if tree is not None:
+        out += check_patch_excuses(p, src, tree)
+    return [_with_guide(x) for x in out]
 
 
 def _reason_inner(reason: str) -> str:
@@ -658,12 +821,11 @@ def run(paths: list[Path] | None = None) -> list[dict]:
     files = py_files(roots)
     problems: list[dict] = []
     for f in files:
-        problems += check_syntax(f)
-        problems += check_undefined(f)
-        problems += check_swallowed(f)
+        problems += check_file(f)
     problems += check_reason_reuse(files)
     problems += check_duplicates(files)
     problems += check_baseline_total()
+    problems += check_shift_totals()
     if paths is None:
         problems += _COMMENT_DEBT.check(STACK)
     if paths is None:
@@ -674,7 +836,7 @@ def run(paths: list[Path] | None = None) -> list[dict]:
                     "kind": "swallow_baseline_stale",
                     "msg": "棘轮基线指向的文件已不存在——删掉 "
                            "SWALLOW_BASELINE 对应条目（只许降）"})
-    return problems
+    return [_with_guide(x) for x in problems]
 
 
 def main() -> int:

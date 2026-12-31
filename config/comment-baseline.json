@@ -87,7 +87,6 @@
   "scripts/obs_snapshot.py": 47,
   "scripts/paper_common.py": 2,
   "scripts/paper_datasets.py": 124,
-  "scripts/patch-rsi.py": 5,
   "scripts/patch-selfheal.py": 21,
   "scripts/policy-status.py": 8,
   "scripts/priv.py": 1,

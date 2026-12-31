@@ -532,7 +532,7 @@ preload 窄 IPC 代理调用同一组 `/api/console/*` 只读数据层与既有�
 
 ## 附：独立测试与拼接
 
-### 14.1 单测清单（311 个，[A14] 会核对这张表）
+### 14.1 单测清单（312 个，[A14] 会核对这张表）
 
 | 文件 | 钉住什么 |
 |---|---|
@@ -607,6 +607,7 @@ preload 窄 IPC 代理调用同一组 `/api/console/*` 只读数据层与既有�
 | `test_fresh_attempt.py` | 重建 worktree 同时换会话记忆 |
 | `test_intake_cutover.py` | 入口路由 |
 | `test_live_gates.py` | 经典机拆除后仍活着的闸 |
+| `test_lint_left_shift.py` | lint 左移闸自证：违规 msg 统一带修复指引、patch_excuse 借口注释拦截、src 层裸 time.sleep 白名单外零容忍（外链/noqa 免检、from time import sleep 同判、棘轮下沿放行超基线红） |
 | `test_llm_shim.py` | 兼容壳 |
 | `test_loopd.py` | 常驻推进器外壳 |
 | `test_manager_patrol.py` | 管理者巡检 |

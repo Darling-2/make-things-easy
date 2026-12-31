@@ -339,124 +339,109 @@ def _protected_system_roots() -> tuple[str, ...]:
     return tuple(roots)
 
 
-def build_path_plan(
-    *,
-    wd: str,
-    writable_wd: bool,
-    read_only_paths: tuple[str, ...] = (),
-    writable_files: tuple[str, ...] = (),
-    writable_paths: tuple[str, ...] = (),
-    tmpfs_paths: tuple[str, ...] = (),
-    toolchain_paths: tuple[str, ...] = (),
-    overlay_paths: tuple[str, ...] = (),
-    hide_paths: tuple[str, ...] = (),
-    path_dirs: tuple[str, ...] = (),
-    pydeps: dict[str, Any] | None = None,
-) -> dict[str, list[dict[str, Any]]]:
-    """生成精确 DACL 授权/拒绝计划。
+def _add_read_grant(grants: dict, wd: str, protected_roots: tuple,
+                    raw: str, what: str, *, is_file: bool = False,
+                    required: bool = False, explicit_read: bool = False,
+                    public_read: bool = False) -> None:
+    path = validate_named_path(raw, wd, what)
+    # 显式 read_only_paths 即使位于受保护系统根下（例如 CI 的
+    # C:\Windows\Temp 临时脚本目录）也必须落精确 ACE；只有默认
+    # 系统/工具链目录才跳过，避免 C:\Windows / Program Files 整树传播。
+    if (not explicit_read
+            and any(is_within_path(path, root) for root in protected_roots)):
+        return
+    _add_ancestor_traverse(grants, path)
+    _add_grant(
+        grants, path,
+        READ_GRANT_MASK,
+        inherit=not is_file,
+        expected_kind="file" if is_file else "dir",
+        required=required, explicit_read=explicit_read,
+        public_read=public_read,
+    )
 
-    返回 ``{"grants": [...], "denies": [...]}``。这里只做字符串策略，
-    不访问文件系统，因此可在 macOS 单测。
-    """
-    grants: dict[str, dict[str, Any]] = {}
-    denies: dict[str, dict[str, Any]] = {}
-    protected_roots = _protected_system_roots()
 
-    def add_read(raw: str, what: str, *, is_file: bool = False,
-                 required: bool = False, explicit_read: bool = False,
-                 public_read: bool = False) -> None:
-        path = validate_named_path(raw, wd, what)
-        # 显式 read_only_paths 即使位于受保护系统根下（例如 CI 的
-        # C:\Windows\Temp 临时脚本目录）也必须落精确 ACE；只有默认
-        # 系统/工具链目录才跳过，避免 C:\Windows / Program Files 整树传播。
-        if (not explicit_read
-                and any(is_within_path(path, root) for root in protected_roots)):
-            return
-        _add_ancestor_traverse(grants, path)
-        if is_file:
-            _add_grant(
-                grants, path,
-                READ_GRANT_MASK,
-                inherit=False, expected_kind="file",
-                required=required, explicit_read=explicit_read,
-                public_read=public_read,
-            )
-        else:
-            _add_grant(
-                grants, path,
-                READ_GRANT_MASK,
-                inherit=True, expected_kind="dir",
-                required=required, explicit_read=explicit_read,
-                public_read=public_read,
-            )
+def _add_write_grant(grants: dict, wd: str, raw: str, what: str, *,
+                     is_file: bool = False) -> None:
+    path = validate_named_path(raw, wd, what)
+    _add_ancestor_traverse(grants, path)
+    _add_grant(
+        grants, path,
+        WRITE_GRANT_MASK,
+        inherit=not is_file,
+        expected_kind="file" if is_file else "dir",
+    )
 
-    def add_write(raw: str, what: str, *, is_file: bool = False) -> None:
-        path = validate_named_path(raw, wd, what)
-        _add_ancestor_traverse(grants, path)
-        if is_file:
-            _add_grant(
-                grants, path,
-                WRITE_GRANT_MASK,
-                inherit=False, expected_kind="file",
-            )
-        else:
-            _add_grant(
-                grants, path,
-                WRITE_GRANT_MASK,
-                inherit=True, expected_kind="dir",
-            )
 
+def _plan_grant_section(grants: dict, *, wd: str, protected_roots: tuple,
+                        path_dirs: tuple, toolchain_paths: tuple,
+                        read_only_paths: tuple, writable_wd: bool,
+                        writable_paths: tuple, writable_files: tuple,
+                        tmpfs_paths: tuple, overlay_paths: tuple,
+                        pydeps: dict | None) -> None:
+    """授权段：系统/PATH/工具链/显式只读/wd/可写集/pydeps/overlay。"""
     # 系统/Python/PATH/工具链只读。
     for root in default_system_read_paths():
         # 系统根/解释器前缀对所有 AppContainer 公开只读：ACE 只落一次
         # （ALL APPLICATION PACKAGES RX），后续启动复用现有 ACE，避免每次
         # 会话对 Python 等数万文件做 NTFS 继承传播（一次 10-30s，CI 直接超时）。
-        # 经 add_read 走 protected_roots 跳过：C:\Windows / Program Files
-        # 由 OS 默认 ACL 提供，不向整棵系统树传播（一次可挂数分钟）。
-        add_read(root, "system_read", required=True, public_read=True)
+        # 经 _add_read_grant 走 protected_roots 跳过：C:\Windows / Program
+        # Files 由 OS 默认 ACL 提供，不向整棵系统树传播（一次可挂数分钟）。
+        _add_read_grant(grants, wd, protected_roots,
+                        root, "system_read", required=True, public_read=True)
     # PATH dirs are best-effort: huge trees (npm/prefix/node_modules, etc.)
     # would trigger very slow NTFS inheritance propagation; launcher skips
     # them fail-closed unless explicitly required.
     for raw in path_dirs:
-        add_read(raw, "PATH 目录", required=False)
+        _add_read_grant(grants, wd, protected_roots,
+                        raw, "PATH 目录", required=False)
     for raw in toolchain_paths:
-        add_read(raw, "toolchain_paths", required=True)
+        _add_read_grant(grants, wd, protected_roots,
+                        raw, "toolchain_paths", required=True)
     for raw in read_only_paths:
         # 显式 read_only_paths 必须落 ACE：即使祖先目录已有
         # ALL APPLICATION PACKAGES 读 ACE，子文件也可能未继承到（例如
         # tempfile 目录被 MCP 脚本放进去）。系统根/工具链目录不设
         # explicit_read，继续复用已有 ACE，避免 NTFS 整树继承传播卡死。
-        add_read(raw, "read_only_paths", required=True, explicit_read=True)
+        _add_read_grant(grants, wd, protected_roots,
+                        raw, "read_only_paths", required=True,
+                        explicit_read=True)
 
     # wd：写或只读。.git 由 S1 上层决定是否放进 read_only_paths；这里不
     # 自行猜仓库内部敏感目录。
     if writable_wd:
-        add_write(wd, "wd")
+        _add_write_grant(grants, wd, wd, "wd")
     else:
-        add_read(wd, "wd")
+        _add_read_grant(grants, wd, protected_roots, wd, "wd")
 
     for raw in writable_paths:
-        add_write(raw, "writable_paths")
+        _add_write_grant(grants, wd, raw, "writable_paths")
     for raw in writable_files:
-        add_write(raw, "writable_files", is_file=True)
+        _add_write_grant(grants, wd, raw, "writable_files", is_file=True)
     for raw in tmpfs_paths:
         # 预期为目录；启动器对已存在的非空目录做映射/拒绝写的兜底。
-        add_write(raw, "tmpfs_paths")
+        _add_write_grant(grants, wd, raw, "tmpfs_paths")
 
     if pydeps:
         if pydeps.get("bootstrap"):
-            add_read(pydeps["bootstrap"], "pydeps bootstrap")
+            _add_read_grant(grants, wd, protected_roots,
+                            pydeps["bootstrap"], "pydeps bootstrap")
         if pydeps.get("dir"):
             if pydeps.get("writable"):
-                add_write(pydeps["dir"], "pydeps")
+                _add_write_grant(grants, wd, pydeps["dir"], "pydeps")
             else:
-                add_read(pydeps["dir"], "pydeps")
+                _add_read_grant(grants, wd, protected_roots,
+                                pydeps["dir"], "pydeps")
 
     # overlay 源树在子进程中默认只读；完整副本由启动器另授写权限。
     for raw in overlay_paths:
-        add_read(raw, "overlay_paths", required=True)
+        _add_read_grant(grants, wd, protected_roots,
+                        raw, "overlay_paths", required=True)
 
-    # hide 路径：显式 DENY。父目录仍需可遍历，否则 deny ACE 无法被访问到。
+
+def _plan_hide_denies(grants: dict, denies: dict, *, wd: str,
+                      hide_paths: tuple) -> None:
+    """hide 路径：显式 DENY。父目录仍需可遍历，否则 deny ACE 无法被访问到。"""
     for raw in hide_paths:
         path = validate_named_path(raw, wd, "hide_paths")
         parent = ntpath.dirname(path)
@@ -471,8 +456,14 @@ def build_path_plan(
             "deny": True,
         }
 
-    # 只读路径若位于可写父树内，父目录继承的写 ACE 会覆盖“只读”意图。
-    # 对这些对象补写拒绝 ACE；显式可写文件不参与该推断。
+
+def _plan_write_denies(denies: dict, *, wd: str, read_only_paths: tuple,
+                       toolchain_paths: tuple, path_dirs: tuple,
+                       overlay_paths: tuple, writable_wd: bool,
+                       writable_paths: tuple, tmpfs_paths: tuple,
+                       writable_files: tuple, pydeps: dict | None) -> None:
+    """只读路径若位于可写父树内，父目录继承的写 ACE 会覆盖“只读”意图。
+    对这些对象补写拒绝 ACE；显式可写文件不参与该推断。"""
     writable_roots: list[str] = []
     if writable_wd:
         writable_roots.append(wd)
@@ -501,6 +492,45 @@ def build_path_plan(
                 "expected_kind": "auto",
                 "deny": True,
             }
+
+
+def build_path_plan(
+    *,
+    wd: str,
+    writable_wd: bool,
+    read_only_paths: tuple[str, ...] = (),
+    writable_files: tuple[str, ...] = (),
+    writable_paths: tuple[str, ...] = (),
+    tmpfs_paths: tuple[str, ...] = (),
+    toolchain_paths: tuple[str, ...] = (),
+    overlay_paths: tuple[str, ...] = (),
+    hide_paths: tuple[str, ...] = (),
+    path_dirs: tuple[str, ...] = (),
+    pydeps: dict[str, Any] | None = None,
+) -> dict[str, list[dict[str, Any]]]:
+    """生成精确 DACL 授权/拒绝计划。
+
+    返回 ``{"grants": [...], "denies": [...]}``。这里只做字符串策略，
+    不访问文件系统，因此可在 macOS 单测。
+    """
+    grants: dict[str, dict[str, Any]] = {}
+    denies: dict[str, dict[str, Any]] = {}
+    protected_roots = _protected_system_roots()
+
+    _plan_grant_section(
+        grants, wd=wd, protected_roots=protected_roots,
+        path_dirs=path_dirs, toolchain_paths=toolchain_paths,
+        read_only_paths=read_only_paths, writable_wd=writable_wd,
+        writable_paths=writable_paths, writable_files=writable_files,
+        tmpfs_paths=tmpfs_paths, overlay_paths=overlay_paths,
+        pydeps=pydeps)
+    _plan_hide_denies(grants, denies, wd=wd, hide_paths=hide_paths)
+    _plan_write_denies(
+        denies, wd=wd, read_only_paths=read_only_paths,
+        toolchain_paths=toolchain_paths, path_dirs=path_dirs,
+        overlay_paths=overlay_paths, writable_wd=writable_wd,
+        writable_paths=writable_paths, tmpfs_paths=tmpfs_paths,
+        writable_files=writable_files, pydeps=pydeps)
 
     # 同一路径既有 deny 又因 inherit/read 列表生成 grant 时，SetEntriesInAclW
     # 会把两条同 SID ACE 合并，可能削弱拒绝语义；只保留 deny，读取依赖父树

@@ -324,6 +324,14 @@ def _explicit_access(sid: c_void_p, mask: int, mode: int,
     return entry
 
 
+def _dir_entry_is_dir(item) -> bool:
+    """目录项判定；坏链接/权限错误按非目录处理。"""
+    try:
+        return item.is_dir(follow_symlinks=False)
+    except OSError:  # noqa: swallow（父扫描遇坏链接跳过）
+        return False
+
+
 def _tree_within_limit(path: str, limit: int = 3000) -> bool:
     """Bounded entry count to avoid slow NTFS inheritance propagation."""
     if not Path(path).is_dir():
@@ -338,11 +346,8 @@ def _tree_within_limit(path: str, limit: int = 3000) -> bool:
                     count += 1
                     if count > limit:
                         return False
-                    try:
-                        if item.is_dir(follow_symlinks=False):
-                            stack.append(item.path)
-                    except OSError:  # noqa: swallow（父扫描遇坏链接跳过）
-                        continue
+                    if _dir_entry_is_dir(item):
+                        stack.append(item.path)
         except OSError:  # noqa: swallow（无权限目录按超限保守跳过 ACL）
             return False
     return True
@@ -555,6 +560,130 @@ def _public_packages_sid() -> c_void_p:
     return _PUBLIC_PACKAGES_SID
 
 
+def _entry_kind(entry: dict[str, Any], path: str) -> bool:
+    """ACL 计划条目的目录/文件判定；类型探测失败按计划标志兜底。"""
+    try:
+        return Path(path).is_dir()
+    except OSError:  # noqa: swallow（无法判断类型时按计划继承标志处理）
+        return entry.get("expected_kind") == "dir"
+
+
+def _apply_deny_entries(sid: c_void_p, deny_entries: list[dict[str, Any]],
+                        applied: list[str],
+                        protected_restores: list) -> None:
+    """deny/只读/hide 路径设受保护 DACL，退出时按快照恢复。"""
+    for entry in deny_entries:
+        path = entry["path"]
+        if not Path(path).exists():
+            _debug(f"跳过不存在路径的 ACL：{path}")
+            continue
+        is_dir = _entry_kind(entry, path)
+        mask = int(entry.get("mask", WRITE_DENY_MASK))
+        hide = bool(mask & FILE_READ_DATA)
+        with _acl_path_lock(path):
+            _debug(f"acl start protected {'hide' if hide else 'readonly'} {path}")
+            raw, was_protected = _snapshot_dacl(path)
+            _apply_protected_dacl(
+                sid, path, is_dir=is_dir, read_only_allow=not hide
+            )
+            protected_restores.append((path, raw, was_protected))
+            _debug(f"acl end protected {path}")
+            applied.append(path)
+
+
+def _set_grant_dacl(path: str, grant_sid, mask: int, inheritance: int,
+                    no_propagate: bool, debug_mask: int) -> int:
+    """把一条 GRANT ACE 合并进目标 DACL 并写回；返回最终 rc。"""
+    _, advapi32, kernel32 = _api()
+    access = _explicit_access(
+        grant_sid, mask, GRANT_ACCESS, inheritance
+    )
+    _debug(f"acl start grant {path}")
+    old_acl, sd = _get_dacl(path)
+    new_acl = c_void_p()
+    rc = advapi32.SetEntriesInAclW(
+        1, ctypes.byref(access), old_acl, ctypes.byref(new_acl)
+    )
+    if rc != 0:
+        if sd.value:
+            kernel32.LocalFree(sd)
+        _raise_win32(rc, f"SetEntriesInAclW({path})")
+    if no_propagate:
+        # SetNamedSecurityInfoW / SetSecurityInfo 会触发自动继承传播：
+        # 给 C:\\hostedtoolcache 这类祖先目录补一条非继承 ACE 也会
+        # 重新施加整棵子树继承模型，Python 工具链几万文件直接挂起。
+        # 老 API SetFileSecurityW 只写对象自身 DACL、不传播，正好用于
+        # 祖先目录的“仅遍历”ACE。
+        rc = _set_dacl_no_propagate(path, new_acl)
+    else:
+        rc = advapi32.SetNamedSecurityInfoW(
+            _win32_path(path), 1, 0x00000004,
+            None, None, new_acl, None,
+        )
+    if new_acl.value:
+        kernel32.LocalFree(new_acl)
+    if sd.value:
+        kernel32.LocalFree(sd)
+    _debug(
+        f"acl end {path} rc={rc} no_propagate={int(no_propagate)} "
+        f"mask=0x{int(debug_mask):08x}"
+    )
+    return rc
+
+
+def _apply_one_grant(sid: c_void_p, entry: dict[str, Any],
+                     applied: list[str],
+                     no_propagate_paths: list[str]) -> None:
+    """单条 GRANT 计划：跳过规则（已授权/超大树/无权只读）+ 写 DACL。"""
+    path = entry["path"]
+    if not Path(path).exists():
+        _debug(f"跳过不存在路径的 ACL：{path}")
+        return
+    is_dir = _entry_kind(entry, path)
+    mask = int(entry.get("mask", GENERIC_ALL))
+    readonly_grant = (
+        (mask & (GENERIC_WRITE | GENERIC_ALL | WRITE_DENY_MASK)) == 0
+    )
+    if (readonly_grant and not entry.get("explicit_read")
+            and _dacl_grants_appcontainer_read(path)):
+        _debug(f"acl skip existing appcontainer read {path}")
+        return
+    if (readonly_grant and not entry.get("required")
+            and is_dir and entry.get("inherit", True)
+            and not _tree_within_limit(path)):
+        _debug(
+            f"跳过超大只读 PATH 树的 ACL 改写"
+            f"（fail-closed，不递归传播）：{path}"
+        )
+        return
+    inheritance = (
+        OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE
+        if is_dir and entry.get("inherit", True)
+        else 0
+    )
+    public_read = bool(entry.get("public_read"))
+    with _acl_path_lock(path):
+        if public_read and _dacl_grants_appcontainer_read(path):
+            _debug(f"acl skip existing public appcontainer read {path}")
+            return
+        grant_sid = _public_packages_sid() if public_read else sid
+        no_propagate = bool(entry.get("no_propagate")) and not inheritance
+        rc = _set_grant_dacl(path, grant_sid, mask, inheritance,
+                             no_propagate,
+                             debug_mask=int(entry.get("mask", 0)))
+        if rc != 0:
+            if rc == 5 and readonly_grant:
+                _debug(f"跳过无权修改 ACL 的只读路径：{path}")
+                return
+            _raise_win32(rc, f"SetNamedSecurityInfoW({path})")
+        # public_read ACE 是持久的（ALL APPLICATION PACKAGES），不按会话
+        # SID 清理；写入 applied 会让 cleanup 对整棵大目录再传播一次。
+        if not public_read:
+            applied.append(path)
+        if no_propagate and rc == 0:
+            no_propagate_paths.append(path)
+
+
 def apply_acl(
     sid: c_void_p,
     entries: list[dict[str, Any]],
@@ -563,7 +692,6 @@ def apply_acl(
     no_propagate_paths: list[str] | None = None,
 ) -> list[str]:
     """按 SID 合并 allow/deny ACE；成功处理的路径实时写入 ``applied``。"""
-    _, advapi32, kernel32 = _api()
     if applied is None:
         applied = []
     if protected_restores is None:
@@ -577,108 +705,9 @@ def apply_acl(
     # Package SID 又不生效（只读文件会被写成功）。退出时按快照恢复。
     deny_entries = [e for e in entries if e.get("deny")]
     grant_entries = [e for e in entries if not e.get("deny")]
-    for entry in deny_entries:
-        path = entry["path"]
-        if not Path(path).exists():
-            _debug(f"跳过不存在路径的 ACL：{path}")
-            continue
-        try:
-            is_dir = Path(path).is_dir()
-        except OSError:  # noqa: swallow（无法判断类型时按计划继承标志处理）
-            is_dir = entry.get("expected_kind") == "dir"
-        mask = int(entry.get("mask", WRITE_DENY_MASK))
-        hide = bool(mask & FILE_READ_DATA)
-        with _acl_path_lock(path):
-            _debug(f"acl start protected {'hide' if hide else 'readonly'} {path}")
-            raw, was_protected = _snapshot_dacl(path)
-            _apply_protected_dacl(
-                sid, path, is_dir=is_dir, read_only_allow=not hide
-            )
-            protected_restores.append((path, raw, was_protected))
-            _debug(f"acl end protected {path}")
-            applied.append(path)
-
+    _apply_deny_entries(sid, deny_entries, applied, protected_restores)
     for entry in sorted(grant_entries, key=lambda e: e["path"].lower()):
-        path = entry["path"]
-        if not Path(path).exists():
-            _debug(f"跳过不存在路径的 ACL：{path}")
-            continue
-        try:
-            is_dir = Path(path).is_dir()
-        except OSError:  # noqa: swallow（无法判断类型时按计划继承标志处理）
-            is_dir = entry.get("expected_kind") == "dir"
-        mask = int(entry.get("mask", GENERIC_ALL))
-        readonly_grant = (
-            (mask & (GENERIC_WRITE | GENERIC_ALL | WRITE_DENY_MASK)) == 0
-        )
-        if (readonly_grant and not entry.get("explicit_read")
-                and _dacl_grants_appcontainer_read(path)):
-            _debug(f"acl skip existing appcontainer read {path}")
-            continue
-        if (readonly_grant and not entry.get("required")
-                and is_dir and entry.get("inherit", True)
-                and not _tree_within_limit(path)):
-            _debug(
-                f"跳过超大只读 PATH 树的 ACL 改写"
-                f"（fail-closed，不递归传播）：{path}"
-            )
-            continue
-        inheritance = (
-            OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE
-            if is_dir and entry.get("inherit", True)
-            else 0
-        )
-        public_read = bool(entry.get("public_read"))
-        with _acl_path_lock(path):
-            if public_read and _dacl_grants_appcontainer_read(path):
-                _debug(f"acl skip existing public appcontainer read {path}")
-                continue
-            grant_sid = _public_packages_sid() if public_read else sid
-            access = _explicit_access(
-                grant_sid, mask, GRANT_ACCESS, inheritance
-            )
-            _debug(f"acl start grant {path}")
-            old_acl, sd = _get_dacl(path)
-            new_acl = c_void_p()
-            rc = advapi32.SetEntriesInAclW(
-                1, ctypes.byref(access), old_acl, ctypes.byref(new_acl)
-            )
-            if rc != 0:
-                if sd.value:
-                    kernel32.LocalFree(sd)
-                _raise_win32(rc, f"SetEntriesInAclW({path})")
-            no_propagate = bool(entry.get("no_propagate")) and not inheritance
-            if no_propagate:
-                # SetNamedSecurityInfoW / SetSecurityInfo 会触发自动继承传播：
-                # 给 C:\hostedtoolcache 这类祖先目录补一条非继承 ACE 也会
-                # 重新施加整棵子树继承模型，Python 工具链几万文件直接挂起。
-                # 老 API SetFileSecurityW 只写对象自身 DACL、不传播，正好用于
-                # 祖先目录的“仅遍历”ACE。
-                rc = _set_dacl_no_propagate(path, new_acl)
-            else:
-                rc = advapi32.SetNamedSecurityInfoW(
-                    _win32_path(path), 1, 0x00000004,
-                    None, None, new_acl, None,
-                )
-            if new_acl.value:
-                kernel32.LocalFree(new_acl)
-            if sd.value:
-                kernel32.LocalFree(sd)
-            _debug(
-                f"acl end {path} rc={rc} no_propagate={int(no_propagate)} "
-                f"mask=0x{int(entry.get('mask', 0)):08x}"
-            )
-            if rc != 0:
-                if rc == 5 and readonly_grant:
-                    _debug(f"跳过无权修改 ACL 的只读路径：{path}")
-                    continue
-                _raise_win32(rc, f"SetNamedSecurityInfoW({path})")
-            # public_read ACE 是持久的（ALL APPLICATION PACKAGES），不按会话
-            # SID 清理；写入 applied 会让 cleanup 对整棵大目录再传播一次。
-            if not public_read:
-                applied.append(path)
-            if no_propagate and rc == 0:
-                no_propagate_paths.append(path)
+        _apply_one_grant(sid, entry, applied, no_propagate_paths)
     return applied
 
 
@@ -1233,6 +1262,109 @@ def spawn_child(
 # 生命周期
 # ---------------------------------------------------------------------------
 
+def _merge_grant_denies(spec: dict[str, Any], prepared: dict,
+                        original_paths: list) -> tuple[list, list]:
+    """spec 计划与 extra 合并（deny 优先剔除同路径 grant），登记 original_paths。"""
+    grants = list(spec.get("grants", ())) + prepared["extra_grants"]
+    denies = list(spec.get("denies", ())) + prepared["extra_denies"]
+    deny_keys = {path_key(str(e.get("path", ""))) for e in denies}
+    grants = [
+        g for g in grants
+        if path_key(str(g.get("path", ""))) not in deny_keys
+    ]
+    for entry in grants + denies:
+        if entry.get("path") not in original_paths:
+            original_paths.append(entry["path"])
+    return grants, denies
+
+
+def _apply_integrity_tags(grants: list, denied_paths: set,
+                          session_root: Path, session_root_resolved: Path,
+                          integrity_restores: list) -> None:
+    """Low Integrity 标签：只处理宿主侧需写且未被 deny 的路径。"""
+    for entry in grants:
+        path = str(entry.get("path", ""))
+        if not path or not (int(entry.get("mask", 0)) & GENERIC_WRITE):
+            continue
+        if path.lower() in denied_paths:
+            continue
+        target = Path(path)
+        if not target.exists():
+            continue
+        try:
+            under_session_root = target.resolve().is_relative_to(
+                session_root_resolved
+            )
+        except OSError:  # noqa: swallow（无法解析时用字符串前缀兜底）
+            under_session_root = path.lower().startswith(
+                str(session_root).lower()
+            )
+
+        is_dir = target.is_dir()
+        original_level = (
+            detect_integrity_level(path)
+            if not under_session_root else "m"
+        )
+        set_integrity_level(
+            path, "l", is_dir=is_dir, recursive=is_dir
+        )
+        if not under_session_root:
+            # 会话根会整体删除；宿主可写树退出后恢复原标签。
+            integrity_restores.append(
+                (path, original_level, is_dir)
+            )
+
+
+def _cleanup_host_state(*, integrity_restores: list, sid, job,
+                        protected_restores: list, original_paths: list,
+                        applied_paths: list, no_propagate_paths: list,
+                        profile_name: str, spec: dict[str, Any]) -> None:
+    """finally 收口：恢复完整性标签/DACL、撤销剩余 ACE、关句柄、
+    删 profile 与会话根；清理失败只告警，不改变退出码。"""
+    # 恢复宿主可写路径的原始完整性标签；失败只告警，不覆盖子进程退出码。
+    for path, level, is_dir in reversed(integrity_restores):
+        try:
+            set_integrity_level(
+                path, level, is_dir=is_dir, recursive=is_dir
+            )
+        except Exception as exc:  # noqa: BLE001（清理失败不能改变退出码）
+            print(
+                f"[agent-stack-windows] 警告：恢复完整性标签失败 "
+                f"{path}: {type(exc).__name__}: {exc}",
+                file=sys.stderr,
+            )
+
+    # 先撤销宿主原始路径上的 ACE，再删 profile；临时副本随目录删除。
+    if sid is not None:
+        restored_paths: set[str] = set()
+        for path, raw, was_protected in protected_restores:
+            try:
+                with _acl_path_lock(path):
+                    _restore_dacl(path, raw, was_protected)
+                restored_paths.add(path)
+            except Exception as exc:  # noqa: BLE001（清理失败只告警）
+                print(
+                    f"[agent-stack-windows] 警告：恢复 DACL 失败 {path}: "
+                    f"{type(exc).__name__}: {exc}",
+                    file=sys.stderr,
+                )
+        no_propagate_set = set(no_propagate_paths)
+        for path in original_paths:
+            if path in applied_paths and path not in restored_paths:
+                with _acl_path_lock(path):
+                    revoke_sid_aces(
+                        path, sid,
+                        no_propagate=path in no_propagate_set,
+                    )
+        _api()[1].FreeSid(sid)
+    if job is not None:
+        _api()[2].CloseHandle(job)
+    delete_profile(profile_name)
+    root = spec.get("session_root")
+    if root:
+        shutil.rmtree(root, ignore_errors=True)
+
+
 def run(spec: dict[str, Any], inner: list[str]) -> int:
     profile_name = spec["profile_name"]
     sid: c_void_p | None = None
@@ -1240,6 +1372,8 @@ def run(spec: dict[str, Any], inner: list[str]) -> int:
     applied_paths: list[str] = []
     original_paths: list[str] = []
     integrity_restores: list[tuple[str, str, bool]] = []
+    protected_restores: list[tuple[str, bytes, bool]] = []
+    no_propagate_paths: list[str] = []
 
     try:
         prepared = prepare_runtime_paths(spec)
@@ -1254,19 +1388,8 @@ def run(spec: dict[str, Any], inner: list[str]) -> int:
         sid = create_profile(profile_name)
         _debug(f"profile created sid={sid.value}")
 
-        grants = list(spec.get("grants", ())) + prepared["extra_grants"]
-        denies = list(spec.get("denies", ())) + prepared["extra_denies"]
-        deny_keys = {path_key(str(e.get("path", ""))) for e in denies}
-        grants = [
-            g for g in grants
-            if path_key(str(g.get("path", ""))) not in deny_keys
-        ]
-        for entry in grants + denies:
-            if entry.get("path") not in original_paths:
-                original_paths.append(entry["path"])
+        grants, denies = _merge_grant_denies(spec, prepared, original_paths)
 
-        protected_restores: list[tuple[str, bytes, bool]] = []
-        no_propagate_paths: list[str] = []
         apply_acl(
             sid, grants + denies, applied_paths,
             protected_restores=protected_restores,
@@ -1287,37 +1410,8 @@ def run(spec: dict[str, Any], inner: list[str]) -> int:
         except OSError:  # noqa: swallow（路径不存在时用字符串前缀兜底）
             session_root_resolved = session_root
 
-        for entry in grants:
-            path = str(entry.get("path", ""))
-            if not path or not (int(entry.get("mask", 0)) & GENERIC_WRITE):
-                continue
-            if path.lower() in denied_paths:
-                continue
-            target = Path(path)
-            if not target.exists():
-                continue
-            try:
-                under_session_root = target.resolve().is_relative_to(
-                    session_root_resolved
-                )
-            except OSError:  # noqa: swallow（无法解析时用字符串前缀兜底）
-                under_session_root = path.lower().startswith(
-                    str(session_root).lower()
-                )
-
-            is_dir = target.is_dir()
-            original_level = (
-                detect_integrity_level(path)
-                if not under_session_root else "m"
-            )
-            set_integrity_level(
-                path, "l", is_dir=is_dir, recursive=is_dir
-            )
-            if not under_session_root:
-                # 会话根会整体删除；宿主可写树退出后恢复原标签。
-                integrity_restores.append(
-                    (path, original_level, is_dir)
-                )
+        _apply_integrity_tags(grants, denied_paths, session_root,
+                              session_root_resolved, integrity_restores)
 
         _debug("integrity tags applied")
         env = build_child_env(spec, home=prepared["home"])
@@ -1327,48 +1421,12 @@ def run(spec: dict[str, Any], inner: list[str]) -> int:
             spec, inner, cwd=cwd, env=env, sid=sid, job=job
         )
     finally:
-        # 恢复宿主可写路径的原始完整性标签；失败只告警，不覆盖子进程退出码。
-        for path, level, is_dir in reversed(integrity_restores):
-            try:
-                set_integrity_level(
-                    path, level, is_dir=is_dir, recursive=is_dir
-                )
-            except Exception as exc:  # noqa: BLE001（清理失败不能改变退出码）
-                print(
-                    f"[agent-stack-windows] 警告：恢复完整性标签失败 "
-                    f"{path}: {type(exc).__name__}: {exc}",
-                    file=sys.stderr,
-                )
-
-        # 先撤销宿主原始路径上的 ACE，再删 profile；临时副本随目录删除。
-        if sid is not None:
-            restored_paths = set()
-            for path, raw, was_protected in protected_restores:
-                try:
-                    with _acl_path_lock(path):
-                        _restore_dacl(path, raw, was_protected)
-                    restored_paths.add(path)
-                except Exception as exc:  # noqa: BLE001（清理失败只告警）
-                    print(
-                        f"[agent-stack-windows] 警告：恢复 DACL 失败 {path}: "
-                        f"{type(exc).__name__}: {exc}",
-                        file=sys.stderr,
-                    )
-            no_propagate_set = set(no_propagate_paths)
-            for path in original_paths:
-                if path in applied_paths and path not in restored_paths:
-                    with _acl_path_lock(path):
-                        revoke_sid_aces(
-                            path, sid,
-                            no_propagate=path in no_propagate_set,
-                        )
-            _api()[1].FreeSid(sid)
-        if job is not None:
-            _api()[2].CloseHandle(job)
-        delete_profile(profile_name)
-        root = spec.get("session_root")
-        if root:
-            shutil.rmtree(root, ignore_errors=True)
+        _cleanup_host_state(
+            integrity_restores=integrity_restores, sid=sid, job=job,
+            protected_restores=protected_restores,
+            original_paths=original_paths, applied_paths=applied_paths,
+            no_propagate_paths=no_propagate_paths,
+            profile_name=profile_name, spec=spec)
 
 
 def main(argv: list[str] | None = None) -> int:

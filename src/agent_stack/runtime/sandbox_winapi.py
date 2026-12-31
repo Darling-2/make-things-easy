@@ -239,20 +239,13 @@ def decode_spec(encoded: str) -> dict[str, Any]:
     return spec
 
 
-def build_child_env(spec: dict[str, Any], *, home: str | None = None) -> dict[str, str]:
-    """构造白名单环境块；宿主密钥默认不进入。
-
-    调用方显式传入的 ``env`` 是已清洗的控制面声明（例如模型出口 key），
-    这里不做关键词猜测式删除；但宿主 ``os.environ`` 不会整体复制。
-    """
-    resolved_home = home or spec.get("home") or ""
+def _inherited_env_block() -> dict[str, str]:
+    """系统/Python 运行必需变量 + 跨平台安全变量（PATH 除外，单独清洗）。"""
     env: dict[str, str] = {}
-
     for key in _SYSTEM_ENV_KEYS:
         value = os.environ.get(key)
         if value:
             env[key] = value
-
     # 与 POSIX 后端共用同一组跨平台安全变量；Windows 专有变量在上面处理。
     for key in _SAFE_ENV_KEYS:
         if key == "PATH":
@@ -260,6 +253,46 @@ def build_child_env(spec: dict[str, Any], *, home: str | None = None) -> dict[st
         value = os.environ.get(key)
         if value:
             env[key] = value
+    return env
+
+
+def _home_env_block(resolved_home: str) -> dict[str, str]:
+    """宿主用户目录变量重定向到每会话空 HOME。"""
+    out: dict[str, str] = {}
+    for key in _HOME_ENV_KEYS:
+        if key in ("LOCALAPPDATA", "APPDATA"):
+            out[key] = ntpath.join(
+                resolved_home,
+                "AppData",
+                "Local" if key == "LOCALAPPDATA" else "Roaming",
+            )
+        else:
+            out[key] = resolved_home
+    return out
+
+
+def _pydeps_env_block(spec: dict[str, Any]) -> dict[str, str]:
+    """pydeps 目录与 PIP 开关；未启用 pydeps 返回空块。"""
+    pydeps = spec.get("pydeps") or {}
+    out: dict[str, str] = {}
+    if pydeps.get("dir"):
+        out["AGENT_STACK_PYDEPS"] = str(pydeps["dir"])
+        out["PIP_NO_CACHE_DIR"] = "1"
+        out["PIP_DISABLE_PIP_VERSION_CHECK"] = "1"
+        if pydeps.get("writable"):
+            out["PIP_TARGET"] = str(pydeps["dir"])
+            out["PIP_BREAK_SYSTEM_PACKAGES"] = "1"
+    return out
+
+
+def build_child_env(spec: dict[str, Any], *, home: str | None = None) -> dict[str, str]:
+    """构造白名单环境块；宿主密钥默认不进入。
+
+    调用方显式传入的 ``env`` 是已清洗的控制面声明（例如模型出口 key），
+    这里不做关键词猜测式删除；但宿主 ``os.environ`` 不会整体复制。
+    """
+    resolved_home = home or spec.get("home") or ""
+    env = _inherited_env_block()
 
     # PATH 是唯一默认从宿主继承的可执行搜索路径；仍做绝对路径清洗。
     path_value = spec.get("path") or clean_windows_path(os.environ.get("PATH", ""))
@@ -267,15 +300,7 @@ def build_child_env(spec: dict[str, Any], *, home: str | None = None) -> dict[st
         env["PATH"] = path_value
 
     if resolved_home:
-        for key in _HOME_ENV_KEYS:
-            if key in ("LOCALAPPDATA", "APPDATA"):
-                env[key] = ntpath.join(
-                    resolved_home,
-                    "AppData",
-                    "Local" if key == "LOCALAPPDATA" else "Roaming",
-                )
-            else:
-                env[key] = resolved_home
+        env.update(_home_env_block(resolved_home))
 
     # 调用方显式 env 最后写入，但强制内部变量不允许被覆盖。
     for key, value in validate_env(spec.get("env")).items():
@@ -287,14 +312,7 @@ def build_child_env(spec: dict[str, Any], *, home: str | None = None) -> dict[st
     if spec.get("pythonpath"):
         env["PYTHONPATH"] = ";".join(str(x) for x in spec["pythonpath"] if x)
 
-    pydeps = spec.get("pydeps") or {}
-    if pydeps.get("dir"):
-        env["AGENT_STACK_PYDEPS"] = str(pydeps["dir"])
-        env["PIP_NO_CACHE_DIR"] = "1"
-        env["PIP_DISABLE_PIP_VERSION_CHECK"] = "1"
-        if pydeps.get("writable"):
-            env["PIP_TARGET"] = str(pydeps["dir"])
-            env["PIP_BREAK_SYSTEM_PACKAGES"] = "1"
+    env.update(_pydeps_env_block(spec))
 
     # 内部映射仅用于兼容知道该约定的命令/工具；不包含宿主秘密。
     mappings = spec.get("mappings") or {}

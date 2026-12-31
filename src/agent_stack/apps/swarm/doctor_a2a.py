@@ -216,8 +216,6 @@ def _own_card_state(env: dict) -> dict:
     if not out["configured"]:
         out["note"] = "card 未配置完整，well-known 路由回 503（开关面已报）"
         return out
-    # security 声明与 gateway 同源读 env（第二十二批并行面）；
-    # 声明写错/oauth2 缺 token_url 当场报，不静默当未声明。
     declaration = _card_declaration(CARD, env, out)
     if out["valid"] is False:
         return out
@@ -358,7 +356,6 @@ def _slack_trigger_fields(cfg, TR, active: bool) -> dict:
         "slack_events_disabled": [ev for ev in TR.SLACK_EVENT_TYPES
                                  if ev not in cfg.slack_events],
         "slack_slash_commands": list(cfg.slack_slash_commands),
-        # slash 默认关：空白名单 = 未开启，明示不靠缺席猜。
         "slack_slash_enabled": bool(cfg.slack_slash_commands),
     }
 
@@ -373,7 +370,6 @@ def _linear_trigger_fields(cfg, TR, active: bool) -> dict:
         "linear_events_disabled": [
             ev for ev in TR.LINEAR_EVENT_TYPES
             if ev not in cfg.linear_events],
-        # 默认关类型没开是明示事实不是缺席。
         "linear_default_off_events": [
             ev for ev in TR.LINEAR_EVENT_TYPES
             if ev not in TR.LINEAR_DEFAULT_EVENTS],
@@ -561,8 +557,6 @@ def trigger_states(env: dict | None = None,
                         "triggers.json", cdir)
     out: dict = {"config_path": str(path), "config_exists": path.exists(),
                  "sources": None, "error": None,
-                 # 受理账本计数与配置无关：配置不存在/坏掉时
-                 # 历史流水照常报，不因当前配置状态被藏起来。
                  "ledger": _trigger_ledger_state(
                      e, env_injected=env is not None),
                  "note": "只列 enabled 源（load_triggers 口径）；"

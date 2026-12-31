@@ -24,12 +24,6 @@ from agent_stack.apps.swarm.doctor_a2a import (
 )
 
 _DECISION_STATUSES = ("pending", "resolved", "cancelled", "expired")
-# 审计账本词表（第四十二批）：写入方只有 human_actions 四动作
-# 与 decision_gate 七个 gate 动作，result 为两边 _finish 的
-# ok/already/error + gate_expire_rotation 的 expired +
-# gate_orca_pushback 收据的 pushed/failed/unsupported
-# （skipped 非 Orca 来源不落账，不在词表）。词表外值计
-# unknown 并列原值明示，不静默并入已知类。
 AUDIT_ACTIONS = ("resolve", "snooze", "retry", "recover",
                  "gate_create", "gate_message", "gate_resolve",
                  "gate_cancel", "gate_escalate",
@@ -435,7 +429,6 @@ def _ledger_missing_rotation(env: dict) -> dict:
 def _apply_ledger_file_size(row: dict, label: str, path: str,
                             target: Path, error) -> None:
     if row["exists"] is None and not error:
-        # 关闭态汇总不报 exists；文件面按路径实探（只 stat）。
         row["exists"] = target.exists()
     if row["exists"]:
         try:
@@ -513,9 +506,6 @@ def _ledger_threshold_issues(row: dict, label: str, rot: dict,
                       remedy)
     if total_lines is None or total_lines < _ledger_warn_lines():
         return
-    # 总行数是保留段合计：轮转正常时上限约
-    # (keep+1)×max_lines，超警告阈同样按未生效归因，
-    # 但保留段多/阈值大时合计可合法超阈，文案明说口径。
     if rot["enabled"] and not rot["config_error"] \
             and rot["max_lines"] \
             and (rot["keep_segments"] + 1) * rot["max_lines"] \
@@ -662,8 +652,6 @@ def ledger_states(env: dict | None = None, *,
         triggers = trigger_states(e)
     push = a2a.get("push_ledger") or {}
     tled = triggers.get("ledger") or {}
-    # trigger 账本关闭时汇总 path=None；文件面仍要报历史文件
-    # 大小，按默认口径定位（注入 env 无 home 则 null 不偷读）。
     tpath = _default_trigger_path(e, env_injected, tled)
     rows = [
         _ledger_file_row(
@@ -742,8 +730,6 @@ def ledger_states(env: dict | None = None, *,
     from agent_stack.gateways.message import denial_ledger as DLEDGER
     denial = DLEDGER.denial_summary(
         env=e, scan_limit=_ledger_scan_window())
-    # 关闭时汇总 path=None；文件面仍要报历史文件大小，按
-    # 队列根默认口径定位（注入 env 无队列根/家目录则 null）。
     dpath = _default_denial_path(
         e, env_injected, denial, DLEDGER.LEDGER_NAME)
     rows.append(_ledger_file_row(
@@ -1117,10 +1103,6 @@ def session_states(env: dict | None = None) -> dict:
     sizes = _session_file_sizes(path, out)
     if _session_precheck(out, path, sizes, issue):
         return out
-    # 只按 -wal 是否真有字节决定打开方式：部分平台（macOS 实测）关闭最后
-    # 一个连接后会留下 0 字节的 -wal/-shm 残留，拿 -shm 存在当"活跃 WAL"
-    # 会误走 ro 并改写 -shm 读标记，破坏"只读字节不变"。wal 为 0 字节时
-    # 没有帧可漏，immutable 直接读主库就是全量真数。
     out["read_mode"] = "ro" if sizes["wal_bytes"] else "immutable"
     ok, data = _session_db_query(path, out["read_mode"], caps)
     if not ok:

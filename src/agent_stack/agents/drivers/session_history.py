@@ -258,9 +258,8 @@ class SessionHistoryDriver:
         self.inner = inner
         self.name = getattr(inner, "name", "driver")
         self.path = Path(path) if path else _default_path()
-        # 上限默认与存储层一致（500 条/8 MiB/1000 session）；
-        # 显式传 None 才不设限——此前默认 None 把存储层默认
-        # 上限绕过，生产历史无界膨胀（第四十二批修复）。
+        # 上限默认与存储层一致（500 条/8 MiB/1000 session）；显式传 None 才不设限——此前默认 None 把存储层默认上限绕过，
+        # 生产历史无界膨胀。
         self.max_items = max_items
         self.max_bytes = max_bytes
         self.max_sessions = max_sessions

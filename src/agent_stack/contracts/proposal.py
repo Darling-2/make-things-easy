@@ -38,7 +38,6 @@ class Finding(Contract):
     alternatives: list[str] = field(default_factory=list) # 还考虑过什么，为什么不选
     effort: str = "medium"           # small / medium / large
     touched_paths: list[str] = field(default_factory=list)  # 预计会动到的文件
-    #: 本轮**新发现的维度/方面**（此前未知）：探索者"认识世界"的核心产出——
     #: 新维度可能改变目标本身或最优位置（2026-11-14 用户维度类比口径）。
     new_dimensions: list[str] = field(default_factory=list)
     created_at: str = ""

@@ -136,7 +136,6 @@ def stage_config(repo_root: Path, cfg_dir: Path, arm: str,
         d["entries"] = entries
         rank.write_text(json.dumps(d, ensure_ascii=False), encoding="utf-8")
     elif env_src.is_file():
-        # live：密钥原样进 staged 副本（网关/上游要用真供给）。
         shutil.copyfile(env_src, cfg_dir / "stack.env")
     priv_src = src / "private" / "secrets.env"
     if not offline and priv_src.is_file():
@@ -144,7 +143,6 @@ def stage_config(repo_root: Path, cfg_dir: Path, arm: str,
         shutil.copyfile(priv_src, cfg_dir / "private" / "secrets.env")
     limits_doc = json.loads((cfg_dir / "limits.json").read_text(encoding="utf-8"))
     overlay = apply_arm_overlay(limits_doc, arm, budget_tokens)
-    # 论文 R1 是历史“递归+契约”对照，固定旧契约引擎；Q1 是现役 Quad 臂。
     overlay.setdefault("unit", {})["engine"] = (
         "quad" if arm in ("Q1", "S1") else "legacy")
     (cfg_dir / "limits.json").write_text(
@@ -153,7 +151,6 @@ def stage_config(repo_root: Path, cfg_dir: Path, arm: str,
     return sha, sha
 
 
-# ── 计量收割（R4 成本口径 + cwd 前缀归因）─────────────────────
 
 def state_dbs_under(home: Path) -> list[Path]:
     """与 config.state_dbs() 同布局（config.py:69），但锚定给定 HOME。
@@ -278,7 +275,6 @@ def fake_usage_row(home: Path, cwd: str, model: str, i: int) -> None:
         "operation_id": "", "operation_attempt": 0})
 
 
-# ── fake 剧本注入面（eval_scripted 同族）──────────────────────
 
 def _artifact_nonempty_verify(path: str) -> str:
     escaped = str(path).replace("\\", "\\\\").replace('"', '\\"')
@@ -304,9 +300,6 @@ def fake_scripts_for(task: dict) -> dict:
     verifies = [str(v) for v in
                 ((task.get("acceptance") or {}).get("verify_commands") or [])]
     if not verifies:
-        # 无验收命令的题：兜底必须是**能失败**的产物存在检查——恒真
-        # "true" 会被 C1 判无效命令打回，fake 全链假失败（minimal 题实测）。
-        # 命令必须三平台可执行：Windows 没有 POSIX test(1)，用当前解释器。
         verifies = [_artifact_nonempty_verify(p) for p in paths]
     plan = {
         "skeleton": {"artifacts": [
@@ -427,7 +420,6 @@ _ENV_KEYS = ("HOME", "AGENT_STACK_HOME", "AGENT_STACK_ROOT",
 
 
 
-# ── 执行器 ────────────────────────────────────────────────────
 
 def _budget_cap(budget_tokens: int | None, home: Path) -> int | None:
     """run 的 token 帽（R6）：CLI >0 优先，否则 staged limits 的
@@ -551,7 +543,6 @@ def _install_fake(scripts: dict, home: Path, counters: dict):
     return (GWM, saved_gw, SESS)
 
 
-# ── 收割 ──────────────────────────────────────────────────────
 
 def _harvest_defects(events: list[dict], rounds: dict,
                      ws_rows: list[dict]) -> list[dict]:
@@ -564,8 +555,6 @@ def _harvest_defects(events: list[dict], rounds: dict,
     for e in events:
         if str(e.get("event") or "") == "merge.verify" and not e.get("ok"):
             defects.append({"source": "merge.verify", "ts": e.get("ts", "")})
-    # runner.py:1356 每次终审裁决（过/打回）都 bump：一次通过恒为 1。
-    # ≥2 = 至少一次打回 = 终审真发现过缺陷 → 入缺陷引用与逃逸判定。
     if _round("final_review") >= 2:
         defects.append({"source": "final_review",
                         "rounds": _round("final_review")})

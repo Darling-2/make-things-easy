@@ -532,7 +532,7 @@ preload 窄 IPC 代理调用同一组 `/api/console/*` 只读数据层与既有�
 
 ## 附：独立测试与拼接
 
-### 14.1 单测清单（308 个，[A14] 会核对这张表）
+### 14.1 单测清单（311 个，[A14] 会核对这张表）
 
 | 文件 | 钉住什么 |
 |---|---|
@@ -845,3 +845,6 @@ preload 窄 IPC 代理调用同一组 `/api/console/*` 只读数据层与既有�
 
 | `test_session_live.py` | 会话实时状态层：账本折叠/token 隔离/终态防复活/心跳判活、语义状态优先与截断耗时反推、流式活跃度上报与停滞看门狗、整组杀进程树、标准 hook 上报器、hook 安装保留他人条目、会话级看门狗与重试换 token 隔离、外部驱动账本/异常收口、控制台 live_agents 实时/心跳超时状态覆盖 |
 | `test_coverage_gate.py` | 覆盖率棘轮闸门 `scripts/coverage-gate.py`：coverage JSON 只汇总 `src/agent_stack` / 路径归一 / 坏输入 fail-closed；棘轮低于基线必红（含临界边界）、基线 null 仅报告、`--update-baseline` 向下取整且默认拒绝下调（`--allow-decrease` 才允许）；coveragerc/sitecustomize 生成、缺 coverage 退出 2、`--from-json` CLI 契约；迷你仓库 + coverage 协议替身端到端验证 run-local 仅在显式采样时透传 `COVERAGE_PROCESS_START`/引导目录、combine 失败 fail-closed |
+| `test_method_pack.py` | 方法包：同错成闸候选队列（去重/折叠/审批/跨 Topic 缺陷扫描）、lessons action=check/rule/drop、决策账本白名单派生与幂等写盘、验证技能脚手架与结构校验、技能引用完整性闸 |
+| `test_property_invariants.py` | 核心不变量属性测试（纯 stdlib + 固定种子）：三轴合法状态与迁移闭包/可达终态、预算份额≤0.85 随机分布、随机 DAG 无环 + 反向边必成环 |
+| `test_arena.py` | Arena/Best-of-N：K 门槛（角色/验证命令/非空洞/上限）、盲测匿名视图与随机顺序、执行过滤+最小改动选择、Quad task 级 K 候选接线（隔离树清理、全失败不硬选、事件与 arena 账本） |

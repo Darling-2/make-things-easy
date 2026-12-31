@@ -120,9 +120,6 @@ def _driver_prepare(driver, *, role: str, prompt: str, cwd: Path,
                     toolsets: str, model: str,
                     log: Callable[[str], None]):
     from agent_stack.agents.drivers.base import RunRequest
-    # 本地化身句柄：无状态外部驱动（如 OpenAI/Anthropic API）不返回服务端
-    # session_id，用化身句柄让同一任 agent 跨轮稳定（`local-...`），交接时
-    # 换成新句柄。远端只收它自己认的原生 resume id，不塞 `local-` 句柄。
     st = store or _S.SessionStore(_S.topics_root())
     inc = _driver_incarnation(st, session, topic_k, skey, fresh, log)
     native_resume = "" if _S.is_local_handle(resume_id) else str(resume_id or "")
@@ -208,8 +205,6 @@ def _driver_usage_sink(role: str, cwd: Path, res, model: str) -> None:
 
 def _driver_guard(res, role: str, modes: set[str],
                   log: Callable[[str], None]):
-    # output 护栏在落转录/回调用方**之前**判：tripwire 时本轮判失败，
-    # 输出与对话先脱敏再往下走，密钥原文不进转录、不回上层。
     rc, out, error, guard_hits = _S._apply_output_guardrail(
         res.rc, res.out, res.error, role=role, modes=modes, log=log)
     conversation = _driver_guard_conversation(res.conversation, guard_hits)
@@ -411,9 +406,6 @@ def _live_driver_writer(store, topic_k: str, skey: str, role: str):
                             token=token, role=role, topic=topic_k or "")
 
 
-# ── 会话存储 / 用量计量 ─────────────────────────────────────
-# _S.SessionStore / as_session_store / usage / default_dbs / latest_session_id
-# 已下沉到 ports.session（IO 边界）。本模块只 import 使用，不再实现。
 
 
 def _looks_like_resume_failure(out: str) -> bool:
@@ -430,15 +422,11 @@ def _looks_like_resume_failure(out: str) -> bool:
     ))
 
 
-#: 上游"这次没跑成"的措辞。只认明确信号，不用模糊的 `"error" in out`：
-#: 任务正文里出现 error 这个词的概率不低，误判会白换一次模型。
 _UPSTREAM_MARKS = (
     "rate-limited", "rate limited", "429", "too many requests",
     "temporarily unavailable", "no available", "all attempts",
     "502 bad gateway", "503 service", "504 gateway", "overloaded",
     "quota exceeded", "insufficient quota", "connection refused",
-    # 2026-12-26：真无响应的明确措辞（不含泛化的 "error"/"timeout"，避免把
-    # 任务自身的报错记到模型头上）。`gateways/model/failure.py` 负责分类。
     "deadline exceeded", "no first token", "read timeout", "connect timeout",
     "request timed out", "upstream timeout", "empty reply", "empty response",
     "did not respond",
@@ -450,10 +438,6 @@ def _looks_like_upstream(out: str) -> bool:
     return any(k in t for k in _UPSTREAM_MARKS)
 
 
-# ── 模型失败重试/切换的预算旋钮（2026-12-26）──────────────────
-# 临时 429 先在同一模型上等一等再试（保住厂商 prompt cache，不换供应商）；
-# 重试用尽或遇到硬失败，才用"每次会话最多换一次"的预算切到另一个家族。
-# 等待秒数优先用上游自己说的（Retry-After / resets in），没有才用默认值。
 _RATE_RETRIES_DEFAULT = 2
 _RATE_WAIT_S_DEFAULT = 15.0
 
@@ -480,7 +464,6 @@ def _rate_wait_s(ev) -> float:
 
 
 def _failure_mod():
-    # 惰性导入：gateways.model 包体大，不在 import session 时就加载它。
     from agent_stack.gateways.model import failure as _F
     return _F
 
@@ -527,17 +510,8 @@ def _magpie_active() -> bool:
         return False
 
 
-#: 模型偶发把整轮回答吐成一个 `<audio …>` 标签（2026-11-04 多次实测；
-#: 2026-11-12 的 scribe 实测又出现一次：49k 字全是把提示词塞进
-#: openai.fm 的音频 URL）。这类回答 rc=0，但**一个字的产物都没有**；
-#: 不识别就会被当成"这一轮成功但什么都没写"，随后把失败记到产物头上。
 _AUDIO_ONLY_RE = re.compile(r"^\s*<audio\b[\s\S]*?</audio>\s*$", re.I)
 
-#: 另一类 rc=0 垃圾：freellmapi 桥到 Copilot 消费版，上游撞墙时回一段
-#: 消费版 App 推广文案（HTTP 200/rc=0），同样没有任何产物。2026-11-12
-#: worker state.db 实测 sonar-reasoning 连回 4 次。这些是完整的消费版
-#: 推广短语，不会出现在真实产物里，故与 `_looks_like_upstream` 同口径
-#: 用特征短语子串匹配（不是模糊的单词）。
 _CANNED_SPAM_MARKS = (
     "copilot moved to a new app",
     "your request was not processed",
@@ -561,30 +535,17 @@ def _looks_like_garbage(out: str) -> bool:
     return any(k in low for k in _CANNED_SPAM_MARKS)
 
 
-# ── 主入口 ──────────────────────────────────────────────────
-#: 角色 → 任务类型（config/models.json task_types 的键）。供给层按 kind
-#: 学质量：同一个模型做 review 常败做 code 很稳是常态——不把 kind 带到
-#: 选型，"按请求匹配"就只剩难度上限这一根轴。模块级（2026-11-13，原来是
-#: run() 里的局部表）：workstream 的返工换模型同样要按角色取 kind——两处
-#: 硬编码 kind="code" 让 scribe/explorer 的换人拿着**编码**排行选人，
-#: research 池里的候选顺序完全对不上。词汇表只留这一份。
 ROLE_KIND: dict = {"planner": "plan", "executor": "code",
-                   # 汇总者的主产物是长文交付报告 + 集成结论，按 plan 的
-                   # 长上下文/判断力选型；集成测试本身由执行者兜底。
                    "assembler": "plan", "explorer": "research",
                    "scribe": "research", "checker": "review",
                    "manager": "ops", "handoff": "ops"}
 
 
 def _is_external_agent(role: str, agent: str) -> bool:
-    # 壳里若是外部 agent / 默认 API agent，不经过本机模型层；壳里若是
-    # CLI（含默认 Hermes），仍需模型层。配置坏时交给 _S._run_inner 报真因。
     try:
         from agent_stack.agents import shell as SHELL
         decision = SHELL.resolve(role, agent=agent)
         manifest = (decision.meta or {}).get("manifest") or {}
-        # 非 Hermes 本机 CLI 自带模型供给：不经过本机模型层租约，
-        # 与外部驱动同口径（隔离仍由本机沙箱负责，见 _S._run_inner）。
         return decision.external or bool(
             manifest.get("argv_template") and not manifest.get("native"))
     except Exception:  # noqa: BLE001  # noqa: swallow（配置坏由 _S._run_inner fail-closed 报出，这里只决定要不要模型层）
@@ -637,8 +598,6 @@ def _release_global_slot(held, managed: bool) -> None:
         return
     from agent_stack.runtime import capacity as CAP
     try:
-        # 带 token 释放：只删本会话的跨进程租约，重复/错 token
-        # 不会扣掉别的进程的槽（租约 TTL 是最终兜底）。
         CAP.release_session_slot(held)
     except Exception:  # noqa: BLE001  # noqa: swallow（释放失败最多少一个槽）
         pass
@@ -705,11 +664,6 @@ def _run_supply_pool(role: str, prompt: str, cwd: Path | str, *,
                      role_prompt: bool, extra_read_only: tuple[Path, ...],
                      supply_key: str, log: Callable[[str], None],
                      ) -> _S.SessionResult:
-    # 多路并发供应：当轮失败（429/忙/静默/硬失败/垃圾回答）时**不交回上层
-    # 等下一轮**，在剩余预算内立刻改派给池中另一路，最多 3 路；
-    # 原路已由供应池软降权，稍后自动回轮转。启动前用 reserve() 原子占一个
-    # 供应商在途位（受自适应并发/供应商节奏/设备容量约束），结束即释放；
-    # 池满则暂缓（deferred）交回调度，不超发。未点名 agent + 开启池才生效。
     from dataclasses import replace as _dc_replace
     from agent_stack.agents import supply_pool as _SP
     started = time.time()

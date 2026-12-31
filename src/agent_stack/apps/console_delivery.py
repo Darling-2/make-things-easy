@@ -31,7 +31,6 @@ from agent_stack.apps.console_sessions import (
 )
 
 
-# ── topic ───────────────────────────────────────────────────
 def _last_event(store: TopicStore, name: str) -> dict:
     p = store.dir(name) / "events.jsonl"
     try:
@@ -101,8 +100,6 @@ def _topics_uncached(store: TopicStore, *, limit: int = 200) -> list[dict]:
             "failed_at_phase": t.failed_at_phase,
             "quarantine_reason": t.quarantine_reason,
             **_auto_retry_fields(t),
-            # 递归三角单元（B0b）：主题表只挑三个一目了然的字段；默认值
-            # 前端不渲染（默认零渲染契约，与 project_tree 一致）。
             "depth": int(t.depth or 0),
             "control_state": t.control_state,
             "terminal_outcome": t.terminal_outcome,
@@ -225,14 +222,11 @@ def _tree(root: Path, *, limit: int = 60) -> list[dict]:
             if len(out) >= limit:
                 break
     except OSError as exc:
-        # 走到一半目录被删/没权限：已列出的那部分照样有用，但必须让人看出
-        # "这不是全部"——静默返回半截列表会被读成"workspace 里就这些文件"。
         out.append({"path": "（列表读取中断）", "bytes": 0,
                     "error": f"{type(exc).__name__}: {exc}"})
     return out
 
 
-# ── 交付物（每个项目一个文件夹）──────────────────────────────
 def _dlv():
     from agent_stack.flow import deliverables as DLV
     return DLV
@@ -457,7 +451,6 @@ def topic_detail(store: TopicStore, name: str) -> dict:
         **_auto_retry_fields(t),
         "assembly_model": t.assembly_model,
         "human_feedback": t.human_feedback,
-        # 递归三角单元字段（B0b）：默认值语义 = "无单元行为"，前端按需渲染。
         "unit_id": t.unit_id, "depth": int(t.depth or 0),
         "unit_kind": t.unit_kind, "children": list(t.children or []),
         "control_state": t.control_state,
@@ -480,8 +473,6 @@ def topic_detail(store: TopicStore, name: str) -> dict:
         "report": report,
         "files": _tree(ws_dir),
         "delivery": _delivery_brief(store, name),
-        # 任务书（系统如何理解目标）与交付标准评分卡（确定性检查）。
-        # 只读已落盘文件：不在详情页重算哈希，避免拖慢控制台。
         "brief": brief_info,
         "scorecard": scorecard_info,
     }
@@ -675,7 +666,6 @@ def quad_unit_detail(store: TopicStore | None = None, name: str = "",
         "ok": True,
         "unit": unit.to_dict(),
         "plan": plan if isinstance(plan, dict) else None,
-        # C4 项目结构树决策：children + aspects 覆盖矩阵，供控制台/外部投影审计。
         "subdivision": subdivision if isinstance(subdivision, dict) else None,
         "task_runs": runs.get("tasks", {}),
         "task_feedback": feedback,
@@ -692,15 +682,12 @@ def quad_unit_detail(store: TopicStore | None = None, name: str = "",
         "events_truncated": events_truncated,
         "interventions": interventions,
         "interventions_truncated": interventions_truncated,
-        # 未决议升级（open）供控制台决议按钮：expected_rev/epoch 取
-        # unit 本体（to_dict），这里只给决议所需的 id/cause/status。
         "escalations": qs.list_escalations(unit_id),
         "sessions": unit_sessions,
         "read_errors": read_errors,
     }
 
 
-# ── 按主题的真实拓扑与会话记录 ──────────────────────────────
 _TOPIC_PHASE_ORDER = (
     "received", "tagged", "discovering", "planning", "dispatched",
     "running", "assembling", "merging", "final_review", "closed")
@@ -931,7 +918,6 @@ def session_messages(store: TopicStore, name: str, key: str,
     return res
 
 
-# ── 架构 ────────────────────────────────────────────────────
 def _arch_layer(d: str, src: Path) -> dict:
     """扫描单个架构层目录：文件数、行数、跳过数与行数最多的模块。"""
     p = src / d
@@ -943,8 +929,6 @@ def _arch_layer(d: str, src: Path) -> dict:
         try:
             text = f.read_text(encoding="utf-8", errors="replace")
         except OSError:
-            # 单个文件读不到就跳过它，但要把数量报出来：`files` 统计的
-            # 是存在的文件，`lines` 只算读到的部分，两者差多少这里看得见。
             skipped += 1
             continue
         loc += text.count("\n") + 1
@@ -965,8 +949,6 @@ def _arch_edges(src: Path):
         try:
             tree = ast.parse(f.read_text(encoding="utf-8", errors="replace"))
         except (OSError, SyntaxError):
-            # 解析不了的文件跳过：架构边给人看全貌，不是编译器；
-            # 但计数要留着——边少了一整层往往就是这个文件出问题了。
             parse_failed += 1
             continue
         me = f.relative_to(src).parts[0]
@@ -991,10 +973,6 @@ def _arch_roles() -> list:
     rdir = _stack() / "roles"
     if rdir.is_dir():
         for f in sorted(rdir.glob("*.md")):
-            # 只列**真正的 agent**（ROLE_FILE 的键）。handoff / scribe
-            # 仍是 roles/*.md 文件，但它们是程序机制/历史角色，不是
-            # 可派 agent；放进架构角色区会让用户以为系统有 8 个 agent
-            # 在项目里并行。
             if f.stem not in ROLE_FILE:
                 continue
             roles.append({"role": f.stem,
@@ -1025,7 +1003,6 @@ def architecture(*, refresh: bool = False) -> dict:
     return _cached("arch", 120.0, _load_architecture)
 
 
-# ── 设置 ────────────────────────────────────────────────────
 def settings() -> dict:
     from agent_stack import limits as L
     audit = []
@@ -1037,12 +1014,8 @@ def settings() -> dict:
             except ValueError:  # noqa: swallow（坏行跳过，其余审计照样列出来）
                 continue
     except FileNotFoundError:  # noqa: swallow（从没改过限额：文件不存在 = 空审计，不是读失败）
-        # 从没改过限额：确实没有这个文件 = 空审计，不是读失败（设置页显示
-        # "还没有改动"，不该在全新机器上挂一条红字）。
         pass
     except OSError as exc:
-        # 文件在但读不了（权限、盘坏、路径被目录占用）：空列表和读失败必须
-        # 分得开——否则设置页会说"没有改动记录"，而真相是"打不开"。
         audit_error = f"{type(exc).__name__}: {exc}"
     return {
         "ok": True,

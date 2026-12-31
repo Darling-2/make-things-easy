@@ -148,10 +148,7 @@ def observe() -> dict:
     units = ["hermes-gateway", "hermes-dashboard",
              "agent-bridge.path", "agent-dashboard", "bot-desktop", "bot-novnc"]
     facts["services"] = _service_states(units)
-    # 用户总线失败单元；问不到时 None（区别于"确认没有失败单元"的 []）。
     facts["failed_user"] = _failed_user_units()
-    # 系统总线（如 xrdp）需要 S3a 给 services 增加 system scope；
-    # 在那之前不伪造系统级 failed 列表，显式 None（未知）。
     facts["failed_system"] = None
 
     facts["containers"] = _H()._docker_stats()
@@ -160,7 +157,6 @@ def observe() -> dict:
     tdir = _H().HOME / ".hermes" / "autonomous" / "tasks"
     facts["tasks"] = _task_status_counts(tdir)
 
-    # 近 24h 的错误行数（只数不读内容，够判断趋势）
     facts["log_errors"] = _count_log_errors()
     return facts
 
@@ -180,17 +176,6 @@ def _finding_mem_waste(facts: dict) -> list[dict]:
         if calls is not None and calls < 20:
             out.append({
                 "id": f"mem-{c['name']}",
-                # 2026-11-01 更正：原注释写「白名单只允许重启容器」，是错的。
-                # `priv-exec docker-update-memory <容器> <字节>` 自 10-30 起就存在、
-                # 免密、有界（128MiB..2GiB，容器限定 freellmapi/g4f/magpie/
-                # omniroute/omniroute-shim）、记 /var/log/priv-exec.log。
-                # 实测：`sudo -n /usr/local/bin/priv-exec docker-update-memory
-                # nosuchcontainer 134217728` → 拒绝（rc=3，通道通、只是拒绝非法参数）。
-                #
-                # 那为什么仍然判 manual：**实现者在 bwrap 沙箱里跑不了 sudo**
-                # （no_new_privs 会挡住，rc=1），而现在没有「特权执行器」这一层。
-                # 所以卡点不是权限，是缺一条非沙箱、只允许调 priv-exec 的执行通道。
-                # （特权通道缺口的实测记录即上文；旧专题笔记已删，不再引用。）
                 "needs": "docker-resize",
                 "severity": "medium",
                 "title": f"{c['name']} 占 {c['mem_mb']}MB，近 24h 仅 {calls} 次调用",
@@ -257,7 +242,6 @@ def _finding_swap_pressure(facts: dict) -> dict | None:
         return None
     return {
         "id": "swap-pressure",
-        # swapoff/swapon 需要 root，不在白名单里
         "needs": "sudo",
         "severity": "medium",
         "title": f"swap 已用 {swap_used}MB / {swap_total}MB",
@@ -313,16 +297,9 @@ def _finding_unreliable_impl() -> dict | None:
     """组织级：实现阶段失败率过高（归因必须诚实：不是提议模型的问题）。"""
     try:
         mx2 = _H()._metrics_module("mx2")
-        # 只看最近 N 轮：历史失败（修复前的）不该一直压着指标
         win = int((_H().cfg().get("metrics_window_rounds") or 5))
         recs = mx2.archive_records(0)[-win:]
         lm = mx2.loop_metrics(recs)
-        # 只有"最近一轮也失败"才报：否则修复完成后这个指标会一直压着，
-        # 每轮都去修同一处，修不动又失败，形成自我强化。
-        #
-        # 归因必须诚实：之前把「实现阶段失败」写成「提议模型失败率」，
-        # 于是每轮都去修提议器（它本来没问题），修完照样失败 →
-        # 同一条假诊断重复出现，一天 12 次额度里 8 次浪费在这上面。
         last_failed = bool(recs) and recs[-1].get("verdict") == "error"
         rate = lm.get("implement_error_rate", 0) or 0
         if not (last_failed and lm.get("rounds", 0) >= 4 and rate > 0.3):
@@ -356,8 +333,6 @@ def _manual_title_counts() -> dict[str, int]:
                 continue
             if r.get("verdict") != "manual":
                 continue
-            # 用发现的原标题统计，不用提案改写后的 problem——
-            # 否则"同一个问题判了 2 次 manual"永远数不到一起。
             k = re.sub(r"\d+(\.\d+)?", "#",
                        str(r.get("finding_title") or r.get("problem") or ""))[:20]
             counts[k] = counts.get(k, 0) + 1
@@ -422,8 +397,6 @@ def _apply_mute_filter(out: list[dict], persist: bool) -> list[dict]:
             if fid in muted:
                 if _H()._is_still_muted(mute_rec, fid, ev, ttl_h, now_ts):
                     continue
-                # 证据变了或静音到期：**放出来评估一次**，然后按新证据重新计时。
-                # 不这么做的话，被静音的 id 会每轮都放出来（配置里那条永远在）。
                 was = fid in mute_rec
                 _H()._mark_muted(mute_rec, fid, ev, now_ts, persist)
                 if was:
@@ -480,17 +453,13 @@ def derive_findings(facts: dict, persist: bool = False) -> list[dict]:
         finding = builder(facts)
         if finding:
             out.append(finding)
-    # 5b/5c) 组织级：skill 从未用过 / 实现阶段失败率过高
     for builder in (_H()._finding_dead_skills, _H()._finding_unreliable_impl):
         finding = builder()
         if finding:
             out.append(finding)
-    # 5d) 静音与自动静音
     out = _H()._apply_mute_filter(out, persist)
-    # 5e) 架构自审（若触发，直接结束本轮）
     if _H()._maybe_self_review(out):
         return out
-    # 6) 循环停滞（仅健康指标展示）
     stalled = _H()._finding_loop_stalled()
     if stalled:
         out.append(stalled)

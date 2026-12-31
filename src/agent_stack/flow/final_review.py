@@ -48,7 +48,6 @@ class FinalResult:
     #: 会话**跑了、答了，但答的不是裁决**（`raw` 非空 + 没解析出 verdict）。
     #: 这段坏回答此刻正躺在那条会话的历史里，下一轮续它就是照着抄一遍。
     #: 判"要不要换会话"用这一格，不按 `reasons` 的中文措辞猜：措辞一改
-    #: 账就记错（这在汇总者那条路上已经踩过一次）。
     unparseable: bool = False
     #: 评审两次都不达深度下限（V5-D3）：不合格的是评审者——不烧轮次、
     #: 不打回，runner 换裁判重试；连续 2 轮转人工。
@@ -159,9 +158,8 @@ def build_material(*, topic: str, goal: str, workspace: Path,
     diff_text = _workspace_diff(workspace, merged or [])
     if diff_text:
         parts.append("# 代码变更 diff（已合并进主线的改动）\n" + diff_text)
-    # 确定性卫生档案（2026-11-15）：逐字重复/零引用/文档失效，机器扫的。
-    # 验收四标准里的"代码质量/测试有效性/基建复用"先用确定性的方式给足
-    # 证据——终审判 accept 时就是替这些事实背书，看见了才有资格放行。
+    # 确定性卫生档案：逐字重复/零引用/文档失效，机器扫的。验收四标准里的"代码质量/测试有效性/基建复用"先用确定性的方式给足证据——终审判 accept
+    # 时就是替这些事实背书，看见了才有资格放行。
     hyg = HY.workspace_section(workspace)
     if hyg:
         parts.append(hyg)
@@ -306,14 +304,8 @@ def _first_verdict_gate(v, raw: str, fams: list[str], floor: int, log):
                            raw=raw, note="终审身份校验失败，不接受模型自述通过")
     if v.infra:
         log(f"  ! 终审未跑成：{str((v.reasons or ['?'])[0])[:160]}")
-        # infra 一律记 unparseable。原来的判据是 bool(raw)——"答了话但解析不出"
-        # 才算；可会话**死在开口之前**（rc=1 零输出，例：会话槽交接闸封死、
-        # 网关秒拒）时 raw 是空的，于是 FinalRetry 永不触发，每轮 resume 都续
-        # 同一条死会话——实测 2026-11-12 replay-wp7e：终审槽 handoff 3/3 封死
-        # 后 pause/resume 空转 5+ 个周期，2/2 成功的切片两天闭不了环。
-        # 空输出比"答了不可解析"更没有"续"的价值：它连可继续的评审记忆都没
-        # 留下。统一交 FinalRetry（换裁判+新会话）；真上游抖动也只是多花一次
-        # 重读材料的功夫，不烧 final_rounds。
+        # infra 一律记 unparseable。空输出比"答了不可解析"更没有"续"的价值：它连可继续的评审记忆都没留下。统一交
+        # FinalRetry（换裁判+新会话）；真上游抖动也只是多花一次重读材料的功夫，不烧 final_rounds。
         return FinalResult(passed=False, verdict=v, raw=raw,
                            unparseable=True,
                            note="终审未跑成（上游不可用，不计失败）")
@@ -469,10 +461,8 @@ def run(*, topic: str, goal: str, workspace: Path, report: str = "",
         producer_model=producer_model, producer_models=producer_models,
         exclude_auditor=exclude_auditor, log=log)
     if pick is None:
-        # unparseable=True（2026-11-13，v6.5.1 合并回归抓到的残留缺口）：
-        # infra 一律走 FinalRetry——"候选不足未起会话"与"跑了但没跑成"
-        # 是同一种"没有可续的评审记忆"，漏标会让 resume 周期空转
-        # （沙箱下供给表读不到时本分支必经，test-audit-recovery [A] 全量红）。
+        # unparseable=True：infra 一律走 FinalRetry——"候选不足未起会话"与"跑了但没跑成"是同一种"没有可续的评审记忆"，
+        # 漏标会让 resume 周期空转（沙箱下供给表读不到时本分支必经，test-audit-recovery [A] 全量红）。
         return FinalResult(verdict=Verdict(verdict="error", infra=True,
                            reasons=["没有满足高 rank 与跨家族约束的终审候选"]),
                            note="终审候选不足，未起会话", unparseable=True)

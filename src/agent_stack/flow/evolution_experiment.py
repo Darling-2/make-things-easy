@@ -45,11 +45,6 @@ __all__ = [
     "metric_value", "evaluate", "experiment_quality",
 ]
 
-#: 可自动复测的指标注册表。key = 指标名；
-#: direction: higher 越大越好 / lower 越小越好；
-#: extract: 从 collect_internal_metrics() 的 dict 取 (value, samples)；
-#: default_rel_target: 无自报 target 时的默认相对改善幅度；
-#: regress_rel: 相对恶化超过此比例判 regressed（噪声带之外）。
 def _success_rate(m: dict):
     w = m.get("window_recent") or {}
     v = w.get("success_rate")
@@ -85,7 +80,6 @@ def _failure_mode_total(m: dict):
     attempts = int(m.get("attempts") or 0)
     if not attempts:
         return None, 0
-    # 用率不用绝对数：attempt 总量涨了失败数自然涨，率才可比。
     return round(total / attempts, 4), attempts
 
 
@@ -112,8 +106,6 @@ METRICS = {
     },
 }
 
-#: 主题/关键词 → 默认主指标。提案没报实验时按此派生，保证
-#: 每条自动立项的提案都有可复测判据，而不是只有自由文本收益。
 _THEME_METRIC = (
     (("context", "token", "成本", "上下文", "记忆"), "tokens_per_attempt"),
     (("checker", "verification", "验证", "审查", "分歧"),

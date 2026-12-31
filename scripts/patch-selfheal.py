@@ -251,7 +251,6 @@ def heal_target(t: dict, *, dry: bool = False) -> dict:
         return {"pkg": pkg_key, "outcome": "planned",
                 "from": old_ver, "to": new_ver}
 
-    # ── 升 pin → lock ───────────────────────────────────────
     _bump_pin(pyproject, pkg_name, new_ver)
     rc, out = _pm(bin_path, ["lock"])
     if rc != 0:
@@ -261,7 +260,6 @@ def heal_target(t: dict, *, dry: bool = False) -> dict:
                 "from": old_ver, "to": new_ver,
                 "blocker": (out or "")[-300:]}
 
-    # ── install ─────────────────────────────────────────────
     rc, out = _pm(bin_path, ["install"], timeout=1800)
     if rc != 0:
         _revert_pin(pyproject, pkg_name, old_ver)
@@ -270,7 +268,6 @@ def heal_target(t: dict, *, dry: bool = False) -> dict:
         return {"pkg": pkg_key, "outcome": "failed", "stage": "install",
                 "why": (out or "")[-300:]}
 
-    # ── 验证链：重启健康 → 复扫清零 ─────────────────────────
     ok, why = _restart_and_health(cfg)
     if not ok:
         return _rollback_and_report(pyproject, pkg_name, old_ver, bin_path,
@@ -294,7 +291,6 @@ def _rollback_and_report(pyproject: Path, pkg_name: str, old_ver: str,
             "stage": why[:160]}
 
 
-# ── 台账操作 ────────────────────────────────────────────────
 
 def _state() -> "PSTATE.JsonState":
     return PSTATE.JsonState(LIFE)
@@ -369,7 +365,6 @@ def _notify(msg: str, event: str, dedupe_h: int = 24) -> None:
         print(f"  （推送没发出去：{type(exc).__name__}）")
 
 
-# ── 主流程 ──────────────────────────────────────────────────
 
 def _record_heal_outcome(r: dict, sig: str, at: str, pkg_l: str) -> None:
     """dry-run 之后按 outcome 落台账/通知/待人工；顺序与原内联分支一致。"""

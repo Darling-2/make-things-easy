@@ -43,7 +43,6 @@ from .attempts import bounded, current
 ERR = _gw.ERR
 
 
-# ── 模型选择 ─────────────────────────────────────────────────
 def pick(kind: str = "chat", exclude_family: str = "", live: bool = False) -> str:
     return _rt.router().pick(kind, exclude_family, live)
 
@@ -78,12 +77,8 @@ def api_pressure() -> dict:
         apply_order=False, hermes_only=True, include_cooling=True, include_held=True))
 
 
-# ── 候选轮转 ─────────────────────────────────────────────────
-# 链是"候选列表"，但 `pick()` 只返回**一个**模型。2026-10-30 之前，
-# 那个模型失败后调用方只会重试**同一个**——而 AMD 的限速是"按模型的并发
-# 上限"，死盯一个正是最差策略。
-#
-# 这里做轮转：撞到 429/5xx 就换下一个候选。**参数类错误不换**——换模型
+# 链是"候选列表"，但 `pick()` 只返回**一个**模型；撞到 429/5xx 要沿候选列表换下一个——
+# 限速型平台按模型并发上限计数，死盯一个正是最差策略。**参数类错误不换**——换模型
 # 也是同样的错，白白多花一次调用。
 def _candidates(kind: str = "chat", exclude_family: str = "",
                 agent: str = "", limit: int = 8,
@@ -97,12 +92,9 @@ def _candidates(kind: str = "chat", exclude_family: str = "",
     rows = policy.available(agent, exclude_family, max_score=max_score,
                             kind=kind)
     if rows:
-        # **按模型名去重**：排序表把同一个模型挂在不同上游标签下（custom /
-        # ovh / electronhub…），但 `gateway` 发请求时只按模型名解析供应商，
-        # 这些标签指向的是**同一个请求**。不去重的话 4 个候选位会被同一个
-        # 死请求占满——实测 2026-11-01 前 4 条全是 `gpt-oss-120b`。
-        # 不去重"同模型不同家"的例外：AMD 的 `Qwen3.8-27B` 和网关的
-        # `qwen/qwen3.8-27b` 名字不同、base_url 不同，那是真的两家，要留着。
+        # **按模型名去重**：排序表把同一个模型挂在不同上游标签下（custom / ovh / electronhub…），但 `gateway`
+        # 发请求时只按模型名解析供应商，这些标签指向的是**同一个请求**。不去重"同模型不同家"的例外：AMD 的 `Qwen3.8-27B`
+        # 和网关的`qwen/qwen3.8-27b` 名字不同、base_url 不同，那是真的两家，要留着。
         out: list[tuple[str, str]] = []
         skipped: list[tuple[str, str]] = []
         seen: set[str] = set()
@@ -113,10 +105,9 @@ def _candidates(kind: str = "chat", exclude_family: str = "",
             seen.add(r["model"])
             prov = r.get("provider") or "gateway"
             pair = (r["model"], prov)
-            # 同一次补全的候选环里，同一家上游最多占 2 个位：免费池的
-            # 头部常被同一家（electronhub/custom）包揽，8 个候选等于只在
-            # 一个额度池里打转，429 一来整轮全挂。超出的先放 skipped，
-            # 头部供应商不够时再补回，保证候选数仍然够。
+            # 同一次补全的候选环里，同一家上游最多占 2 个位：头部候选常被
+            # 同一家上游包揽，8 个候选等于只在一个额度池里打转，429 一来整轮全挂。
+            # 超出的先放 skipped，头部供应商不够时再补回，保证候选数仍然够。
             if per_prov.get(prov, 0) >= 2:
                 skipped.append(pair)
                 continue
@@ -131,10 +122,7 @@ def _candidates(kind: str = "chat", exclude_family: str = "",
     if exclude_family:
         _ex = {x.strip().casefold()
                for x in str(exclude_family).split(",") if x.strip()}
-        # **不许悄悄退回同家族**。这里原来写的是 `... or ch`：当 rank 表
-        # 读不到、而链上全是实现者家族时，它会把同家族模型原样塞回来——
-        # 调用方看到"审过了"，其实是同一个底座在给自己打分。返回空让上层
-        # 判 infra（没判出来）比伪造一次跨家族审查诚实。
+        # **不许悄悄退回同家族**。返回空让上层判 infra（没判出来）比伪造一次跨家族审查诚实。
         ch = [m for m in ch if family(m).casefold() not in _ex]
     dedup: list[str] = []
     for m in ch:
@@ -157,14 +145,10 @@ def _is_down(out: str) -> bool:
     if out.startswith(_gw.STOPPED_MARK) or out.startswith(
             f"{ERR} ATTEMPT_BUDGET") or out.startswith(f"{ERR} ATTEMPT_DEADLINE"):
         return False
-    # **本地限速计划闸拦下的，要换人。** `__ERROR__ RATEPLAN cool=N …`
-    # （见 `gateway.RATEPLAN_MARK`）是本机按声明额度判"这家窗口满了、
-    # 没发上游"。与 STOPPED 相反：换一家没打满的**有意义**——所以判 True
-    # （设冷却、continue 到下一个候选），而不是当参数错误 break 掉整轮。
-    # 若判成 False，complete() 会把"这家额度满了"当成"请求本身有问题"，
-    # 一次都不换候选就放弃——恰是 2026-11-01 BAD_BODY 踩过的同一个坑。
-    # 冷却时长由 reason 里的 `cool=N` 给出（rateplan 算的窗口剩余），
-    # `policy.fail` 会用它当精确冷却，不走猜测阶梯。
+    # **本地限速计划闸拦下的，要换人。** `__ERROR__ RATEPLAN cool=N …`（见
+    # `gateway.RATEPLAN_MARK`）是本机按声明额度判"这家窗口满了、没发上游"。与 STOPPED 相反：
+    # 换一家没打满的**有意义**——所以判 True（设冷却、continue 到下一个候选），而不是当参数错误 break 掉整轮。冷却时长由
+    # reason 里的 `cool=N` 给出（rateplan 算的窗口剩余），`policy.fail` 会用它当精确冷却，不走猜测阶梯。
     if out.startswith(_gw.RATEPLAN_MARK):
         return True
     # **付费硬闸拦下的，换人有意义**（换一个免费模型就能发）。与 RATEPLAN
@@ -178,10 +162,8 @@ def _is_down(out: str) -> bool:
     #   EMPTY    = 上游返回空正文（推理模型烧完 token / `choices: []`）。
     # 两者都是"这个模型现在给不出东西"，与 429/5xx 同类：换一个就好。
     #
-    # 实测代价（2026-11-01）：BAD_BODY 被 `_is_down` 判成 False，于是
-    # `complete()` 走 `break` —— **一次都不换模型**就整轮放弃，而且不设冷却。
-    # 而 models.json 的 `_busy_note` 明确记着 deepseek-v4.1-flash 就返回
-    # HTML 垃圾、且故意留在链里，所以这条路是热路径，不是理论边界。
+    # 而 models.json 的 `_busy_note` 明确记着 deepseek-v4.1-flash 就返回HTML 垃圾、且故意留在链里，
+    # 所以这条路是热路径，不是理论边界。
     if "BAD_BODY" in out or "EMPTY" in out or "TRUNCATED" in out:
         return True
     m = re.search(r"HTTP (\d{3})", out)
@@ -258,7 +240,6 @@ def _fail_unless_truncated(model: str, provider: str, out: str) -> None:
         policy.fail(model, provider, out)
 
 
-# ── 单次补全 ─────────────────────────────────────────────────
 @bounded
 def complete(prompt: str, *, kind: str = "chat", model: str = "",
              system: str = "", max_tokens: int = _TB.TEXT_TOKENS,
@@ -306,11 +287,7 @@ def chat_as(model: str, prompt: str, timeout: int = 180, system: str = "",
                              agent=agent, kind="chat_as", session_id=session_id)
 
 
-# ── JSON 解析（模型常把 JSON 包在 ``` 里或前后带解释）──────────
-# 只有一份实现：core.jsonx.extract_json。这里曾经有一份括号配平但不跳
-# 字符串字面量的版本——`{"cmd":"echo ${HOME}"}` 会在字符串里的 } 处
-# 截断成非法 JSON 并静默返回 {}（core/jsonx.py docstring 记录的实测
-# bug 形状）。parse_json 是它的再导出，名字保留给既有调用方。
+# 只有一份实现：core.jsonx.extract_json。parse_json 是它的再导出，名字保留给既有调用方。
 from agent_stack.core.jsonx import extract_json as parse_json  # noqa: E402
 
 
@@ -434,7 +411,6 @@ def complete_json(prompt: str, *, kind: str = "chat", model: str = "",
             "reasons": [last_err]}
 
 
-# ── 跨家族审查（盲审的唯一入口）───────────────────────────────
 def review(payload: str, *, exclude_family: str = "", kind: str = "review",
            max_tokens: int = _TB.JSON_TOKENS, timeout: int = 180,
            model: str = "", agent: str = "reviewer",
@@ -453,31 +429,26 @@ def review(payload: str, *, exclude_family: str = "", kind: str = "review",
                       system="只输出 JSON 对象，不要任何其他内容。",
                       max_tokens=max_tokens, timeout=timeout,
                       session_id=session_id)
-    # complete_json 已经在返回值里带了 auditor_model（可能是轮转后的那个），
-    # 这里不要再补——原来的 `m` 在改成候选链之后已经不存在了，
-    # 留着它就是一个 NameError（2026-10-30 E2E 实测炸在这里）。
+    # complete_json 已经在返回值里带了 auditor_model（可能是轮转后的那个），这里不要再补——原来的 `m`
+    # 在改成候选链之后已经不存在了，留着它就是一个 NameError。
     d.setdefault("auditor_model", "")
     return d
 
 
-# ── 可用性 ───────────────────────────────────────────────────
 def health(model: str) -> bool:
     return _gw.gateway().health(model)
 
 
-# ── 计量 ─────────────────────────────────────────────────────
 token_mark = usage.token_mark
 tokens_since_mark = usage.tokens_since_mark
 tokens_since = usage.tokens_since
 
 
-# ── 租约（旧的并发额度，仍保留）───────────────────────────────
 lease = allocator.lease
 release_lease = allocator.release
 holders = allocator.holders
 
 
-# ── 调用策略（能力优先 / 冷却重试 / 并发去重）─────────────────
 def acquire(agent: str = "", exclude_family: str = "",
             difficulty: str = "", provider: str = "",
             max_score: float | None = None, affinity: str = "",
@@ -560,7 +531,6 @@ def policy_snapshot() -> dict:
     return policy.snapshot()
 
 
-# ── 选型 / 管理 / 计量（对外的三个动词）─────────────────────────
 # 上层只说"我要什么样的模型"，不需要懂排序表、难度档位、冷却状态、
 # 哪家供应商在限速。实现在 catalog.py / probe.py，这里只做转出——
 # 保持"对全系统只暴露这一个门"的契约。

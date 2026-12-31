@@ -63,11 +63,8 @@ SPACING_DEFAULT = 0.0        # 没学到节奏 = 不额外加间距（冷却/过
 PROVIDER_SOFT_BURST = 4      # 同供应商 60s 内第 5 次起开始压位（软，不硬拦）
 PROVIDER_HARD_BURST = 12     # 突发压位封顶对应的次数
 
-# 历史先验（网上公开的免费层限制，2026-11 检索）：本机没经验时用它们当
-# spacing 初值；一旦自己的 429 经验学出来了，以自己的为准。
-#   nvidia NIM ~40 RPM（≈1.5s）、groq ~6k tok/min（按次算 ≈2s）+日额度、
-#   openrouter free ~20 RPM（3s）、mistral free 20 RPM（3s）。
-# 这些数字不进代码逻辑之外的地方——它们只是"没经验时的起点"。
+# 供应商先验：本机没经验时用它们当 spacing 初值；一旦自己的 429 经验学出来了，
+# 以自己的为准。这些数字只是"没经验时的起点"，不参与代码逻辑之外的地方。
 PROVIDER_PRIOR_SPACING = {
     "nvidia": 1.5, "groq": 2.5, "openrouter": 3.0, "mistral": 3.0,
 }
@@ -88,7 +85,6 @@ def _now() -> str:
     return time.strftime("%Y-%m-%d %H:%M:%S")
 
 
-# ── 学习 ────────────────────────────────────────────────────
 def _bucket_rows(rows: list[dict]
                  ) -> tuple[dict[str, list[dict]], dict[str, list[dict]]]:
     by_model: dict[str, list[dict]] = {}
@@ -229,7 +225,6 @@ def learn(window_h: float = LEARN_WINDOW_H) -> dict:
                 1 for v in models.values() if v.get("spacing_s", 0) > 0)}
 
 
-# ── 消费（policy 排序用；按文件签名缓存，学完即生效）────────
 _CACHE: dict[tuple, dict] = {}
 
 
@@ -383,7 +378,6 @@ def _penalty(model: str, provider: str, kind: str,
     if burst > PROVIDER_SOFT_BURST:
         pen += min(8.0 * spread_k, (burst - PROVIDER_SOFT_BURST) * 1.2 * spread_k)
     # 质量硬压/补偿：<40% 成功率的臂无论什么 kind 都该被跳过；
-    # 正向补偿把"本 kind 实测很稳"的部分还给排序（负压封顶 2 位）。
     pen += _quality_delta(kind, model)
     if is_review:
         # 终审类额外看误拒率/漏检率（样本足够才计）。
@@ -425,7 +419,6 @@ def order_penalty(rows: list[dict], kind: str = "") -> list[dict]:
         return rows
 
 
-# ── 问题记录与报告 ──────────────────────────────────────────
 def problems(window_h: float = 24) -> dict:
     """"问题记录"的聚合面：谁在什么错上失败了多少次。给 nightly 与 CLI。"""
     cut = time.time() - window_h * 3600

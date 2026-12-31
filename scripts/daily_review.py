@@ -35,8 +35,6 @@ import sys
 from datetime import datetime, timedelta
 from pathlib import Path
 
-# 直接 `python3 scripts/daily_review.py` 时不会自动带 PYTHONPATH=src：引导必须
-# 在任何 agent_stack import 之前（entrypoint-check 锁顺序）。
 _HERE = Path(__file__).resolve().parent
 for _p in (str(_HERE.parent / "src"), str(_HERE)):
     if _p not in sys.path:
@@ -49,8 +47,6 @@ from agent_stack.ports import state as PSTATE  # 账本经 StatePort 读
 from agent_stack.flow.engine_router import QUAD_ENGINE  # 引擎事实源
 from agent_stack.core import token_budget as _TB
 
-# 路径唯一推导 runtime.paths（旧版 Path.home() 冻结不认
-# AGENT_STACK_HOME，隔离时读真 ~/topics、~/.hermes）。
 from agent_stack.runtime.paths import config_file as _config_file
 from agent_stack.runtime.paths import hermes_dir as _hermes_dir
 from agent_stack.runtime.paths import home as _paths_home
@@ -92,7 +88,6 @@ def _git_sh(*args: str, timeout: int = 60) -> str:
     return _gitrun(list(args), cwd=STACK, timeout=timeout).out
 
 
-# ── 证据收集（全部确定性，不调模型）──────────────────────────
 def commits(since: str) -> list[dict]:
     """窗口内的提交。用 \\x1f 分隔字段、空行分隔提交。"""
     raw = _git_sh("log", f"--since={since}",
@@ -221,8 +216,6 @@ def topics_activity(since_ts: float) -> list[dict]:
         except Exception:  # noqa: BLE001  # noqa: swallow（meta 读不到按 legacy 口径继续）
             meta = None
         if str((meta or {}).get("engine_version") or "") == QUAD_ENGINE:
-            # Quad topic 没有 ledger.json：活动来自各节点 events.jsonl 的
-            # 最后一条时间戳，不能因为没有旧账本就整题消失。
             out.extend(_quad_topic_activity(d, since_ts))
         else:
             out.extend(_ledger_topic_activity(d, since_ts))
@@ -255,18 +248,12 @@ def _canary_health() -> tuple[dict, str]:
     try:
         import canary
         rows = canary.run()
-        # **单次失败不足以判定退化**：canary 里有几项依赖当时的系统状态
-        # （内存/负载/端口占用）。2026-10-31 18:48 实测：invariants 在
-        # 一次运行里失败，30 秒后单独跑 100/0 全过。不重跑就会把抖动
-        # 报成"退化"，而假警报比漏报更伤——报告没人信了。
         flaky = _retry_flaky_canary(canary, rows)
         ok, why = canary.check(rows)
         info = {
             "passed": sum(1 for r in rows if r["ok"]), "total": len(rows),
             "regressed": not ok, "why": why, "flaky": flaky,
             "fails": [r["id"] for r in rows if not r["ok"]],
-            # 带上失败项的尾部输出：只写 id 的话，事后完全没法
-            # 判断是"真坏了"还是"当时机器忙"（18:48 就吃过这个亏）。
             "fails_detail": [f"{r['id']}（rc={r['rc']}）：{r['tail'][:80]}"
                              for r in rows if not r["ok"]],
         }
@@ -285,8 +272,6 @@ def health() -> dict:
     """系统现状：canary 8 项 + 失败单元 + 资源。"""
     h: dict = {}
     h["canary"], h["test_core"] = _canary_health()
-    # S3b：失败单元走统一服务层；总线/后端问不到时标 unknown，
-    # 不把"没问到"渲染成"无失败单元"。
     h["failed_units_unknown"] = False
     try:
         from agent_stack.ops import services
@@ -323,13 +308,7 @@ def collect(hours: int) -> dict:
     since = (now - timedelta(hours=hours)).strftime("%Y-%m-%d %H:%M:%S")
     cs = commits(since)
     pats = frozen_patterns()
-    # 冻结区只在**自主角色**改动时才是问题：人（operator/builder）改冻结文件是正常的，
-    # 自主循环（life/pipe）改才是越权——那正是 frozen.json 要防的事。
     AUTONOMOUS = {"life", "pipe", "builder"}
-    # 自主控制面自己的提交格式是 `pipe: <目标>`；带 conventional 前缀
-    # （fix:/feat:/test:/chore:/docs:）的是人或助手改的。两者共用 pipe 这个
-    # author，不加这条区分就会把人工改动报成"自主越权改冻结区"——
-    # 2026-10-31 首跑就因此把当天 4 个人工提交判成越权，结论直接是 worse。
     CONVENTIONAL = re.compile(r"^(fix|feat|test|chore|docs|refactor|perf|style)"
                               r"(\([^)]*\))?!?:\s")
     for c in cs:
@@ -351,7 +330,6 @@ def collect(hours: int) -> dict:
             "topics": topics_activity(since_ts), "health": health(), "prev": prev}
 
 
-# ── 判定（跨家族，不给工具）─────────────────────────────────
 JUDGE_SCHEMA = """只输出 JSON：
 {"system_impact":"better|neutral|worse",
  "summary":"一句话说清今天这套系统是变好了、没变、还是变差了",
@@ -378,9 +356,6 @@ def judge(ev: dict) -> dict:
 
     slim = {
         "窗口": f"最近 {ev['window_hours']} 小时",
-        # 用 get 而不是 c[k]：`commits()` 以后多/少一个字段不该让整份日报崩掉。
-        # 实测：字段集合改过一次，`manual` 缺失时这里直接 KeyError，
-        # 报告生成不出来，而"日报没出来"本身没人会立刻发现。
         "提交": [{k: c.get(k) for k in ("sha", "author", "at", "subject", "nfiles",
                                         "frozen", "frozen_by_auto", "manual")}
                  for c in ev["commits"]][:40],
@@ -420,16 +395,12 @@ def judge(ev: dict) -> dict:
         + JUDGE_SCHEMA
     )
     OK = ("better", "neutral", "worse")
-    # 每日复盘没有"生产者"——它审的是整个系统，所以只能按档位挑（rank ≥ 44）。
     pick = CK.choose_auditor("", gate="final")
     pin = {"model": pick["model"]} if pick["model"] else {}
     try:
         d = llm.complete_json(prompt, kind="review", agent="daily_review",
                               timeout=180, max_tokens=_TB.JUDGE_TOKENS,
                               **pin)
-        # **必须校验语义，不能只看有没有这个键**：实测弱模型会把 schema 原样
-        # 抄回来（"system_impact":"better|neutral|worse"），键存在、值是枚举字面量。
-        # 不校验的话报告会写着"影响：better|neutral|worse"，等于没有判定。
         if isinstance(d, dict) and d.get("system_impact") not in OK:
             d = llm.complete_json(
                 prompt + "\n\n**你上一版只是把模板抄回来了。**这次必须填真实值："
@@ -438,7 +409,6 @@ def judge(ev: dict) -> dict:
                 kind="review", agent="daily_review",
                 timeout=180, max_tokens=_TB.JUDGE_TOKENS, **pin)
         if isinstance(d, dict) and d.get("system_impact") in OK:
-            # 记下"谁判的"：报告里要能看见，否则"今天变差了"这句话没有出处。
             d.setdefault("auditor_model", pick["model"])
             d["auditor_family"] = CK.model_family(d.get("auditor_model") or "")
             d["auditor_rank"] = pick["score"]
@@ -453,13 +423,10 @@ def judge(ev: dict) -> dict:
         return {}
 
 
-# ── 报告 ────────────────────────────────────────────────────
 def _render_verdict_head(v: dict) -> list[str]:
     if not v:
         return ["## 一句话", "", "（判定模型不可用，本报告只有确定性证据）", ""]
     lines = ["## 一句话", "", f"**{v.get('system_impact')}** — {v.get('summary', '')}", ""]
-    # 判定者是谁必须写出来：这是唯一会下"系统变差了"这种结论的地方，
-    # 报告里没有出处的话，人只能选择信或不信。
     _am = v.get("auditor_model") or ""
     if _am:
         _tail = f"家族 {v.get('auditor_family') or '?'}"
@@ -552,7 +519,6 @@ def render(ev: dict, v: dict) -> str:
     return "\n".join(L) + "\n"
 
 
-# 模型编出来的、本仓库不存在的东西。写进 backlog 只会让执行者白跑一轮。
 _BAD_HINTS = ("pytest", "--run-frozen", "解冻", "unfreeze", "npm test")
 
 
@@ -620,8 +586,6 @@ def deliver(path: Path, ev: dict, v: dict) -> None:
             text = "# 每日审核索引\n\n"
     else:
         text = "# 每日审核索引\n\n"
-    # 同一天重跑就**替换**那一行，不追加。否则跑两次索引里会出现
-    # "· ? ·"（判定失败那次）和 "· better ·" 两条同日期记录。
     day = ev["at"][:10]
     kept = [l for l in text.splitlines() if not l.startswith(f"- {day} ·")]
     idx.write_text("\n".join(kept).rstrip() + "\n" + line + "\n", encoding="utf-8")
@@ -632,13 +596,10 @@ def deliver(path: Path, ev: dict, v: dict) -> None:
                                  "test_core": ev["health"].get("test_core"),
                                  "at": ev["at"]}, ensure_ascii=False, indent=1),
                      encoding="utf-8")
-    # **闭环的关键一步**：把「明天优先」写进 backlog，推进器明天会真的去做。
-    # 不写的话，审核就只是一份报告——看了、点了头、然后什么都不变。
     fed = feed_backlog(v, ev)
     if fed:
         print(f"  已把 {fed} 条「明天优先」写进 backlog（推进器会挑）")
 
-    # 给 human 发一条摘要（走既有的文件队列，看板/收件箱能看到）
     try:
         sys.path.insert(0, str(_hermes_dir() / "autonomous"))
         try:
@@ -658,7 +619,6 @@ def deliver(path: Path, ev: dict, v: dict) -> None:
               file=sys.stderr)
 
 
-# ── 入口 ────────────────────────────────────────────────────
 def cmd_run(args) -> int:
     ev = collect(args.hours)
     v = {} if args.no_model else judge(ev)
@@ -668,8 +628,6 @@ def cmd_run(args) -> int:
         return 0
     REPORTS.mkdir(parents=True, exist_ok=True)
     path = REPORTS / f"{ev['at'][:10]}.md"
-    # **上游抖动不许覆盖掉一份有结论的报告**。实测 18:40 那次网关 503，
-    # 判定拿不到，于是把上午那份 "better" 的报告冲成了"无判定"。
     if not v and path.is_file():
         try:
             old = path.read_text(encoding="utf-8")
@@ -689,7 +647,6 @@ def cmd_run(args) -> int:
                                                                str(x.get("target") or ""))]
         if v.get("system_impact") == "worse" and bad:
             for x in bad:
-                # revert 落新提交，身份显式给（硬化关全局配置）
                 print(f"  自动回滚 {x['target']}：{_git_sh('-c', 'user.name=daily-review', '-c', 'user.email=daily-review@local', 'revert', '--no-edit', x['target'])}")
     return 0
 

@@ -797,9 +797,22 @@ class _DeliveryCollector:
             }
         except OSError as exc:
             self.log(f"  ! RESULT.md 生成失败：{exc}")
+        try:
+            from agent_stack.flow import decision_journal as DJ
+            DJ.write_journal(self.tdir, topic=self.topic, out_dir=self.dest)
+            manifest["decisions"] = {}
+            for label, fname in (("md", DJ.DECISIONS_MD), ("tsv", DJ.DECISIONS_TSV)):
+                p = self.dest / fname
+                manifest["decisions"][label] = {
+                    "path": fname, "bytes": p.stat().st_size,
+                    "sha256": sha256_file(p),
+                }
+        except Exception as exc:  # noqa: BLE001  # noqa: swallow（决策账本派生失败不阻断交付，RESULT 与产物照旧）
+            self.log(f"  ! DECISIONS 生成失败：{type(exc).__name__}: {exc}")
         keep = {f["path"] for f in self.files} | (
             {REPORT_COPY} if self.report_entry else set())
-        keep |= {README, MANIFEST, BRIEF_COPY, SCORECARD_COPY, RESULT_COPY}
+        keep |= {README, MANIFEST, BRIEF_COPY, SCORECARD_COPY, RESULT_COPY,
+                 "DECISIONS.md", "decisions.tsv"}
         # 落盘顺序：先在 manifest 里登记新版本，再清理旧副本。旧顺序先 prune
         # 后写 manifest，若在两者之间崩溃，旧 manifest 会指向已被删掉的文件；
         # 新顺序崩溃只会多留旧副本（下一次 collect 再清理），不会出现断链。

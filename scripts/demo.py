@@ -94,9 +94,6 @@ ARTIFACTS = {
     "test_greeting.py": TEST_PY,
     "README.md": README_PY,
 }
-# shell 执行 verify 命令：解释器路径可能含空格（如宿主 runtime 目录），必须引号包裹。
-# Windows cmd 不认 POSIX 单引号（shlex.quote 会把 C:\... 包成单引号并当命令名），
-# 用 list2cmdline 生成 cmd 可解析的双引号命令。
 if os.name == "nt":
     VERIFY_CMD = subprocess.list2cmdline(
         [sys.executable, "-m", "unittest", "-q", "test_greeting.py"])
@@ -157,8 +154,6 @@ def _demo_context(store, topic: str, root_id: str, counters: dict):
 
     def checker(*a, **kw):
         counters["checker_calls"] = counters.get("checker_calls", 0) + 1
-        # 单家族降级时控制面要求 confidence 与 evidence_coverage 双数值评分
-        # 才能核对 0.75 阈值（缺任何一项 fail-closed 降为返工）。
         return {"verdict": "pass", "confidence": 1.0,
                 "evidence_coverage": 1.0,
                 "reasons": ["demo 剧本：闸门复核通过"]}

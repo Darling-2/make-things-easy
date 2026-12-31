@@ -83,10 +83,6 @@ try:
         send_message,
     )
 except Exception as exc:  # noqa: BLE001
-    # 消息队列本身只是磁盘目录契约（agent_stack.gateways.message.queue）：
-    # 没装 Hermes 的机器退回仓库自己的兼容实现 hermes_compat（与 tell.py /
-    # room.py 同一份回退），不再让整条 bridge 因为缺第三方模块停摆。
-    # 只有连仓库包都导不进来时才保留原 fail-fast（纯逻辑测试仍可 import）。
     try:
         from agent_stack.gateways.message import hermes_compat as _COMPAT
         Message = _COMPAT.Message
@@ -127,22 +123,10 @@ STACK = Path(__file__).resolve().parent.parent
 LOG = AUTONOMOUS / "logs" / "agent-bridge.log"
 LOCK = AUTONOMOUS / "logs" / "agent-bridge.lock"
 
-# 只有这两种消息会触发执行。response / status_report 等不触发，
-# 否则会形成 ping-pong 死循环。
 TRIGGERING = {"request", "task_assignment"}
 
-# 人类的信箱。投递给它 ≠ 让模型**代替**它决定：这类消息留在原地给看板看。
-# 若真去跑，系统就把自己给自己派活当成了"人下的指令"——自主系统里最
-# 方便的伪造审批入口，必须从路径上堵掉。
 HUMAN_MAILBOX = {"human"}
 
-# 嵌套深度上限。**唯一实现在 delegation.max_depth()**：环境变量 → 面板
-# turns.recursion_max_depth → 出厂值。这里留一个常数只作为"delegation 都读不到"
-# 时的最后退路。
-#
-# 以前四处各写一份（插件层、tell.py、room.py、本桥都硬编码 3），
-# 注释还写着"共用同一个环境变量，避免对不上"——共用 env 只是让四处
-# **可以**一致，面板上那一行仍然管不到这条路。现在四处读同一个函数。
 MAX_DEPTH = int(os.environ.get("AGENT_STACK_MAX_DEPTH", "3"))
 
 
@@ -158,41 +142,24 @@ def _depth_limit() -> int:
     except Exception:  # noqa: BLE001  # noqa: swallow（delegation 不可用时常数仍在，闸门不会消失）
         return MAX_DEPTH
 
-# 认领超时：超过这个时间还停在 claimed/running，说明执行它的进程已经死了，
-# 消息回到可重试状态。不是"多久算慢"，是"多久算死"。
 CLAIM_TIMEOUT = int(os.environ.get("AGENT_BRIDGE_CLAIM_TIMEOUT", "900"))
 MAX_ATTEMPTS = int(os.environ.get("AGENT_BRIDGE_MAX_ATTEMPTS", "3"))
-# 仅保留旧 helper 的兼容常量；消息不使用工具集覆盖或文本分类来授予能力。
 TOOLSETS = ""
 LITE_TOOLSETS = ""
-# 多少字符以内算"短消息"。60 是实测出来的分界：再长通常就带着真实指令了。
 LITE_MAX_CHARS = int(os.environ.get("AGENT_BRIDGE_LITE_MAX_CHARS", "60"))
 
-# 含这些词就不是琐碎消息——哪怕很短也得给完整能力（要改文件、要查资料）。
 TASK_VERBS = (
     "写", "改", "修", "创建", "生成", "部署", "安装", "查", "搜", "调研", "分析",
     "审计", "重构", "实现", "测试", "执行", "运行", "跑", "删", "迁移", "配置",
     "review", "audit", "fix", "write", "create", "install", "deploy", "refactor",
 )
 
-# 每小时最多起多少个 agent 会话。熔断器：消息环路一旦出现，没有这道闸
-# 就是无限烧 token（实测过一次 kanban 重派 16 分钟烧 30 万）。
-# 值来自限额面板（0 = 不限量）；环境变量仍是运维显式覆盖。
-# 注意这条**不是**唯一防跑飞的东西：MAX_DEPTH / MAX_ATTEMPTS 才是封顶环路的那两道。
-# 它们不允许取 0（0 层 = 谁也别想协作），所以面板上的量程从 1 起。
-# 2026-11-03：深度已经进面板（turns.recursion_max_depth，四处共用一个读数）；
-# MAX_ATTEMPTS 仍是环境变量——它是"这条消息重试几次算死"的可靠性参数，
-# 不是能力闸门，调它不会让 agent 多做任何事。
 def _bridge_max_runs() -> int:
     env = os.environ.get("AGENT_BRIDGE_MAX_RUNS_PER_HOUR")
     if env is not None:
         try:
             return int(env)
         except ValueError:
-            # 运维在单元文件里写了个非整数：这是**显式意图**写坏了，
-            # 悄悄忽略就等于他的覆盖没生效还以为生效了。喊一声再退回面板值。
-            # 用 print 而不是 log()：本函数在 import 期就被 MAX_RUNS_PER_HOUR
-            # 调用，那时 log() 还没定义，用它会 NameError 把 bridge 弄死。
             print(f"[bridge] ! AGENT_BRIDGE_MAX_RUNS_PER_HOUR='{env}' 不是整数，"
                   f"忽略它，改用限额面板的值", file=sys.stderr, flush=True)
     try:
@@ -237,9 +204,6 @@ def _budget_seconds(raw=None, override=None) -> int | None:
     return secs if secs > 0 else None
 
 
-# 单会话超时：默认取调度器的任务预算。**0 表示不设墙钟**（见上面的函数）。
-# 600 秒 × 3 次重试 = 30 分钟卡一个任务，实测发生过；而 0 秒直接
-# TimeoutExpired 又走向另一个极端（一启动就"超时"）。
 try:
     sys.path.insert(0, str(Path(__file__).resolve().parent))
     import scheduler as _SCHED
@@ -251,11 +215,7 @@ except Exception:  # noqa: BLE001
 
 QUEUE = AUTONOMOUS / "message_queue"
 
-# Topic 队列（第 2 步）：~/topics/<t>/queue/<role>/*.json
-# 与旧队列**并存**：旧路径照旧处理，topic 队列额外处理一遍。
 TOPICS = _topics_dir()
-# **只用于"还没记下 pid 就崩了"的兜底**，不是死活判据。
-# 正常路径写进了 `worker_pid`：进程活着就一直等，死了立刻回收。
 STALE_PROCESSING_S = int(os.environ.get("BRIDGE_STALE_PROCESSING_S", "900"))
 try:
     import topic as TOPIC
@@ -282,8 +242,6 @@ def _read_state(path: Path) -> dict:
         d = json.loads(path.read_text(encoding="utf-8"))
     except Exception:  # noqa: BLE001  # noqa: swallow（桥状态文件读坏按空状态起步，已读标记靠兼容格式兜底）
         return {}
-    # 兼容旧格式：早先只有 read 布尔值，没有 state。
-    # 已读的老消息必须视为已完成，否则升级后会重跑历史任务。
     legacy_done = bool(d.get("read")) and not d.get("state")
     return {
         "state": d.get("state") or ("succeeded" if legacy_done else "pending"),
@@ -291,9 +249,6 @@ def _read_state(path: Path) -> dict:
         "attempts": int(d.get("attempts") or 0),
         "worker": d.get("worker") or "",
         "worker_pid": int(d.get("worker_pid") or 0),
-        # 消息线的验收标准。`Message` 数据类没有这个字段（它是外部库的固定
-        # schema），所以它只存在于落盘的 JSON 里——不在这里带出来，
-        # 回写就永远只能标 `answered`。
         "verify_commands": _verify_requirements(d.get("verify_commands")),
         "requires_submission": (d.get("type") == "task_assignment"
                                 or "verify_commands" in d),
@@ -341,12 +296,9 @@ def _eligible(st: dict, now_ts: float) -> tuple[bool, str]:
     if state in ("claimed", "running"):
         pid = int(st.get("worker_pid") or 0)
         if pid:
-            # **记录过 pid 就以它为准**：活着就一直等，死了立刻可恢复。
-            # 不再"再等满 900 秒"——那是把已知事实当未知重算一遍。
             if _pid_alive(pid):
                 return False, f"执行者进程 {pid} 仍存活"
             return True, f"执行者进程 {pid} 已退出"
-        # 还没记下 pid：只可能是"刚认领、尚未 spawn"的窗口。
         if now_ts - st["claimed_at"] < CLAIM_TIMEOUT:
             return False, "正在执行（尚未记下 pid）"
         return True, "认领超时且没有 pid 记录"
@@ -354,8 +306,6 @@ def _eligible(st: dict, now_ts: float) -> tuple[bool, str]:
 
 
 def _claim(path: Path, agent: str, attempts: int) -> None:
-    # worker_pid 必须清零：重新认领时不能继承上一轮的 pid，
-    # 否则新执行者会被误判成"旧进程还活着"而永远拿不到这条消息。
     _patch_state(path, state="claimed", claimed_at=time.time(),
                  worker=agent, attempts=attempts, worker_pid=0)
 
@@ -424,10 +374,7 @@ def depth_of(msg: Message) -> int:
     return max(env_depth, hops_of(msg))
 
 
-# ── 事件驱动的 RSI：完成 N 个任务就复盘一次（不是定时） ──
 COUNTER = AUTONOMOUS / "rsi-event-counter.json"
-# 阈值 3 → 10（2026-10-30）。3 太小：三个"收到"就能顶起一轮复盘会话，
-# 而复盘本身又是 propose + implement + audit 三段，等于把琐碎消息放大 10 倍。
 REVIEW_EVERY_N = int(os.environ.get("RSI_REVIEW_EVERY_N", "10"))
 
 
@@ -500,10 +447,6 @@ def _runs_budget_ok() -> tuple[bool, int]:
     if now - float(d.get("window_start") or 0) > 3600:
         d = {"window_start": now, "n": 0}
     n = int(d.get("n") or 0)
-    # 0（及任何负数）= 不限量，这是面板 help 里写明的语义。
-    # 原来这里直接 `n < MAX_RUNS_PER_HOUR`：面板调成 0 后它恒为假，
-    # "不限量"被实现成了"一条都不许跑"——和 _budget_seconds 注释里
-    # 批评的那个错误一模一样，而 2026-11-02 面板已经是 0 了。
     if MAX_RUNS_PER_HOUR <= 0:
         return True, n
     return n < MAX_RUNS_PER_HOUR, n
@@ -546,14 +489,11 @@ def profile_for(agent: str) -> str:
         log(f"  · 没有 profile '{agent}' → 用 worker 的配置跑"
             f"（角色工具集仍按 '{agent}' 给）")
         return "worker"
-    # 连 worker 都没有（profile 被删/新装机器）：只剩内置配置可跑，
-    # 明说这是在裸配置上跑，别让它看起来像正常路径。
     log(f"  ! 没有 profile '{agent}'，也没有 worker → 退回内置 default"
         f"（限额面板的 turns/auxiliary 对它无效）")
     return "default"
 
 
-# 委派台账（深度判定的唯一来源）。见 scripts/delegation.py。
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 try:
     import delegation as DELEGATION
@@ -579,8 +519,6 @@ def _mark_user_active() -> None:
         pass
 
 
-# 本进程占着的策略条目键。bridge 非常驻（处理完就退），
-# 所以一个模块级变量就够；释放时必须用**同一个键**，否则租约泄漏。
 _HOLD_KEY = ""
 
 
@@ -614,8 +552,6 @@ def _alloc_model(agent: str) -> str:
     try:
         from agent_stack import llm as LLM
         key = f"{agent}#{os.getpid()}"
-        # bridge 没有 (topic, workstream) 会话槽：不写全局 role 亲和，
-        # 否则一条消息用过的模型会变成该角色所有后续消息的默认首选。
         e = LLM.acquire(key, hermes_only=True, affinity="")
         if not e:
             return ""
@@ -678,7 +614,6 @@ def session_for(agent: str, mpath: Path | None = None) -> str:
         if ws:
             topic = Path(ws).parent.name
     name = f"topic-{topic}-{agent}" if topic else f"agent-{agent}"
-    # 会话名会进命令行和文件名，只留安全字符
     return re.sub(r"[^A-Za-z0-9._-]+", "-", name)[:64]
 
 
@@ -832,18 +767,11 @@ def _topic_ready(tdir: Path, msg: dict, ledger: dict) -> tuple[bool, str]:
         return False, "topic 已暂停"
     tasks = ledger.get("tasks") or {}
 
-    # **任务自己已经终态了就不要再跑。**
-    # 漏了这个检查，队列里残留的旧文件会被反复执行——实测：
-    # demo 的 t-7cded8ee 已经 succeeded，下一轮 bridge 又跑了一遍（32s + 一次模型调用）。
-    # 判据用账本而不是队列文件：队列文件可能因为崩溃没被搬走，账本才是事实。
     rec = tasks.get(msg.get("id") or "")
     why = _terminal_skip_reason(rec)
     if why:
         return False, why
 
-    # **总预算，不是每次预算。**
-    # 原来 TIMEOUT 是"单次"，重试 3 次就是 3×300s = 15 分钟——实测一个任务
-    # 卡了 5 分半还在跑。任务的总时间必须从第一次认领开始算。
     why = _backoff_reason(msg)
     if why:
         return False, why
@@ -924,9 +852,6 @@ def _reply(agent: str, sender: str, body: str, depth: int,
             sender=agent, recipient=sender, type="response", priority="normal",
             content=f"[[hops:{depth + 1}]]\n[{status}]\n{out[:8000]}"))
         if body.startswith("[room]"):
-            # 运行期再解析广播函数：装了 Hermes 用 agent_communication.broadcast
-            # （沿用原延迟 import 的引用面，patch sys.modules 仍可替换），
-            # 没装则退回仓内 hermes_compat（与模块顶部回退同源）。
             try:
                 from agent_communication import broadcast as _broadcast
             except Exception:  # noqa: BLE001（无 Hermes：走本地兼容层）
@@ -956,13 +881,6 @@ def _mark_topic_submitted(tdir: Path, tid: str, topic_id: str) -> None:
 
 
 def _reclaim_stale_processing(tdir) -> None:
-    # 崩溃恢复：`.processing` 是"正在跑"的临时标记，但如果 bridge 被
-    # kill -9，它会留在那里，任务再也捡不起来（实测 t-f1673f18）。
-    #
-    # **判据是 pid，不是时长**：执行时会把子进程 pid 写进消息文件。
-    # pid 还活着 → 无论过了多久都别抢（它可能正在等一个慢模型）；
-    # pid 已经死了 → 立刻放回队列，不用再等 15 分钟。
-    # 只有"还没记下 pid 就崩了"的极小窗口才退回 mtime 兜底。
     for pf in list((tdir / "queue").glob("*/*.processing")):
         try:
             _pm = TOPIC._read_json(pf, {})   # 半截文件 → {}
@@ -1030,13 +948,8 @@ def _bridge_ready_item(qf, tdir, ledger: dict, seen: set):
     tid = msg.get("id") or qf.stem
     if tid in seen:
         return None
-    # **I3：response 永不触发执行。**
-    # 漏了这个过滤，交付消息会被当成任务再跑一遍——实测发生过：
-    # demo 里的 resp-17933（交付给 human 的报告）被执行，
-    # 还因为 profile 'human' 不存在回退到了 default。
     if not _is_triggering_msg(msg):
         return None
-    # 源 topic 只作为背景，不沿用其来源/优先级来冒充人类授权。
     rec = (ledger.get("tasks") or {}).get(tid) or {}
     if _already_terminal(msg, rec):
         return None
@@ -1151,11 +1064,6 @@ def agent_cmd(profile: str, toolsets: str, model: str, prompt: str,
     if model:
         cmd += ["-m", model]
     if session:
-        # stream-json：只输出结构化事件，最后一条 `{"type":"result"}` 里
-        # 带最终文本、session_id、token 用量、exit_code。用它而不是
-        # 剥文本，是因为 chat 模式默认会把 "Initializing agent..."、
-        # "Resumed session ..."、分隔线都打到 stdout——实测一条"收到"
-        # 的回复因此变成 1103 字符的启动日志。结构化输出没有这个问题。
         cmd += ["chat", "--format", "stream-json",
                 "-c", session, "--create-if-missing",
                 "-q", prompt, "--oneshot"]
@@ -1190,8 +1098,6 @@ def parse_stream(stdout: str) -> dict:
         elif ev.get("type") == "result":
             result = ev
     if skipped and not texts and result is None:
-        # 一行 JSON 都没解析出来 = 上游回的是纯文本/报错，不是事件流。
-        # 不报的话调用方只会看到"空回复"，误判成模型没产出。
         print(f"  ! 输出里没有可解析的事件（跳过 {skipped} 行）", file=sys.stderr)
     if result is not None:
         text = str(result.get("text") or "").strip() or "".join(texts).strip()
@@ -1213,7 +1119,6 @@ def reply_status(code: int, verified: bool = False) -> str:
     """只报告问答成功/失败，不接受 caller 声称已 verified。"""
     if code != 0:
         return f"failed(rc={code})"
-    # 兼容 verified 参数，但 bridge 的 rc=0 永远只代表问答成功。
     return "answered"
 
 
@@ -1228,8 +1133,6 @@ def _prepare_message(agent: str, msg, seen: set[str]):
         return None
     if msg.type not in TRIGGERING:
         return None
-    # 收件人是"人"：这条是给人看的报告/请求，不代跑。
-    # 留在队列里（不 mark_read），看板照常显示为未读。
     if agent in HUMAN_MAILBOX:
         return None
 
@@ -1348,9 +1251,6 @@ def _pass(dry_run: bool, limit: int, seen: set[str]) -> int:
                 handled += 1
                 continue
 
-            # 认领：写 state=claimed + claimed_at + attempts。
-            # 进程被杀后这条会停在 claimed，超时后自动回到可执行（崩溃恢复），
-            # 超过 MAX_ATTEMPTS 则标 failed_terminal，不会无声消失。
             _claim(mpath, agent, attempts)
             mark_read(msg.message_id)
 
@@ -1385,8 +1285,6 @@ def dispatch(dry_run: bool = False, limit: int = 5, max_passes: int = 3) -> int:
     seen: set[str] = set()
     total = 0
     for i in range(1, max_passes + 1):
-        # 两条队列各处理一遍：旧路径（message_queue）与 topic 路径（topics/*/queue）。
-        # 两者独立，任一条有进展就继续排空。
         n = _pass(dry_run, limit - total, seen)
         n += _pass_topics(dry_run, limit - total - n, seen)
         if n == 0:
@@ -1442,13 +1340,6 @@ def main() -> int:
         log("↷ 另一个 bridge 正在处理队列，本轮跳过（它会排空）")
         return 0
 
-    # 停止判定只有一面旗，两个来源都接进来：
-    #  · 急停文件 `~/life/HALTED`——双保险。急停会停掉 agent-bridge.path，
-    #    但有人手动跑 bridge、或 path 单元被别的机制拉起来时这个文件兜住。
-    #  · SIGTERM/SIGINT——bridge 是 oneshot，可一轮能跑半小时
-    #    （`--max 3` × 每条 10 分钟），这期间 `systemctl stop`、关机、
-    #    `TimeoutStartSec` 都会送信号进来，而 `KillMode=control-group`
-    #    会连它刚起的 hermes 一起杀。不接信号就等于"收工时还认领下一条"。
     _halt = _life_dir() / "HALTED"
     SHUTDOWN.install_check(lambda: _halt.exists())
     for _sig in (signal.SIGTERM, signal.SIGINT):

@@ -42,11 +42,8 @@ from agent_stack.agents.shell import AGENTS_SCHEMA_VERSION
 from agent_stack.apps import discovery
 from agent_stack.gateways.model import external_gateway
 
-#: bootstrap 全探的网关预设（本地聚合三家；openrouter 是云端，
-#: 要密钥才有意义，不默认探）。
 BOOTSTRAP_GATEWAYS = ("magpie", "litellm", "ollama")
 
-#: secrets.env 模板键的兜底清单（config/stack.env.example 缺失时用）。
 _FALLBACK_SECRET_KEYS = ("GATEWAY_URL", "GATEWAY_KEY", "MAGPIE_KEY",
                          "LITELLM_API_KEY", "OPENROUTER_API_KEY",
                          "DASH_TOKEN")
@@ -123,8 +120,6 @@ def build_agents_config(matrix: dict, *,
         name = str(gw.get("gateway") or "")
         if not gw.get("ok") or name not in external_gateway.PRESETS:
             continue
-        # provider 引用形态：endpoint/密钥名运行时从预设补，
-        # 生成的配置里不硬编码 endpoint（预设改端口只改一处）。
         drivers[name] = external_gateway.driver_entry(name)
         live_gateways.append(name)
     if cli_names:
@@ -150,8 +145,6 @@ def build_agents_config(matrix: dict, *,
     return config
 
 
-#: 旧密钥名别名（与 external_gateway.KEY_ENV_ALIASES 同口径，
-#: 迁移时归一；写死一份避免迁移纯函数依赖网关预设表形状）。
 _KEY_ENV_MIGRATIONS = {"MAGPIE_API_KEY": "MAGPIE_KEY"}
 
 
@@ -219,8 +212,6 @@ def migrate_agents_config(cfg: dict) -> tuple[dict, list[str]]:
     return new, changes
 
 
-#: .mcp.json 声明里保留的字段（其余生态字段如 alwaysAllow 不
-#: 认识就丢弃并警告，不假装支持）。
 _MCP_IMPORT_FIELDS = ("command", "args", "env", "cwd", "url",
                       "headers", "timeout_s")
 _SECRET_NAME_RE = re.compile(
@@ -297,7 +288,6 @@ def parse_mcp_import(text: str) -> tuple[dict, list[str]]:
             warnings.append(f"mcp {name} 未知字段 {dropped} 已丢弃"
                             "（本版不认识，不假装支持）")
         try:
-            # enabled=True 强制走归一化校验；存回仍是 disabled。
             load_mcp_servers({"mcp_servers": {name: {**decl,
                                                      "enabled": True}}})
         except McpError as exc:
@@ -332,11 +322,8 @@ def merge_mcp_import(cfg: dict, decls: dict) -> tuple[dict, list, list]:
     return new, imported, skipped
 
 
-#: 设备迁移包版本（与 agents schema_version 独立演进）。
 EXPORT_VERSION = 1
 
-#: 导出时按字段名判定明文密钥（api_key_env 是键**名**不是值，
-#: 不在此列；env/headers 里的同类字段名同样适用）。
 _SECRET_FIELD_RE = re.compile(
     r"^(api[_-]?key|access[_-]?token|refresh[_-]?token|token|"
     r"secret|password|passwd|authorization|credential)s?$", re.I)
@@ -391,8 +378,6 @@ def _sanitize_export(obj, *, base: Path, path: str,
             if raw and raw != "/":
                 text = text.replace(raw, token)
         if os.name == "nt":
-            # Windows 导出：`~\work` / `<config-root>\config` 统一成正斜杠，
-            # 跨平台导入与测试按 `~/work` 解析（Path/expanduser 不认反斜杠）。
             text = re.sub(r"(~|<config-root>)\\([^\s\"']*)",
                           lambda m: m.group(1) + "/"
                           + m.group(2).replace("\\", "/"), text)

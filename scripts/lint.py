@@ -56,6 +56,7 @@ from agent_stack.ops.hygiene import (  # noqa: E402
     DUP_MIN_NODES,
     dup_key as _dup_key,
 )
+from agent_stack.ops import comment_debt as _COMMENT_DEBT  # noqa: E402
 #: 默认扫哪些目录。**`src` 必须在里面**：v3 的整个正文（contracts/core/
 #: gateways/agents/flow/ops…）都住在那儿，而这里以前只列 v2 的
 #: `scripts/bin/lib/plugins/hooks`——于是 `agent-stack doctor` 每轮都报
@@ -663,6 +664,8 @@ def run(paths: list[Path] | None = None) -> list[dict]:
     problems += check_reason_reuse(files)
     problems += check_duplicates(files)
     problems += check_baseline_total()
+    if paths is None:
+        problems += _COMMENT_DEBT.check(STACK)
     if paths is None:
         for rel in sorted(SWALLOW_BASELINE):
             if not (STACK / rel).is_file():

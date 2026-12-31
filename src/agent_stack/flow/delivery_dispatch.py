@@ -22,13 +22,6 @@ from agent_stack.store import delivery_outbox as OUTBOX
 from agent_stack.store.jsonio import atomic_json, read_json_object
 from agent_stack.store.topic import TopicPhase, TopicStore, now
 
-# ── Topic 关闭 hook（可选观测/导出接线点）────────────────────────────
-# flow 层不能反向 import apps（arch-map 分层锁），所以这里只提供注册表：
-# 组合根（scripts/flow.py 等入口）在配置了外部后端时把适配器注册进来
-# （如 apps.otel_pipeline.register_export_hook）。未注册任何 hook 时
-# finalize_topic 行为与接线前逐字节一致；hook 失败只留痕、不阻塞交付、
-# 不写 pending、不改收口结论。hook 签名 fn(store, topic) -> dict|None，
-# 返回 dict 的 status/reason/spans/error 字段进事件账。
 _TOPIC_CLOSED_HOOKS: list = []
 _HOOKS_LOCK = threading.Lock()
 
@@ -157,8 +150,6 @@ def _normalize_completeness(raw) -> dict:
 
 def _apply_completeness(resolved: str, completeness: dict,
                         summary: str) -> tuple[str, str]:
-    # 任务终态与交付完整性是两件事：任务可以成功执行，但登记产物缺失时，
-    # 对提交者必须如实降为 partial；任务本来 failed/cancelled 则不美化。
     if resolved == "succeeded" and completeness.get("status") != "complete":
         resolved = "partial"
     if completeness.get("status") != "complete":
@@ -226,7 +217,6 @@ def _read_marker(path: Path) -> dict:
 
 
 def _write_marker(path: Path, data: dict) -> None:
-    # marker 丢了只会让收口重跑一次（幂等）；半截 JSON 会让下一次读不到 key。
     atomic_json(path, data)
 
 
@@ -250,8 +240,6 @@ def default_sink(row: dict) -> dict:
             raise RuntimeError(
                 f"delivery hook rc={result.returncode}: "
                 f"{(result.stderr or result.stdout or '').strip()[:300]}")
-    # 出站 webhook（默认关闭）：失败抛带分类的异常，由 outbox 重试/死信，
-    # 不把"本地 sent 副本已写"当成外部投递成功。
     webhook_evidence = _dispatch_webhooks(row)
     return {"path": str(path), "hook": bool(hook),
             "webhooks": webhook_evidence}
@@ -298,8 +286,6 @@ def _finalize_lock(store: TopicStore, topic: str):
 def _record_recovered_claim(store, row: dict, prev_recovered: int) -> None:
     if int(row.get("recovered_claims") or 0) <= prev_recovered:
         return
-    # 接管了租约过期的 sending 行：上一次发送结果未知，可能已送达。
-    # 事件留痕 + 行上 duplicate_risk 标记，外部按 id 幂等去重。
     store.append_event(str(row.get("topic") or ""), {
         "event": "delivery.recovered", "id": row["id"],
         "attempts": row["attempts"], "duplicate_risk": True,
@@ -335,8 +321,6 @@ def _dispatch_with_lease(store, item: str, row: dict, token: str,
         item, evidence=json.dumps(evidence, ensure_ascii=False),
         lease_token=token)
     if not applied:
-        # 租约已过期并被其他 worker 接管；只有本人完成 delivered
-        # 迁移才能记 sent，不能把接管者的状态当成自己的结果。
         return row
     event = {
         "event": "delivery.sent", "id": row["id"],
@@ -355,8 +339,6 @@ def _record_dispatch_failure(store, item: str, token: str, exc) -> dict:
     headers = getattr(exc, "headers", None)
     retry_after = getattr(exc, "retry_after", None) or getattr(
         exc, "retry_after_s", None)
-    # 通道异常自带的显式分类（如 3xx 不跟随、SSRF 拒绝、配置/密钥错误）
-    # 优先于按状态码/文案的启发式分类；缺省仍由 outbox 自行判定。
     error_category = getattr(exc, "error_category", None)
     try:
         row, applied = OUTBOX.try_mark_attempt(
@@ -367,8 +349,6 @@ def _record_dispatch_failure(store, item: str, token: str, exc) -> dict:
         OUTBOX.release_claim(item, token)
         raise
     if not applied:
-        # 旧 token 的失败记账被拒绝；即使接管者已经完成投递或退避，
-        # 也不能把对方的 state/last_error 写成自己的 retry/dead。
         return row
     event = "delivery.dead" if row.get("state") == OUTBOX.DEAD \
         else "delivery.retry"
@@ -390,8 +370,6 @@ def dispatch_one(row: dict, store: TopicStore | None = None, *,
     """
     store = store or TopicStore()
     item = str(row.get("id") or "")
-    # dispatch_one 是显式投递指定行（人工/即时重试），force 绕退避；
-    # dispatch_due 已走 due() 过滤，不受影响；自动路径传 force=False。
     prev_recovered = int((row or {}).get("recovered_claims") or 0)
     claimed = OUTBOX.claim(
         item, owner=owner or f"dispatch:{os.getpid()}:{uuid.uuid4().hex[:8]}",
@@ -454,7 +432,6 @@ def finalize_topic(store: TopicStore, topic: str, *, force: bool = False,
         _mark_pending(store, topic, collect=collect, error=exc)
         raise
     _clear_pending(store, topic)
-    # 可选观测导出（OTel 等）：收口已成功才跑，失败不回滚、不写 pending。
     _run_topic_closed_hooks(store, topic)
     return out
 
@@ -689,8 +666,6 @@ def retry_pending_finalize(store: TopicStore | None = None, *, limit: int = 8,
         try:
             t = store.load(topic)
             if t.phase not in (TopicPhase.CLOSED.value, TopicPhase.FAILED.value):
-                # Topic 已重开/仍在运行：旧 pending 不再适用，等下次关单
-                # 收口时重新落盘，不能拿旧的失败标记干扰运行中的任务。
                 _clear_pending(store, topic)
                 skipped += 1
                 topics.append({"topic": topic, "status": "skipped",

@@ -8,12 +8,8 @@ from pathlib import Path
 
 _TOOL_APPROVAL_TIMEOUT_ENV = "AGENT_STACK_TOOL_APPROVAL_TIMEOUT_S"
 _TOOL_APPROVAL_DEFAULT_WAIT_S = 300.0
-#: 迟批 allow 可消费窗口：等待超时后人迟批，同一调用在窗口内
-#: 重试可原子 claim 这次批准（只消费一次）；超窗批准作废建新 gate。
 _TOOL_APPROVAL_CLAIM_WINDOW_ENV = "AGENT_STACK_TOOL_APPROVAL_CLAIM_WINDOW_S"
 _TOOL_APPROVAL_DEFAULT_CLAIM_WINDOW_S = 3600.0
-#: deny 负缓存窗口：同调用被拒后窗口内重试直接回 deny 不再建
-#: gate 刷审批；超窗可重新申请（情况可能已变）。
 _TOOL_APPROVAL_DENY_CACHE_ENV = "AGENT_STACK_TOOL_APPROVAL_DENY_CACHE_S"
 _TOOL_APPROVAL_DEFAULT_DENY_CACHE_S = 300.0
 

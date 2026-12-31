@@ -12,14 +12,11 @@ from agent_stack.apps.swarm.doctor_snapshot import (
 )
 
 DIFF_SCHEMA_VERSION = 1
-# snapshot 历史存档（第五十六批）：显式 opt-in 才写盘，默认
-# 只读不变。保留份数默认 20，须 ≥1（至少留最新一份给
 
 _DIFF_FACES = tuple(name for name, _label, _r in _PERF_FACES) \
     + ("performance",)
 _DIFF_FACE_LABELS = {name: label for name, label, _r in _PERF_FACES}
 _DIFF_FACE_LABELS["performance"] = "耗时剖面"
-# 墙钟抖动键：单次实测噪声，进 diff 只会每次全红，排除并明说。
 _DIFF_VOLATILE_KEYS = frozenset(
     ("elapsed_ms", "total_ms", "faces_total_ms", "slowest_ms"))
 _DIFF_ENTRY_CAP = 200
@@ -28,7 +25,6 @@ _DIFF_SENSITIVE_KEY = re.compile(
     r"secret|token|password|passwd|credential|api[_-]?key"
     r"|authorization|private[_-]?key", re.IGNORECASE)
 _DIFF_PATH = re.compile(r"(?:~|/[\w.\-]+)(?:/[\w.\-]+)+/?")
-# Windows/UNC 绝对路径（旧版只认 POSIX 形，C:\Users\<名>\… 原样进 diff）。
 _DIFF_WIN_PATH = re.compile(
     r"[A-Za-z]:(?:\\[\w.\-\[\]]+)+\\?"
     r"|\\\\[\w.\-]+(?:\\[\w.\-]+)+\\?")
@@ -57,8 +53,6 @@ def _diff_value(key: str, value):
         return value
     if isinstance(value, str):
         if _DIFF_SENSITIVE_KEY.search(key):
-            # *_env/*_name 豁免只认「值确实是变量名/标识符」：值若是
-            # 密钥本身（长随机串/带符号）仍脱敏，不按后缀无条件放行。
             if key.endswith("_env") and re.fullmatch(
                     r"[A-Z][A-Z0-9_]{0,63}", value):
                 return _diff_text(value)
@@ -75,7 +69,6 @@ def _diff_value(key: str, value):
 
 
 def _diff_equal(before, after) -> bool:
-    # bool 是 int 子类：1 与 True 不是同一状态，类型不同即变化。
     if isinstance(before, bool) != isinstance(after, bool):
         return False
     return before == after

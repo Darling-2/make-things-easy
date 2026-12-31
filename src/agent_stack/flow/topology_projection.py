@@ -192,7 +192,6 @@ class _Parser:
             while self.peek() == "+":
                 self.take("+")
                 deps.append(self.take())
-        # 先登记再解析子级：子级引用父级为依赖时不误判重复
         self.nodes[uid] = {"children": [], "depends_on": deps}
         if self.peek() == "(":
             self.take("(")
@@ -254,16 +253,6 @@ __all__ = ["ProjectionError", "parse_projection", "project_tree",
            "verify_roundtrip", "check_topology"]
 
 
-# ── 拓扑结构校验（第六十六批）──────────────────────────────────────
-#
-# project_tree 对坏结构是 fail-closed 报错（重复 id、树环、根不唯一
-# 直接 ProjectionError），控制台只能拿到一句 why。check_topology
-# 是只读诊断面：同一批坏结构逐类明说（环/孤儿/重复边/缺引用/
-# 父子不一致），不抛、不改树、不替调度层做裁决——调度权威仍在
-# quad_runner + store，这里只把"哪里坏了"说全，供控制台渲染与
-# 整合方定位。healthy 树 ok=True 且 issues 空（数过为零，不是
-# 没查）；读不出的口径（多根/无根时不可达集）写 None 不写空集
-# 冒充全可达。
 
 _CHECK_LIST_CAP = 50
 
@@ -404,8 +393,6 @@ def _report_reverse_parent_issues(seen: dict, ids: set,
             _report("multi_parent", [child, *parents],
                     f"{child} 被多个父级 children 引用："
                     + "、".join(parents))
-        # 反向 mismatch：被列为子但自称父级不是列它的人（且自称
-        # 父级在集合内时正向已报过，避免同一对重复报）。
         if child in ids:
             claimed = seen[child][0]
             for parent in parents:

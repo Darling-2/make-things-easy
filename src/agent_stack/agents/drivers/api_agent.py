@@ -334,9 +334,8 @@ class ApiAgent:
         self._mcp_errors: list[str] = []
 
     def _configure_approval(self, opts: dict) -> None:
-        # 工具执行前审批（第十三批）：opts.tool_approval 显式 true/false
-        # 覆盖环境开关 AGENT_STACK_TOOL_APPROVAL（默认关）。关时工具
-        # 执行点不咨询审批面，行为与接线前逐字节一致（meta 也不加键）。
+        # 工具执行前审批：opts.tool_approval 显式 true/false 覆盖环境开关
+        # AGENT_STACK_TOOL_APPROVAL（默认关）。关时工具执行点不咨询审批面，行为与接线前逐字节一致（meta 也不加键）。
         ta_opt = opts.get("tool_approval")
         self.tool_approval = ta_opt if isinstance(ta_opt, bool) else None
         self._approval_log: list[dict] = []
@@ -388,7 +387,6 @@ class ApiAgent:
                 f"（{outcome.decision}{gate}），未执行。"
                 f"{outcome.detail} 请换路继续，或等裁决后重试同一调用。")
 
-    # ── 协议 ────────────────────────────────────────────────
     def _negotiated(self, model: str) -> frozenset:
         with _NEGOTIATED_LOCK:
             return _NEGOTIATED.get((self.endpoint, model), frozenset())
@@ -623,7 +621,6 @@ class ApiAgent:
             return 0
         return max(1, int(min(self.timeout_s, left)))
 
-    # ── 工具 ────────────────────────────────────────────────
     def _mcp(self):
         """惰性建 MCP 工具面并发现。失败留痕不抛（降级为无 MCP 工具）。"""
         if self._mcp_surface is None:
@@ -942,13 +939,9 @@ class ApiAgent:
                 "sandbox.api_agent.degraded",
                 [f"run_command 运维 opt-in 无沙箱裸跑：{note}"],
                 fallback="unsandboxed-opt-in")
-            # AST 白名单降级层（第九批，默认关）：已 opt-in
-            # 裸跑的前提下，python -c 片段改走白名单求值——
-            # 比裸 shell 更严，但**非真沙箱、未隔离**，双键
-            # opt-in 才启用（runtime/ast_fallback）。未设
-            # ALLOW_UNSANDBOXED 时已在上方 fail-closed 拒绝，
-            # AST 双键不单独构成裸跑授权（安全优先）。
-            # policy required 时永不降级：该 fail-closed 拒绝。
+            # AST 白名单降级层：已 opt-in 裸跑的前提下，python -c 片段改走白名单求值——比裸 shell 更严，但**非真沙箱、未隔离**，
+            # 双键opt-in 才启用（runtime/ast_fallback）。未设ALLOW_UNSANDBOXED 时已在上方 fail-closed 拒绝，
+            # AST 双键不单独构成裸跑授权（安全优先）。policy required 时永不降级：该 fail-closed 拒绝。
             fb_result = self._ast_fallback_result(req, command)
             if fb_result is not None:
                 return fb_result
@@ -969,7 +962,6 @@ class ApiAgent:
             return denied
         return self._run_sandboxed_command(req, command)
 
-    # ── 会话压缩（默认关） ──────────────────────────────────
     def _make_compressor(self, req: RunRequest, deadline: float):
         """开关开时构造压缩器；摘要调用走同一 endpoint 的单次无工具请求。"""
         if not SC.enabled(self.compress_opt):
@@ -1004,7 +996,6 @@ class ApiAgent:
         holder["compressor"] = compressor
         return compressor
 
-    # ── 主入口 ──────────────────────────────────────────────
     def _preflight_error(self, req: RunRequest):
         if not self.endpoint:
             return RunResult(

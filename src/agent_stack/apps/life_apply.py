@@ -37,7 +37,6 @@ def resolve_dest(dest: str) -> Path | None:
 
     repo = "agent-stack"
 
-    # 仓库内路径的各种写法 → 一律归成仓库相对
     for pre in (f"~/{repo}/", f"{_H().HOME}/{repo}/", str(_H().STACK) + "/", f"{repo}/"):
         if d.startswith(pre):
             d = d[len(pre):]
@@ -52,7 +51,6 @@ def resolve_dest(dest: str) -> Path | None:
     if d.startswith("/"):
         return Path(d) if str(d).startswith(str(_H().STACK) + "/") else None
 
-    # 防 ../ 穿越：解析后必须仍在仓库内
     cand = (_H().STACK / d).resolve()
     try:
         cand.relative_to(_H().STACK.resolve())
@@ -126,13 +124,11 @@ def normalize_targets(prop: dict) -> list[str]:
         if not art:
             continue
         if not dest or dest.rstrip("/") == _H().STACK.name or not _H().looks_like_file(dest):
-            # ① 只在 artifact 确实像文件路径时才顶替，否则别乱改
             if _H().looks_like_file(art):
                 t["dest"] = art
                 fixes.append(f"dest={dest or '（空）'} → {art}")
                 continue
         if "/" in art and "/" not in dest:
-            # ② artifact 带目录而 dest 只有文件名：artifact 才是真路径
             t["dest"] = art
             fixes.append(f"dest={dest} → {art}（artifact 才是完整路径）")
     return fixes
@@ -154,12 +150,10 @@ def classify_risk(proposal: dict) -> str:
     worst = "auto"
     abs_allowed = _H().cfg().get("allowed_absolute") or []
     for d0 in raw:
-        # 绝对目标（~/.hermes/...）单独处理；仓库内的先归一成相对路径
         d = d0 if d0.startswith("~/") else _H().rel_dest(d0)
         if not d:
             return "defer"
         if d.startswith("~/"):
-            # 绝对目标一律按 guarded 处理：它不在 git 里，只能靠检查点恢复
             if d in abs_allowed:
                 worst = "guarded"
                 continue
@@ -183,8 +177,6 @@ def make_checkpoint(label: str) -> str:
             if "检查点" in line and "✓" in line:
                 parts = line.split("检查点")[1].strip().split("：")
                 cid = parts[0].strip()
-                # 顺手清旧的：每次 guarded 落地都建一个检查点，
-                # 不清的话一个月就是几百个目录
                 keep = int((_H().cfg().get("risk_policy") or {}).get("checkpoint_keep", 20))
                 _H().PEXEC.run([sys.executable, str(_H().STACK / "scripts" / "checkpoint.py"),
                                 "prune", "--keep", str(keep)],
@@ -300,8 +292,6 @@ def execute_system(proposal: dict, aid: str) -> dict:
         "commands": proposal.get("commands") or [],
         "verify_commands": proposal.get("verify_commands") or [],
         "rollback_commands": proposal.get("rollback_commands") or [],
-        # 数值断言：`verify_commands` 只能看退出码，而 `docker inspect` 无论
-        # 内存上限是多少都返回 0——"内存应等于 512MiB"这类验收项以前没法验。
         "asserts": proposal.get("asserts") or [],
     }
     d = _H().ATTEMPTS / aid
@@ -309,7 +299,6 @@ def execute_system(proposal: dict, aid: str) -> dict:
     pf = d / "plan.json"
     _H().write_json(pf, plan)
 
-    # 先 dry-run 校验白名单，再动真的
     try:
         pre = _H().PEXEC.run([sys.executable, str(_H().ACTION_EXEC), str(pf), "--dry-run"],
                              capture_output=True, text=True, timeout=60)

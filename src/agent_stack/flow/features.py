@@ -26,7 +26,6 @@ from pathlib import Path
 from agent_stack.contracts import WorkstreamState
 from agent_stack.store.topic import now
 
-#: 账本行数上限：防止反复重规划把同一 topic 的账本撑爆。
 MAX_FEATURES = 200
 
 
@@ -77,8 +76,6 @@ def seed(workstreams, existing: dict | None = None) -> dict:
         seen.add(fid)
         prev = old.get(fid)
         if prev:
-            # 计划没变的部分保留已经通过的事实；但如果拆分的验收命令
-            # 变了，旧通过不再成立——退回 failing，别拿旧证据冒充新产物。
             same_verify = (list(prev.get("verify_commands") or [])
                            == row["verify_commands"])
             if same_verify and prev.get("status") in (
@@ -86,8 +83,6 @@ def seed(workstreams, existing: dict | None = None) -> dict:
                 row["status"] = str(prev["status"])
                 row["evidence"] = str(prev.get("evidence") or "")
         rows.append(row)
-    # 计划里已经移除的旧功能：不静默删除，标成 cancelled，让终审看见
-    # "这一版不交付它"，而不是让它从账本里凭空消失。
     for fid, prev in old.items():
         if fid in seen:
             continue
@@ -132,9 +127,6 @@ def sync(store, topic: str, workstreams=None) -> dict:
     if changed:
         store.save_feature_list(topic, ledger)
     if st_flips:
-        # 事件只报状态翻转：evidence 单独翻新（派发/被打回每轮改写）会把
-        # 时间线刷成噪声（2026-11-20 实锤：SSO 63 条事件 22 条是 status
-        # 不变的 evidence 抖动）。账本文件永远全量落盘，事件只挑信号。
         store.append_event(topic, {"event": "features.updated",
                                    "changed": st_flips[:20]})
     return ledger

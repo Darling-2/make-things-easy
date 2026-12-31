@@ -37,12 +37,6 @@ from agent_stack.apps.swarm.doctor_render import render_text
 from agent_stack.apps.swarm.doctor_snapshot import snapshot, validate_snapshot
 
 
-# CLI 参数表单一事实源（第六十四批）：薄入口
-# scripts/swarm-doctor.py 引用这两张表放行已知参数形状，
-# 不再各存一份。布尔开关重复给出幂等；带值参数重复给出
-# 是用法错（静默 last-wins 会把存档/导出悄悄改到第二个
-# 目的地）。--diff/--help/-h 是模式/说明词，不进两表，
-# 但同样不许被当作带值参数的值吞掉。
 CLI_BOOLEAN_FLAGS = ("--json", "--no-archive", "--diff-latest",
                      "--trend", "--trend-alert",
                      "--trend-export-stdout")
@@ -54,7 +48,6 @@ CLI_VALUE_FLAGS = ("--archive-dir", "--history-keep",
 _CLI_KNOWN_FLAGS = frozenset(
     CLI_BOOLEAN_FLAGS + CLI_VALUE_FLAGS
     + ("--diff", "--help", "-h"))
-# 模式专属参数：用错模式时明说模式不符，不报笼统未知参数。
 _SELF_ONLY_FLAGS = ("--no-archive", "--diff-latest",
                     "--history-keep")
 _TREND_ONLY_FLAGS = ("--trend-limit", "--trend-alert",
@@ -373,9 +366,6 @@ def _diff_main(args: list[str]) -> int:
     return 1 if verdict in ("worsened", "incomparable") else 0
 
 
-# usage 单一事实源（第六十四批）：薄入口直接引用 CLI_USAGE，
-# 不再各存一份。--help 只独立给出（详细说明在薄脚本
-# docstring），与其它参数同用是用法错。
 CLI_USAGE = ("用法: swarm-doctor.py [--json] "
              "[--archive-dir <dir> | --no-archive] "
              "[--history-keep <N>] [--diff-latest] | "
@@ -427,9 +417,6 @@ def _main_validate_opts(opts: dict, keep_explicit: bool):
         if env_dir:
             opts["archive_dir"] = env_dir
     if keep_explicit and not opts["archive_dir"]:
-        # 第六十四批：显式 keep 却无存档目的地此前静默忽略
-        # 跑完自检，写错命令假装生效；env keep 无存档时仍
-        # 不咨询（部署级 env 不因本次不存档报错）。
         return ("--history-keep 须配存档目录"
                 "（--archive-dir 或 env "
                 f"{HISTORY_DIR_ENV}）；无存档时保留份数"
@@ -501,9 +488,6 @@ def _configure_stdio_utf8() -> None:
 
 def _main_early(args: list[str]) -> int | None:
     if args in (["--help"], ["-h"]):
-        # 与薄脚本同口径（第六十四批）：独立 --help/-h 退出
-        # 0；详细说明在薄脚本 docstring，模块入口给 usage
-        # 并指过去，不报未知参数。与其它参数同用仍用法错。
         print(CLI_USAGE)
         print("详细说明: scripts/swarm-doctor.py --help")
         return 0
@@ -554,10 +538,6 @@ def _main_diff_latest(snap: dict, opts: dict, errors: list) -> int:
 
 def _main_emit_snapshot(snap: dict, opts: dict, history) -> None:
     if opts["json"]:
-        # 发射前自校验（第五十三批）：坏契约不静默当正常报告
-        # 发出去——JSON 仍打 stdout 供诊断，stderr 明说校验
-        # 失败并以退出 1 信号（doctor 自身坏了，不是 level 口径）。
-        # 存档结果走 stderr，不污染 stdout 的 snapshot 契约。
         print(json.dumps(snap, ensure_ascii=False, indent=2,
                          default=str))
         if history is not None:
@@ -578,8 +558,6 @@ def main(argv: list[str] | None = None) -> int:
 
 def _main_impl(argv: list[str] | None = None, *,
                snapshot_fn=None) -> int:
-    # 中文报告/闸注走 stdout/stderr：Windows 管道默认 cp1252
-    # 会 UnicodeEncodeError，入口钉 UTF-8（同 run-local 口径）。
     _configure_stdio_utf8()
     args = list(sys.argv[1:] if argv is None else argv)
     early = _main_early(args)

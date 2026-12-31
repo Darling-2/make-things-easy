@@ -37,9 +37,6 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 from agent_stack.ports import exec as PEXEC  # 唯一执行实现
 
 HOME = Path(os.environ.get("AGENT_STACK_HOME") or Path.home())
-# 仓库根：优先 env，否则按本文件定位。写死 `~/agent-stack` 会让"仓库不在
-# 默认位置"的部署（开发机/测试夹具/迁移目录）扫不到任何脚本——体检规则
-# 静默返回空池，看起来像"没问题"。
 STACK = Path(os.environ.get("AGENT_STACK_ROOT")
              or Path(__file__).resolve().parents[1])
 SCRIPTS = STACK / "scripts"
@@ -78,7 +75,6 @@ def _test_text() -> str:
     return "\n".join(out)
 
 
-# ── 规则 1：没有测试的纯逻辑函数 ────────────────────────────
 _IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 
 
@@ -140,14 +136,6 @@ def _import_recipe(fname: str, fn: str) -> tuple[str, str]:
     return test_name, code
 
 
-# 判定"这个函数能不能用纯逻辑测试覆盖"的 I/O 关键字。
-#
-# 原来只查 `open(` / `subprocess` / `urllib`，漏了 `read_text(` 这一族
-# ——于是 `load_rules()`（读 `RULES.read_text()`）被当成"纯逻辑"提了出来。
-# 给它写测试必须先替换模块级路径常量，而实现者按"调用一下断言一下"的思路
-# 写出来的测试必然读真文件、必然随环境飘。实测 2026-11-02 02:34 就是
-# 这类候选 → pytest 导入/运行失败 → 审计驳回。
-# 宁可少提一条，也不要提一条"注定过不了"的。
 _IO_HINTS = ("open(", "read_text(", "read_bytes(", "write_text(", "write_bytes(",
              "subprocess", "urllib", "socket", "shutil", "requests", "os.environ")
 
@@ -167,7 +155,6 @@ def rule_untested(limit: int = 3) -> list[dict]:
             name = node.name
             if name.startswith("_") or name in ("main", "log", "now"):
                 continue
-            # 只关心"纯逻辑"：不含 I/O 关键字
             body = ast.get_source_segment(src, node) or ""
             if any(h in body for h in _IO_HINTS):
                 continue
@@ -193,7 +180,6 @@ def rule_untested(limit: int = 3) -> list[dict]:
     return found
 
 
-# ── 规则 2：异常被吞 ────────────────────────────────────────
 def rule_swallowed(limit: int = 3) -> list[dict]:
     found = []
     for p in _py_files():
@@ -206,7 +192,6 @@ def rule_swallowed(limit: int = 3) -> list[dict]:
             if not isinstance(node, ast.ExceptHandler):
                 continue
             body = node.body or []
-            # 只有 pass / continue / return 且没有 log/print → 视为吞掉
             trivial = all(
                 isinstance(s, (ast.Pass, ast.Continue, ast.Break)) or
                 (isinstance(s, ast.Return) and s.value is None)
@@ -229,7 +214,6 @@ def rule_swallowed(limit: int = 3) -> list[dict]:
     return found
 
 
-# ── 规则 3：跨文件重复代码块 ────────────────────────────────
 def rule_duplicate(limit: int = 2, min_lines: int = 8) -> list[dict]:
     seen: dict[str, tuple[str, int]] = {}
     found = []
@@ -258,7 +242,6 @@ def rule_duplicate(limit: int = 2, min_lines: int = 8) -> list[dict]:
     return found
 
 
-# ── 规则 5：topic 复盘 ─────────────────────────────────────
 def rule_topic_retro(limit: int = 2) -> list[dict]:
     found = []
     base = HOME / "topics"
@@ -287,7 +270,6 @@ def rule_topic_retro(limit: int = 2) -> list[dict]:
     return found
 
 
-# ── 规则 4：文档与代码不一致（复用 docscheck 的实现）──────────────
 def rule_docs_drift(limit: int = 2) -> list[dict]:
     """复用 `docscheck.docs_mismatches()`，不重写一套文档比对。
 
@@ -318,7 +300,6 @@ def rule_docs_drift(limit: int = 2) -> list[dict]:
     return found
 
 
-# ── 规则 6：先查现成实现 ───────────────────────────────────
 def reuse_lookup(keywords: str) -> str | None:
     """先查本机有没有现成实现。查到就返回路径摘要，否则 None。"""
     rs = SCRIPTS / "reuse-search.py"
@@ -336,7 +317,6 @@ def reuse_lookup(keywords: str) -> str | None:
     return None
 
 
-# ── 汇总 ───────────────────────────────────────────────────
 def make_id(rule: str, problem: str) -> str:
     norm = re.sub(r"\d+", "#", problem)[:80]
     return f"{rule}-{hashlib.sha1(norm.encode()).hexdigest()[:8]}"
@@ -371,15 +351,6 @@ def collect(limit: int = 0, with_reuse: bool = True) -> list[dict]:
     比假装"发现→落地"通着要诚实。
     """
     items: list[dict] = []
-    # **每条规则也要吃 limit。** 原来这里 `fn()` 不带参数，于是每条规则都用
-    # 自己的默认值（untested 3 / duplicate 2 …），合计最多 15 条，去重后
-    # 只剩 5 条。而 `rule_untested` 单独跑有 **115** 条候选——`items[:limit]`
-    # 截的是"已经只剩 5 条"的列表，把 limit 调大没有任何用。
-    #
-    # 后果实测（2026-11-02）：前 6 条（全是 action-exec.py / agent-bridge.py
-    # 开头的函数）试过之后，2 小时退避把它们全挡住，日志就变成
-    # 「候选池见底」——而真实情况是还有 100 多条没被看过。
-    # 这就是"看起来枯竭，其实是取数窗口太小"。
     per = max(3, int(limit))
     for fn in (rule_untested, rule_swallowed, rule_duplicate,
                rule_docs_drift, rule_topic_retro):
@@ -387,7 +358,6 @@ def collect(limit: int = 0, with_reuse: bool = True) -> list[dict]:
             items += fn(limit=per)
         except Exception:  # noqa: BLE001  # noqa: swallow（一条规则抛了就少这批候选，其余规则照出——不让探索空手）
             continue
-    # 去重 + 补 id / 时间 / 复用线索
     out, seen = [], set()
     for it in items[:limit]:
         iid = make_id(it["rule"], it["problem"])
@@ -421,22 +391,9 @@ def verify_for(item: dict) -> list[str]:
     prob = item.get("problem") or ""
     if item["rule"] == "untested" and "::" in prob:
         fn = prob.split("::")[1].split(" ")[0]
-        # 目标文件由规则给出（`_import_recipe`），**不再固定写 test-extra.py**：
-        # 所有 untested 候选挤进同一个文件，第二个候选就会撞上
-        # 「目标文件有未提交改动」这条落地闸门，而且 `grep` 会被上一个
-        # 候选留下的内容误判为通过。
         tf = str(item.get("test_file") or "test-extra.py")
         return [
-            # ① 便宜的前置检查：至少写出了东西，且引用的是真函数名
             f"grep -q '{fn}' tests/{tf}",
-            # ② 真正跑一遍。**这才是判据。**
-            #
-            # 原来只有 ①。`grep -q '<函数名>'` 是个**恒真式**级别的检查：
-            # 把函数名写在注释里也能过。实测后果（2026-11-02 02:34）：
-            # 实现者按"验收标准"自己补了一条 `pytest -q tests/test-extra.py`，
-            # 而仓库里根本没有 pytest 约定，测试自己 import 失败 →
-            # 审计驳回 → 这一轮白跑。判据必须和仓库惯例一致：
-            # 这里的测试都是 `python3 tests/test-x.py`，失败时 sys.exit(1)。
             f"python3 tests/{tf}",
         ]
     return []
@@ -538,13 +495,6 @@ def main() -> int:
         print(json.dumps(items, ensure_ascii=False, indent=2))
         return 0
     if not a.write:
-        # 默认**不落盘**。backlog 是一个没有消费者的持久化队列：
-        # 实测 2026-10-30 20:51:30 写入 5 条，到 2026-11-01 21:00（48 小时）零推进，
-        # 而 `~/topics/*/queue/` 全空、没有任何 service 跑 `--promote`。
-        # 「想了一堆然后堆积不动」就是它。
-        #
-        # 规则结果应该**当轮消费**（进 `idle.explore_report()` 的候选），
-        # 而不是排队等一个不存在的消费者。真要留档，用 `--write` 显式写。
         print(f"找到 {len(items)} 条（默认不写 backlog，需要留档加 --write）")
         for it in items:
             mark = "" if it.get("actionable") else "  [无判据，不可落地]"

@@ -20,16 +20,10 @@ if hasattr(sys.stdout, "reconfigure"):
 
 _HERE = Path(__file__).resolve().parent
 _SRC = _HERE.parent / "src"
-# ⚠ 先移除再置顶（与 lint.py 同一教训）：.pth 已把主仓 src 追加在末尾时，
-# "已在就跳过"的守卫会放弃置顶，主仓排在 worktree editable 之后被劫持
-# （2026-11-16 实锤）。
 if str(_SRC) in sys.path:
     sys.path.remove(str(_SRC))
 sys.path.insert(0, str(_SRC))
 
-# 通配转发：核心在 ops 层继续长出新检查（如 stale_source_docs）时，
-# 旧导入方自动跟上——显式清单式转发会在每次核心加函数时漏一个
-# （2026-11-16 实锤：hygiene 调 docscheck.stale_source_docs 被 AttributeError 绊倒）。
 from agent_stack.ops import docscheck as _core  # noqa: E402
 from agent_stack.ports import exec as _PEXEC  # noqa: E402  唯一执行实现
 from agent_stack.ops.docscheck import *  # noqa: E402,F401,F403  转发旧名
@@ -58,8 +52,6 @@ def _measured_counts(stack: Path) -> dict[str, int]:
     return {"tracked": tracked, "unit": unit, "lint": lint_files}
 
 
-#: 文档计数权威标记（只核这三处"当前口径"，历史流水账数字不核）：
-#: (文件, 正则, 实测键, 名称)。标记缺失即红——删标记不能绕过计数闸。
 _COUNT_MARKERS = (
     ("docs/PUBLICATION_MANIFEST.md",
      r"当前跟踪文件总数：\*\*(\d+)\*\*", "tracked", "跟踪文件总数"),
@@ -101,8 +93,6 @@ def main(argv: list[str]) -> int:
 
 
 def __getattr__(name: str):
-    # STACK/HOME 在核心是模块 __getattr__ 动态路径，import * 转发不到；
-    # 壳层同样动态转发，不在 import 时冻结一份。
     return getattr(_core, name)
 
 if __name__ == "__main__":

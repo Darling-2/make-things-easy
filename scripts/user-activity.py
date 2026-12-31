@@ -117,7 +117,6 @@ def cli_agents(ttl: int = DEFAULT_TTL) -> list[str]:
             cmdline = _read(f"/proc/{pid}/cmdline").replace(b"\x00", b" ")
             if b"hermes" not in cmdline or b" -z " not in cmdline:
                 continue
-            # 后台起的会话都会带 AGENT_STACK_SELF；没有的才是人敲的
             if SELF_ENV in _read(f"/proc/{pid}/environ"):
                 continue
             started = os.stat(f"/proc/{pid}").st_mtime

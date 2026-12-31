@@ -62,7 +62,7 @@ from .review import VERDICTS, Defect, ReviewRound, Verdict
 from .task import Target, Task
 from .topic import Topic, TopicTag
 from .workstream import Workstream, WorkstreamResult
-# epic 数据类已随 epic 退役（2026-11-19，Git 历史可查）。
+# epic 数据类已随 epic 退役。
 
 ALL = (
     # v2 原有（顺序保持不变：`tests/test-contracts.py` 遍历它做往返测试）

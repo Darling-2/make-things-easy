@@ -60,6 +60,10 @@
 | 执行壳 / 壳内 agent 与 API | `agents/shell.py`、`agents/drivers/`、`config/agents.example.json` |
 | 控制台 / 桌面工作台 | `apps/console.py` + `dashboard/console.html`（`scripts/agent-dashboard.py` :9200）；`desktop/`（`scripts/smoke.mjs`） |
 | 模型选模 / 额度 / 计量 | `gateways/model/policy.py`、`rateplan.py`、`usage.py` |
+| 同错成闸 / 闸门候选（人工审批） | `flow/gate_candidates.py`、`flow/lessons.py`、`scripts/flow.py gates` |
+| 决策账本（show-me-your-work） | `flow/decision_journal.py`、`scripts/flow.py decisions` |
+| 项目级验证技能（小 CLI + Feature Map） | `flow/verify_skill.py`、`scripts/flow.py verify-skill`、`skills/verified-work/` |
+| Arena / Best-of-N 执行期选择 | `flow/arena.py`；`AGENTS_STACK_ARENA_K=2..5`（默认关，仅 executor 且有非空洞验证命令时生效）；`AGENTS_STACK_ARENA_JUDGE=1` 开匿名盲测裁判 |
 | 当前测试清单 / 验证边界 | `docs/TESTING-INVENTORY.md`、[docs/ARCHITECTURE_ZH.md](docs/ARCHITECTURE_ZH.md) §14.1 |
 
 ## 5. 现役 vs 历史（最容易误判的地方）
@@ -90,7 +94,7 @@
 
 ```bash
 python3 tests/run-local.py            # 全量本地回归（汇总行给出 通过/失败/跳过）
-python3 scripts/lint.py               # 语法/未定义名/吞异常（标准库实现）
+python3 scripts/lint.py               # 语法/未定义名/吞异常 + 注释债棘轮（普通注释只许降；基线 config/comment-baseline.json）
 python3 scripts/docscheck.py          # 文档↔CLI 一致 + 路径存在 + 版本/计数单一事实源
 python3 scripts/privacy-scan.py       # 发布卫生：密钥/个人信息/敏感文件名（Git 跟踪文件，0 命中=过）
 python3 scripts/arch-map.py --check   # 分层方向/角色覆盖/入口存在（0 项失败=过）

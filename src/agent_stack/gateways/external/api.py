@@ -37,11 +37,6 @@ from agent_stack.contracts import Origin, TopicPhase, WorkstreamState
 from agent_stack.ports import process as PPROC
 from agent_stack.store.topic import TopicStore, resolve_topic_name
 
-#: 外部 HTTP API（scripts/agent-gateway.py）响应信封的 schema 版本（B8）。
-#: 单一事实源：网关 `_send` 统一在 JSON 响应 dict 上盖 `schema_version`；
-#: 任何路由响应字段的增删/改名都必须 bump 这一版，并同步刷新
-#: `tests/fixtures/external_api_schema.json` 快照——`tests/unit/test_agent_gateway.py`
-#: 的「外部 API schema 快照」断言会对比实际响应形状，漂移即红。
 SCHEMA_VERSION = 1
 
 
@@ -100,7 +95,6 @@ def _inflight_row(store: TopicStore, t) -> dict | None:
     return row
 
 
-# ── 读 ──────────────────────────────────────────────────────
 def status(store: TopicStore | None = None) -> dict:
     """系统总览。**每个字段都能被断言**，不放"看起来还行"这种话。"""
     store = store or TopicStore()
@@ -112,10 +106,6 @@ def status(store: TopicStore | None = None) -> dict:
 
     inflight = []
     for t in topics:
-        # v6.5.3：隔离/legacy 不是"在飞"——它们是事后归档与历史导入，
-        # 摆在第一屏的 Active themes 里只会让人误会"还有事在跑"
-        # （实测：被隔离的伪 epic m1/m2/m3 与 canary 长期挂在第一屏）。
-        # 它们仍然完整可见：04 全部主题（隔离徽章）与项目树。
         if t.phase in (TopicPhase.CLOSED.value, TopicPhase.FAILED.value,
                        TopicPhase.QUARANTINED.value, TopicPhase.LEGACY.value):
             continue
@@ -131,8 +121,6 @@ def status(store: TopicStore | None = None) -> dict:
         "health": health(),
         "queues": queues(),
         "deliveries": OUTBOX.stats(),
-        # 外部会话先看这里再决定要不要提交：left=0 时它会被拒，
-        # 让它提前看见用量比让它撞一次错误诚实。
         "external": external_gate(store),
         "how_to": _HOWTO,
     }
@@ -164,17 +152,6 @@ def health() -> dict:
     return out
 
 
-# 统一服务层探针（依赖倒置）。
-#
-# 分层锁（scripts/arch-map.py、tests/test-architecture.py）规定
-# gateways(rank2) 不得静态 import ops(rank4)，函数内延迟 `from ...ops import
-# services` 也会被 AST 抓到。因此这里不直接依赖 ops.services，而是：
-#   1. 上层装配（apps/console、入口）可通过 set_failed_units_provider 注入；
-#   2. 未注入时用 importlib 做**可选运行时定位**——ops 层不存在/后端不可用
-#      时返回 None，不直连 systemctl，也不伪造空列表。
-# 长期更干净的做法是 S3a 把只读服务探针下沉到 ports（rank0），或为该边补
-# 带理由的分层例外（需同时改 arch-map.py 与 test-architecture.py，超出 S3b
-# 文件范围）。
 _failed_units_provider = None
 
 
@@ -344,20 +321,14 @@ def workstreams(name: str, store: TopicStore | None = None) -> dict:
         } for w in ws],
     }
     if engine == "quad_step_v1" and str(t.root_topic_id or "").strip():
-        # Quad Topic 没有工作流行：把真实 Unit 树一并给出，外部不必再猜。
         out.update(tree(name, store=store))
     return out
 
 
 def handoff(task_id: str, *, seq: int = 0) -> dict:
-    # 读已存的交接包走 store 层，不 import agents——gateways 在 agents 之下，
-    # 向上依赖会让"只想读一个文件"的外部工具把整个 agent 执行栈拖进来。
     from agent_stack.store import handoff as HF
     pkg = HF.load(task_id, seq)
     if pkg is None:
-        # 指定了 seq 却没有那一份：说清是"这一号不存在"，不是"这个任务没交接过"。
-        # （store 层原来会兜到"最新的一份"，于是外部拿到的是**另一个 seq** 的
-        # 未完成/下一步，看起来却像它要的那一份。）
         return {"ok": False,
                 "error": (f"{task_id} 没有第 {seq} 号交接包" if seq
                           else f"没有 {task_id} 的交接包")}
@@ -365,7 +336,6 @@ def handoff(task_id: str, *, seq: int = 0) -> dict:
             "markdown": pkg.render()}
 
 
-# ── 写（唯一入口，受闸门与配额约束）───────────────────────────
 @dataclass
 class SubmitResult:
     ok: bool = False
@@ -463,9 +433,6 @@ def submit(goal: str, *, submitted_by: str = "external-hermes",
     cfg = LIM.overlay_external()
     per_day = cfg["submit_per_day"]
     used = used_today(store)
-    # 幂等重提既不占额度，也不该被额度拦住。优先按 request_id 查首次关联；
-    # 没有 request_id 的旧调用才退回“同名 Topic 已存在”的兼容判断。
-    # 否则每日额度用尽后，已受理请求的网络重试仍会被挡在创建之前。
     from agent_stack.store import external_requests as REQ
     prior = REQ.find(store, request_id)
     if prior:
@@ -481,8 +448,6 @@ def submit(goal: str, *, submitted_by: str = "external-hermes",
                                    f"明天 0 点恢复；要放开就在限额面板调"
                                    f"「外部每天可新建 topic 数」（0 = 不限量）"))
     def _atomic_quota() -> str:
-        # 在 REQ.locked 内执行：所有外部首次创建共享同一把索引锁，因而
-        # “重新计数 → 判断 → create”不存在并发 TOCTOU。
         if per_day <= 0:
             return ""
         current = used_today(store)
@@ -504,8 +469,6 @@ def submit(goal: str, *, submitted_by: str = "external-hermes",
         return SubmitResult(ok=False, error=f"{type(exc).__name__}: {exc}")
     used_now = used + 1 if r.created else used
     left = None if per_day <= 0 else max(0, per_day - used_now)
-    # 注意：网关层不反向依赖 flow。终态同名 Topic 的立即收口由应用层
-    # `flow.delivery_dispatch.submit_external` 编排，避免破坏分层锁。
     return SubmitResult(ok=True, topic=r.topic.name, created=r.created,
                         used=used_now, per_day=per_day, left=left)
 

@@ -80,9 +80,6 @@ from datetime import datetime
 from pathlib import Path
 
 _SELF = Path(__file__).resolve()
-# 与 eval_scripted.py/lint.py 同款 sys.path 手术（先移除再置顶）：site-packages
-# 的 .pth 会把主仓 src 追加在 sys.path 末尾，worktree 的 editable 安装指向
-# 的路径按字母序更靠前——"已在就跳过"会让本仓 src 被劫持（2026-11-16 实锤）。
 _SRC = _SELF.parents[1] / "src"
 if str(_SRC) in sys.path:
     sys.path.remove(str(_SRC))
@@ -122,7 +119,6 @@ SYSTEM_PROMPT = (
     "（需要多步用 && 连接）；除 Thought/Action/Final 行外不要输出任何内容。")
 
 
-# ── 小助手 ────────────────────────────────────────────────────
 
 from paper_common import sha256_file as _sha256_file  # 共享助手（paper_common，lint dup 闸）
 
@@ -148,7 +144,6 @@ def append_row(out: str, row: dict) -> None:
         f.write(json.dumps(row, ensure_ascii=False, sort_keys=True) + "\n")
 
 
-# ── 环境隔离（eval_paper.run_env 同族，S0R 简化版）───────────
 
 def stage_config(repo_root: Path, cfg_dir: Path, *, offline: bool) -> None:
     """仓库 config/*.json → run 专属 staged 副本（供给池共享 = 控制变量）。
@@ -273,7 +268,6 @@ def run_env(tmp: Path, *, executor: str, repo_root: Path):
         wiring.install("prod")
 
 
-# ── 计量（调用账本窗口；预算帽与收割同一读数）────────────────
 
 def usage_since(home: Path, t0: float) -> dict:
     """[t0,∞) 窗口、agent=react_baseline 的调用账聚合。
@@ -305,7 +299,6 @@ def usage_since(home: Path, t0: float) -> dict:
     return agg
 
 
-# ── ReAct 循环本体 ────────────────────────────────────────────
 
 def _llm(prompt: str) -> str:
     """现役门面入口（署名 agent="react_baseline"——llm_shim 署名闸）。
@@ -530,8 +523,6 @@ def run_react(task: dict, *, k: int = 1, budget_tokens: int | None = None,
         outcome = _react_outcome(stop, verify_ok)
         u = usage_since(home, t0)
         row = {
-            # run_id 时间戳带微秒：eval_paper 每 run 一个子进程天然错开，
-            # S0R 进程内连跑没有这个间隔——同秒内两个 run 不许撞 id。
             "run_id": f"{task_id}-{ARM}-{int(k):02d}-"
                       f"{datetime.now().strftime('%Y%m%dT%H%M%S%f')}",
             "task": task_id,
@@ -565,7 +556,6 @@ def run_react(task: dict, *, k: int = 1, budget_tokens: int | None = None,
     return row
 
 
-# ── CLI ───────────────────────────────────────────────────────
 
 def cmd_run(a) -> int:
     tasks = load_tasks(a.task)

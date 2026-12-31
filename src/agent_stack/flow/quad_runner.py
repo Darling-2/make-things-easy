@@ -300,7 +300,7 @@ def _route_scout(ctx: QuadContext, u: QuadUnit, role: str, task: dict,
 def _run_shared_task(ctx: QuadContext, u: QuadUnit, role: str, task: dict,
                      base_ref: str, feedback_root: Path, wt: Path,
                      verify_timeout_s: int = 120, *, isolated: bool = False,
-                     branch: str = "") -> dict:
+                     branch: str = "", arena_note: str = "") -> dict:
     """在项目工作区（或隔离 task worktree）里跑一个 task：会话 → 验收 → 提交。
 
     write_set 已降级为软分工建议：提交记录任务真实改动清单，不再因“写集外
@@ -316,6 +316,9 @@ def _run_shared_task(ctx: QuadContext, u: QuadUnit, role: str, task: dict,
     feedback_text = _route_scout(ctx, u, role, task, feedback_text, wt)
     current = ctx.store.load(u.unit_id)
     prompt = _task_prompt(ctx, current, role, task, feedback_text)
+    if arena_note:
+        prompt = (prompt + "\n\n## Arena 候选策略（只影响做法，不改验收）\n"
+                  + str(arena_note))
     from agent_stack.flow import prompt_pack as PP
     pack_dir = _node_dir(ctx, current.unit_id) / "prompts" / PP.safe_name(
         f"task-{task.get('id') or role}")
@@ -569,11 +572,176 @@ def _preserve_dead_attempt(ctx: QuadContext, u: QuadUnit, task: dict,
         return None
 
 
+def _arena_prepare_candidates(ctx: QuadContext, u: QuadUnit, wt: Path,
+                              tid: str, k: int, task: dict) -> tuple[str, list]:
+    """读项目 HEAD 并建 k 个隔离候选树；失败清理已建树后 re-raise。"""
+    from agent_stack.flow import workspace as WS
+    created: list[dict] = []
+    try:
+        head = GITCMD.run(["rev-parse", "HEAD"], cwd=str(wt),
+                          capture_output=True, text=True)
+        if head.returncode != 0:
+            raise QuadInfra(f"{tid}: arena 无法读取项目工作区 HEAD")
+        base_ref = (head.stdout or "").strip()
+        for i in range(k):
+            label = f"c{i + 1}"
+            tcopy = dict(task)
+            tcopy["id"] = f"{tid}-{label}"
+            tree, branch = WS.make_isolated_tree(
+                wt, ctx.topic, u.unit_id, f"{tid}-{label}")
+            created.append({"label": label, "tree": tree, "branch": branch,
+                            "task": tcopy})
+        return base_ref, created
+    except Exception:
+        for item in created:
+            WS.remove_isolated_tree(wt, item["tree"], item["branch"])
+        raise
+
+
+def _arena_run_candidates(ctx: QuadContext, u: QuadUnit, role: str,
+                          base_ref: str, feedback_root: Path, created: list,
+                          verify_timeout_s: float, lens_list: list) -> list[dict]:
+    """并行跑 k 个候选（隔离树 + 各自 lens），返回候选行（结果/错误/摘要）。"""
+    from concurrent.futures import ThreadPoolExecutor
+    from agent_stack.runtime import capacity as CAP
+
+    def _one(item: dict):
+        try:
+            with CAP.priority_scope(CAP.PRIORITY_TASK):
+                res = _run_shared_task(
+                    ctx, u, role, item["task"], base_ref, feedback_root,
+                    item["tree"], verify_timeout_s=verify_timeout_s,
+                    isolated=True, branch=item["branch"],
+                    arena_note=lens_list[int(item["label"][1:]) - 1])
+            return item, res, ""
+        except Exception as exc:  # noqa: BLE001  # noqa: swallow（单候选失败进选择记录，不炸整组）
+            return item, None, f"{type(exc).__name__}: {exc}"[:240]
+
+    with ThreadPoolExecutor(max_workers=max(1, min(len(created), 4))) as pool:
+        outcomes = list(pool.map(_one, created))
+    return [{
+        "label": item["label"],
+        "verify_ok": bool(res and res.get("verify_ok")),
+        "changed_files": list((res or {}).get("changed_files") or []),
+        "model": str((res or {}).get("model") or ""),
+        "summary": str((res or {}).get("output") or "")[:600],
+        "error": err, "result": res, "item": item}
+        for item, res, err in outcomes]
+
+
+def _arena_judge_fn(ctx: QuadContext, u: QuadUnit, task: dict, candidates: list):
+    """可选盲测裁判：开关开且幸存 ≥2 才返回闭包（只喂匿名视图）。"""
+    from agent_stack.flow import arena as AR
+    if not AR.judge_enabled():
+        return None
+    if sum(1 for c in candidates if c["verify_ok"]) < 2:
+        return None
+
+    def judge_fn(view):
+        prompt = AR.build_judge_prompt(
+            view, goal=str(task.get("goal") or getattr(u, "goal", "") or ""))
+        res = _call_llm(ctx, u, prompt, kind="review",
+                        agent="arena_judge", max_tokens=200)
+        if isinstance(res, dict):
+            return str(res.get("display") or "")
+        from agent_stack.core.jsonx import extract_json
+        return str((extract_json(str(res)) or {}).get("display") or "")
+
+    return judge_fn
+
+
+def _arena_candidate_rows(candidates: list) -> list[dict]:
+    """账本里的候选简要行（label/verify_ok/改动数/模型/错误）。"""
+    return [{"label": c["label"], "verify_ok": c["verify_ok"],
+             "changed_files": len(c["changed_files"]),
+             "model": c["model"], "error": c["error"]}
+            for c in candidates]
+
+
+def _arena_record(ctx: QuadContext, u: QuadUnit, tid: str, k: int,
+                  sel: dict, candidates: list) -> None:
+    """落 arena-<task>.json 并写 unit.arena.scored 事件。"""
+    from agent_stack.flow import arena as AR
+    node = _node_dir(ctx, u.unit_id)
+    safe = "".join(ch if ch.isalnum() or ch in "._-" else "_" for ch in tid)
+    _write_json(node / f"arena-{safe}.json", {
+        "schema": AR.SCHEMA, "task_id": tid, "k": k,
+        "selected": sel.get("winner_label") or "",
+        "survivors": sel.get("survivors") or [],
+        "rejected": sel.get("rejected") or [],
+        "blind_order": sel.get("blind_order") or [],
+        "judge_used": bool(sel.get("judge_used")),
+        "candidates": _arena_candidate_rows(candidates)})
+    ctx.store.append_event(u.unit_id, {
+        "event": "unit.arena.scored", "task_id": tid, "k": k,
+        "selected": sel.get("winner_label") or "",
+        "survivors": len(sel.get("survivors") or []),
+        "rejected": len(sel.get("rejected") or []),
+        "judge_used": bool(sel.get("judge_used"))})
+
+
+def _arena_cleanup_candidates(wt: Path, created: list, keep_label: str) -> None:
+    """清理隔离树：保留 label==keep_label 的候选，其余全删（空串=全删）。"""
+    from agent_stack.flow import workspace as WS
+    for item in created:
+        if item["label"] != keep_label:
+            WS.remove_isolated_tree(wt, item["tree"], item["branch"])
+
+
+def _arena_fail_result(tid: str, wt: Path, base_ref: str, k: int,
+                       candidates: list) -> dict:
+    """全候选失败的结果：不硬选，保留失败明细。"""
+    detail = "; ".join(
+        f"{c['label']}:{c['error'] or 'verify_failed'}" for c in candidates)
+    return {"task_id": tid, "cwd": str(wt), "base_ref": base_ref,
+            "output": "", "model": next(
+                (c["model"] for c in candidates if c["model"]), ""),
+            "verify_ok": False,
+            "verify": f"arena {k} 候选全失败：{detail}"[:1000],
+            "committed": False, "merged": False, "isolated": False,
+            "changed_files": []}
+
+
+def _run_arena_phase_task(ctx: QuadContext, u: QuadUnit, role: str,
+                          task: dict, wt: Path, feedback_root: Path,
+                          verify_timeout_s: float, k: int) -> dict:
+    """同 task 跑 k 个隔离候选 → 可执行验证过滤/选择 → 只返回胜者或失败。"""
+    from agent_stack.flow import arena as AR
+    tid = str(task.get("id") or "task")
+    lens_list = AR.lenses(k)
+    base_ref, created = _arena_prepare_candidates(ctx, u, wt, tid, k, task)
+    candidates = _arena_run_candidates(ctx, u, role, base_ref, feedback_root,
+                                       created, verify_timeout_s, lens_list)
+    seed = f"{ctx.topic}:{u.unit_id}:{tid}:{getattr(u, 'epoch', 0)}"
+    judge_fn = _arena_judge_fn(ctx, u, task, candidates)
+    sel = AR.select(candidates, judge=judge_fn, seed=seed)
+    _arena_record(ctx, u, tid, k, sel, candidates)
+    winner_label = str(sel.get("winner_label") or "")
+    winner = next((c for c in candidates
+                   if c["label"] == winner_label and c.get("result")), None)
+    if winner is None:
+        _arena_cleanup_candidates(wt, created, "")
+        return _arena_fail_result(tid, wt, base_ref, k, candidates)
+    _arena_cleanup_candidates(wt, created, winner_label)
+    res = dict(winner["result"] or {})
+    res["task_id"] = tid
+    res["arena"] = {"label": winner_label, "k": k,
+                    "survivors": sel.get("survivors") or [],
+                    "rejected": sel.get("rejected") or []}
+    return res
+
+
 def _run_phase_task(ctx: QuadContext, u: QuadUnit, role: str, task: dict,
                     wt: Path, feedback_root: Path, verify_timeout_s: float,
                     isolate_wave: bool):
     from agent_stack.flow import workspace as WS
     from agent_stack.runtime import capacity as CAP
+    if role == "executor":
+        from agent_stack.flow import arena as AR
+        k = AR.requested_k(task, role)
+        if k > 1:
+            return _run_arena_phase_task(ctx, u, role, task, wt,
+                                         feedback_root, verify_timeout_s, k)
     if isolate_wave:
         try:
             task_wt, branch = WS.make_isolated_tree(

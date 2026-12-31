@@ -192,8 +192,6 @@ def _record_rebuttals(ctx: QuadContext, u: QuadUnit, task: dict,
         feedback_obj = None
     known = FR.known_defect_ids(feedback_text, feedback_obj)
     records = FR.validate_rebuttals(entries, known, errors)
-    # 待复核申辩持久化到 node/rebuttals.json：下一轮 checker 材料
-    # 结构化注入并逐条裁决（以前只落事件，checker 无从消费）。
     _new_pending = _new_pending_from_records(records, task, feedback_obj)
     if _new_pending:
         _merge_pending_rebuttals(ctx, u.unit_id, _new_pending)

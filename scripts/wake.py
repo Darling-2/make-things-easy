@@ -58,9 +58,6 @@ def wake(reason: str = "") -> bool:
         ensure()
         fd = os.open(str(FIFO), os.O_WRONLY | os.O_NONBLOCK)
     except OSError as exc:
-        # ENXIO = 没有读者（推进器在忙或没起）。**不是错误**，但也不该
-        # 报告"已唤醒"——那会让调用方以为有人听见了。实测第一次就踩到：
-        # 命令行打印"已唤醒"，其实一个读者都没有。
         return exc.errno != errno.ENXIO
     try:
         os.write(fd, (str(reason or "wake")[:120] + "\n").encode("utf-8", "replace"))

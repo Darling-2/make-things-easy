@@ -8,7 +8,6 @@ from __future__ import annotations
 from agent_stack.apps.swarm.views_common import json, os, Path
 
 
-# ── 依赖/版本面（Orca / Hermes / Agents SDK / OTel / tokenizer）────
 
 _DEPENDENCIES_SOURCE = ("swarm_doctor dependency_states/switch_states"
                         "（find_spec/which/发行元数据，不 import 包本体）")
@@ -20,7 +19,6 @@ def _dep_warn(warnings: list[dict], code: str, message: str) -> None:
 
 def _dep_orca_item(deps: dict, warnings: list[dict],
                    probe_orca_version: bool) -> dict:
-    # Orca CLI：命令在场与版本 pin 是两件事，未探测不冒充 match。
     dep = deps.get("orca_cli") or {}
     ver = dep.get("version") if isinstance(dep.get("version"), dict) \
         else {}
@@ -69,8 +67,6 @@ def _dep_orca_item(deps: dict, warnings: list[dict],
 
 def _dep_hermes_item(deps: dict, warnings: list[dict],
                      probe_orca_version: bool) -> dict:
-    # Hermes CLI（第五十一批）：默认执行引擎，缺失是真故障；
-    # engine=command 时非当前引擎，缺失只明说不警告。
     dep = deps.get("hermes_cli")
     if not isinstance(dep, dict):
         _dep_warn(warnings, "hermes_row_missing",
@@ -139,7 +135,6 @@ def _dep_hermes_item(deps: dict, warnings: list[dict],
 
 
 def _dep_agents_sdk_item(deps: dict, warnings: list[dict]) -> dict:
-    # Agents SDK：发行版本可读，形状面未 import 恒未知。
     dep = deps.get("agents_sdk") or {}
     available = dep.get("available") is True
     if available and not dep.get("version"):
@@ -194,8 +189,6 @@ def _otel_distributions(dep: dict) -> dict:
 
 def _dep_otel_item(deps: dict, switches: dict,
                    warnings: list[dict]) -> dict:
-    # OTel：命名空间在场不等于 sdk/exporter 管线齐备，partial 明说；
-    # endpoint 只报是否配置，值可能带凭据永不进投影。
     dep = deps.get("otel_sdk") or {}
     shape = str(dep.get("shape_status") or "unknown")
     trace_configured = bool(
@@ -239,8 +232,6 @@ def _dep_otel_item(deps: dict, switches: dict,
 
 def _dep_tiktoken_item(deps: dict, switches: dict, env: dict,
                        warnings: list[dict]) -> dict:
-    # tokenizer：字符口径是完整可用态，包缺失只在显式 tiktoken
-    # 模式下才是降级；编码数据未 import 不探测，真计数时留痕。
     dep = deps.get("tiktoken") or {}
     available = dep.get("available") is True
     raw_mode = str((switches.get("tokenizer") or {}).get("raw")
@@ -334,7 +325,6 @@ def dependencies_view(env: dict | None = None, *,
         "error": "", "source": _DEPENDENCIES_SOURCE,
     }
 
-# ── gateway/magpie 配置面（providers/agents/life 互核）──────────────
 
 _GATEWAY_SOURCE = ("swarm_doctor gateway_states（只读配置互核，"
                    "不联网不探活）")
@@ -545,7 +535,6 @@ def gateway_view(env: dict | None = None, *,
         "source": _GATEWAY_SOURCE,
     }
 
-# ── 审计账本面（human-actions.jsonl）────────────────────────────────
 
 _AUDIT_SOURCE = "human-actions.jsonl 审计账本（flow.human_actions）"
 
@@ -671,7 +660,6 @@ def audit_ledger(*, life: Path | None = None, recent: int = 10,
         "error": "", "source": _AUDIT_SOURCE,
     }
 
-# ── session 历史库面（session_items.db）─────────────────────────────
 
 _SESSION_SOURCE = ("session_items 库（store.session_items，"
                    "doctor session_states 只读口径）")

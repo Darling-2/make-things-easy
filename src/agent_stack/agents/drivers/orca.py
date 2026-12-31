@@ -96,10 +96,8 @@ from agent_stack.agents.handoff_filter import (
 from agent_stack.runtime import shutdown as SHUTDOWN
 
 PROTOCOL = "agent-stack/orca@1"
-# 命令面核实依据：2026-12-22 版官方编排文档。不是发布版本号，
-# 不冒充 pin；pin 由部署方实测后经 opts/env 声明（见模块头）。
+# 命令面核实依据，版官方编排文档。不是发布版本号，不冒充 pin；pin 由部署方实测后经 opts/env 声明（见模块头）。
 VERIFIED_COMMAND_SURFACE = "2026-12-22"
-#: 2026-12-26 真机联调核实版本（macOS /Applications/Orca.app 1.4.321）：
 #: status --json（多行 pretty JSON，result.runtime.reachable 判活）、
 #: run-create / task-create --run / task-list --run / dispatch-show（未派发
 #: 时 result.dispatch=null）/ check --run --peek 均实测通过；编排写命令需要
@@ -454,7 +452,6 @@ class OrcaDriver:
                     timeout_s=self.command_timeout_s, cwd=cwd)
         return dict(self._version_state)
 
-    # ── 子进程原语 ────────────────────────────────────────────────
     def _call(self, args: list[str], cwd, timeout_s: float) -> tuple[int, dict, str]:
         """跑一条 Orca 命令，返回 (rc, 解析后的 JSON dict, 错误说明)。
 
@@ -546,7 +543,6 @@ class OrcaDriver:
                          elapsed=round(time.time() - started, 1),
                          meta={"protocol": PROTOCOL, **meta})
 
-    # ── 主流程 ────────────────────────────────────────────────────
     def _start_run_task(self, started: float, req: RunRequest, title: str,
                         meta: dict, budget):
         """建 Run + Task；成功返回 (run_id, task_id)，失败返回 RunResult。"""
@@ -643,9 +639,7 @@ class OrcaDriver:
             "body": _msg_field(msg, "body")[:500],
             "task_id": mtid,
             "dispatch_id": _msg_field(msg, "dispatchId", "dispatch_id"),
-            # 回推定位字段（第十批）：escalation 的
-            # approval payload 可能嵌在 payload 里，
-            # _find_id 容忍形状漂移；缺失留空，
+            # 回推定位字段：escalation 的approval payload 可能嵌在 payload 里，_find_id 容忍形状漂移；缺失留空，
             # gate 回推时记 unsupported 不猜。
             "approval_id": _find_id(msg, "approvalId", "approval_id"),
             "allowed_actions": _allowed_actions(msg),
@@ -768,7 +762,6 @@ class OrcaDriver:
         return self._poll_inbox(started, req, run_id, task_id, dispatch_id,
                                 meta, deadline, timeout, budget)
 
-    # ── 只读查询（第二十三批，命令面核实见模块 docstring）──────
     def list_tasks(self, cwd=None, run_id: str = "") -> list[dict]:
         return _list_tasks(self, cwd, run_id)
 

@@ -66,8 +66,7 @@ CEILING = 16
 MEM_RESERVE_MB = 300
 # 系统设计内存上限（MB）：这台系统最多愿意占多少内存，与设备大小无关。
 DESIGN_BUDGET_MB = 4096
-# 离线回归的确定性夹具：AGENT_STACK_TEST=1 且没有实测样本时用它，
-# 只影响测试，不进入生产准入。生产只用 admission 的真实峰值。
+# 生产只用 admission 的真实峰值。
 TEST_FIXTURE_SESSION_MB = 320
 # 硬件比设计上限更紧时，系统最多拿“可用内存 - 保留线”的这一比例。
 HW_HEADROOM_RATIO = 0.75
@@ -109,8 +108,6 @@ def plan(avail_mb: int, cores: int, load1: float = 0.0,
                    f"不新开会话（会 OOM）")
 
     # **只看内存。** CPU 与负载不参与判定（理由见模块 docstring）。
-    # 它们仍然写进理由串——"当时机器多忙"是排障时想看的信息，
-    # 只是不该拿它来限流一个 95% 时间在等网络回包的进程。
     reason = (f"内存 {avail_mb}MB 高于保留线 {reserve_mb}MB——不按每会话"
               f"预估折算（利用率闸口径），上限=保险丝 {ceiling}"
               f"（CPU {max(1, int(cores))} 核负载 {load1:.2f}，仅记录不限流）")
@@ -122,7 +119,6 @@ def describe(n: int, reason: str) -> str:
     return f"并发上限 {n}：{reason}"
 
 
-# ── 运行期动态并发（2026-11-13 用户口径）────────────────────
 # "不要预估系统性能来判断任何限制，性能比你预期高的多，因为是调 API 的
 # agent。内存保留 300M，CPU 占用率低于 90% 就没有任何限制；达到限制时，
 # 保持上一时刻数量（维持在高占用，靠近限制的边缘）。"
@@ -634,13 +630,7 @@ def system_slots(requested: int, *, cpu: float | None = None,
     `cap` 只给测试/调用方显式指定槽总量用；生产不传，走两层上限。
     """
     requested = max(0, int(requested or 0))
-    # 离线回归确定性夹具：AGENT_STACK_TEST=1 时宿主压力不进判定——
-    # MemAvailable/CPU/session_cost 已有夹具，PSI、API 饱和、进程内
-    # 活跃会话数此前漏在夹具外：宿主高压（并行批次打满 CPU、供给
-    # 冷却）时 wave=0，eval_paper Q1 fake 根停 INIT 烧满步数、既有
-    # capacity 单测也随宿主 PSI 随机红（cpu some=77 实测）。
-    # PSI/API 按函数身份区分：未被 patch = 宿主真实读数 → 钉死；
-    # 测试显式 patch 注入 → 走真实判定，边界测试不受夹具影响。
+    # PSI/API 按函数身份区分：未被 patch = 宿主真实读数 → 钉死；测试显式 patch 注入 → 走真实判定，边界测试不受夹具影响。
     # active 只在 ambient 调用（cpu/avail_mb/cap 全缺省）时钉 0。
     test_fixture = os.environ.get("AGENT_STACK_TEST") == "1"
     active = _resolve_active_sessions(active, cpu, avail_mb, cap, test_fixture)
@@ -711,7 +701,6 @@ def wave_target(requested: int, *, cpu: float | None = None,
     return system_slots(requested, cpu=cpu, avail_mb=avail_mb)
 
 
-# ── 全局会话槽（跨项目）─────────────────────────────────────
 # 多项目并行时，真正要保护的不是"项目数"，而是**同时活着的会话数**。
 # 每个 `session.run` 在起 hermes 前拿一个槽；槽位总量 = 设计上限与硬件
 # 额度的会话折算（见 session_budget）。抢槽顺序按优先级：

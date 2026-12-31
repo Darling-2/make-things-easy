@@ -48,20 +48,13 @@ if hasattr(sys.stdout, "reconfigure"):
 _ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(_ROOT / "src"))
 
-#: 分层秩的**唯一事实源**（2026-12-29 批F 收敛：此前 arch-map 7 层、
-#: test-architecture A4 旧表、A11 V3_RANK 三套并存且口径不一）。
-#: test-architecture 直接 import 本表，不再自带副本。数字小=更基础，
-#: 只许 import ≤ 自己的层；含函数内延迟 import（AST 全树扫描）。
 LAYER_RANK = {
     "contracts": 0, "ports": 0, "core": 0, "runtime": 0,
     "store": 1, "gateways": 2, "llm": 3, "ops": 4,
     "agents": 5, "flow": 6, "apps": 7,
 }
-#: 顶层单文件模块（src/agent_stack/*.py）的层归属：config/limits/dep_parser
-#: 是基础配置面（0），wiring 是组装根（7，只许被入口引用）。
 TOP_MODULE_RANK = {"config": 0, "limits": 0, "limits_schema": 0,
                    "dep_parser": 0, "wiring": 7}
-#: 具名分层例外（文件, 目标层）→ 理由：只许叶子工具级依赖，新增必须写理由。
 LAYER_EXCEPTIONS = {
     ("limits.py", "store"): "limits 落盘只用 store.jsonio.atomic_json 叶子工具；"
                             "runtime 反过来 import limits，秩上只能同为基础面",
@@ -91,8 +84,6 @@ def _imports(path: Path) -> set[str]:
                 if n.module:
                     mods = [".".join(base + n.module.split("."))]
                 else:
-                    # `from .. import flow`：层名在 names 里，必须展开，
-                    # 否则解析成裸 agent_stack 被跳过（分层闸盲区）。
                     mods = [".".join(base + [a.name]) for a in n.names
                             if a.name != "*"]
             elif n.module:
@@ -107,19 +98,14 @@ def _imports(path: Path) -> set[str]:
     return out
 
 
-#: swarm 隔离面：实现只在 apps/swarm/**；scripts 里只有这两个入口可引用。
 SWARM_SCRIPTS_ALLOWED = {"scripts/agent-dashboard.py", "scripts/swarm-doctor.py"}
 SWARM_SHIM_MODULES = {"agent_stack.apps.swarm_views",
                       "agent_stack.apps.swarm_doctor"}
-#: 已删除的 legacy 引擎模块（历史文件见 git log --diff-filter=D）：
-#: 从旧分支/旧文档复制回来的 import 必须红。
 RETIRED_LEGACY_MODULES = {
     "agent_stack.flow.unit_runner",
     "agent_stack.flow.decompose",
     "agent_stack.flow.microfix",
     "agent_stack.flow.turnaround",
-    # 2026-12-29 批F：无生产 import 证明后物理删除（impl_budget 已迁
-    # budget_envelope；final_review 保留）。复制回来即红。
     "agent_stack.flow.budget",
     "agent_stack.flow.assembly",
     "agent_stack.flow.delivery_gate",
@@ -198,7 +184,6 @@ def scan_isolation() -> list[dict]:
         in_swarm_pkg = rel.startswith("apps/swarm/")
         for mod in sorted(_imports_full(p)):
             if _is_swarm_module(mod):
-                # 包内互引、兼容壳、两个入口脚本可以；其余一律隔离
                 if in_swarm_pkg or rel in SWARM_SCRIPTS_ALLOWED \
                         or rel in {"apps/swarm_views.py", "apps/swarm_doctor.py"}:
                     continue
@@ -211,12 +196,7 @@ def scan_isolation() -> list[dict]:
     return bad
 
 
-#: 未用 import 棘轮基线（2026-12-30 结构收敛登记，quad_runner 家族
 #: 剪头后实测）：文件 -> 顶层未用别名数（noqa: F401 再导出块与
-#: __all__ 登记不计）。复制文件头拆分（quad 家族 9 文件 Jaccard
-#: 0.95、doctor/views/console 同病）使行数降了耦合没降；本闸冻结
-#: 存量只许降：新文件出现未用、存量超基线、基线高于实际（已剪
-#: 未登记）一律红。剪掉后同步调低/删条目。
 UNUSED_IMPORT_BASELINE = {
     "agents/drivers/desktop.py": 4,
     "agents/gui_backend.py": 2,
@@ -339,7 +319,6 @@ def scan_unused_imports(src_root: Path | None = None) -> list[dict]:
 def scan() -> dict:
     from agent_stack.apps import console as C
     data = C.architecture()
-    # 方向判定用真实 import 重新算一遍（console 的 edges 是计数，方向要单独判）
     bad: list[dict] = []
     for p in _src().rglob("*.py"):
         if "__pycache__" in p.parts:
@@ -387,11 +366,6 @@ def scan() -> dict:
     return data
 
 
-#: 顶层 import 循环白名单（精确集合，2026-12-30 结构收敛登记）：
-#: 两个薄门面包——__init__ 只 re-export、子模块回引父包取同级原语，
-#: 无部分初始化耦合。gateways/model 的真循环已拆 service 消掉；
-#: 新 SCC 一律红，扩白名单必须写理由。函数内延迟 import 不计
-#: （既定模式：monkeypatch 可见性/可选依赖，运行时才解析）。
 CYCLE_ALLOW = {
     frozenset({"agent_stack.ports", "agent_stack.ports.gitcmd",
                "agent_stack.ports.state"}):
@@ -532,13 +506,8 @@ def check(data: dict) -> list[str]:
         fails.append(f"未用 import：{v['file']} —— {v['why']}")
     for r in AgentRole:
         name = r.value
-        # scribe 的历史职责已并入 assembler（flow/roles.py 的可派表里没有它）：
-        # 只要求 roles/scribe.md 存档，不要求一个永远不会被实例化的模块。
         if name not in {"scribe"} and not (_src() / "agents" / f"{name}.py").exists():
-            # handoff 是会话派生逻辑，落在 agents/handoff.py；它不在 DISPATCHABLE 里
             fails.append(f"角色缺模块：agents/{name}.py")
-        # handoff 的 roles/handoff.md 是机制说明（它不是可派发岗位），
-        # 但同样必须存在：8 个枚举值一个都不能少文档。
         if not (_ROOT / "roles" / f"{name}.md").exists():
             fails.append(f"角色缺提示词：roles/{name}.md")
     for e in data.get("entrypoints") or []:

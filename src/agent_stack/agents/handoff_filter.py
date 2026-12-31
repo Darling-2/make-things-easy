@@ -47,9 +47,6 @@ __all__ = [
     "WorkerDoneLedger", "render_handoff", "filter_handoff",
 ]
 
-#: 一般交接的合法 outcome。worker_done 更严，只许 succeeded/failed：
-#: "干完了但结果差"也是 succeeded（问题写进 summary/risks），
-#: failed 只表示 worker 没能完成（无权限、环境坏等）。
 OUTCOMES = ("succeeded", "failed", "blocked", "cancelled", "in_progress")
 WORKER_DONE_OUTCOMES = ("succeeded", "failed")
 
@@ -93,7 +90,6 @@ class HandoffPayload:
     open_questions: tuple[str, ...] = ()
     assumptions: tuple[str, ...] = ()
     evidence_refs: tuple[str, ...] = ()
-    #: 历史对话 [{role, content}]，裁剪时只留最近 N 条。
     history: tuple[dict, ...] = field(default_factory=tuple)
 
     @classmethod
@@ -160,8 +156,6 @@ def validate_payload(payload: HandoffPayload) -> list[str]:
     if payload.outcome and payload.outcome not in OUTCOMES:
         errors.append(f"outcome 不合法：{payload.outcome!r}"
                       f"（合法值 {OUTCOMES}）")
-    # 双 ID 要么都给（完成信号）要么都不给（普通交接）；只给一个是
-    # 半成品信号，必须报错，不能当普通交接放行。
     has_task = bool(str(payload.task_id or "").strip())
     has_dispatch = bool(str(payload.dispatch_id or "").strip())
     if has_task or has_dispatch:
@@ -218,7 +212,6 @@ class FilterPolicy:
     budget_chars: int = 6000
     history_keep: int = 10
     strip_tool_results: bool = True
-    #: summary 单独上限；None = 只受总预算约束。
     summary_max_chars: int | None = None
 
 
@@ -232,8 +225,6 @@ class FilteredHandoff:
     truncated: tuple[str, ...] = ()
     original_chars: int = 0
     over_budget: bool = False
-    #: 本次裁剪的计量口径标记（core/token_count.counting_mode）：
-    #: chars / tiktoken:<编码> / chars(degraded: …)，降级不静默。
     counting_mode: str = "chars"
 
     @property
@@ -281,7 +272,6 @@ def _strip_tool_history(history, dropped: list[str]) -> tuple[dict, ...]:
 
 
 def _apply_history_policy(cur, policy, dropped: list[str]):
-    # 1) 历史只留最近 N 条 + 工具结果剥离（与预算无关的先行策略）。
     if len(cur.history) > policy.history_keep:
         n = len(cur.history) - policy.history_keep
         dropped.append(f"history 最早 {n} 条（只留最近 {policy.history_keep} 条）")
@@ -293,8 +283,6 @@ def _apply_history_policy(cur, policy, dropped: list[str]):
 
 
 def _cap_summary(cur, policy, truncated: list[str]):
-    # 2) summary 单独上限。字符口径走旧路径逐字节不变；真计数口径
-    # 按字符当量量、截断后连标记一起压回上限内。
     if (policy.summary_max_chars is None
             or TC.measure(cur.summary) <= policy.summary_max_chars):
         return cur
@@ -316,9 +304,6 @@ def _cap_summary(cur, policy, truncated: list[str]):
 
 
 def _trim_low_priority_fields(cur, policy, dropped: list[str], over):
-    # 3) 总预算：先逐条裁低优先级段，再截 summary，最后才裁 risks。
-    # risks 是父级整合决策的第一信息（限流/未验证边界），旧顺序
-    # 在 summary 还占着几千字时先把 risks 尾条裁掉，保真方向反了。
     for field_name in ("history", "evidence_refs", "assumptions",
                        "open_questions"):
         while over(cur) > 0 and getattr(cur, field_name):

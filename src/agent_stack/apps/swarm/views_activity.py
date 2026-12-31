@@ -17,7 +17,6 @@ from agent_stack.apps.swarm.views_common import (
 )
 
 
-# ── pending decision gates ───────────────────────────────────────────
 
 _GATE_STATUSES = ("pending", "resolved", "cancelled", "expired")
 _GATES_SOURCE = "flow.decision_gate 账本（life 目录）"
@@ -113,7 +112,6 @@ def pending_gates(*, life: Path | None = None,
         if str(g.get("status") or "pending") != "pending":
             continue
         items.append(_gate_pending_item(g, now))
-    # 老的在前；算不出等待的排最后（不冒充新/旧）。
     items.sort(key=lambda x: (x["wait_seconds"] is None,
                               -(x["wait_seconds"] or 0)))
     cap = max(1, int(expired_limit))
@@ -129,7 +127,6 @@ def pending_gates(*, life: Path | None = None,
             "error": "", "source": _GATES_SOURCE}
 
 
-# ── checker 面板分歧率汇总 ───────────────────────────────────────────
 
 _PANEL_WORDS = ("pass", "reject", "manual", "infra")
 _PANEL_TOPOLOGIES = ("majority", "debate", "mixture")
@@ -340,7 +337,6 @@ def _panel_ledger(panels: list) -> dict:
                  "未记计 tie_unknown；面板结论是证据不是交付许可"),
     }
 
-# ── 触发源清单与最近派发 ─────────────────────────────────────────────
 
 def _event_switch(enabled: tuple, domain: tuple,
                   defaults: tuple) -> dict:
@@ -455,7 +451,6 @@ def triggers_view(store: TopicStore | None = None, *,
             "source": "config/triggers.json + 泵状态 + topic 来源标签"
                       " + 受理账本"}
 
-# ── pending tool-approval gates 单列 ─────────────────────────────────
 
 def _is_tool_approval(g: dict) -> bool:
     """tool-approval gate 的账本指纹（gate_for_tool_approval 写入）：
@@ -536,7 +531,6 @@ def pending_tool_approvals(*, life: Path | None = None,
             "by_category": by_category, "by_tool": by_tool, "error": "",
             "source": "flow.decision_gate 账本 tool_approval 子集"}
 
-# ── A2A 委派记录汇总 ─────────────────────────────────────────────────
 
 _A2A_EVENTS = ("unit.a2a_delegate.started",
                "unit.a2a_delegate.completed",
@@ -600,7 +594,6 @@ def a2a_delegations(store: TopicStore | None = None, name: str = "",
     }
 
 
-# ── A2A push 回调事件面 ──────────────────────────────────────────────
 
 def _a2a_push_accumulate(rows: list[dict]):
     by_kind: dict[str, int] = {}
@@ -687,8 +680,6 @@ def a2a_push_events(*, path: Path | str | None = None, recent: int = 10,
     return {
         "count": len(rows), "bad_rows": scan["bad_rows"],
         "ledger_exists": scan["exists"],
-        # total_lines 是轮转保留段内总行数（被清理段不覆盖），
-        # 段数/轮转配置随投影给出，计数覆盖范围明说。
         "total_lines": scan["total_lines"],
         "segments": scan["segments"],
         "archive_segments": scan["archive_segments"],
@@ -708,7 +699,6 @@ def a2a_push_events(*, path: Path | str | None = None, recent: int = 10,
                   "（gateways.external.a2a_push）",
     }
 
-# ── Orca task/worker 查询面（显式开关才调 CLI）──────────────────────
 
 def _orca_unavailable(enabled: bool, status: str, why: str) -> dict:
     """没查到数时的统一形状：计数一律 None，不写 0 冒充空。"""

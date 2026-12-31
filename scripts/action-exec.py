@@ -214,9 +214,7 @@ def _run(argv: list[str], rule: dict, keep_raw: bool = False) -> dict:
              "stdout": (r.stdout or "").strip()[:600],
              "out": ((r.stdout or "") + (r.stderr or "")).strip()[:600]}
         if keep_raw:
-            # 断言要**完整**的 stdout。实测踩过：`docker inspect` 的输出 5KB+，
-            # 截到 4000 字符后 JSON 解析失败，断言永远返回"实际 None"——
-            # 表面上每次都"没通过"，看起来像断言写错了，实际是这里截断了。
+            # 断言要**完整**的 stdout。
             d["_raw"] = (r.stdout or "")[:200000]
         return d
     except subprocess.TimeoutExpired:
@@ -285,7 +283,6 @@ def _run_verify(verifies: list[str], rules: dict) -> tuple[list[dict], str]:
 
 def _run_asserts(asserts: list[dict], rules: dict,
                  failed: str) -> tuple[list[dict], str]:
-    # ── 数值断言 ──────────────────────────────────────────────
     # 在 verify 之后跑：先确认"命令确实执行成功"，再确认"结果真的是想要的数值"。
     # 断言命令本身也要过白名单（上面已校验），所以它只能是只读动作，改不了状态。
     asteps = []

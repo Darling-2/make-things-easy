@@ -147,7 +147,6 @@ def _passthrough_attrs(row: dict, attrs: dict) -> None:
 def _assign_span_id(attrs: dict, *, topic: str, unit: str,
                    attempt_id: str, row: dict, index: int) -> str:
     if attempt_id:
-        # 身份派生：账本增删/重排不漂移，重复导出同 id。
         span_id = _hex(f"attempt|{topic}|{attempt_id}", 16)
         attrs["agent_stack.attempt_id"] = attempt_id
         return span_id
@@ -263,8 +262,6 @@ def event_to_span(event: dict, *, topic: str = "", unit_id: str = "",
                    "message": conclusion},
         "start_time_unix_nano": start_ns,
         "end_time_unix_nano": start_ns,
-        # 瞬时事件不写 duration：0 会被 metrics 当真耗时样本。
-        # 终态事件的真耗时由 spans_from_topic 用 active_s 补。
         "duration_s": None,
         "attributes": attrs,
         "events": [],
@@ -400,10 +397,6 @@ def _panel_event_spans(root: Path, name: str,
 
 def _unit_container_spans(name: str, unit_parents: dict,
                           spans: list[dict]) -> list[dict]:
-    # 补 unit 容器 span：attempt/event/终态的 parent_span_id 指向
-    # 这里，不悬空。时间取子 span 的真实 min/max，无子时间则
-    # null 不伪造；duration_s 写 None 防 metrics 把容器跨度
-    # 当耗时样本（见模块头）。
     containers = []
     for unit, parent in sorted(unit_parents.items()):
         sid = unit_span_id(name, unit)

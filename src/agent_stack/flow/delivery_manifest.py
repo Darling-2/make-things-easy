@@ -11,7 +11,6 @@ from pathlib import Path
 from agent_stack.runtime.paths import home as _home
 from agent_stack.store.jsonio import read_json
 
-#: 机器清单文件名
 MANIFEST = "manifest.json"
 
 

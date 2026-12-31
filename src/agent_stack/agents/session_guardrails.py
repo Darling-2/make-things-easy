@@ -10,20 +10,6 @@ from __future__ import annotations
 import os
 from typing import Callable
 
-# ── guardrails 接线（swarm 复用第二批）────────────────────────────
-# 默认政策：output 密钥泄漏护栏**开**（确定性、低误报，tripwire 即
-# 本轮判失败且输出脱敏后才落转录/回调用方）；input 注入预筛**只记录
-# 不阻断**（启发式预筛，误杀正常任务的代价高于漏报，见
-# agents/guardrails.py 定位）。环境变量 AGENT_STACK_GUARDRAILS 可调：
-#   off            全部关（行为与接线前一致）
-#   output         只开 output 护栏
-#   input          只开 input 预筛记录
-#   output,input   两者都开（默认）
-# 写了不认识的词：日志警告并按默认处理——配置笔误不能悄悄关掉护栏。
-# 覆盖两条路径：外部驱动（_run_via_driver）与 CLI/Hermes（_run_inner
-# 在完整输出组装后、落转录/回调用方之前的收口点判定；CLI 无流式
-# 分段，_execute 返回的即完整输出）。input 预筛两条路径同口径：
-# prompt 定稿后、执行前只记录命中（日志 + 转录 meta），永不阻断。
 def _guardrail_modes(log: Callable[[str], None]) -> set[str]:
     raw = os.environ.get("AGENT_STACK_GUARDRAILS", "").strip().lower()
     if not raw:

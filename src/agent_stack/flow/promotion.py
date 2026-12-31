@@ -91,7 +91,6 @@ def _apply(store, intent: dict) -> None:
     parent_name = str(intent["parent_topic_id"])
     child = str(intent["child_topic_id"])
     parent = store.load(parent_name)
-    # ② 子容器（已存在=重放，补盖章同样幂等）
     if not store.exists(child):
         store.create(child, str(intent["target_goal"]), parent.tag)
     store.set_phase(child, store.load(child).phase,
@@ -99,7 +98,6 @@ def _apply(store, intent: dict) -> None:
                     depth=int(intent["child_depth"]),
                     root_topic_id=str(parent.root_topic_id
                                       or parent.unit_id or parent_name))
-    # ③ parent 名册：退役原单元（留审计）+ 子容器入册（同序位接棒）
     store.roster_retire(parent_name, str(intent["origin_unit_id"]),
                         superseded_by=child)
     store.roster_add(parent_name, {
@@ -108,12 +106,10 @@ def _apply(store, intent: dict) -> None:
         "required_for_join": True,
         "order_key": str(intent.get("order_key") or ""),
         "created_seq": int(intent.get("created_seq") or 0)})
-    # ④ 原 ws：终态 + 血统留痕
     store.update_workstream(parent_name, str(intent["origin_workstream_id"]),
                             state=WorkstreamState.CANCELLED.value,
                             evidence=f"promoted → {child}",
                             promoted_to_topic_id=child)
-    # ⑤ parent children 追加 + total_units 单调计数（创建即计）
     t = store.load(parent_name)
     kids = [str(c) for c in (t.children or [])]
     if child not in kids:
@@ -168,10 +164,6 @@ def _resolve_refines(ws, bb, refines) -> tuple[dict, str | None]:
     pins = getattr(ws, "contract_pins", None) or {}
     if not pins:
         return {}, None
-    # §5.10 细化提案流（B4-r2）：带契约 pin 的叶子必须附 refines 提案
-    # {key: {"guarantee":…, "assumes":…}}——程序对每个 pin key 读当前
-    # 契约跑 refines_check（方向序写死在 plan_check）；缺提案或方向
-    # 违反 → 拒。提案由父 planner 生产（提升决策点），程序只裁决。
     if not refines:
         return {}, "contract_refinement_required"
     if bb is None:
@@ -224,7 +216,6 @@ def promote(store, bb_root, parent_name: str, ws, *, depth_cap: int,
     entry = entries.get(uid)
     if entry is None:
         return False, "ws_not_in_roster"
-    # 重入幂等：该单元已有在途/已提交 intent → 续做或返回，不建第二个子容器
     handled, existing_child = _reuse_existing_intent(store, bb_root, uid)
     if handled:
         return True, existing_child
@@ -285,11 +276,6 @@ def view(bb_root) -> list[dict]:
                   key=lambda x: str(x.get("created_at") or ""))
 
 
-# ── Quad 原生提升（现役接线）────────────────────────────────────────────
-# 上面的 promote() 是 legacy workstream→子 Topic 协议，引擎删除后无调用方；
-# Quad 的等价语义：修复耗尽的失败叶子不直接判父级部分交付，而是提升为
-# 同父级下的新子 Unit（full 模式强制再拆），原失败分支退役留痕。
-# 有界：每父级终身至多 max_promotions 次；确定性 id 保证崩溃重入幂等。
 
 QUAD_MAX_PROMOTIONS_PER_PARENT = 2
 
@@ -358,7 +344,6 @@ def _get_or_create_promoted(store, parent_id: str, failed, fid: str,
     made = store.create_children(parent_id, [raw], append=True,
                                 max_units=max_units)
     existing = made[0]
-    # full 模式：强制走探索→宏观拆分，不许 direct 原样重试。
     return store.update(new_id, expected_rev=existing.rev,
                        execution_mode="full")
 

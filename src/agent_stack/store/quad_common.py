@@ -18,9 +18,7 @@ from agent_stack.contracts.unit import QuadUnit
 
 _ID = re.compile(r"^[A-Za-z0-9_-]+$")
 
-#: 记录类型标记（第八批 serde 逐面迁移）：unit.json 新写带
 #: ``_record_type``，旧格式兼容读但过校验（枚举/容器 from_dict 已查，
-#: 这里补 str/int/bool 字段类型——rev="x" 以前能读进来到 CAS 才炸）。
 UNIT_RECORD = "quad_unit.v1"
 
 

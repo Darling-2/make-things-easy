@@ -316,6 +316,16 @@ def grounded_signals(workspace: Path, children: list) -> dict:
         _interface_clarity_signals(rows, signals, evidence)
         _verifiability_signals(rows, signals)
         _independent_slices_signals(rows, signals, evidence)
+        path_sets = [set(_child_paths(child)) for child in rows]
+        explicit_disjoint = (
+            len(rows) > 1 and all(path_sets)
+            and evidence.get("write_set_disjoint") == 1.0
+            and signals.get("interface_clarity", 0.0) >= 0.8)
+        if not graph["edges"] and explicit_disjoint:
+            signals["coupling"] = 0.15
+            signals["shared_state"] = 0.15
+            evidence["coupling_basis"] = (
+                "no-import-edges+complete-disjoint-write-sets")
     signals["_evidence"] = evidence
     return signals
 

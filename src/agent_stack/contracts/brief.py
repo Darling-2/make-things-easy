@@ -105,7 +105,6 @@ _TYPE_KEYWORDS: dict[str, tuple[str, ...]] = {
     ),
 }
 
-#: 约束句提取：句子含这些词才视为"用户明确提出的约束"。
 _CONSTRAINT_RE = re.compile(
     r"必须|不要|不能|不得|禁止|仅|只|限制|不超过|至少|要求|兼容|"
     r"使用|采用|保留|避免|不许|务必|"
@@ -311,6 +310,32 @@ _DOD = (
     "最终交付经独立终审（F1）通过",
 )
 
+_DEFAULT_DECISION_PRIORITY = (
+    "先满足任务书验收标准并留下可复现证据",
+    "兼容：不破坏既有行为、接口与数据",
+    "健壮：失败显式、可恢复，不静默吞错",
+    "可维护：最小改动、命名清晰、可测试",
+)
+
+_METRIC_BLOCK_KEYS = ("成功指标", "量化指标", "验收指标", "成功标准",
+                      "量化验收", "验收阈值")
+_PRIORITY_BLOCK_KEYS = ("决策优先级", "优先级", "取舍", "冲突处理")
+
+
+def _extract_block_items(goal: str, keys) -> list[str]:
+    """从【标题】分区里提取指定标题的条目；确定性、不改写。"""
+    out: list[str] = []
+    for title, body in _goal_blocks(goal):
+        if not any(k in title for k in keys):
+            continue
+        for item in _block_items(body):
+            text = _clean(item)
+            if text and text not in out:
+                out.append(text)
+            if len(out) >= 8:
+                return out
+    return out
+
 
 @dataclass(frozen=True)
 class TaskBrief(Contract):
@@ -327,6 +352,8 @@ class TaskBrief(Contract):
     clarifications: list = field(default_factory=list)
     quality_rubric: list = field(default_factory=list)
     definition_of_done: list = field(default_factory=list)
+    success_metrics: list = field(default_factory=list)
+    decision_priority: list = field(default_factory=list)
     source: str = "deterministic"
     created_at: str = ""
 
@@ -532,6 +559,10 @@ def build_brief(goal: str, *, delivery=None, task_type: str = "",
             "default_assumption": "以可观察现实结果与独立验收证据为准，不以文件存在为准",
             "blocking": False,
         })
+    success_metrics = _extract_block_items(raw, _METRIC_BLOCK_KEYS)
+    decision_priority = _extract_block_items(raw, _PRIORITY_BLOCK_KEYS)
+    if not decision_priority:
+        decision_priority = list(_DEFAULT_DECISION_PRIORITY)
     created = now or datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     return {
         "schema": BRIEF_SCHEMA,
@@ -548,6 +579,8 @@ def build_brief(goal: str, *, delivery=None, task_type: str = "",
         "clarifications": clarifications,
         "quality_rubric": rubric,
         "definition_of_done": list(_DOD),
+        "success_metrics": success_metrics,
+        "decision_priority": decision_priority,
         "source": "deterministic+delivery" if (
             isinstance(delivery, dict) and delivery) else "deterministic",
         "created_at": created,
@@ -618,6 +651,12 @@ def validate_brief(brief) -> list[str]:
         bad.append("definition_of_done.empty")
     bad.extend(_list_field_problems(
         brief, ("constraints", "non_goals", "assumptions", "clarifications")))
+    for key in ("success_metrics", "decision_priority"):
+        val = brief.get(key, [])
+        if not isinstance(val, list):
+            bad.append(f"{key}.not_list")
+        elif any(not _clean(x) for x in val):
+            bad.append(f"{key}.item_empty")
     return bad
 
 
@@ -642,6 +681,11 @@ def brief_summary(brief) -> dict:
         ][:12],
         "assumption_count": len(brief.get("assumptions") or []),
         "clarification_count": len(brief.get("clarifications") or []),
+        "success_metric_count": len(brief.get("success_metrics") or []),
+        "decision_priority": [
+            _clean(x)[:100] for x in (brief.get("decision_priority") or [])
+            if _clean(x)
+        ][:6],
     }
 
 
@@ -730,6 +774,12 @@ def brief_to_markdown(brief) -> str:
         "- （无）")
     lines += _md_clarifications(b)
     lines += _md_rubric(b)
+    lines += _md_bullet_section(
+        "成功指标（量化验收阈值）", b.get("success_metrics"),
+        "- （未显式给出；见待澄清问题，按质量评分标准与验收证据判定）")
+    lines += _md_bullet_section(
+        "决策优先级（冲突时先保谁）", b.get("decision_priority"),
+        "- （无）")
     lines += _md_bullet_section(
         "完成定义（Definition of Done）", b.get("definition_of_done"),
         "- （无）", item_prefix="- [ ] ")
@@ -862,6 +912,8 @@ def brief_prompt_text(brief, limit: int = 2200) -> str:
     for key, label, weight in (
             ("constraints", "约束", 10), ("non_goals", "不做范围", 10),
             ("assumptions", "默认假设", 10),
+            ("success_metrics", "成功指标", 10),
+            ("decision_priority", "决策优先级", 9),
             ("definition_of_done", "完成定义 DoD", 14)):
         section = _prompt_list_section(brief, key, label, weight)
         if section is not None:

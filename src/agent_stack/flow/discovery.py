@@ -46,7 +46,6 @@ from agent_stack.contracts import (
 from agent_stack.flow import intake
 from agent_stack.flow.review_loop import LoopResult, record, review_loop
 from agent_stack.runtime import shutdown as SHUTDOWN
-# life 根推导的唯一出处（原三份逐字重复的 _life/_life_dir 之一，2026-11-15 收编）。
 from agent_stack.runtime.paths import hermes_dir as _hermes_dir
 from agent_stack.runtime.paths import life_dir as _life_dir
 from agent_stack.store.topic import TopicStore
@@ -64,15 +63,11 @@ class FindingUnit:
     store: object = None
     log: object = None
     gate: str = ReviewGate.DISCOVERY.value
-    #: 返工时也走并行分片（与首轮同一口径）。默认 False：直接构造
-    #: FindingUnit 的单测/降级路径保持"一次 revise = 一次探索"；生产路径由
-    #: `run(fanout=True)` 显式打开。
     fanout: bool = False
     max_streams: int = 4
 
     accepted: bool = False
     revisions: int = 0
-    #: 审查协议成员：`revise()` 期间探索者没跑成（会话死了 / 空手而归）。
     infra: bool = False
     history: list[Finding] = field(default_factory=list)
 
@@ -116,9 +111,6 @@ class FindingUnit:
                 feedback=fb,
                 cwd=self.cwd, store=self.store, log=self.log)
         if new is None:
-            # 探索者这一版**没交出东西**。它既可能是会话死了，也可能是
-            # 输出了不可解析的东西——两种都不是"这条发现不好"：判 BLOCKED 会把
-            # 一个从没成形的东西钉死在产物账上。交给 runner 数连续次数。
             self.infra = True
             return False
         self.finding = new
@@ -139,7 +131,6 @@ class DiscoveryResult:
     finding: Finding | None = None
     loop: LoopResult | None = None
     topic: Topic | None = None
-    #: 一句话说明这一轮为什么没产出（进 runner 的 infra 账与日志）。
     note: str = ""
 
     @property
@@ -288,15 +279,6 @@ def inject_finding_context(store: TopicStore, topic: str) -> bool:
     return ok
 
 
-# ── 并行发现扇出 ────────────────────────────────────────────
-# 用户口径（2026-11-13）："接到一个项目，先调研——搜索清楚可用工具、项目、
-# 需要的资料等等，尽可能多和优秀的基础上，再规划、执行……"
-#
-# 一个探索者会话既查本机、又查 GitHub、又读文档，最后往往只交出一份
-# 泛泛的报告：上下文被三件事互相挤，且一个模型只能从一个角度想。这里把
-# 发现拆成**固定的三个独立分片**，每个分片一个 explorer 会话并行跑，最后
-# 由控制面合并成一份 Finding 交给检查者。分片之间不共享写集、不共享会话，
-# 一条分片失败不会让整次调研归零。
 _RESEARCH_SCOPES = (
     {
         "key": "assets",
@@ -320,7 +302,6 @@ _RESEARCH_SCOPES = (
     },
 )
 
-#: 领域分片：目标里命中这些词时额外加一片，专门查这个领域的工具链。
 _DOMAIN_SCOPES = (
     (("视频", "演示", "gif", "录屏", "video", "demo", "宣传片"),
      {"key": "media", "title": "媒体制作与录制工具链",
@@ -470,8 +451,6 @@ def _workers_for(scopes: int, log) -> int:
     """发现扇出的实际并行数：意愿 4，但先过内存闸。"""
     try:
         from agent_stack.runtime import capacity as CAP
-        # 利用率闸口径（2026-11-22）：不再按每会话 EMA 预估折算——
-        # 真闸=MemAvailable≤保留线；并发数由意愿与保险丝定。
         n, why = CAP.plan_parallelism(
             requested=scopes, wave_width=scopes,
             avail_mb=CAP.mem_available_mb(), cores=os.cpu_count() or 1)
@@ -556,20 +535,14 @@ def run(*, seed: str, context: str = "", explorer=None, checker=None,
                               feedback=seed_feedback, store=store, log=log)
     if f is None:
         if SHUTDOWN.requested():
-            # 会话压根没起（我们在收工）。记成 infra 会让一次重启累积成
-            # "上游连续不可用"。
             log("  ⇢ 停止中：探索未起会话，本轮不判好坏")
             return DiscoveryResult(
                 loop=LoopResult(outcome=LoopOutcome.STOPPED.value),
                 note="停止中：探索未起会话")
-        # 连材料都没有，就没有"这条发现好不好"可判。`LoopResult()` 的默认
-        # outcome 是 INFRA —— runner 据此不烧 discovery_rounds，改数连续次数。
         log("  ⏸ 探索未产出可判的发现（这次调用没跑成），本轮不判好坏")
         return DiscoveryResult(loop=LoopResult(), note="探索未产出可判的发现")
 
     _harvest_extras(f, log)
-    # **先落盘再送审**：检查者可能因为证据不足驳回，但规划者仍应看到这一轮
-    # 已经查到的事实（至少比从零想好）。下一轮扇出会覆盖它。
     if topic_name:
         save_finding(store, topic_name, f)
 
@@ -583,9 +556,6 @@ def run(*, seed: str, context: str = "", explorer=None, checker=None,
     if not res.passed:
         return DiscoveryResult(finding=unit.finding, loop=res)
 
-    # **通过审查的发现必须落盘**：规划者要拿它当事实基础，而不是只看
-    # `proposal` 一句话从零再想一遍。绑定到已有 topic（runner 的探索阶段）
-    # 与新建 topic（自主立项）两条路都要存。
     if topic_name:
         save_finding(store, topic_name, unit.finding)
         inject_finding_context(store, topic_name)
@@ -594,9 +564,6 @@ def run(*, seed: str, context: str = "", explorer=None, checker=None,
         return DiscoveryResult(finding=unit.finding, loop=res)
 
     goal = _goal_of(unit.finding)
-    # 个人上下文提案的分类闸（2026-11-14 用户口径）：与自身升级/能力扩展/
-    # 已有项目**无关**的，不自主立项——最小验证（审查）已做完，落
-    # needs-human 请示主人；相关的照旧自主推进。
     if seed_class == "personal" and not _self_related(goal, unit.finding):
         _ask_owner(unit.finding, goal, log=log)
         return DiscoveryResult(finding=unit.finding, loop=res,
@@ -606,18 +573,11 @@ def run(*, seed: str, context: str = "", explorer=None, checker=None,
         channel="discovery", note=unit.finding.id, store=store,
         skip_complexity_gate=True)
     if ir.topic and ir.topic.name:
-        # 幂等命中已开跑/已终态的 topic 时不回写：finding 文件与 finding_id
-        # 只属于还没开跑的立项（同 `intake._submit_container` 的续提口径）。
         if ir.created or ir.topic.phase in (TopicPhase.RECEIVED.value,
                                              TopicPhase.TAGGED.value):
             save_finding(store, ir.topic.name, unit.finding)
-            # 把 finding_id 绑到 topic 上：`_h_received` 见到它就直接进规划。
-            # 不绑的话，自主立项的 topic 会因为没有 finding_id 再走一次探索——
-            # 同一份发现被重复调研，最贵的一步付两遍。
             store.set_phase(ir.topic.name, ir.topic.phase,
                             finding_id=unit.finding.id)
-            # 结构化注入根上下文/BRIEF：规划者拿到证据包而不是
-            # 只剩 goal 前 400 字（load_finding 生产接线）。
             inject_finding_context(store, ir.topic.name)
     log(f"  ✓ 立项 topic={ir.topic.name}（{ir.topic.phase}）")
     return DiscoveryResult(finding=unit.finding, loop=res, topic=ir.topic)
@@ -635,9 +595,6 @@ def _goal_of(f: Finding) -> str:
     return str(f.problem or "").strip()[:400]
 
 
-# ── 个人上下文提案（2026-11-14 用户口径）────────────────────
-#: 与"自身升级/能力扩展/已有项目"相关 → 照旧自主立项；无关 → 请示主人。
-#: 判据保守偏向"问"：吃不准就问，问错最多浪费主人一次点击。
 _SELF_RX = re.compile(
     r"agent-?stack|hermes|llmhub|工作流|巡检|供给|排程|推进器|自主线|"
     r"能力扩展|自身升级|skill|插件|console|dashboard|topics/|life/|"
@@ -714,9 +671,6 @@ def personal_seed(*, log=None) -> str:
     facts: list[str] = []
     soul = _hermes_dir() / "SOUL.md"
     try:
-        # 分段优选（2026-11-14）：项目/身份/目标段优先，密钥/安全规则段
-        # 排除——实测 SOUL.md 前段全是机器凭证纪律，直接取前 N 行会把
-        # 种子变成一堆"不得打印密钥"。
         header = ""
         picked: list[str] = []
         for ln in soul.read_text(encoding="utf-8", errors="replace").splitlines():

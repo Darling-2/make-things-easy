@@ -317,9 +317,6 @@ def apply_from_outputs(store, topic: str, parent_id: str, role: str,
     failed_rows = _load_failed_rows(store, topic, parent_id)
     if failed_rows is None:
         return 0
-    # “是否还有待处置”必须与 delivery_standard 的合法性口径一致：
-    # replaced_by 缺替代者/指向未完成或退役 Unit 也算未处置，否则父级
-    # 补交的新 PARTIAL_DISPOSITION_JSON 会被这里提前 return 0 忽略。
     legal = _legal_dispositions(store, topic)
     failed_ids = [str(r.get("unit_id") or "").strip()
                   for r in failed_rows

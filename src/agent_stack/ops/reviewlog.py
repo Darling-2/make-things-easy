@@ -34,8 +34,6 @@ from datetime import datetime
 
 from agent_stack.ports import state as PSTATE
 
-# 角色的规范名。写死在这里，避免各处拼错（"executor" / "exec" 混用会让
-# 记忆悄悄分裂成两份，而两边都"看起来正常"）。
 ROLES = ("explorer", "planner", "executor", "checker", "final", "life")
 
 _SAFE = re.compile(r"[^A-Za-z0-9_.-]+")
@@ -63,12 +61,9 @@ class ReviewLog:
     def __init__(self, root, *, allow: set[str] | None = None) -> None:
         self.root = root
         self.store = PSTATE.JsonState(root)
-        # allow=None 表示"不限制"（同一个审查者对自己负责的所有会话）。
-        # allow={"a/b"} 表示只读得到这一个——最终裁判就该这么建。
         self.allow = None if allow is None else {str(x) for x in allow}
         self.denied = 0          # 被拦掉的次数，给测试和排障看
 
-    # ── 内部 ──────────────────────────────────────────────
     def _file(self, k: str) -> str:
         return f"{k}.jsonl"
 
@@ -80,7 +75,6 @@ class ReviewLog:
         self.denied += 1
         return False
 
-    # ── 写 ────────────────────────────────────────────────
     def append(self, k: str, rec: dict) -> bool:
         """记一条。**强制写入 session 字段**，读的时候要校验它。"""
         if not self._permitted(k):
@@ -90,7 +84,6 @@ class ReviewLog:
         row["session"] = k            # 调用方不能覆盖
         return self.store.append(self._file(k), row)
 
-    # ── 读 ────────────────────────────────────────────────
     def history(self, k: str, limit: int = 8) -> list[dict]:
         """这个会话自己的历史。**别的会话的行一律丢掉。**"""
         if not self._permitted(k):
@@ -128,7 +121,6 @@ class ReviewLog:
         h = self.history(k, limit=1)
         return h[0] if h else {}
 
-    # ── 视图 ──────────────────────────────────────────────
     def blind(self, allow) -> "ReviewLog":
         """同一个存储，但**只读得到 allow 里的键**。
 

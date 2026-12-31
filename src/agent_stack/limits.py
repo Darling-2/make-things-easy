@@ -21,13 +21,6 @@ from pathlib import Path
 from agent_stack.core import filecache
 from agent_stack.store.jsonio import atomic_json
 
-# 路径唯一推导在 runtime.paths，调用时求值、不在 import 时冻结。
-# 旧版 STACK=parents[2] + Path.home()：不认 AGENT_STACK_ROOT /
-# AGENT_STACK_HOME——bin/agent-stack 注入的 ROOT 指向另一棵树时面板
-# 读写的是源码树那份 limits.json（与 config_cli 校验的那份分叉），
-# 隔离环境（只设 AGENT_STACK_HOME）里审计日志/Hermes 配置还会写进
-# 真 ~/life、~/.hermes。外部显式赋值（测试重绑 LIMITS_FILE 等）即
-# 覆盖：赋值进模块命名空间后内部解析器优先认它，删掉赋值恢复动态。
 from agent_stack.runtime.paths import config_file as _config_file
 from agent_stack.runtime.paths import home as _home
 from agent_stack.runtime.paths import stack_root as _stack_root
@@ -46,9 +39,6 @@ def _path(name: str) -> Path:
         return _stack_root()
     if name == "LIMITS_FILE":
         return _config_file("limits.json")
-    # 自主循环的兜底副本：面板可读时它被 overlay_life() 覆盖，面板读不到
-    # 时它就是真值。所以这里的值必须和面板保持一致，否则"限额面板上
-    # 关掉的那条限制"会在一次读不到面板的时候自己回来。见 apply_life()。
     if name == "LIFE_CFG":
         return _config_file("life.json")
     if name == "AUDIT_LOG":
@@ -78,23 +68,7 @@ def __getattr__(name: str):
 def __dir__() -> list[str]:
     return sorted(set(globals()) | set(_PATH_NAMES))
 
-# ── unit.* 的 fail-closed 加载闸（B0b）────────────────────────────────────
-#
-# 闸是本批 unit.* 键（max_depth / turnaround / contracts / b3_gate_passed /
-# topic_max_calls / topic_max_tokens / topic_max_active_wall_h / max_total_units /
-# depth_override）的唯一消费者：改面板文件里这些键的值会改变 load() 的结果
-# （放行 or 抛 UnitGateError），这条行为变化由 tests/test-unit-gate.py 钉住。
-# 其余键（max_repair / max_supplement / contract_revision_cap /
-# budget_soft_ratio / budget_suspend_max_h）消费者在 flow 层。
-# digest_max_tokens / digest_supplement_max_tokens 已删：全仓无消费点，
-# digest 注入截断早已由 flow/context_budget 动态口径接管，留着是
-# 会撒谎的旋钮（改它什么都不发生）。旧面板文件残留同名键会被合并
-# 透传但无人读，下次保存即消失。
 
-#: 闸内的缺省口径：键缺省时按「未配置」处理——开关=关、预算=0（0=未配，
-#: 不是不限量）、max_depth=1（单层，不触发规则③）。与 SAFE_FALLBACK["unit"]
-#: 的唯一差别：那里 max_total_units 出厂 40（合并路径永远有值），这里按 0 判——
-#: 直接喂裸 cfg 的负向用例（W4）里「四项预算未配」必须报满 4 条。
 _UNIT_GATE_DEFAULTS: dict[str, object] = {
     "max_depth": 1, "turnaround": False, "contracts": False,
     "b3_gate_passed": False,
@@ -103,7 +77,6 @@ _UNIT_GATE_DEFAULTS: dict[str, object] = {
     "topic_max_active_wall_h": 0.0, "max_total_units": 0,
     "depth_override": [],
 }
-#: 规则①要求必须全 >0 的四项预算。
 _UNIT_BUDGET_KEYS = ("topic_max_calls", "topic_max_tokens",
                      "topic_max_active_wall_h", "max_total_units")
 
@@ -217,7 +190,6 @@ def _unit_gate_enabled_problems(u: dict, *, md_on: bool, ov_on: bool,
         for key in _UNIT_BUDGET_KEYS:
             n = _unit_num(u, key)
             if dyn and key == "max_total_units":
-                # 动态预算：0 = 由真实 calls/tokens/时长推导，不是“未配置”。
                 if n is None or n < 0:
                     problems.append(
                         f"unit.{key} 必须是 >=0 的数字（当前 "
@@ -282,7 +254,6 @@ def intake_admission_problems(cfg: dict) -> list[str]:
             "unit.intake_cutover 已开但 unit.* 配置未过闸"
             f"（{len(gate)} 项违规），拒绝提交："
             + "；".join(gate[:5]))
-    # 0 = 动态：由真实资源预算决定树深/单元数；负值仍然 fail-closed。
     try:
         md = int(ul.get("max_depth") or 0)
     except (TypeError, ValueError):
@@ -337,17 +308,6 @@ def intake_admission() -> dict:
     return u if isinstance(u, dict) else {}
 
 
-#: 间隔类字段的语义：**0 不等于不限量，等于「取地板值」**。
-#: 额度类字段（per_day / integrations / backlog）是 0 = 不限量。
-#: ⚠ 但「0」在面板里不是一个统一含义，别看这条注释就下判断——以各键的
-#:   help 为准：`self_review_every` 的 0 是**关闭**（不是不限量），
-#:   `bridge.max_runs_per_hour` 的 0 是**不限量**。写反一次的代价实测过两次：
-#:   integrate() 曾经把「0=关掉上限」实现成「一条都落不了地」，
-#:   agent-bridge 的 `_runs_budget_ok` 曾经把「0=不限量」实现成 `n < 0` 恒假。
-#:   这两种都是**静默死锁**，日志只会说"达上限"。消费端的写法由
-#:   tests/test-zero-means-unlimited.py 盯住。
-#: 混起来的结果是「把冷却设成 0」→ 同一个候选每轮被重复挑中 → 忙等烧额度。
-#: 所以只有出现在 FLOORS 里的路径享受「0 → 地板」这条规则。
 
 
 _MERGED: dict[tuple[str, tuple[int, int]], dict] = {}
@@ -382,20 +342,13 @@ def load() -> dict:
     limits_file = _path("LIMITS_FILE")
     sig = filecache.signature(limits_file)
     if sig is None:
-        # 文件缺失 = 全新安装，出厂默认（含自主开、外部开）。
         return copy.deepcopy(SAFE_FALLBACK)
-    # 键里带上路径：只按签名会在"两个不同文件恰好同一纳秒、同一字节数"时串台。
-    # 概率极低，但串台的后果是读到手艺错的额度上限，不值得省这一点字典空间。
     key = (str(limits_file), sig)
     hit = _MERGED.get(key)
     if hit is not None:
         return hit
     raw = _raw_view()
     if not raw:
-        # 文件存在但解析为空/损坏 ≠ 全新安装：用户可能配过 restrictive
-        # 面板，损坏后回退 unrestricted 等于配置损坏即提权。改
-        # restrictive 回退：自主关、外部提交关、预算有限，并大声留痕。
-        # 只读面照常工作，修好文件即恢复（签名变化自动重读）。
         out = copy.deepcopy(SAFE_FALLBACK)
         out["autonomy"] = {**out["autonomy"], "enabled": False}
         out["external"] = {"submit_enabled": False, "submit_per_day": 0}
@@ -412,10 +365,6 @@ def load() -> dict:
             pass
         return out
     out = _merge(copy.deepcopy(SAFE_FALLBACK), raw)
-    # fail-closed 闸（B0b）：unit.* 开关组合不成套（开了单元模式却不给预算、
-    # contracts 脱离 turnaround、max_depth>1 没过 B3 门禁）就拒绝这次加载，
-    # 违规项全部列出。AGENT_STACK_TEST=1 的测试上下文豁免——负向测试要在
-    # 违规配置上验证闸本身。默认配置零违规，这一行对既有行为是 no-op。
     problems = unit_gate_problems(out)
     if problems and os.environ.get("AGENT_STACK_TEST") != "1":
         raise UnitGateError(
@@ -506,8 +455,6 @@ def _validate_number(path: str, val, lo_hi) -> int | float:
         raise ValueError(f"{path} 需要数字，收到 {val!r}") from None
     if n < lo or n > hi:
         raise ValueError(f"{path} 需要在 {lo:g}~{hi:g} 之间，收到 {val}")
-    # 整数型旋钮保持整数（网页端滑块按整数走），但 *_h 允许小数：
-    # 0.5 小时这种"半个钟头"是真实需求，取整会直接变成 0 或 1。
     if path.endswith("_h"):
         return round(n, 3)
     return int(n) if n == int(n) else round(n, 3)
@@ -529,8 +476,6 @@ def _validate(path: str, val):
 
 def set_value(path: str, val, who: str = "web") -> dict:
     clean = _validate(path, val)
-    # 从**文件原文**出发，不从共享视图出发：视图被别人手滑改过时，
-    # 这次写盘不能把手滑写进去（见 `_raw_view`）。
     data = _merge(copy.deepcopy(SAFE_FALLBACK), _raw_view())
     node = data
     for p in path.split(".")[:-1]:
@@ -589,14 +534,11 @@ def apply_life() -> dict:
         if not isinstance(data, dict):
             raise ValueError("life.json 不是对象")
     except (OSError, ValueError):
-        # 兜底副本读不到/坏了：不能因此挡住调参，也不能凭空造一份。
         return {"ok": False, "changed": {}, "error": "life.json 读不到，跳过兜底同步"}
 
     changed: dict[str, dict] = {}
 
     def norm(v):
-        # _floor 会把整数值算成 float（7200.0）。写进给的人和模型读的文件时
-        # 收回到 int，免得"7200.0 秒"这种写法让人怀疑它是不是有特殊含义。
         if isinstance(v, float) and v == int(v):
             return int(v)
         return v
@@ -657,7 +599,6 @@ def schema_for_ui() -> list[dict]:
             "help": meta.get("help", ""),
             "value": vals.get(path, meta.get("default")),
             "bool": path in BOOLS,
-            # 阶梯型旋钮（一列数）不能用滑块画：滑块只能表达一个数。
             "list": path in LISTS,
             "list_min": LISTS.get(path, {}).get("min"),
             "list_max": LISTS.get(path, {}).get("max"),
@@ -667,12 +608,6 @@ def schema_for_ui() -> list[dict]:
     return rows
 
 
-# ── 与既有配置键的桥 ──────────────────────────────────────────────────────
-#
-# life.py / idle.py / scheduler.py / policy.py 原本各自从自己的 json 里读这些
-# 键。与其把 15 个表达式逐个改掉（改一个漏一个，正是这套系统反复出现过的
-# 「同一个策略写在两个地方就一定分叉」），不如在这里**一次性**给出旧键形状，
-# 让每个消费方在自己的 cfg() 入口覆盖一次。映射只存在这一份。
 
 
 def overlay_life() -> dict:
@@ -691,8 +626,6 @@ def overlay_life() -> dict:
         "explore_note_timeout": get("timeout_budget.explore_note_s"),
         "explore_note_hours": float(get("timeout_budget.explore_note_min_interval_s") or 0) / 3600.0,
         "user_busy_grace_s": get("user_busy_grace_s"),
-        # 静音与「交人工」计数：它们决定某类问题还会不会变成一次尝试，
-        # 原来只能改 life.json 且面板看不见——是限额面板上缺的两个真闸门。
         "mute_after_manual": get("gating.mute_after_manual"),
         "muted_ttl_hours": get("gating.muted_ttl_hours"),
     }
@@ -724,8 +657,6 @@ def overlay_external() -> dict:
     必须**调用时读**（不是 import 时固化）：出问题时要能当场在面板上关掉。
     """
     v = get("external.submit_enabled", True)
-    # 与 `_validate` 对布尔写入的口径一致：手工把 limits.json 改成 "false"
-    # 不该被 bool() 读成 True——那正是"面板上关掉了，门还开着"。
     on = v if isinstance(v, bool) else str(v).strip().lower() in ("1", "true", "yes", "on")
     return {"submit_enabled": on,
             "submit_per_day": int(get("external.submit_per_day", 0) or 0)}
@@ -806,9 +737,6 @@ def overlay_flow() -> dict:
         "max_topic_slice_s": get("flow.max_topic_slice_s"),
         "infra_rounds": get("flow.infra_rounds"),
         "resume_cooldown_s": get("flow.resume_cooldown_s"),
-        # 波内并行与交接预算。消费方有两处：runner（wave_concurrency）与
-        # agents/base.act + agents/context.tracker()（其余三条）——它们都
-        # 调用时读，改完面板下一轮生效。
         "wave_concurrency": get("flow.wave_concurrency"),
         "max_handoffs": get("flow.max_handoffs"),
         "handoff_window": get("flow.handoff_window"),
@@ -862,11 +790,6 @@ def apply_turns() -> dict:
     """
     import re
 
-    # delegation.* 必须同时落到**每个 profile**：hermes 解析配置时 profile 覆盖
-    # 全局，而三个 profile 文件里本来就写着 `delegation: max_iterations`
-    # （life 300 / worker 250 / manager 250，实测 2026-11-02）。只写全局那份的话，
-    # 面板上「委派迭代上限 500」这一行拖着有反馈、实际一轮 300 就被掐——
-    # 这正是本文件反复在治的那种"看起来改了"。
     _DELEG = [("delegation", "max_iterations", "turns.delegation_max_iterations"),
               ("delegation", "max_concurrent_children", "turns.max_concurrent_children")]
     targets = {
@@ -889,8 +812,6 @@ def apply_turns() -> dict:
         lines = text.splitlines(keepends=True)
         section = ""
         dirty = False
-        # 先攒"打算改哪些"，写成功才并进 `changed`——否则报告里会出现
-        # 一笔根本没落地的改动，而这份报告是"改坏了能不能回滚"的依据。
         pending: list[dict] = []
         for i, line in enumerate(lines):
             if re.match(r"^[A-Za-z_][\w]*:", line):          # 顶层段落名
@@ -911,8 +832,6 @@ def apply_turns() -> dict:
         if not dirty:
             continue
         if not _backup(path):
-            # 没留下副本就不改：这条命令"改坏了能回滚"是一半承诺，
-            # 没有副本的那一半不能靠假设兑现。前面已经落地的改动照实返回。
             return {"ok": False, "changed": changed,
                     "files": len({c["file"] for c in changed}),
                     "why": f"备份 {path} 失败，它及之后的文件未改动"}

@@ -31,17 +31,10 @@ import tempfile
 _JSON_SYS = "只输出 JSON 对象，不要任何其他内容。"
 _JSON_RETRY = ("上一次的输出不是合法 JSON。现在只输出一个 JSON 对象，"
                "第一个字符必须是 {，最后一个必须是 }，不要解释，不要改文件。")
-# 第 3+ 次重问：真机实测（2026-12-27 e2e-smoke）copilot 这类 thinking CLI 偶发
-# 整段输出成散文思考、连一个 `{` 都没有（rc=0，35–138s）。只重问 1 次时两轮都
-# 落空就计 checker infra、空烧轮次并累积 infra_streak；第 3 次把"只能输出 JSON、
-# 不要思考过程"压到最短，给它一次明确的格式纠偏机会。
 _JSON_RETRY_FINAL = ("你上一条回复里没有任何 JSON。请只输出一个 JSON 对象："
                      "从 { 开始到 } 结束，不要 markdown 代码块，不要思考过程，"
                      "不要任何解释文字。")
 _JSON_MAX_ATTEMPTS = 3
-# CLI agent（thinking 模型）单次调用含启动+推理，真机实测同一 checker 材料
-# 在 64–150 秒间波动；模型网关口径的 150/180 秒超时对 CLI 太短，会偶发
-# rc=124 被记成 checker infra。用 env 可调的下限兜底，不影响未走壳的原路径。
 _CLI_TIMEOUT_DEFAULT = 420
 
 
@@ -136,9 +129,6 @@ def llm_complete(prompt: str, *, kind: str = "chat", agent: str = "",
     timeout = _cli_timeout(timeout)
     data, why, _meta = _run_json(role, f"{system}\n\n{prompt}", timeout=timeout)
     if data is None:
-        # 最后兜底（不假绿）：CLI 连续 _JSON_MAX_ATTEMPTS 次只吐散文/非 JSON →
-        # 同一请求改走非 CLI 的模型网关（未配本机 CLI 时本来就走这条），并在
-        # 结果里明说走过兜底与 CLI 失败原因——不把失败伪装成成功，也不空烧轮次。
         from agent_stack.gateways import model as LLM
         res = LLM.complete_json(prompt, kind=kind, agent=agent,
                                 timeout=timeout, **kw)
@@ -214,10 +204,6 @@ def gate_judge(material: str, *, gate: str = "execute", producer_model: str = ""
                           evidence=evidence, goal=goal, history=history,
                           memory=memory, arbitration=arbitration,
                           timeout=timeout, **kw)
-    # CLI 路径不能静默吞掉独立性参数：调用方明确要求 require_independent
-    # 时，本机 CLI checker 若与生产者同家族/在被排除家族内/家族不明，
-    # fail-closed 判 infra，不当作独立裁判（网关路径由 GATE.judge 自己
-    # 校验 avoid_family/exclude_family_extra）。
     if bool(kw.get("require_independent")):
         fam, producer_fam, excluded, conflict = \
             _cli_checker_family_conflict(manifest, producer_model, kw)
@@ -229,10 +215,6 @@ def gate_judge(material: str, *, gate: str = "execute", producer_model: str = ""
         history=history, memory=memory, arbitration=arbitration)
     data, why, meta = _run_json("checker", prompt, timeout=_cli_timeout(timeout))
     if data is None:
-        # 最后兜底（不假绿）：CLI checker 三次重问仍散文非 JSON → 换回非 CLI 的
-        # 网关 checker 再判一次（与未配本机 CLI 时同一条 GATE.judge 路径，仍是
-        # 控制面独立判，不是把散文当 accept）。结果里留下兜底标记与 CLI 失败
-        # 原因；连网关也判不了时由 GATE.judge 自己给 error/infra，不假绿。
         return _gate_judge_via_gateway(
             material, gate=gate, producer_model=producer_model,
             evidence=evidence, goal=goal, history=history, memory=memory,

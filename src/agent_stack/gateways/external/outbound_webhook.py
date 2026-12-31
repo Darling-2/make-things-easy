@@ -72,8 +72,6 @@ __all__ = [
     "dispatch_for_row",
 ]
 
-#: 允许订阅的事件。``delivery.finalized`` 是通用回执事件；
-#: ``topic.<outcome>`` 是按终态拆分的事件；``*`` 订阅全部。
 KNOWN_EVENTS = frozenset({
     "delivery.finalized",
     "topic.succeeded",
@@ -83,17 +81,14 @@ KNOWN_EVENTS = frozenset({
 })
 WILDCARD_EVENT = "*"
 
-#: 合法 outcome（与 delivery_outbox 枚举一致）。
 _OUTCOMES = frozenset({"succeeded", "partial", "failed", "cancelled"})
 
-#: 数值参数的硬边界（防越界配置把进程拖死或绕过重试上限）。
 MIN_TIMEOUT_S = 0.01
 MAX_TIMEOUT_S = 60.0
 MIN_ATTEMPTS = 1
 MAX_ATTEMPTS = 10
 MAX_DELAY_S = 30.0
 
-#: 配置文件相对仓库根的位置（可被 AGENT_STACK_WEBHOOK_CONFIG 覆盖）。
 CONFIG_REL = Path("config") / "webhooks.json"
 
 _DEFAULT_RETRY = {"max_attempts": 3, "base_delay_s": 0.2, "max_delay_s": 2.0}
@@ -125,11 +120,9 @@ _SSRF_KEYS = {
     "deny_private", "allow_loopback", "allowed_hosts", "allowed_cidrs",
 }
 
-#: 密钥类字段名（键名命中即要求引用形态）。
 _SECRET_KEY_RE = re.compile(
     r"(?i)(secret|token|api[_-]?key|password|passwd|authorization|cookie|"
     r"signature)")
-#: 常见明文密钥字面量（与 apps/config_cli 同口径的子集）。
 _SECRET_LITERAL_RE = re.compile(
     r"(?i)(sk-[A-Za-z0-9_-]{16,}|ghp_[A-Za-z0-9]{20,}|"
     r"github_pat_[A-Za-z0-9_]{20,}|AKIA[0-9A-Z]{16}|"
@@ -138,7 +131,6 @@ _ENV_NAME_RE = re.compile(r"^[A-Z_][A-Z0-9_]*$")
 _REF_PREFIX_RE = re.compile(r"^(env|secret):([A-Z_][A-Z0-9_]*)$")
 _VAR_REF_RE = re.compile(r"^\$?\{?([A-Z_][A-Z0-9_]*)\}?$")
 
-#: 可重试的 HTTP 状态（与 delivery_outbox 分类保持同一语义）。
 _RETRYABLE_STATUS = frozenset({408, 409, 425, 429, 500, 502, 503, 504})
 _NON_RETRYABLE_STATUS = frozenset({
     400, 401, 403, 404, 410, 415, 422,
@@ -292,8 +284,6 @@ def _validate_ssrf(ssrf: Any, where: str, problems: list[str]) -> None:
         if not _valid_cidr(str(cidr)):
             problems.append(
                 f"{where}.ssrf.allowed_cidrs 含非法 CIDR：{cidr!r}")
-    # 注：端点 URL 的字面保留地址检查在 _validate_endpoint 中，
-    # 且必须合并顶层 ssrf 默认值；域名 DNS 分类留到发送时。
 
 
 def _validate_retry(retry: Any, where: str, problems: list[str],
@@ -333,7 +323,6 @@ def _validate_ep_url(where: str, ep: dict, top_ssrf: dict | None,
     if url_problem:
         problems.append(f"{where}.url {url_problem}")
         return
-    # 字面 IP 目标的配置期 SSRF 分类（域名留到运行时 DNS 解析）。
     from urllib.parse import urlparse
     host = (urlparse(str(ep["url"])).hostname or "").lower()
     effective_ssrf = _deep_merge(
@@ -451,7 +440,6 @@ def validate_config(raw: Any) -> list[str]:
                         problems.append(f"endpoints[{i}].name 重复：{name!r}")
                     names.add(name)
     if raw.get("enabled") is True and not endpoints:
-        # 启用却没有任何端点：不报错（可能正在灰度），但运行时是 no-op。
         pass
     return problems
 
@@ -980,27 +968,20 @@ def _send_once(endpoint: dict, payload: dict, body: bytes, *,
         "Idempotency-Key": key,
     }
     endpoint_name = str(endpoint.get("name") or "")
-    # 已校验地址按解析顺序尝试；pin_ips 为 None（直接单测/旧替身）时
-    # 退化为单个原始 URL 请求，行为与历史一致。
     candidates = list(pin_ips) if pin_ips else [None]
     last_transport: Exception | None = None
     for pin_ip in candidates:
         req = urllib.request.Request(url, data=body, headers=headers,
                                      method="POST")
         if pin_ip is not None:
-            # 仅传输层读取该属性；URL/Host/SNI 始终保留原始 hostname。
             req._mte_pin_ip = pin_ip  # type: ignore[attr-defined]
         try:
             resp = opener.open(req, timeout=timeout)
         except urllib.error.HTTPError as exc:
-            # 已收到 HTTP 响应（含 3xx/4xx/5xx），不做 IP 故障转移，
-            # 按状态码映射立即抛出（可能不可重试）。
             raise _http_status_error(
                 exc, url, endpoint_name) from exc
         except (TimeoutError, socket.timeout, OSError,
                 urllib.error.URLError) as exc:
-            # 传输层失败：若还有其它本次已校验地址，按序尝试下一个；
-            # 全部地址失败后在循环外统一分类。
             last_transport = exc
             continue
 
@@ -1042,8 +1023,6 @@ def _send_to_endpoint(endpoint: dict, row: dict, cfg: dict, *,
             "拒绝无签名发送（请配置 env:/secret: 引用）")
 
     ssrf = endpoint.get("ssrf") or {}
-    # 每个端点的整轮投递只解析一次 DNS；校验通过的地址被钉住，
-    # 后续重试/IP 故障转移都不再按 hostname 重新解析。
     pinned = _resolve_pinned(
         str(endpoint["url"]), ssrf, resolver=resolver)
     pin_ips = [str(ip) for ip in pinned.ips]
@@ -1067,7 +1046,6 @@ def _send_to_endpoint(endpoint: dict, row: dict, cfg: dict, *,
                     "idempotency_key": payload["idempotency_key"]}
         except WebhookDeliveryError as exc:
             last_error = exc
-            # 不可重试（4xx/3xx/SSRF/配置）立即停止本端点重试。
             if exc.error_category == "non_retryable" \
                     or exc.error_category == "delayed" and attempt >= max_attempts:
                 break
@@ -1157,8 +1135,6 @@ def dispatch_for_row(row: dict, *, config: dict | None = None,
 
     now_fn = now or time.time
     sleep_fn = sleep if sleep is not None else time.sleep
-    # 默认 opener 同时具备禁重定向/禁代理与连接层 IP 钉扎；
-    # 注入的 opener（测试替身）保持原样，不被改写。
     opener_fn = opener if opener is not None else _build_pinned_opener(
         socket_factory=connection_factory)
 

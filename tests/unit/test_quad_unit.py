@@ -49,7 +49,11 @@ def _plan(tasks, *, parallel=False, max_parallel=1, **extra):
 def _child(name, goal=None, *, kind="build", deps=None):
     return {"name": name, "goal": goal or name, "kind": kind,
             "deliverable": f"{name} 可检查产物",
-            "acceptance": f"{name} 验收通过", "depends_on": list(deps or [])}
+            "acceptance": f"{name} 测试验收通过",
+            "interface": f"输入 {name} 规格，输出独立产物",
+            "independence": f"写集独立，仅负责 {name} 产物",
+            "write_set": [f"{name}.txt"],
+            "depends_on": list(deps or [])}
 
 
 _ASPECT_OF_CHILD = {
@@ -184,9 +188,14 @@ class QuadStepTests(unittest.TestCase):
                 ]}
             if kind == "macro":
                 if children is not None and "目标：root" in prompt:
-                    return _tree([_child(c["name"], c.get("goal"),
-                                         deps=c.get("depends_on"))
-                                  for c in children], reason="split")
+                    rows = []
+                    for child in children:
+                        row = _child(child["name"], child.get("goal"),
+                                     kind=child.get("kind", "build"),
+                                     deps=child.get("depends_on"))
+                        row.update(child)
+                        rows.append(row)
+                    return _tree(rows, reason="split")
                 return {"subdivide": False, "reason": "leaf", "children": []}
             raise AssertionError(kind)
         return llm

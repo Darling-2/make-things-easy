@@ -147,8 +147,6 @@ def _collect_unit_link_problems(units: dict, known: set,
 
 def _scan_implicit_cycles_and_reach(units: dict, known: set,
                                     dep_graph: dict, out: dict) -> None:
-    # 隐式等待边：父等子（完成聚合）+ 显式 depends_on。两者合并后仍有环，
-    # 就是设计时说的"父等子、子等叔、叔等父"死锁——单看 depends_on 会漏掉。
     wait_graph: dict[str, list[str]] = {
         uid: list(deps) for uid, deps in dep_graph.items()}
     for uid, u in units.items():
@@ -172,14 +170,10 @@ def _scan_implicit_cycles_and_reach(units: dict, known: set,
 def _finalize_unit_scan(out: dict) -> None:
     out["complete"] = not out["truncated"]
     if out["truncated"]:
-        # 超出预算时，"未知依赖 / 缺失子节点 / 不可达"都可能是没扫到而不是真坏。
-        # 宁可不下结论，也不能把没读到的 Unit 说成缺失。
         out["unknown_deps"] = []
         out["children_missing"] = []
         out["parents_missing"] = []
         out["unreachable"] = []
-    # 每类问题的真实条数先记下来，再把明细截断到响应预算内——
-    # 否则界面上"50 处"会看起来像全部，而实际可能是 500 处。
     keys = ("bad", "missing_unit_json", "id_mismatch", "unknown_deps",
             "self_deps", "children_missing", "parents_missing", "unreachable")
     out["counts"] = {k: len(out[k]) for k in keys}
@@ -337,9 +331,6 @@ def _scan_topics(store: TopicStore) -> tuple[list[dict], dict]:
     if not root.is_dir() or root.is_symlink():
         scope["errors"].append("topics 根目录不存在或不可读")
         return [], scope
-    # 内部桶不是主题：`_adhoc` 是 transcripts/sessions 给"不属于任何主题的
-    # 临时会话"留的目录（store/transcripts.py）。不排除它，扫描范围会写
-    # "0/1 个主题"、store.orphan_dirs 常年多一条假警告——那是展示层说谎。
     internal = {"_adhoc"}
     try:
         dirs = [p for p in root.iterdir()
@@ -969,7 +960,6 @@ def _resources(store: TopicStore) -> dict:
     }
 
 
-# ── 汇总 ────────────────────────────────────────────────────
 def snapshot(store: TopicStore | None = None) -> dict:
     """全系统体检快照。只读；任何单点异常都不让整页失败。"""
     store = store or TopicStore()
@@ -994,7 +984,6 @@ def snapshot(store: TopicStore | None = None) -> dict:
     elif counts["warn"]:
         verdict = "warn"
     elif counts["unknown"]:
-        # 只要还有判不了的项，就不说"全部通过"——那正是这张页面要防的事。
         verdict = "unknown"
     elif counts["ok"]:
         verdict = "ok"

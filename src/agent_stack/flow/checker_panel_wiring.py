@@ -109,14 +109,10 @@ class PanelChecker:
         self.max_calls = max(1, int(max_calls)) if max_calls else (
             2 * self.n + 1 if mode == "debate" else self.n)
         self._log = log or (lambda m: None)
-        # judge_fn(material, *, exclude_families, gate, round_no,
-        # producer_model) -> Verdict。测试注入假 checker 走这里；
-        # 生产默认走 ops.checker.judge + to_verdict（见 _member）。
         self._judge_fn = judge_fn
         self.last_panel: dict = {}
         self.calls = 0          # 本轮判位已花调用数（预算计数面）
 
-    # ── 成员派发 ──────────────────────────────────────────
     def _member(self, material, *, index, exclude_families, gate,
                 round_no, producer_model, extra="") -> Verdict:
         """派一位成员。第一位走原 checker（保持原判位行为），
@@ -226,8 +222,6 @@ class PanelChecker:
                     producer_model) -> Verdict:
         issues = [d.defect for d in panel.defects]
         valid = [v for v in panel.votes if v.word != "infra"]
-        # cross_family 只在全体有效票都跨家族时才敢写 True：
-        # 面板里有一位同家族，整体就不是纯盲审，账本不能谎报。
         cross = bool(valid) and all(v.verdict.cross_family
                                     for v in valid)
         auditors = ",".join(sorted({v.checker_id for v in panel.votes}))
@@ -263,7 +257,6 @@ class PanelChecker:
                    gate=gate, round_no=round_no, history=history)
 
 
-# ── F1 终审面板 ──────────────────────────────────────────────
 
 def f1_panel_mode(log=None) -> str:
     """F1 专属开关。默认 off，不继承 review_loop 面板开关。"""

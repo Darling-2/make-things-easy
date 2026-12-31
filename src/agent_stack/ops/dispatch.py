@@ -62,7 +62,6 @@ def default_decision(runnable: list[dict], cap: int) -> dict:
     """确定性默认：planner 优先级降序，同分保持输入顺序；并发用满硬上限。"""
     cap = max(1, int(cap or 1))
     pos = {id(t): i for i, t in enumerate(runnable)}
-    # `sorted` 是稳定的：同优先级永远保持输入顺序，审计可比对。
     ordered = sorted(runnable, key=lambda t: (-normalize_priority(t.get("priority")),
                                              pos[id(t)]))
     return {
@@ -154,7 +153,6 @@ def _parse_order(raw_order, known_set: set,
             tid = str(x).strip()
             if tid in known_set and tid not in order:
                 order.append(tid)
-        # 部分有效也算有效：缺的按默认序补，顺序仍由模型主导。
         order_valid = bool(order)
     if not order_valid:
         order = list(default_order)

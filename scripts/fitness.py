@@ -111,7 +111,6 @@ def load(days: int = 60) -> list[dict]:
     return out
 
 
-# ── 相似度：给"同类问题"用，不追求精确 ──────────────────────────
 def _grams(text: str, n: int = 2) -> set[str]:
     """中文按 n 字切片，英文按词。够用即可——这里只做粗排。"""
     t = re.sub(r"[\s，。、；：！？（）()【】\[\]\"'`]+", " ", str(text or "").lower())

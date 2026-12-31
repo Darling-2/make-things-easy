@@ -120,7 +120,6 @@ SYSTEM_SERVICES = ["xrdp"]
 RE_HERMES = re.compile(r"hermes\b.*?(?:--profile\s+(\S+))?.*?-z\s+(.*)", re.S)
 
 
-# ── 数据采集/缓存/流程快照（迁出至 apps/dashboard_data.py）──────────
 # 显式转出：测试按 importlib 路径加载本文件后，DASH._CACHE、DASH.cached、
 # DASH.snapshot 等名字与 patch 语义仍在本模块命名空间生效。
 from agent_stack.apps.dashboard_data import (  # noqa: E402
@@ -185,7 +184,6 @@ def _dash_token() -> str:
 
 DASH_TOKEN = _dash_token()
 
-# ── 角色化凭据（read < operate < approve）────────────────────────
 # 配置口径：AGENT_DASH_TOKEN_READ/_OPERATE/_APPROVE（或密钥分区
 # DASH_TOKEN_READ/_OPERATE/_APPROVE）分级发令牌；旧单令牌
 # AGENT_DASH_TOKEN / DASH_TOKEN 兼容 = approve 全权（明示：想降权

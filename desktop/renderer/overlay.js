@@ -95,6 +95,16 @@ export function openModal(node, { onClose } = {}) {
       } catch {
         // 旧触发元素已卸载时忽略
       }
+    } else if (restoreFocus) {
+      // 触发元素已随视图切换卸载：把焦点交还主视图容器，键盘用户不落空。
+      const view = document.getElementById('view');
+      if (view) {
+        try {
+          view.focus({ preventScroll: true });
+        } catch {
+          // 容器不可聚焦时忽略
+        }
+      }
     }
   }
 

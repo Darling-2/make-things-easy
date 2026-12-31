@@ -343,8 +343,6 @@ def normalize_github_issue(cfg: TriggerConfig, payload: dict
     number = issue.get("number")
     if not repo or number is None:
         raise TriggerError("github_issue payload 缺 repository.full_name/issue.number")
-    # 幂等键：投递 id 优先（同一次投递重试去重）；没有就用
-    # repo#号+action+updated_at（同状态重放去重，issue 更新后可再触发）。
     delivery = str(payload.get("delivery_id") or "")
     event_key = delivery or (
         f"{repo}#{number}:{action}:{issue.get('updated_at') or ''}")
@@ -502,8 +500,6 @@ def _github_release_request(cfg: TriggerConfig, payload: dict, repo: str, delive
     """GitHub release 事件归一化（仅 published，校验布尔标记）。"""
     action = str(payload.get("action") or "")
     if action != "published":
-        # created 是草稿落账、prereleased/released/edited/
-        # deleted 都不是正式发布：过滤，不验形状。
         return None
     rel = payload.get("release")
     if not isinstance(rel, dict):
@@ -562,7 +558,6 @@ def _github_discussion_request(cfg: TriggerConfig, payload: dict, repo: str, del
     """GitHub discussion 事件归一化（仅 created）。"""
     action = str(payload.get("action") or "")
     if action != "created":
-        # 编辑/删除/答复标记不是新任务：过滤，不验形状。
         return None
     disc = payload.get("discussion")
     if not isinstance(disc, dict):
@@ -682,6 +677,4 @@ def normalize_github_event(cfg: TriggerConfig, payload: dict
     if event_type == "discussion":
         return _github_discussion_request(cfg, payload, repo, delivery,
                                           event_type)
-    # 已知事件类型但本触发面不处理：过滤明说，不误受理也不报错
-    # （GitHub 对非 2xx 会标记投递失败并重试，过滤走 202）。
     return None

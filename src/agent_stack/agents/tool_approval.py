@@ -83,7 +83,6 @@ ENV = "AGENT_STACK_TOOL_APPROVAL"
 CONFIG_ENV = "AGENT_STACK_TOOL_APPROVAL_CONFIG"
 _TRUTHY = ("1", "on", "true", "yes")
 
-#: 配置动作词表：allow 直接放行 / deny 直接拒绝 / ask 进 gate。
 ALLOW = "allow"
 DENY = "deny"
 ASK = "ask"
@@ -95,9 +94,6 @@ EXECUTE = "execute"
 EXTERNAL = "external"
 UNKNOWN = "unknown"
 
-#: 注入点：flow.decision_gate.install_tool_approval_sink 装入。
-#: sink(request: dict) -> dict，须含 decision:
-#: allow|deny|timeout|cancelled|error，可带 gate_id/detail。
 APPROVAL_SINK = None
 
 _READ_EXACT = {"read_file", "list_dir"}
@@ -198,8 +194,6 @@ class ToolPolicy:
         def _hit(rule: ToolRule) -> bool:
             if not rule.matches(tool):
                 return False
-            # allow 不认短名：MCP 工具的放行必须钉 server 全名，
-            # 防同名工具跨 server 继承放行。deny/ask 短名照常。
             if rule.action == ALLOW \
                     and str(tool or "").strip().lower().startswith("mcp__") \
                     and "__" not in rule.pattern:
@@ -328,9 +322,6 @@ def policy_path() -> Path:
     return _paths_config_file("tool-approval.json")
 
 
-#: 策略缓存：(路径, mtime_ns, size) → ToolPolicy|None。改配置
-#: 下一次调用按 stat 失效重读，不用重启；坏配置不进缓存
-#: （修好即恢复，坏着每次都当场报错）。
 _policy_cache: dict = {}
 
 
@@ -383,8 +374,6 @@ class ApprovalOutcome:
     category: str
     allowed: bool
     decision: str           # read-only|policy-allow|policy-deny|
-                            # allow|deny|timeout|cancelled|
-                            # unavailable|error|fingerprint-mismatch
     gate_id: str = ""
     detail: str = ""
     source: str = "verb"    # verb|config:*（判定来源，见 ToolRisk）
@@ -444,7 +433,6 @@ def _classify_by_verb(tool: str) -> ToolRisk:
     is_mcp = low.startswith("mcp__")
     if "fetch" in verbs and any(
             v in verbs for v in ("url", "web", "http", "page")):
-        # fetch_url 类「只读」可 SSRF/外带 query，按外发需审批。
         cat = EXTERNAL if is_mcp else WRITE
         return ToolRisk(name, cat, True,
                         f"动词面含抓取外部 URL（{'/'.join(verbs)}）需审批")
@@ -544,7 +532,6 @@ def _build_approval_request(tool: str, risk, arguments, ctx: dict, fp: str) -> d
         "role": str(ctx.get("role") or ""),
         "policy_source": risk.source,
         "dedupe_key": _dedupe_key(risk.tool, arguments, ctx),
-        # 审批绑定被审对象内容指纹：gate 记录它，裁决放行时回传核对。
         "content_fingerprint": fp,
     }
 
@@ -577,7 +564,6 @@ def _run_approval_sink(risk, request: dict, fp: str) -> ApprovalOutcome:
             content_fingerprint=fp)
     out_fp = str(out.get("content_fingerprint") or "")
     if decision == "allow" and out_fp and out_fp != fp:
-        # sink 批准的是另一份内容（指纹不一致）：拒绝并要求重新审批。
         return ApprovalOutcome(
             tool=risk.tool, category=risk.category, allowed=False,
             decision="fingerprint-mismatch",
@@ -611,7 +597,6 @@ def request_approval(tool: str, arguments: Mapping | None = None,
     fp = content_fingerprint(tool, arguments)
     hard = hard_deny_reason(tool, arguments)
     if hard:
-        # 硬黑名单优先于一切策略/开关：配置 allow 也不能放行。
         audit_hard_deny(tool, hard, ctx)
         return ApprovalOutcome(
             tool=str(tool or "").strip(), category=EXECUTE, allowed=False,

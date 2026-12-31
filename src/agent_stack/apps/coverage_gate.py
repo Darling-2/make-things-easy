@@ -60,7 +60,6 @@ from pathlib import Path
 
 from agent_stack.ports import exec as PEXEC
 
-#: 仓库根：apps/ -> agent_stack/ -> src/ -> 仓库根
 ROOT = Path(__file__).resolve().parents[3]
 SCOPE = "src/agent_stack"
 BASELINE_SCHEMA = 1
@@ -363,7 +362,6 @@ def collect_measure(args: argparse.Namespace, root: Path = ROOT,
         run_res = PEXEC.run(cmd, cwd=str(root), env=env,
                             timeout=_tests_timeout())
         tests_rc = run_res.rc
-        # ExecPort 统一捕获输出（L1 护栏）：完成后原样回放，--json 时走 stderr。
         out_stream = sys.stderr if getattr(args, "json", False) else sys.stdout
         if run_res.out:
             print(run_res.out, end="" if run_res.out.endswith("\n") else "\n",

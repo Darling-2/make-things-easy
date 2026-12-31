@@ -293,9 +293,7 @@ def _verify_aggregation_c3(ctx: QuadContext, u: QuadUnit, agg: Path, wt: Path,
                                             / "phase1_plan.json", {}))
         except Exception:  # noqa: BLE001  # noqa: swallow（phase1计划任务读不到按空任务组装证据视图，聚合不中断）
             tasks = []
-    # 证据视图压成结构完整的紧凑 JSON：完整 evidence.json 可达 20K+，旧版
-    # 直接内联会被 gate_prompt 的 material[:12000] 从中间腰斩。manifest/
-    # task_runs/phase2 细节另经 evidence= 传给 checker（该节不截断）。
+    # manifest/ task_runs/phase2 细节另经 evidence= 传给 checker（该节不截断）。
     compact_evidence = PP.compact_evidence_text(
         evidence_text, limit=2600, phase2_limit=700,
         task_verify_limit=350, task_output_limit=350)

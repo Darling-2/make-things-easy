@@ -78,7 +78,6 @@ def amend(store: TopicStore, name: str, *, goal: str = "",
     version = len(rows) + 1
     prev_hash = _brief_hash(store, name)
 
-    # 先算修订后的有效目标并重建 brief（fail-closed，不合法不落盘）
     new_goal = text if kind == "goal" else (
         effective_goal(store, name)
         + f"\n硬约束（修订 v{version}）：{text}")

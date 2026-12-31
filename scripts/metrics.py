@@ -123,7 +123,6 @@ def loop_metrics(recs: list[dict]) -> dict:
     if not n:
         return {"rounds": 0}
     c = _classify_loop_records(recs)
-    # "可执行"= 不是 error（模型没吐出可用方案）也不是 manual（本来就该人做）
     actionable = n - c["errored"] - c["manual"]
     return {
         "rounds": n,
@@ -177,7 +176,6 @@ def skill_metrics() -> dict:
     d = _load_json(SKILL_USAGE, {})
     if not isinstance(d, dict):
         return {}
-    # 字段名是 use_count / view_count（不是 use / view）
     skills = d.get("skills") or d
     used, never = [], []
     for name, v in (skills.items() if isinstance(skills, dict) else []):
@@ -195,7 +193,6 @@ def component_metrics() -> dict:
     out: dict = {"containers": [], "upstreams": []}
     try:
         import subprocess
-        # 走 priv-exec：docker 组已摘，直连 socket 会失败。
         r = PEXEC.run(PRIV.docker(["docker", "stats"]),
                            capture_output=True, text=True, timeout=25)
         for line in (r.stdout or "").splitlines():
@@ -203,8 +200,6 @@ def component_metrics() -> dict:
             if len(parts) >= 2:
                 out["containers"].append({"name": parts[0], "mem": parts[1]})
     except Exception as exc:  # noqa: BLE001
-        # 不能静默：docker 组摘掉后只剩 priv-exec 一条通路，它一失败
-        # 容器指标就永久为空，而报表看起来只是"没有容器在跑"。
         out["containers_error"] = f"{type(exc).__name__}: {exc}" 
     if FLM_DB.exists():
         try:
@@ -227,7 +222,6 @@ def org_metrics() -> dict:
     if leases.is_dir():
         for f in leases.glob("*.json"):
             seen_agents.add(f.stem)
-    # 从 bridge 日志里捞出现过的 agent
     log = HOME / ".hermes" / "autonomous" / "logs" / "agent-bridge.log"
     if log.exists():
         import re
@@ -248,9 +242,6 @@ def render(m: dict) -> str:
                      f"   （排除模型没出方案的轮次）")
         lines.append(f"  审计驳回率      {lm['audit_reject_rate']:.0%}")
         lines.append(f"  集成成功率      {lm['integration_rate']:.0%}")
-        # 归因必须分开：两者修法完全不同。
-        # 实测教训：把实现失败显示成"模型失败率"，就会去修提议器（它本来没事），
-        # 一天 12 次额度里 8 次浪费在这条假诊断上。
         lines.append(f"  实现失败率      {lm.get('implement_error_rate', 0):.0%}"
                      f"   （会话失败/没产出文件）")
         lines.append(f"  提议失败率      {lm.get('propose_error_rate', 0):.0%}"

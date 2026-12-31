@@ -27,9 +27,6 @@ import time
 from datetime import datetime
 from pathlib import Path
 
-# 不在 import 时冻结 Path.home()：隔离环境（AGENT_STACK_HOME）下
-# 旧版仍读真 ~/.hermes。__getattr__ 调用时走 runtime.paths；
-# 显式赋值 HERMES 仍优先（测试注入）。
 from agent_stack.runtime.paths import hermes_dir as _hermes_dir
 
 
@@ -38,7 +35,6 @@ def __getattr__(name: str):
         return _hermes_dir()
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
-# 工具 → 用哪个参数当"对象"，以及怎么描述
 _TOOL_HINT = {
     "terminal": ("command", "跑"),
     "write_file": ("path", "写"),
@@ -78,22 +74,14 @@ def _short(path: str, n: int = 86) -> str:
     根本看不出来是哪个文件——**保留尾部**（文件名比前缀重要），前缀一律去掉
     HOME。这不是美化，是让人一眼能判断"它动的是哪个文件"。
     """
-    # Windows 工具参数是反斜杠路径（C:\Users\<名>\...），先与
-    # ops.manager.norm_path 同口径归一化分隔符，否则家前缀剥不掉、
-    # 用户名漏进面板（Windows CI 实测）。
     s = str(path or "").replace("\\", "/")
-    # 保留裸 Path.home()：这里剥的是真实宿主家前缀做展示脱敏/缩短，
-    # 活动流里的路径来自宿主进程；用 paths.home() 在隔离环境下反而
-    # 剥不掉真家前缀、把用户名漏进面板。
     home = str(Path.home()).replace("\\", "/").rstrip("/")
-    # Windows 路径大小写不敏感，盘符/用户名大小写可能与 Path.home() 不一致。
     probe, home_probe = (s.casefold(), home.casefold()) \
         if os.name == "nt" else (s, home)
     if probe == home_probe:
         s = "~"
     elif probe.startswith(home_probe + "/"):
         s = s[len(home) + 1:]
-    # 注意别写 "/builder/worktrees/"：剥掉 HOME 之后这里没有前导斜杠。
     s = s.replace("builder/worktrees/", "…/")
     return s if len(s) <= n else "…" + s[-(n - 1):]
 
@@ -114,7 +102,6 @@ def _describe(name: str, args: dict) -> str:
     key, verb = _TOOL_HINT.get(name, ("", name or "调用"))
     target = str(args.get(key) or "").strip() if key else ""
     if not target:
-        # 没有约定的参数就退回"第一个字符串参数"，总比只写工具名强
         target = next((str(v) for v in args.values() if isinstance(v, str)), "")
     target = _short(_clip(target, 160))
     return f"{verb} {target}".strip()
@@ -186,7 +173,6 @@ def _assistant_row(r: dict, ts: float, prof: str,
             events.append(ev)
             pending.append(ev)
     txt = str(r.get("content") or "").strip()
-    # 只留"人话"：JSON（计划/参数）和空串不进流，否则满屏是花括号
     if txt and not txt.lstrip().startswith(("{", "[")):
         events.append({"ts": ts, "agent": prof, "kind": "say",
                        "text": _clip(txt, 140), "detail": ""})
@@ -276,13 +262,9 @@ def current(hermes: Path | None = None) -> list[dict]:
             "tokens_out": int(tout or 0),
             "elapsed": int(now - float(started or now)),
             "ended": bool(ended),
-            # 最近一次真实动作的时间。**只报事实**：这里不判"多久算死"，
-            # 要不要把它当"在跑"由调用方结合进程是否存在决定。
             "last_at": last_at,
             "idle_s": idle_s,
         })
-    # 最近有动作的排前面（idle_s 小 = 刚刚动过）。**这只是排序**，
-    # 不代表"idle_s 大就是死了"——那件事由进程是否存在决定。
     out.sort(key=lambda c: (c["idle_s"] < 0, c["idle_s"]))
     return out
 

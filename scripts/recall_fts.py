@@ -51,7 +51,6 @@ def _tokens(text: str) -> tuple[list[str], list[str]]:
     grams: list[str] = []
     for run in cjk_runs:
         grams.extend(run[i:i + 3] for i in range(len(run) - 2))
-    # 去重保序
     seen: set[str] = set()
     uniq = []
     for t in en + grams:
@@ -94,7 +93,6 @@ def _query_db(db: Path, en: list[str], grams: list[str], k: int) -> list[dict]:
                              "snippet": snip, "via": table})
         if hits:
             return hits
-        # 兜底：LIKE。中文 2 字查询在 trigram 上必然 0 命中，只能走这条路。
         needle = (grams[0] if grams else (en[0] if en else ""))
         if needle:
             rows = c.execute(
@@ -124,15 +122,7 @@ def search(text: str, k: int = 3) -> list[dict]:
     en, grams = _tokens(text)
     if not en and not grams:
         return []
-    # 相关性门槛：FTS 的 OR 查询会带回"只沾了一个常见词"的噪声。
-    # 实测：查"完全无关的问题"时，任何含"问题"二字的会话都会命中——
-    # 那等于给模型塞垃圾，比不给更糟（它会以为"以前处理过"）。
-    # 规则：命中片段里至少出现 2 个查询词（单关键词查询放宽到 1 个）。
     all_tokens = en + grams
-    # 阈值按查询词数比例算，而不是固定 2 个：
-    # "完全无关的问题" 切出 5 个 3-gram（完全无/全无关/无关的/关的问/的问题），
-    # 随便一段含"关的问题"的会话就能命中 2 个——固定阈值 2 拦不住。
-    # 要求命中一半以上，才说明"讲的是同一件事"。
     _n = len(all_tokens)
     need = 1 if _n <= 1 else max(2, (_n + 1) // 2)
 
@@ -152,7 +142,6 @@ def search(text: str, k: int = 3) -> list[dict]:
                 continue
             seen.add(key)
             out.append({**h, "_overlap": score})
-    # 命中词多的优先，其次新的优先（timestamp 是字符串化的浮点，可比较）
     out.sort(key=lambda h: (-int(h.get("_overlap") or 0),
                             -float(h.get("ts") or 0)))
     return out[:k]

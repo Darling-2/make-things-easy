@@ -121,7 +121,6 @@ def _sha(p: Path) -> str:
     return hashlib.sha256(p.read_bytes()).hexdigest()[:16]
 
 
-# ── 1. 配置自愈 ──────────────────────────────────────────────
 def managed_configs() -> list[Path]:
     out = [HERMES / "config.yaml"]
     prof = HERMES / "profiles"
@@ -193,7 +192,6 @@ def heal_configs(dry: bool) -> list[str]:
     return problems
 
 
-# ── 2. 服务重启 ──────────────────────────────────────────────
 def _load_counter() -> dict:
     try:
         return json.loads(COUNTER.read_text(encoding="utf-8"))
@@ -247,7 +245,6 @@ def heal_services(dry: bool) -> list[str]:
     return problems
 
 
-# ── 2a. systemd 单元自愈 ────────────────────────────────────
 def heal_units(dry: bool) -> list[str]:
     """单元文件被改坏 → 从仓库副本还原 + daemon-reload。
 
@@ -303,7 +300,6 @@ def heal_units(dry: bool) -> list[str]:
     return problems
 
 
-# ── 2b. 容器参数自愈 ────────────────────────────────────────
 def _latest_container_snapshot() -> dict | None:
     """取最新检查点里的 containers.json；坏检查点跳过并记日志。"""
     cps = sorted((life_dir() / "checkpoints").glob("2*"), reverse=True)
@@ -385,7 +381,6 @@ def heal_containers(dry: bool) -> list[str]:
     return problems
 
 
-# ── 3. 网关探测 ──────────────────────────────────────────────
 def _stack_env(key: str) -> str:
     try:
         return STACKCONF.secret(key)
@@ -434,7 +429,6 @@ def heal_gateway(dry: bool) -> list[str]:
         return [f"网关仍不通（{type(exc2).__name__}）——检查 docker ps | grep freellmapi"]
 
 
-# ── 4. 运行时探测 ────────────────────────────────────────────
 def check_runtime() -> list[str]:
     rc, out = sh([str(HOME / ".local" / "bin" / "hermes"), "--version"], timeout=60)
     if rc == 0 and out:

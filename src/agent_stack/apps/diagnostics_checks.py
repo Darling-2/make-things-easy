@@ -43,7 +43,6 @@ def _svc_multi(action: str, units: list[str]) -> str:
     return "；".join(_svc(action, u) for u in units if u)
 
 
-# ── 各组检查 ────────────────────────────────────────────────
 def _engine_driver_check(checks: list[dict], EN, open_topics: list[dict]):
     resolved = {}
     try:
@@ -57,7 +56,6 @@ def _engine_driver_check(checks: list[dict], EN, open_topics: list[dict]):
     level = "error" if resolved.get("degraded") and "同时在跑" in str(resolved.get("why")) else (
         "warn" if resolved.get("degraded") else "ok")
     if resolved.get("running") is None and "无 systemd" in str(resolved.get("why")):
-        # 没有用户总线的机器（开发机/容器）不是"引擎坏了"，是判不了。
         level = "unknown"
     _check(checks, "engine.driver", "engine", "推进器唯一", level,
            f"engine={resolved.get('engine')} unit={resolved.get('unit')} "
@@ -289,8 +287,6 @@ def _transcript_integrity_check(checks: list[dict], topics: list[dict]) -> None:
 
 
 def _transcript_coverage_check(checks: list[dict], topics: list[dict]) -> None:
-    # 会话账存在但完全没有转录：可能全是薄调用，也可能转录写入失败。
-    # 两者都不下结论，只把"对不上"摆出来。
     mismatch = []
     for t in topics:
         slots = t.get("session_slots")
@@ -496,8 +492,6 @@ def _capacity_cpu_check(checks: list[dict], resources: dict, CAP) -> None:
 def _capacity_model_check(checks: list[dict]) -> None:
     llm_dir = home() / ".hermes" / "state" / "llm"
     if not (llm_dir / "calls.jsonl").is_file() and not (llm_dir / "calls.1.jsonl").is_file():
-        # 账本文件不存在时不要去调 usage.today()：它的 STORE.path() 会顺手
-        # 建出 ~/.hermes/state/llm，而诊断承诺只读。没有账本就是"还没调用"。
         _check(checks, "capacity.model", "capacity", "今日模型调用", "ok",
                "还没有调用账本（今天尚无模型调用）",
                paths=[_rel(llm_dir)], source="~/.hermes/state/llm/calls.jsonl")

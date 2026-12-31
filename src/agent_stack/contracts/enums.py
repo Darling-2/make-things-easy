@@ -73,10 +73,8 @@ class Origin(str, Enum):
     AUTONOMOUS = "autonomous"
 
 
-# 数值越小越优先。0 = 抢占一切。
-# 2026-11-05 起 external 与 human **同档 P0**（用户的队列设计：两条正式入口
-# 都是最高优先，进入同一优先队列，同档内按创建先后排、可手动调序）。
-# origin 仍保留区分（介入措辞、账本统计、外部额度），只影响排序的不再分档。
+# 数值越小越优先。0 = 抢占一切。起 external 与 human **同档 P0**（用户的队列设计：两条正式入口都是最高优先，进入同一优先队列，
+# 同档内按创建先后排、可手动调序）。origin 仍保留区分（介入措辞、账本统计、外部额度），只影响排序的不再分档。
 PRIORITY_OF = {
     Origin.HUMAN.value: 0,
     Origin.EXTERNAL.value: 0,
@@ -133,7 +131,6 @@ class TopicPhase(str, Enum):
     # `topics` 列表里可见（历史没丢），但 `open_topics` 不会选中它们。
     LEGACY = "legacy"
 
-    # ── B2 容器相位（递归三角单元，修订版 §B1–B3）────────────────
     # 只增不改：以下 7 个值是容器 topic（unit_kind=container）自己的
     # 子流水线，**不进 PHASE_ORDER**——它们与上面的经典主线并行存在，
     # 排进主线等于宣称经典 runner 会在这些相位间逐级推进，而 round1
@@ -190,7 +187,6 @@ class WorkstreamState(str, Enum):
     STALLED = "stalled"      # 连续零产出，重试不会变好
     CANCELLED = "cancelled"
 
-    # ── B2 单元角色相位（递归三角单元，修订版 §B1–B3）────────────
     # 只增不改：explorer 两阶段派发的两个角色态。**不进 terminal()**——
     # 它们不是终态：exploring 由 unit_runner（round2）派发并等待回执，
     # explorer_check 是探索回执交检查的过渡态，之后经 turnaround 切到
@@ -243,9 +239,8 @@ class DefectCategory(str, Enum):
     PERFORMANCE = "performance"
     DOCS = "docs"
     CONFLICT = "conflict"    # 与其他 topic / 系统模块冲突
-    # 长期卫生两类（2026-11-15，验收四标准内化）：重复实现与该复用没复用。
-    # 没有这两个类目时，检查者只能把它们塞进 correctness/scope——
-    # 分类失真，且"重复造轮子"在账本里不可检索、不可追踪趋势。
+    # 长期卫生两类：重复实现与该复用没复用。没有这两个类目时，检查者只能把它们塞进 correctness/scope——分类失真，
+    # 且"重复造轮子"在账本里不可检索、不可追踪趋势。
     DUPLICATION = "duplication"  # 逐字重复的已有实现（跟 lint 的 dup-logic 同源）
     REUSE = "reuse"              # 该用现成基建/组件却自己写了一套
 

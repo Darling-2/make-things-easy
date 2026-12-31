@@ -38,14 +38,11 @@ from agent_stack.gateways.external.agent_card import A2A_PROTOCOL_VERSION
 
 JSONRPC_VERSION = "2.0"
 
-#: 标准 JSON-RPC 错误码
 ERR_PARSE = -32700
 ERR_INVALID_REQUEST = -32600
 ERR_METHOD_NOT_FOUND = -32601
 ERR_INVALID_PARAMS = -32602
 ERR_INTERNAL = -32603
-#: A2A 专属错误码（v1.0 规范 5.4：-32001 TaskNotFound /
-#: -32002 TaskNotCancelable / -32004 UnsupportedOperation）
 ERR_TASK_NOT_FOUND = -32001
 ERR_TASK_NOT_CANCELABLE = -32002
 ERR_UNSUPPORTED_OPERATION = -32004
@@ -242,9 +239,6 @@ def _require_view(load_task, task_id: str) -> dict:
 
 
 def _handle_send(params: dict, *, submit, load_task, v1: bool) -> dict:
-    # push 回调本服务从不发送、card 也不声明 pushNotifications：
-    # 调用方带 pushNotificationConfig 时显式拒绝，不静默忽略
-    # 让对方以为会收到回调（假装支持比不支持更糟）。
     configuration = params.get("configuration")
     if isinstance(configuration, dict) and \
             configuration.get("pushNotificationConfig") is not None:

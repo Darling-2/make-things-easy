@@ -1,7 +1,8 @@
 // 诊断 — 与 /api/console/diagnostics 同源的体检结论、证据与修复建议
 import {
-  h, icon, clear, pill, relTime, fmtInt, fmtBytes, emptyState, loadingBlock, createScope,
+  h, icon, clear, pill, relTime, fmtInt, fmtBytes, clip, emptyState, loadingBlock, createScope,
 } from '../dom.js';
+import { metricStrip } from '../components/visual-blocks.js';
 
 const LEVEL_LABEL = { ok: '通过', warn: '警告', error: '错误', unknown: '未知' };
 const LEVEL_ICON = { ok: 'check', warn: 'alert', error: 'x', unknown: 'info' };
@@ -14,6 +15,8 @@ export function mount(ctx, container) {
   let levelFilter = 'all';
   let areaFilter = 'all';
   let lastHash = '';
+  // 领域分组折叠状态按 area 记忆，轮询重绘不重置用户手动展开/收起。
+  const foldState = new Map();
 
   function levelIcon(level) {
     const lv = ['ok', 'warn', 'error', 'unknown'].includes(level) ? level : 'unknown';
@@ -33,8 +36,11 @@ export function mount(ctx, container) {
           pill(LEVEL_LABEL[lv], lv === 'error' ? 'bad' : lv === 'ok' ? 'ok' : lv === 'warn' ? 'warn' : 'muted'),
           c.source ? h('span', { class: 'small faint mono', style: { marginLeft: 'auto' }, text: c.source }) : null,
         ),
-        c.summary ? h('div', { class: 'diag-summary', text: c.summary }) : null,
-        c.remedy ? h('div', { class: 'diag-remedy', text: `建议：${c.remedy}` }) : null,
+        c.summary ? h('div', { class: 'diag-summary', title: c.summary, text: c.summary }) : null,
+        c.remedy ? h('div', { class: 'diag-remedy' },
+          icon('check', 12),
+          h('span', { class: 'vb-chip ok diag-remedy-chip', title: c.remedy, text: clip(c.remedy, 88) }),
+        ) : null,
         (evidence.length || paths.length || topics.length) ? h('details', {
           class: 'small',
           style: { marginTop: '6px' },
@@ -100,21 +106,21 @@ export function mount(ctx, container) {
       ),
     ));
 
-    const resBits = [];
-    if (res.mem_avail_mb !== null && res.mem_avail_mb !== undefined) {
-      resBits.push(h('span', {}, '可用内存 ', h('b', { text: `${fmtInt(res.mem_avail_mb)} MB` }), res.mem_total_mb ? ` / ${fmtInt(res.mem_total_mb)} MB` : ''));
-    }
-    if (res.mem_used_pct !== null && res.mem_used_pct !== undefined) resBits.push(h('span', {}, '内存占用 ', h('b', { text: `${res.mem_used_pct}%` })));
-    if (res.cpu_pct !== null && res.cpu_pct !== undefined) resBits.push(h('span', {}, 'CPU ', h('b', { text: `${res.cpu_pct}%` }), res.cores ? ` · ${res.cores} 核` : ''));
-    if (res.disk && typeof res.disk === 'object') {
-      const rootDisk = res.disk.root || res.disk['/'] || Object.values(res.disk)[0];
-      if (rootDisk && rootDisk.free_mb !== undefined) resBits.push(h('span', {}, '磁盘可用 ', h('b', { text: String(rootDisk.free_mb) + ' MB' })));
-    }
-    if (resBits.length) {
-      container.appendChild(h('div', { class: 'card tight', style: { marginTop: '12px' } },
-        h('div', { class: 'row wrap small muted', style: { gap: '18px' } }, resBits),
-      ));
-    }
+    const memPct = res.mem_used_pct;
+    container.appendChild(metricStrip([
+      res.mem_avail_mb !== null && res.mem_avail_mb !== undefined
+        ? { icon: 'agents', label: '可用内存', value: `${fmtInt(res.mem_avail_mb)} MB`, hint: res.mem_total_mb ? `总计 ${fmtInt(res.mem_total_mb)} MB` : '' } : null,
+      memPct !== null && memPct !== undefined
+        ? { icon: 'clock', label: '内存占用', value: `${memPct}%`, tone: memPct >= 90 ? 'bad' : memPct >= 75 ? 'warn' : '' } : null,
+      res.cpu_pct !== null && res.cpu_pct !== undefined
+        ? { icon: 'branch', label: 'CPU', value: `${res.cpu_pct}%`, tone: res.cpu_pct >= 90 ? 'bad' : '', hint: res.cores ? `${res.cores} 核` : '' } : null,
+      res.disk && typeof res.disk === 'object'
+        ? (() => {
+          const rootDisk = res.disk.root || res.disk['/'] || Object.values(res.disk)[0];
+          return rootDisk && rootDisk.free_mb !== undefined
+            ? { icon: 'folder', label: '磁盘可用', value: `${fmtInt(rootDisk.free_mb)} MB` } : null;
+        })() : null,
+    ]));
 
     const levels = h('div', { class: 'checks-filter' });
     for (const lv of ['all', 'error', 'warn', 'unknown', 'ok']) {
@@ -179,14 +185,26 @@ export function mount(ctx, container) {
       for (const key of order) {
         const group = grouped.get(key);
         if (!group.items.length) continue;
-        container.appendChild(h('div', { class: 'diag-area' },
-          h('div', { class: 'section-head' },
-            h('span', { class: 'section-title', text: group.label }),
-            h('span', { class: 'section-count', text: String(group.items.length) }),
-            h('span', { class: 'section-line' }),
-          ),
-          group.items.map(checkRow),
-        ));
+        const tone = AREA_TONE[group.worst] || 'muted';
+        // 渐进披露：错误/警告组默认展开；通过/未知组默认折叠（用户手动展开后按组记忆）。
+        const attention = group.worst === 'error' || group.worst === 'warn' || levelFilter !== 'all' || areaFilter !== 'all';
+        if (!foldState.has(key)) foldState.set(key, attention);
+        const det = h('details', { class: `diag-area diag-fold ${attention ? 'attention' : ''}`.trim() });
+        det.open = foldState.get(key);
+        const summary = h('summary', { class: 'diag-fold-head' },
+          h('span', { class: 'section-title', text: group.label }),
+          h('span', { class: `dot ${tone}` }),
+          h('span', { class: 'section-count', text: String(group.items.length) }),
+          h('span', { class: 'section-line' }),
+        );
+        summary.addEventListener('click', () => {
+          // click 先于 toggle：读当前 open 取反得到目标态。
+          requestAnimationFrame(() => foldState.set(key, det.open));
+        });
+        det.appendChild(summary);
+        const body = h('div', { class: 'diag-area-body' }, group.items.map(checkRow));
+        det.appendChild(body);
+        container.appendChild(det);
       }
     }
     if (scrollHost) scrollHost.scrollTop = prevScroll;

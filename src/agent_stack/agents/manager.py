@@ -250,7 +250,6 @@ def to_findings(report: dict, *, author: str = "manager") -> list[Finding]:
     if _findings_from_proposals(report, author, out, seen):
         return out
 
-    # `problems` 里的具体缺陷（有位置 + 修法）同样值得进入改进回路。
     _findings_from_problems(report, author, out, seen)
     return out
 
@@ -269,11 +268,6 @@ class Manager(Agent):
     role = "manager"
 
     def prompt_body(self, task: AgentTask) -> str:
-        # 系统提示词就是 `roles/manager.md`（v4 体检岗位，由 `Agent.prompt()`
-        # 读取），这里不再重复。曾经 MANAGER_SYS 是代码常量、md 是 v2 复核
-        # 岗位的旧文，两者会在同一次会话里首尾相接（实测 2026-11-04 17:05 /
-        # 23:10）——2026-11-04 深查后归一：md 即 v4 提示词，v2 复核岗位在
-        # `scripts/manager.py` 里留冻结副本。
         parts = [
             f"# 你要检查的范围\n{task.goal}",
         ]
@@ -344,10 +338,6 @@ class Manager(Agent):
             self._save_last(rep, fast_raw, fast_model)
             return rep
 
-        # 无 agent 预检：快速路径已失败且本机没有任何可用后端
-        # （无 Hermes/CLI、无 http/api/mailbox 配置）时，工具会话
-        # 只会两次撞满超时。明确降级返回 unknown，确定性内部
-        # 指标提案照常产出——自主线不该在无 agent 的设备上假死。
         try:
             from agent_stack.agents.shell import backend_status
             backend = backend_status("manager")

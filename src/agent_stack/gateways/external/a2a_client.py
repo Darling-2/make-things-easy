@@ -137,12 +137,9 @@ from agent_stack.gateways.external.a2a_wire import (
 from agent_stack.gateways.external.triggers import NormalizedRequest
 from agent_stack.gateways.message.flows import a2a_subject
 
-#: SSE 流总字节/事件数上限：增量产出可以比同步响应大，但仍须有界，
-#: 无界流等于让远端决定本进程的内存与时长。
 MAX_STREAM_BYTES = 10_000_000
 MAX_STREAM_EVENTS = 10_000
 DEFAULT_TIMEOUT = 15.0
-#: A2A 终态 state：出现即流应结束（final 标记缺失也不再等）。
 _TERMINAL_STATES = frozenset({
     "completed", "failed", "canceled", "cancelled", "rejected",
     "input-required", "auth-required"})
@@ -252,7 +249,6 @@ def _request_json_once(url: str, *, method: str = "GET",
         raise A2AClientError(
             "timeout", f"{method} {url} 超时（{timeout}s）") from exc
     except urllib.error.URLError as exc:
-        # socket.timeout 在 urllib 里以 URLError(reason=timeout) 形态出现
         if isinstance(exc.reason, TimeoutError):
             raise A2AClientError(
                 "timeout", f"{method} {url} 超时（{timeout}s）") from exc
@@ -332,7 +328,6 @@ def _parts_text(parts) -> list[str]:
     if isinstance(parts, list):
         for p in parts:
             if isinstance(p, dict) and _text(p.get("text")):
-                # kind 缺失也认（旧实现），kind 明确非 text 的不冒充文本
                 if p.get("kind") in (None, "text"):
                     out.append(str(p["text"]))
     return out
@@ -393,8 +388,6 @@ def _message_params(card: RemoteCard, text: str,
             f"（声明了：{card.skill_ids() or '无'}），联网前拒绝")
     message_id = uuid.uuid4().hex
     if _protocol_dialect(card) == "v1":
-        # v1.0 文本 part 用 text 内容字段、role 用枚举名 ROLE_USER；
-        # 不塞 kind/type 这类 v0.2 扩展字段（严格 ProtoJSON 会拒收）。
         params: dict = {"message": {
             "role": "ROLE_USER", "messageId": message_id,
             "parts": [{"text": text}],
@@ -491,17 +484,11 @@ def _push_config(card: RemoteCard, push_notification) -> dict:
         }
     if not isinstance(authentication, dict):
         authentication = {}
-    # 凭据缺失先于 URL 私网策略报错：两者都是联网前拒绝，但旧调用方
-    # 依赖 missing_token 的具体错误类别。
     credential, _env_name, schemes = _push_credential(
         push_notification, authentication)
 
-    # _env 不再接受调用方注入：私网放行只能来自进程环境显式开关，
-    # 不能由构造 push_notification 的 dict 自行声明。
     url = _validate_push_url(_text(push_notification.get("url")))
     if credential:
-        # 单一解析器统一判定：全部凭据别名形状都在此收口。凭据随
-        # 请求发给远端、远端再回发回调，两段都只走 https/真回环。
         _require_credential_transport(card.task_endpoint(),
                                       "card 任务端点（push 凭据）")
         _require_credential_transport(url, "push_notification.url")
@@ -528,7 +515,6 @@ def _push_config(card: RemoteCard, push_notification) -> dict:
         if push_notification.get("include_legacy_token") is True:
             config["token"] = credential
     elif credential:
-        # 旧形状：token 仍放在顶层，兼容 v0.2 服务端。
         config["token"] = credential
     return config
 
@@ -553,7 +539,6 @@ def send_task(card: RemoteCard, text: str, *, skill_id: str = "",
     params, message_id = _message_params(card, text, skill_id)
     push_config = None
     if push_notification is not None:
-        # 凭据形状与传输判定在 _push_config 单一解析器内收口。
         push_config = _push_config(card, push_notification)
         params["configuration"] = {
             "pushNotificationConfig": push_config}
@@ -578,8 +563,6 @@ def send_task(card: RemoteCard, text: str, *, skill_id: str = "",
                 normalized.task_id, push_config=push_config,
                 credential=credential)
         except (OSError, ValueError):  # noqa: swallow（发送归属账本写失败/损坏：任务已发出，网关可走显式白名单兜底）
-            # 归属账本写失败不影响已成功发出的任务；网关仍可通过显式
-            # 白名单/环境变量配置承接回调。
             pass
     return normalized
 
@@ -656,9 +639,6 @@ def _open_stream_response(card: RemoteCard, provider, token_env: str,
             resp = _stream_connect(card, provider, token_env, body_bytes,
                                    timeout)
         except urllib.error.HTTPError as exc:
-            # OAuth token 被资源端拒（401）且还没收任何事件：
-            # 失效缓存、刷新一次、重连一次。流中途的 401 不存在
-            # （连接已建立），所以这里重试不会重复派发已开始的流。
             if provider is None or exc.code != 401:
                 raise
             provider.invalidate()
@@ -688,9 +668,6 @@ def _open_stream_response(card: RemoteCard, provider, token_env: str,
 def _ensure_event_stream(card: RemoteCard, resp) -> None:
     ctype = str(resp.headers.get("Content-Type") or "").lower()
     if "text/event-stream" not in ctype:
-        # 对面回了普通 JSON：可能是 RPC error，也可能是不支持
-        # 流式却回了同步结果。error 如实报，其余明确拒绝——
-        # 拿同步响应冒充流式等于假装增量发生过。
         body = resp.read(MAX_RESPONSE_BYTES + 1)
         detail = ""
         try:
@@ -833,7 +810,6 @@ def _consume_sse_stream(card: RemoteCard, resp, *, timeout: float,
             if field_name == "data":
                 data_lines.append(value[1:] if value.startswith(" ")
                                   else value)
-            # event:/id:/retry: 与未知字段按 SSE 规范忽略，不猜语义
         if data_lines:
             raise A2AClientError(
                 "stream_ended",
@@ -1030,10 +1006,6 @@ __all__ = ["A2AClientError", "RemoteCard", "A2AResult", "A2AStreamEvent",
            "MAX_STREAM_BYTES", "MAX_STREAM_EVENTS", "DEFAULT_TIMEOUT"]
 
 
-# --- patch 面同步 ---------------------------------------------------
-# 卡校验/OAuth 拆到 a2a_card/a2a_oauth 后，测试与调用方仍按旧面
-# patch 本模块全局（如 A2A.time 换假时钟验 token 缓存过期）。
-# 对共享名字的写入同步进子模块，保证拆分不改变 patch 语义。
 import sys as _sys
 import types as _types
 

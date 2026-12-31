@@ -18,20 +18,6 @@ from agent_stack.flow import intake
 from agent_stack.flow import intervention as IV
 from agent_stack.store.topic import TopicStore
 
-# 各阶段的轮数上限。**读一次就固化在 ctx 里**：一个 topic 跑到一半
-# 面板改了上限，不该让这一轮的行为突然变化（审计不可复现）。
-#
-# 这里的值是**出厂默认**，不是最终值：`panel_limits()` 会拿面板
-# (`flow.*` 那一组) 覆盖它。以前这张表只有代码能改，而面板上"系统有多努力"
-# 那几行读不到它——写着一个调不动的默认值比没有默认值更糟，它看起来像门禁，
-# 实际拦不住任何东西。
-#
-# 两类轮数分工不同，别混：
-#   · `*_rounds`（discovery/plan/assembly/final/running）= **环外**有几班的机会，
-#     每一班都带着上一轮检查者的意见接着做（`topic.review_feedback`）；
-#   · `review_rounds` = **环内**那条"生产 ⇄ 审查 ⇄ 返工 ⇄ 再审"最多走几轮，
-#     探索、规划、每个工作流、汇总**共用这一个数**——它们是同一个循环
-#     （`review_loop`），预算当然也该是同一个。
 DEFAULTS = {
     "discovery_rounds": 3,
     "plan_rounds": 3,
@@ -41,28 +27,15 @@ DEFAULTS = {
     "final_rounds": 2,
     "assembly_rework": 2,      # 汇总打回工作流的最多次数
     "max_steps": 80,
-    # 同优先级时间片（秒）。单通道推进器不能只靠 FIFO：一个卡住的旧 topic
-    # 会把后面的 P0 饿住（m3 实测 20h）。到点且还有同档 peer 时让位。
     "max_topic_slice_s": 1800,
-    # 上游连续不可用几次就暂停自保（不记进产物账，见 `_h_final_review`）
     "infra_rounds": 3,
-    # 自暂停（upstream / budget）后多久才允许自动恢复，见 `intake.resume_paused`
     "resume_cooldown_s": 900,
-    # 波内并行度：同波写集不相交的部分**真的同时**起会话（1 = 串行）。
-    # 这只是意愿值，实际并行数还要过 `capacity.plan_parallelism` 的内存闸。
     "wave_concurrency": 64,
-    # 同一会话槽最多交接几次（agents/base.act 读）。到顶按预算问题 BLOCKED
-    # 转人工，不让"交接-超限-再交接"滚成死循环。
     "max_handoffs": 3,
-    # 上下文交接阈值（agents/context.tracker() 读）。交接没有占比早触发
-    # （用户口径：窗口满→压缩反复多次之后才交），只有压缩次数与硬超窗。
     "handoff_window": 131072,
     "handoff_compress_limit": 2,
 }
 
-#: 终审连续上游失败的计数键。它和 `TopicPhase.*` 一起存在 `topic.rounds` 里，
-#: 但**不是一个阶段**——它是"连续"计数，跑成功一次就清零，所以不能用
-#: `bump_round` 那套只增不减的账本写法（见 `TopicStore.set_round`）。
 
 
 def panel_limits() -> dict:
@@ -94,18 +67,8 @@ class Context:
     store: TopicStore
     log: Callable[[str], None] = lambda m: None
     limits: dict = field(default_factory=panel_limits)
-    # 忙时维护钩子（依赖注入，src 不反向 import scripts/due）。`run_once`
-    # 在路由出实际推进（results_head 非空）后调用一次——实测 2026-11-15：
-    # 推进器忙起来，manager_patrol/checker_calibration/supply_learn 全部饿到
-    # 超期 4-6h 没人派。节流由注入方负责（scripts/flow.py `_busy_maintenance`
-    # 5 分钟一次），派发本身走 systemd-run（agent-due.service），不占推进器
-    # 时间片。
     maintenance: Callable[[], object] | None = None
 
-    # 停止/急停的探针。**由调用方注入**，flow 层不去读信号量或磁盘旗标：
-    # 谁决定"该收了"（systemd 的 SIGTERM、`~/life/HALTED`、将来的远程指令）
-    # 谁就把这个判断传进来，编排层只在边界上问一句。
-    # 默认永不停止，所以现有的调用点（`--once`、单测）行为一字不变。
     stop: Callable[[], bool] = lambda: False
 
     def rounds(self, name: str) -> int:
@@ -118,9 +81,6 @@ class Context:
         return int(self.limits.get(name, DEFAULTS.get(name, 3)))
 
 
-# 经典 10 相位机已整体移出（2026-11-19，Git 历史可查）。
-# 本文件只剩递归容器的驱动核心：Context/run_once/_route_container_
-# phases/triage_orphans。生产路径：intake → Quad。
 
 def triage_orphans(store: TopicStore, *, log=None) -> int:
     """重启 triage（checkpoint 最小版）：把孤儿 running 工作流拨回 pending。
@@ -203,8 +163,6 @@ def _route_container_phases(store: TopicStore,
         if ENGINE.engine_of(t) != "quad":
             continue
         if t.phase == TopicPhase.PAUSED.value:
-            # open_topics 只排除终态，暂停仍在其中；容量与批量路由只算
-            # 真正在跑的容器，暂停的交给下面 paused_controlled 单独步进。
             continue
         routable.append(t)
     paused_controlled = [t for t in store.list(phase=TopicPhase.PAUSED.value)
@@ -221,28 +179,18 @@ def _route_container_phases(store: TopicStore,
 
     def _step_one(t, *, control: bool = False) -> None:
         try:
-            # 轮转公平性的落点：`open_topics()` 按 `last_started_at` 升序排，
-            # 但经典机移除后没有任何地方再写这个字段——排序会退化成
-            # created_at FIFO，老 topic 永久占住通道（m3 实测饿 20h）。
-            # 在真正推进一步之前盖章；CAS 冲突也算"服务过"。暂停容器的
-            # 控制面步进不是"轮到它跑"，不盖这个戳。
             if not control:
                 store.mark_started(t.name)
-            # 不同 Topic 之间是槽位竞争的最低优先级；Topic 内的 Unit 波次
-            # 与 Unit 内的 task 波次会在更内层覆盖成更高优先级。
             with CAP.priority_scope(CAP.PRIORITY_TOPIC):
                 _act, why = ENGINE.step(t.name, store=store)
             if _act == FlowAction.ADVANCE.value:
                 intake.clear_pause_cycles(store, t.name)
             t2 = store.load(t.name)
             if control and t2.phase == t.phase:
-                # 暂停容器消费完取消队列/人工意见仍是原相位：没有推进，不进 out。
                 return
             out.append((t.name, t2.phase))
             ctx.log(f"  ⬡ {t.name} 容器相位推进（{t.phase}→{t2.phase}）：{why}")
         except StoreConflictError as exc:
-            # CAS 冲突 = 重入（别的驱动方刚推过同一格），不是故障：
-            # 留痕不暂停，下一 tick 按新相位继续。
             store.append_event(t.name, {"event": "unit.route.conflict",
                                         "why": str(exc)[:200]})
             ctx.log(f"  ⚠ {t.name} 容器 CAS 冲突（重入留痕）：{exc}")
@@ -256,15 +204,9 @@ def _route_container_phases(store: TopicStore,
                     TopicPhase.PAUSED.value, TopicPhase.CLOSED.value,
                     TopicPhase.FAILED.value, TopicPhase.QUARANTINED.value,
                     TopicPhase.LEGACY.value}:
-                # 暂停原因与相位不能被这次异常覆盖：已经暂停的 topic（人按的
-                # manual、抢占者名字、budget/infra…）归原主——把 manual 改写成
-                # 可冷却恢复的 unit:error 等于让"人按下的暂停"自己醒过来；
-                # 已终态的也不往回拉成 paused。
                 store.set_phase(t.name, TopicPhase.PAUSED.value,
                                 paused_at_phase=fresh.phase,
                                 paused_by=PausedBy.UNIT_ERROR.value)
-                # 记一次自暂停周期：resume_paused 的冷却按 pause_cycles
-                # 指数拉长，连续卡死不再每 15 分钟空转一次。
                 intake.note_pause_cycle(store, t.name)
             if not control or fresh.phase != t.phase:
                 out.append((t.name, f"unit:error:{type(exc).__name__}"))
@@ -272,8 +214,6 @@ def _route_container_phases(store: TopicStore,
     if len(batch) == 1:
         _step_one(batch[0])
     elif batch:
-        # 并行路由：每个容器一个线程（step 内嵌会话同步执行——多容器
-        # 并发推进正是本改动交付的能力；out.append 原子，store 有锁）。
         from concurrent.futures import ThreadPoolExecutor
         with ThreadPoolExecutor(max_workers=len(batch)) as pool:
             list(pool.map(_step_one, batch))
@@ -282,9 +222,6 @@ def _route_container_phases(store: TopicStore,
     return out
 
 
-#: 进程生命周期内只做一次的启动交付对账。run_once 每个 tick 都被调用，
-#: 直接扫描/重建索引会重复开销；进程被 kill -9 后重启的首个 tick 即覆盖
-#: "closed 投影已落、收口 manifest 未写"的崩溃窗口。
 _DELIVERY_STARTUP_RECONCILED = False
 
 
@@ -345,8 +282,6 @@ def _apply_one_topic_interventions(store: TopicStore, ctx: "Context", t) -> None
     if str(t.unit_id or "").strip():
         from agent_stack.flow import engine_router as ENGINE
         if ENGINE.engine_of(t) == "quad":
-            # Quad 人工意见走 quad_runner 台账：human_feedback 的
-            # human:<id> 槽进每次 prompt；终态/无 workstream 诚实拒。
             if IV.pending(store, t.name):
                 from agent_stack.flow import quad_runner as QR
                 try:
@@ -356,7 +291,6 @@ def _apply_one_topic_interventions(store: TopicStore, ctx: "Context", t) -> None
                         "event": "intervention.apply_error",
                         "why": f"{type(exc).__name__}: {exc}"[:240]})
             return
-        # legacy 引擎已删除：介入明确拒绝留痕，不静默吞。
         for iv in IV.pending(store, t.name):
             from agent_stack.store.topic import now as _now
             IV.mark(store, t.name, iv.id,
@@ -426,57 +360,29 @@ def run_once(*, store: TopicStore | None = None, log=None,
     `maintenance` 是忙时维护钩子（flow.py 注入，见 `Context.maintenance`）。
     """
     store = store or TopicStore()
-    # 显式传入的 limits 盖在面板之上：临时压档（`--limit`、测试）要能赢过面板，
-    # 但**不该**赢在"把没传的那几键退回 DEFAULTS"——那会让一次临时压档悄悄
-    # 把面板调好的另一个旋钮也改回出厂值。
     ctx = Context(store=store, log=log or (lambda m: None),
                   limits={**panel_limits(), **(limits or {})},
                   stop=should_stop or (lambda: False),
                   maintenance=maintenance)
 
-    # **已结束的 topic 也可能在等人。** 先把这些介入应用掉，让 topic 回到
-    # 某个进行中的阶段，再参与选队；逐 topic 的引擎分流见
-    # `_apply_one_topic_interventions`。
     _apply_pending_interventions(store, ctx)
 
-    # 恢复被暂停的。冷却值必须**传进来**：`run_once` 是每个 tick 都调的，
-    # 不带冷却的恢复等于"暂停只活一个 tick"。
-    # 「有没有 P0 在等」这道闸以前写在这里，但它**永远为假**：
-    # `higher_priority_waiting(store, 0)` 里 `t.priority >= 0` 对每个 topic 都
-    # 成立，循环一路 continue，永远返回 None——于是每个 tick 都执行恢复，
-    # 抢占留痕在下一个 tick 就被抹掉。真正的"抢占者还在场就不恢复"现在写在
-    # `intake.resume_paused` 里（那是恢复规则该有的地方），这里只管调。
     resumed = intake.resume_paused(
         store, cooldown_s=int(ctx.rounds("resume_cooldown_s")))
     if resumed:
         ctx.log(f"  ↺ 恢复 {len(resumed)} 个 topic：{'、'.join(resumed[:3])}")
 
-    # ── 容器相位路由·头部位（2026-11-18：D2 扳闸后容器是正式公民）──
-    # 经典 epic 积压的长会话会把 run_once 的 pass 拉得很长（实测单 pass
-    # 数十分钟），只在 pass 尾路由会让容器饥饿（ticks 冻结实测）。头尾各
-    # 路由一次：unit_runner.step 幂等（CAS），双调用安全；头部位保证容器
-    # 每 pass 至少推进一格，不被经典 backlog 饿死。
     results_head = _route_container_phases(store, ctx)
     if results_head and ctx.maintenance is not None:
-        # 忙时维护：本 tick 确实推进了才戳一下钩子（节流在注入方）。以前这个
-        # 钩子只在 Context 里挂着、从没被调用，忙时维护实际只剩循环里的 24h
-        # 兜底分支。
         try:
             ctx.maintenance()
         except Exception as exc:  # noqa: BLE001  # noqa: swallow（维护钩子故障不阻推进）
             ctx.log(f"  ! 忙时维护钩子异常：{type(exc).__name__}: {exc}")
 
-    # 外部回执重试/到期投递；单条失败不挡推进器。
     _dispatch_due_receipts(store, ctx)
 
-    # 启动对账（每进程至多一次）：kill -9 打在 closed 投影之后、收口
-    # manifest 写出之前时，没有 pending 标记可被 retry_pending_finalize
-    # 扫描到；这里在首个 tick 对 closed 且缺 manifest 的 Topic 补收集。
     _reconcile_startup_deliveries(store, ctx)
 
-    # 经典选择/并行尾段已随经典机拆除（2026-11-19 深度升级）：全库只剩
-    # 容器 topic（带 unit_id 戳），上面头部路由已全部推进。冷却/并行
-    # 语义由容器头部路由与 slots/容量闸承担。
     return list(results_head)
 
 __all__ = ["Context", "DEFAULTS", "panel_limits", "run_once"]

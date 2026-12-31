@@ -139,6 +139,25 @@ class GroundedSignalsTests(unittest.TestCase):
             payload = text.split("【规划证据包】", 1)[1]
             json.loads(payload)  # 永不硬截断 JSON
 
+    def test_disjoint_contracts_ground_low_coupling_without_import_graph(self):
+        from agent_stack.flow.planner_evidence import grounded_signals
+        with tempfile.TemporaryDirectory() as td:
+            ws = Path(td)
+            (ws / "existing.md").write_text("baseline\n", encoding="utf-8")
+            signals = grounded_signals(ws, [
+                {"name": "one", "write_set": ["one.py"],
+                 "deliverable": "one.py", "acceptance": "one 测试通过",
+                 "interface": "输入规范，输出 one.py"},
+                {"name": "two", "write_set": ["two.py"],
+                 "deliverable": "two.py", "acceptance": "two 测试通过",
+                 "interface": "输入规范，输出 two.py"},
+            ])
+            self.assertEqual(signals["coupling"], 0.15)
+            self.assertEqual(signals["shared_state"], 0.15)
+            self.assertEqual(
+                signals["_evidence"]["coupling_basis"],
+                "no-import-edges+complete-disjoint-write-sets")
+
 
 class CalibrationTests(unittest.TestCase):
     def test_verdict_vocabulary_and_cost_guard(self):

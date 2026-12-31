@@ -22,38 +22,20 @@
 """
 from __future__ import annotations
 
-#: 探活 ping：只判活不判内容，allow_empty 放行（推理模型天然空回复）。
 PROBE_TOKENS = 4
-#: 通用文本补全（complete / chat_as / gateway.chat 默认）。
 TEXT_TOKENS = 4096
-#: 通用 JSON 判断（complete_json / review 默认）：一次判断 + reasoning。
 JSON_TOKENS = 8192
-#: 闸门裁判（ops.checker judge/discuss/judge_pair 同一档，不许 discuss 降档）。
 JUDGE_TOKENS = 8192
-#: 规划/拆分 JSON（quad 规划、树决策、agents.planner 同一档）。
 PLAN_TOKENS = 16384
-#: 交接摘要：输入是整段会话记录，输出是结构化 JSON。
 HANDOFF_TOKENS = 8192
-#: 管理者体检报告 / 治理裁决 JSON。
 MANAGER_TOKENS = 8192
-#: 教训提炼 JSON（输出小，但 reasoning 不看输出大小）。
 LESSON_TOKENS = 8192
-#: 战略提案 JSON（多条提案列表）。
 STRATEGY_TOKENS = 8192
-#: 调度顾问（scripts/dispatch）：热路径短 JSON，8s 超时封顶墙钟；档位
-#: 比 JSON 档低是**延迟语义**不是省钱——但 360 的旧值对推理模型等于
-#: 必空（reasoning 先烧完），1024 给短判断留 reasoning 余量。
 ADVISOR_TOKENS = 1024
-#: 网关冒烟自检（scripts/selftest 路由/工具/连打）：故意小输出验通路，
-#: 不是生产判断；与 PROBE 的区别是要看见 tool_calls/正文形状。
 SMOKE_TOKENS = 80
-#: 默认 API agent / HTTP openai 驱动一回合：可能要写整个文件（write_file
-#: 的 content 在 JSON 里），按规划档给；配置显式给了 max_tokens 就用配置的。
 API_AGENT_TOKENS = 16384
 
-#: 升档天花板：一次升档最多到这里，再截断就如实报错/换候选，不无界加码。
 ESCALATION_CAP = 32768
-#: 降档地板：小模型输出上限再低，低于这个数 JSON 判断也没有意义。
 SHRINK_FLOOR = 1024
 
 

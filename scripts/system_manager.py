@@ -58,7 +58,6 @@ def _active(unit: str) -> str:
         from agent_stack.ops.loopd import service_state_text
         st = services.status(unit)
         state = service_state_text(st)
-        # status 的 active=False 不区分 failed/inactive；用失败集合补回 failed。
         if state == "inactive":
             base = str(unit).removesuffix(".service")
             if any(base == str(f).removesuffix(".service") for f in _failed_names()):
@@ -202,8 +201,6 @@ def _software_version() -> str:
 def _git_state() -> tuple[str, int]:
     """只读 git HEAD/脏文件数；任何 git 失败落 unknown/-1。"""
     try:
-        # 只读 git 也走 gitcmd 硬化（status 能触发 fsmonitor）；
-        # 危险配置被拒抛 GitConfigDanger，落下面 except 记 unknown/-1。
         from agent_stack.ports import gitcmd as GITCMD
         git_head = GITCMD.run(["rev-parse", "--short", "HEAD"],
                               cwd=STACK, timeout=10).all
@@ -257,8 +254,6 @@ def snapshot() -> dict:
 def _issues(data: dict) -> list[str]:
     issues = []
     for service, state in (data.get("services") or {}).items():
-        # unknown=总线/后端问不到，not-installed=本机确实没装；二者都不是
-        # "服务挂了"的证据，不进故障清单（避免在非 systemd 平台误派修复）。
         if state in {"active", "activating", "unknown", "not-installed"}:
             continue
         issues.append(f"服务 {service} 状态为 {state}")

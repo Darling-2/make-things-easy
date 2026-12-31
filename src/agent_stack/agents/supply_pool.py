@@ -443,7 +443,6 @@ def report(name: str, ok: bool, *, kind: str = "",
     rec = p.on_result(name, ok, kind=kind, retry_after_s=retry_after_s,
                       ttft_s=ttft_s)
     now = time.monotonic()
-    # persist:false = 不读也不写（审查 A1：旧实现只挡了加载，report 仍落盘）
     if p is _POOL and now - _LAST_SAVE >= 1.0 and _persist_enabled():
         _LAST_SAVE = now
         save_state(p)

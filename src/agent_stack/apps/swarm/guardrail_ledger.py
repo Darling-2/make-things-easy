@@ -7,7 +7,6 @@ guardrail_summary 的常量、解析、扫描与账本汇总助手；只读转�
 from __future__ import annotations
 
 
-# ── guardrail 预筛命中统计 ───────────────────────────────────────────
 
 _GUARDRAIL_KINDS = ("input_prescreen", "output_tripwire",
                     "replay_prescreen")
@@ -306,14 +305,10 @@ def _guardrail_scan_entry(entry, key: str, position: int, kind_ledger: dict,
     meta_events = len(verdicts)
     ledger_events = 0
     applied_target = None
-    # 旁路账本最新裁决覆盖 meta 标记（后来的显式裁决）；指纹对不上
-    # 不应用，目标不在窗口/已漂移的行在 topic 收口计 unapplied 明说。
     if hit_kinds and adj_latest:
         target = (key, position, GA.entry_fingerprint(entry))
         for kind, (word, _row) in adj_latest.get(target, {}).items():
             if kind in hit_kinds:
-                # 来源计数：账本应用的 kind 事件数，覆盖 meta 时与
-                # meta_marked 重叠
                 ledger_events += 1
                 verdicts[kind] = word
                 applied_target = target
@@ -478,8 +473,6 @@ def _guardrail_scan_slot(store, topic: str, slot: dict, per_key_limit: int,
     key = str(slot.get("key") or "")
     rows_in = TR.entries(store.root, topic, key,
                          limit=per_key_limit)
-    # _rows 把 serde 坏行跳过并记在 corrupt_count（每次调用
-    # 重置），紧跟读一次才是这个文件的坏行数。
     acc["bad"] += int(getattr(TR, "corrupt_count", 0) or 0)
     index_offset = (slot_entries - len(rows_in)
                     if isinstance(slot_entries, int) else 0)

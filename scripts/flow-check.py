@@ -29,12 +29,6 @@ from __future__ import annotations
 import sys
 from pathlib import Path
 
-# 状态一律走端口（`test-layering` 的 L2 只许降不许升）。
-# 这不是形式主义：直接解析文件文本在坏文件上会抛异常，而 JsonState.read()
-# 把"坏文件"当"没有"——诊断脚本自己不该因为一个坏掉的 verdict.json
-# 就崩在别人面前。
-# （注：这行注释本来写了那个函数的字面名，被 test-layering 的文本计数算进去了，
-#   所以改成描述性说法——那条规则按文本数，不按 AST。）
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
 from agent_stack.ports.state import JsonState  # noqa: E402
 
@@ -83,7 +77,6 @@ def _archive_rows() -> dict[str, dict]:
 
 
 def _check_attempt_propose(d: Path, add) -> tuple:
-    # ① propose -------------------------------------------------------
     prop = _read_json(d / "proposal.json")
     kind = prop.get("kind")
     add("① propose", bool(prop), "" if prop else "proposal.json 缺失或读不出来")
@@ -99,16 +92,12 @@ def _check_attempt_propose(d: Path, add) -> tuple:
 
 
 def _check_attempt_implement(d: Path, prop: dict, kind, add) -> None:
-    # ② implement -----------------------------------------------------
     impl_out = d / "impl_output.txt"
     _rc = ""
     if impl_out.exists():
         _first = impl_out.read_text(
             encoding="utf-8", errors="replace").splitlines()[:1]
         _rc = (_first[0].strip() if _first else "")
-    # rc 要一起打出来：`rc=-15` 是**被信号杀掉**（换我手动重启推进器就会这样），
-    # `rc=124` 是超时，`rc=0` 却没产物才是实现者真的空转了。
-    # 三种情况处置完全不同，只写"产物没出现"会让读者以为是同一件事。
     add("② implement", impl_out.exists(),
         "" if impl_out.exists() else
         "impl_output.txt 缺失（rc/输出没落盘，失败时查不出原因）")
@@ -127,7 +116,6 @@ def _check_attempt_implement(d: Path, prop: dict, kind, add) -> None:
 
 
 def _check_attempt_audit(d: Path, add) -> None:
-    # ③ audit ---------------------------------------------------------
     vd = _read_json(d / "verdict.json")
     if not isinstance(vd, dict):
         vd = {}
@@ -138,7 +126,6 @@ def _check_attempt_audit(d: Path, add) -> None:
         if v == "reject":
             add("③ audit", bool(vd.get("reasons") or vd.get("defects")),
                 "reject 但没写理由")
-        # 跨家族：同家族等于自审
         aud_f = str(vd.get("auditor_family") or "")
         impl_model = ""
         try:
@@ -147,7 +134,6 @@ def _check_attempt_audit(d: Path, add) -> None:
         except OSError:  # noqa: swallow（没有 model.txt 就是查不出实现者，跳过这条断言）
             pass
         if aud_f and impl_model:
-            # 只比"名字里带不带同一个家族词"，不追求精确——精确的在 checker 里
             add("③ audit", aud_f.lower() not in impl_model.lower(),
                 f"裁判家族 {aud_f} 出现在实现者模型名 {impl_model} 里（疑似自审）")
     else:
@@ -155,7 +141,6 @@ def _check_attempt_audit(d: Path, add) -> None:
 
 
 def _check_attempt_integrate(rec: dict, add) -> None:
-    # ④ integrate -----------------------------------------------------
     if rec:
         integrated = bool(rec.get("integrated"))
         why = str(rec.get("why_not") or "")
@@ -166,7 +151,6 @@ def _check_attempt_integrate(rec: dict, add) -> None:
 
 
 def _check_attempt_regression(rec: dict, add) -> None:
-    # ⑤ regression ----------------------------------------------------
     if rec and rec.get("integrated"):
         canary = _read_json(LIFE / "canary-last.json")
         rows = canary if isinstance(canary, list) else (canary.get("rows") or [])
@@ -178,7 +162,6 @@ def _check_attempt_regression(rec: dict, add) -> None:
 
 
 def _check_attempt_archive(rec: dict, add) -> None:
-    # ⑥ archive -------------------------------------------------------
     if rec:
         add("⑥ archive",
             bool(rec.get("finding")) or rec.get("kind") == "manual",
@@ -211,10 +194,6 @@ def _attempt_end(r: dict) -> str:
 
 def _print_attempt(aid: str, rows: list[tuple[str, bool, str]], r: dict,
                    quiet: bool, ok_all: bool) -> None:
-    # **"流程完整"和"改动落地"是两个问题。** 一次被 reject 的尝试
-    # 可能每一阶段的契约都守住了（该落的盘都落了、该写的理由都写了）
-    # ——那说明流程是通的，只是内容没通过。把结局单独打出来，
-    # 免得读者把 ✓ 看成"这次成功了"。
     end = _attempt_end(r)
     print(f"\n{'✓' if ok_all else '✗'} {aid}   结局={end}")
     for stage, ok, why in rows:

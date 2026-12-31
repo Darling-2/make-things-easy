@@ -20,7 +20,6 @@ from .enums import DefectCategory, DefectSeverity, VerdictKind
 #: 会把模型给的 dict 变成 `Verdict`：直连 HTTP 的闸门走
 #: `ops/checker.normalize()`，带只读工具的复核走 `agents/checker.to_verdict()`。
 #: 词汇表各写一份必然分叉，而分叉的后果不是编译错误，是"同一份裁决在这条
-#: 路上算 infra、在那条路上算 reject"（2026-11-04 实测：终审答了一段音频标签，
 #: 会话入口认不出这个词 → 当成"判了不合格" → 烧一轮预算并把汇总者打回去修
 #: 一个不存在的缺陷）。
 #:
@@ -98,7 +97,6 @@ class Verdict(Contract):
     infra: bool = False
     audited_at: str = ""
 
-    # ── v3 新增 ──────────────────────────────────────────────
     issues: list[Defect] = field(default_factory=list)  # 结构化缺陷
     suggestions: list[str] = field(default_factory=list)
     gate: str = ""                  # discovery / plan / execute / assembly / final

@@ -10,10 +10,8 @@ from typing import Any
 
 from agent_stack.gateways.external.agent_card import A2A_PROTOCOL_VERSION
 
-#: 强制协议方言的测试/部署开关：auto（默认，按 card 协商）/v1/v0.2。
 A2A_PROTOCOL_ENV = "AGENT_STACK_A2A_PROTOCOL"
 
-#: A2A v1.0 JSON-RPC 方法名；v0.2 斜杠方法仍作为兼容回退。
 _V1_RPC_METHODS = {
     "message/send": "SendMessage",
     "message/stream": "SendStreamingMessage",

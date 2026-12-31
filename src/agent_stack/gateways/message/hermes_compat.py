@@ -30,7 +30,6 @@ from dataclasses import dataclass
 from agent_stack.contracts import MessageType
 from agent_stack.gateways.message import queue as Q
 
-#: 与 agent_communication.MESSAGE_TYPES 同口径（契约枚举是单一事实源）
 MESSAGE_TYPES = tuple(t.value for t in MessageType)
 
 def queue_root():
@@ -38,10 +37,8 @@ def queue_root():
     return Q.queue_root()
 
 
-#: 房间历史目录（room.py 直接 ``.mkdir`` 用）。导入时按当前 queue_root 算。
 BROADCAST_DIR = Q.queue_root() / "_broadcast"
 
-#: 读面默认上限：tell/inbox 要能看到整箱（旧的 queued 消息都在里面）
 _INBOX_LIMIT = 100000
 
 

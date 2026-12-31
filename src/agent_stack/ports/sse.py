@@ -53,9 +53,6 @@ def _abort(resp) -> None:
             sock.close()
         except OSError:  # noqa: swallow（关闭失败由上下文释放兜底）
             pass
-    # 让后续 HTTPResponse.close()（read_sse 的 finally、调用方 with 退出）
-    # 不再去拿读线程仍持有的 BufferedReader 锁：Windows 上 shutdown 未必
-    # 唤醒阻塞 recv，close() 会一直等对端断开（实测 4s），"早断"失效。
     try:
         if getattr(resp, "fp", None) is not None:
             resp.fp = None
@@ -114,11 +111,8 @@ def _finalize(state: dict) -> tuple[dict | None, str]:
 def _sse_cleanup(resp, pump, aborted: bool) -> None:
     if aborted:
         _abort(resp)
-        # Windows 上 shutdown 不保证唤醒阻塞在 recv 的读线程；此时
-        # resp.close() 会等读线程持有的 BufferedReader 锁直到对端
-        # 断开（实测 4s，远晚于事件级早断窗口）。底层 socket 已由
-        # _abort 关闭，daemon 读线程会随对端断开退出——不等它，
-        # 否则"早断"在 Windows 上退化成等满整段静默。
+        # Windows 上 shutdown 不保证唤醒阻塞在 recv 的读线程；底层 socket 已由_abort 关闭，daemon
+        # 读线程会随对端断开退出——不等它，否则"早断"在 Windows 上退化成等满整段静默。
         pump.join(timeout=0.2)
     if not aborted or not pump.is_alive():
         try:

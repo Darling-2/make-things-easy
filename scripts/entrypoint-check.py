@@ -21,28 +21,18 @@ import sys
 from pathlib import Path
 
 if hasattr(sys.stdout, "reconfigure"):
-    # Windows 默认控制台是 cp1252：直接 print 中文会 UnicodeEncodeError，
-    # 闸门在 CI 上会以"脚本崩了"的形式失败（2026-12-28 实锤）。
     sys.stdout.reconfigure(encoding="utf-8")
 if hasattr(sys.stderr, "reconfigure"):
     sys.stderr.reconfigure(encoding="utf-8")
 
 ROOT = Path(__file__).resolve().parents[1]
-# manifest 里入口写在反引号里；单元文件里是裸路径。同一条路径正则，
-# manifest 侧额外要求反引号，避免正文里顺带提到的路径被当成登记。
 _PATH = (r"((?:bin|scripts|plugins|dashboard|lib|hooks|launchd|src)"
          r"/[A-Za-z0-9_.\-/]+|install\.sh)")
 _MANIFEST_PATH = re.compile(r"`" + _PATH + r"`")
-# 引用侧（bin/systemd/launchd）只认显式仓库路径：/usr/bin/python3、
-# %h/.local/bin/hermes、config/*.json 运行数据不是入口。
 _REF_PATH = re.compile(
     r"((?:scripts|plugins|lib|hooks|dashboard)/[A-Za-z0-9_.\-/]+"
     r"\.(?:py|sh)|scripts/priv-exec|install\.sh|bin/agent-stack)")
 _UNIT_GLOBS = ("*.service", "*.timer", "*.path")
-#: 本机专属引用豁免（路径 -> 理由）：发布副本刻意排除、只在部署机
-#: 存在的脚本被 bin 引用时登记在此，不默默放行。2026-12-30 全量
-#: 扫描 bin 引用集（scripts 39 + lib/install/plugins）全部在仓，
-#: 当前无豁免条目；新增本机专属引用必须在此写明理由。
 LOCAL_ONLY_REFS: dict[str, str] = {}
 
 

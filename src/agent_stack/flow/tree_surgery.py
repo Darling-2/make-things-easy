@@ -631,7 +631,6 @@ def reparent_plan(units, target_id: str, new_parent_id: str, *,
     active = _active_in(by_id, subtree)
     if active:
         problems.append(f"目标子树有活跃 attempt：{active}；先到安全点")
-    # 等待环 + 份额守恒
     _reparent_dependency_problems(by_id, subtree, new_parent, problems)
     proposed, new_total = _reparent_share_plan(
         by_id, children_of, target, new_parent, share, problems)
@@ -711,7 +710,6 @@ def _merge_share_plan(by_id: dict, survivor: str, absorbed: str,
     if proposed is not None and parent_s:
         others = _children_share_total(by_id, children_of, parent_s,
                                        exclude=survivor)
-        # absorbed 份额在 others 里，合并后由 proposed 取代两者
         parent_total = round(others - (share_a or 0.0) + proposed, 6)
         if parent_total > TOTAL_SHARE + 1e-6:
             problems.append(f"父级子份额合计将达 {parent_total:.4f} 超过 {TOTAL_SHARE}")

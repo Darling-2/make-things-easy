@@ -51,7 +51,6 @@ from .plan_check_verify import (
     toothless_verify,
 )
 
-# ── 路径归一（**安全相关**，别改成 lstrip）───────────────────
 def norm_rel(p: str) -> str:
     """把仓库内相对路径归一成可比较的形状。
 
@@ -286,8 +285,7 @@ def role_of(task: dict) -> str:
     return str(task.get("agent") or task.get("role") or "executor").strip().lower()
 
 
-# ── 目标覆盖 ────────────────────────────────────────────────
-# 目标里点名的"像文件名"的东西。用来判"计划有没有漏掉用户明确要的产物"。
+# 目标里点名的"像文件名"的东西。
 _NAMED_RE = re.compile(
     r"[A-Za-z0-9_][A-Za-z0-9_./-]*\.(?:md|py|sh|json|ya?ml|txt|toml|cfg|ini|html|js|ts)")
 
@@ -308,11 +306,8 @@ def goal_uncovered(goal: str, tasks: list[dict]) -> list[str]:
     return sorted(n for n in named if n not in covered)
 
 
-# ── 文档/测试的依赖推断 ─────────────────────────────────────
-# 用户口径：checker 检查完没问题，才该把成果交给接下来的 agent。
-# 实现上"接下来"由 depends_on 表达；但规划者经常把 README/测试写成
-# 独立部分，和实现同波并行——于是 scribe 在实现还没被 checker 通过时
-# 就开始写"它已经能做什么"。这是 2026-11-11 m4 实测到的流程错误。
+# checker 检查完没问题，才该把成果交给接下来的 agent。实现上"接下来"由 depends_on 表达；但规划者经常把
+# README/测试写成独立部分，和实现同波并行——于是 scribe 在实现还没被 checker 通过时就开始写"它已经能做什么"。
 _DOC_HINT = re.compile(r"readme|文档|说明|使用指南|usage|contributing", re.I)
 _TEST_HINT = re.compile(r"\btest\b|测试|pytest|unittest|verify|验收|验证脚本", re.I)
 
@@ -367,7 +362,7 @@ def _missing_impl_deps(tasks: list[dict]) -> dict[str, list[str]]:
     by_id = {str(t.get("id") or ""): t for t in tasks}
     impl = [str(t.get("id") or "") for t in tasks if _is_impl_task(t)]
     bad: dict[str, list[str]] = {}
-    # WBS 树校验（2026-11-14）：parent 存在/无环/父节点带集成验收
+    # WBS 树校验：parent 存在/无环/父节点带集成验收
     bad.update(_wbs_tree_problems(tasks))
     if not impl:
         return bad
@@ -383,8 +378,6 @@ def _missing_impl_deps(tasks: list[dict]) -> dict[str, list[str]]:
     return bad
 
 
-# ── 发现切片的研究扇出 ──────────────────────────────────────
-# ── 计划校验 ────────────────────────────────────────────────
 def _malformed_verify(cmd: str) -> str:
     """验收命令**本身语法就坏** → 返回原因；空串 = 形状可用。
 
@@ -400,9 +393,7 @@ def _malformed_verify(cmd: str) -> str:
     if not s:
         return ""
     if _os.name == "nt":
-        # Windows 上 `bash` 多半是 WSL，输出编码/语义都与 POSIX 不同：
-        # 拿它判"POSIX 验收命令语法"会误杀好命令（实测：test -s a.md 被
-        # UTF-16 输出解成"语法不过"）。解析器不可靠时放行，交给执行期。
+        # 解析器不可靠时放行，交给执行期。
         return ""
     try:
         r = _sp.run(["bash", "-n", "-c", s], capture_output=True,
@@ -470,7 +461,6 @@ def _wbs_tree_problems(parts: list[dict]) -> dict[str, list[str]]:
     return bad
 
 
-# ── 选型与许可证闸（v6.23，阶段 1）──────────────────────────
 # 外部经验：动手前先评估开源方案；许可证决定能不能商用。这套判定必须
 # 是程序闸——模型"声明"自己查过许可证，和事实是两件事。
 STACK_KINDS = {"oss", "internal", "build"}
@@ -685,7 +675,7 @@ def _plan_role_problems(t: dict, roles: set[str], can) -> list[str]:
 
 
 def _plan_shape_problems(t: dict, require_part: bool) -> list[str]:
-    # 工作流形状声明校验（2026-11-14）：flow 枚举 / stage 非负整数
+    # 工作流形状声明校验：flow 枚举 / stage 非负整数
     probs: list[str] = []
     fv = str(t.get("flow") or "").strip().lower()
     if fv and fv not in ("direct", "review"):
@@ -1071,7 +1061,6 @@ def requirement_uncovered(requirements: list[dict] | None,
     return missing
 
 
-# ── 拓扑与波次 ──────────────────────────────────────────────
 def _priority(t) -> int:
     """planner 给的执行优先级，收进 0..9。缺失/非法一律 5。
 

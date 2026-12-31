@@ -42,7 +42,6 @@ STACK = Path(os.environ.get("AGENT_STACK_ROOT") or Path(__file__).resolve().pare
 CONFIG = STACK / "config" / "models.json"
 LEASES = HOME / ".hermes" / "state" / "model-leases"
 SRC = STACK / "src"
-# 先移除再置顶：.pth 追加的路径排在 worktree editable 之后会被劫持（2026-11-16 实锤）
 if str(SRC) in sys.path:
     sys.path.remove(str(SRC))
 sys.path.insert(0, str(SRC))
@@ -140,9 +139,6 @@ def healthy_model(model: str, timeout: int = 25) -> bool:
     if rec and time.time() - float(rec.get("at") or 0) < HEALTH_TTL:
         return bool(rec.get("ok"))
 
-    # 探活也走中间件：模型供应只该有一处实现。
-    # 自己再拼一次请求体的后果不是"重复代码"，而是**改网关地址要改两遍**，
-    # 漏掉的那遍只在"模型明明可用却被判为不可用"时才暴露。
     from agent_stack import llm as LLM
     ok = LLM.health(model)
 
@@ -228,7 +224,6 @@ def model_ok(name: str, real: set[str]) -> bool:
         return False
     if name.startswith("auto:"):
         return True
-    # 直连供应商的模型不走网关，网关列表里当然没有——先放行
     if name in direct_models():
         return True
     if not real:
@@ -241,7 +236,6 @@ def model_ok(name: str, real: set[str]) -> bool:
         rb = str(r).split("/")[-1].lower()
         if rb == base:
             return True
-        # 前缀容忍：至少 12 个字符才比较，避免 "gpt" 这种短名误匹配
         if len(rb) >= 12 and len(base) >= 12 and (base.startswith(rb) or rb.startswith(base)):
             return True
     return False
@@ -249,12 +243,10 @@ def model_ok(name: str, real: set[str]) -> bool:
 
 def chain_for(task_type: str, agent: str = "") -> list[str]:
     c = cfg()
-    # task_type=auto 时按 agent 名查表，查不到再用 code
     if task_type == "auto":
         task_type = (c.get("agents") or {}).get(agent) or "code"
     tt = (c.get("task_types") or {}).get(task_type)
     if not tt:
-        # 未知类型退回 code 链，但要说出来
         print(f"[warn] 未知任务类型 '{task_type}'，回退到 code 链", file=sys.stderr)
         tt = (c.get("task_types") or {}).get("code") or {}
     return list(tt.get("chain") or [])
@@ -341,10 +333,6 @@ def alloc(task_type: str, agent: str, priority: str = "agent",
 
     candidates = chain[:]
 
-    # 可用性过滤。实测过一次：链上三个模型全 429，而 profile 默认模型是好的，
-    # 结果整条链一起失败、任务白跑。分配器不看当前可用性，等于把活派给
-    # 一个正在限流的模型。
-    # dry-run（agent-stack route）不探——它是只读展示，不该触发网络请求。
     candidates = _healthy_candidates(candidates, dry_run, task_type)
     if candidates is None:
         return ""

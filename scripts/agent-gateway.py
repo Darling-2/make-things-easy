@@ -164,7 +164,6 @@ class Handler(BaseHTTPRequestHandler):
     # 读写超时：慢客户端不能长期占住线程（StreamRequestHandler 会用它）。
     timeout = 30
 
-    # ── 基础设施 ──────────────────────────────────────────
     def log_message(self, fmt: str, *args) -> None:  # noqa: N802
         if not getattr(self.server, "verbose", True):
             return
@@ -336,8 +335,6 @@ class Handler(BaseHTTPRequestHandler):
         given = self._given_token()
         matched = None
         for role, cand in tokens.items():
-            # bytes 比较：非 ASCII token 旧版 compare_digest(str,str)
-            # 抛 TypeError 断连（500 形状），应是干净的 401。
             if given and hmac.compare_digest(
                     given.encode("utf-8"), cand.encode("utf-8")):
                 if matched is None or ROLE_RANK[role] > ROLE_RANK[matched]:
@@ -395,7 +392,6 @@ class Handler(BaseHTTPRequestHandler):
     def _read_json(self) -> dict:
         return self._read_body()[1]
 
-    # ── 路由 ──────────────────────────────────────────────
     def do_GET(self) -> None:  # noqa: N802
         if not self._request_guard_ok():
             self._send(403, {"ok": False, "error": "请求来源不被允许"})
@@ -645,9 +641,7 @@ class Handler(BaseHTTPRequestHandler):
         if (cfg.secret_env or cfg.signature_scheme) and \
                 not TR.verify_webhook_signature(
                     cfg, raw, signature, timestamp=timestamp):
-            # 已知源的验签拒绝进受理账本（第三十四批）：不进
-            # dispatch_event 的拒绝也不能漏账；账本写失败回
-            # 500 明说，不用 401 糊弄账本故障。
+            # 已知源的验签拒绝进受理账本：不进dispatch_event 的拒绝也不能漏账；账本写失败回500 明说，不用 401 糊弄账本故障。
             if not self._trigger_signature_reject(cfg, payload):
                 return
             self._send(401, {"ok": False,

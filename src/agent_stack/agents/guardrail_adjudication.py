@@ -47,7 +47,6 @@ from agent_stack.ports import filelock as FILELOCK
 from agent_stack.ports.obslog import redact
 from agent_stack.store import transcripts as TR
 
-#: 命中 kind 词表（与 swarm_views._GUARDRAIL_KINDS 同账）。
 KINDS = ("input_prescreen", "output_tripwire", "replay_prescreen")
 VERDICTS = ("false_positive", "confirmed")
 _ALIASES = {

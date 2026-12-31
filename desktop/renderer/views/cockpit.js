@@ -3,6 +3,7 @@ import {
   h, icon, clear, pill, relTime, fmtInt, fmtTokens, fmtDuration,
   shortGoal, loadingBlock, prefersReducedMotion, createScope,
 } from '../dom.js';
+import { specGrid, visualGoal, metricStrip } from '../components/visual-blocks.js';
 
 const STATE_TONE = {
   needs_you: 'warn',
@@ -207,16 +208,15 @@ export function mount(ctx, container) {
     );
     card.appendChild(headRow);
     if (item.problem && item.problem !== item.question) {
-      card.appendChild(h('div', { class: 'small muted', style: { marginTop: '7px' }, text: item.problem }));
+      const g = visualGoal(item.problem, { title: '问题背景' });
+      if (g) card.appendChild(g);
     }
     if (Array.isArray(item.choices) && item.choices.length) {
-      const list = h('div', { class: 'small muted', style: { marginTop: '8px' } });
-      for (const choice of item.choices) {
-        list.appendChild(h('div', { style: { marginTop: '3px' } },
-          h('b', { text: choice.label }), h('span', { text: ` — ${choice.effect || ''}` }),
-        ));
-      }
-      card.appendChild(list);
+      card.appendChild(specGrid(item.choices.map((choice) => ({
+        label: choice.label,
+        icon: 'topology',
+        value: choice.effect || '—',
+      }))));
     }
     const options = item.options || [];
     if (options.length) {
@@ -248,19 +248,17 @@ export function mount(ctx, container) {
       card.appendChild(h('div', { class: 'small faint', style: { marginTop: '9px' }, text: '没有可直接执行的动作，打开任务查看详情。' }));
     }
     const meta = [];
-    if (item.default_if_no_decision) meta.push(`不决定：${item.default_if_no_decision}`);
-    if (item.deadline) meta.push(`截止：${item.deadline}`);
+    if (item.default_if_no_decision) meta.push({ icon: 'clock', label: '不决定', value: item.default_if_no_decision });
+    if (item.deadline) meta.push({ icon: 'alert', label: '截止', value: item.deadline });
+    if (meta.length) card.appendChild(metricStrip(meta));
     if (item.task) {
-      const open = h('button', {
-        class: 'btn sm ghost',
-        on: { click: () => ctx.openTopic(item.task) },
-      }, icon('topics', 13), '查看任务');
       card.appendChild(h('div', { class: 'row', style: { marginTop: '10px' } },
-        h('span', { class: 'decision-meta grow', text: meta.join(' · ') }),
-        open,
+        h('span', { class: 'grow' }),
+        h('button', {
+          class: 'btn sm ghost',
+          on: { click: () => ctx.openTopic(item.task) },
+        }, icon('topics', 13), '查看任务'),
       ));
-    } else if (meta.length) {
-      card.appendChild(h('div', { class: 'decision-meta', text: meta.join(' · ') }));
     }
     return card;
   }

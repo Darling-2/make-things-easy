@@ -18,7 +18,6 @@ from agent_stack.runtime.paths import life_dir
 
 NEEDS_HUMAN_FILE = "needs-human.jsonl"
 AUDIT_FILE = "human-actions.jsonl"
-#: 哈希链审计账（ports/audit）：intent/result 两行一动作，防篡改。
 AUDIT_CHAIN_FILE = "audit.jsonl"
 
 
@@ -46,7 +45,6 @@ def short_code(row: dict) -> str:
         ("nh:" + _basis(row)).encode("utf-8")).hexdigest()[:6]
 
 
-# ── 审计 ─────────────────────────────────────────────────────────────
 
 def audit_path(life: Path | None) -> Path:
     return (Path(life) if life else life_dir()) / AUDIT_FILE

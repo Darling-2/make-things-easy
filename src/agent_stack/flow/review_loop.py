@@ -398,10 +398,7 @@ def review_loop(unit: Reviewable, checker, *, max_rounds: int = 3,
                 log("  ⇢ 停止中：返工没跑成，本产物好坏不作结论")
                 return _out(LoopOutcome.STOPPED.value, v, res.rounds, history,
                             panel=res.panel)
-            # 生产者自己说"改不动"才是 BLOCKED。还有一类：返工时那次调用
-            # 根本没跑成（上游挂了、或空手而归）。判成 BLOCKED 会把产物钉死
-            # ——实测 2026-11-04 规划三次全被记成"计划不合格"，而真实原因是
-            # 会话 420s 被杀与 rc=2。
+            # 生产者自己说"改不动"才是 BLOCKED。
             if unit.infra:
                 log(f"  ⏸ 第 {r} 轮返工未跑成（上游不可用），本轮不判产物好坏")
                 return _out(LoopOutcome.INFRA.value, v, res.rounds, history,

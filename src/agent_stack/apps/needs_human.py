@@ -40,8 +40,6 @@ def _build_needs_human_item(d: dict, nowkey: str, seq: int, HA):
             "by": str(d.get("by") or ""),
             "sig": str(d.get("sig") or ""),
             "blocked_by": str(d.get("blocked_by") or "")[:200],
-            # 决策证据随行：人拍板时要看到 evidence/risks/options，
-            # 此前投影直接丢弃，清单只是"看得懂的通知"。
             "evidence": _clip_str_list(d.get("evidence"), 6, 300),
             "risks": _clip_str_list(d.get("risks"), 6, 200),
             "options": [o for o in (d.get("options") or [])
@@ -50,7 +48,6 @@ def _build_needs_human_item(d: dict, nowkey: str, seq: int, HA):
 
 def _attach_human_actions(kept: list, HA) -> None:
     """只读透出可执行动作（编号/口径与 CLI needs-human 同源）。"""
-    # retry 只在关联 topic 确可恢复时出现。
     store = TopicStore() if any(i.get("topic") for i in kept) else None
     for it in kept:
         it["actions"] = HA.actions_for(it, store)

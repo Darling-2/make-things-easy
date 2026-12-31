@@ -19,21 +19,15 @@ import re
 import sys
 from pathlib import Path
 
-# 与 runtime.paths.home() 同一 env 口径（此处 agent_stack 还不在
-# sys.path 上，不能 import）：AGENT_STACK_HOME 隔离时不读真 ~/.hermes。
 AUTONOMOUS = (Path(os.environ.get("AGENT_STACK_HOME") or Path.home()).expanduser()
               / ".hermes" / "autonomous")
 sys.path.insert(0, str(AUTONOMOUS))
-# delegation.py 住在 scripts/，它自己要读面板所以要能看见 src
 _SCRIPTS = Path(__file__).resolve().parent
 for _p in (str(_SCRIPTS), str(_SCRIPTS.parent / "src")):
-    # 先移除再置顶：同 lint.py 的教训，去重守卫会放弃置顶而被 worktree 劫持
     if _p in sys.path:
         sys.path.remove(_p)
     sys.path.insert(0, _p)
 
-# 同 tell.py：Hermes 的 agent_communication 优先；没有时退回仓库自己的队列
-# 数据层兼容实现（agent_stack.gateways.message.hermes_compat），不再直接退出。
 try:
     from agent_communication import (
         BROADCAST_DIR,
@@ -77,7 +71,6 @@ def broadcast_except_sender(message: Message) -> list[str]:
             priority=message.priority,
             read=False,
         )))
-    # 仍然写一份到 _broadcast：晚创建的 agent 也能看到房间历史
     try:
         BROADCAST_DIR.mkdir(parents=True, exist_ok=True)
         out.append(send_message("_broadcast", Message(
@@ -94,12 +87,6 @@ def broadcast_except_sender(message: Message) -> list[str]:
     return out
 
 
-# 防循环嵌套：与 tell.py / 插件层同一套判定（delegation.py）。群聊里 @ 某人
-# 会触发对方，所以同样需要闸门，否则 A 在群里 @B、B 在群里 @A 会无限循环。
-#
-# 原来这里读的是**纯环境变量** `AGENT_STACK_DEPTH`——而 tell.py 早就改成按
-# /proc 进程树判深度了。后果很具体：子 agent 只要在 env 里写回 0，
-# 群聊这条路的递归闸就永远不合上（"三处判断一致"是 RECURSION-GUARD.md 的承诺）。
 try:
     from delegation import current_depth as _current_depth, max_depth as _max_depth
 except Exception:  # noqa: BLE001  # noqa: swallow（delegation 读不到时退回 env 口径，闸门仍在）
@@ -140,16 +127,12 @@ def cmd_say(args: argparse.Namespace) -> int:
 
     sender = args.sender
 
-    # 深度超限时仍然允许纯广播（不触发任何人），但拒绝 @ 触发
     cap_d = _max_depth()
     at_limit = _depth() >= cap_d
     known = set(list_agents())
     mentions = [m for m in MENTION.findall(text) if m in known]
     unknown = [m for m in MENTION.findall(text) if m not in known]
 
-    # 1) 广播进房间（所有人可见，除了自己）
-    # 类型固定为 status_report —— 广播不触发执行；触发只走下面的单独投递。
-    # 用 request 类型会让所有人同时去执行同一句话。
     bmsg = Message(
         sender=sender,
         recipient="*",
@@ -159,7 +142,6 @@ def cmd_say(args: argparse.Namespace) -> int:
     )
     broadcast_except_sender(bmsg)
 
-    # 2) 被 @ 的 agent 单独投递（会触发执行）
     if at_limit and mentions:
         print(f"拒绝：嵌套已达上限 {cap_d} 层（当前 {_depth()}）。")
         print("群聊会触发被 @ 的 agent，同样有递归风险。消息已作为广播发出，但没有人会被触发。")
@@ -221,9 +203,6 @@ def main() -> int:
 
     s = sub.add_parser("say", help="在房间里说话")
     s.add_argument("text")
-    # 默认发送者：优先用 AGENT_STACK_SELF，其次 human。
-    # 原来是硬编码 human——agent 在房间里说话会被记成人类说的，
-    # @名字 路由和日志都会错。
     s.add_argument("--sender",
                    default=os.environ.get("AGENT_STACK_SELF") or "human")
     s.add_argument("--priority", default="normal",

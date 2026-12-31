@@ -554,8 +554,6 @@ def _export_csv_cell(value) -> str:
     if isinstance(value, (int, float)):
         return str(value)
     text = str(value)
-    # 公式注入防护：表格软件会把 =/+/-/@/|/% 或制表/回车
-    # 起头的单元格当公式/命令执行，加单引号前缀按文本读。
     if text[:1] in ("\t", "\r") or text.lstrip()[:1] in (
             "=", "+", "-", "@", "|", "%"):
         return "'" + text

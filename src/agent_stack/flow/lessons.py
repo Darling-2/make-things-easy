@@ -36,18 +36,22 @@ from pathlib import Path
 
 from agent_stack.core import token_budget as _TB
 from agent_stack.core.jsonx import extract_json
+from agent_stack.flow.gate_candidates import KINDS as _GATE_KINDS
 from agent_stack.store.topic import now
 
 CATEGORIES = ("planning", "execution", "verification", "model-selection",
               "process", "human-interface")
+ACTIONS = ("check", "rule", "drop")
 LESSON_SCHEMA = """{"category": "planning|execution|verification|model-selection|process|human-interface",
+ "action": "check|rule|drop",
  "principle": "一条可泛化的原则（≤120字，不含具体文件名/路径/主题名）",
  "why": "为什么这条修正有效（根因/机制，不是复述现象）",
  "compare": "对比：旧做法 vs 新做法/备选，差在哪、代价是什么",
  "applies": ["什么情况适用（1~3条，同样不含具体路径）"],
  "avoid": ["什么情况不适用/反例（0~2条）"],
  "evidence": ["支撑这条原则的具体事实（来自材料，可含文件名）"],
- "same_as": "若与给定旧教训本质重复，填旧教训标题并只做措辞改进；否则空串"}"""
+ "same_as": "若与给定旧教训本质重复，填旧教训标题并只做措辞改进；否则空串",
+ "check": {"kind": "test|lint|arch|doc|verify", "target": "可执行检查落点（命令/文件/规则名）", "description": "这条检查要断言什么；仅 action=check 时填写，其余给 {}"}}"""
 
 _SYS = (
     "你把一次多智能体交付/失败的经历提炼成一条**可泛化的工程教训**。\n"
@@ -61,6 +65,10 @@ _SYS = (
     "5. **why** 写清根因/机制（为什么这条修正有效），**compare** 写清\n"
     "   旧做法与新做法/备选的差别与代价——没有对比的总结只是复述。\n"
     "6. 与旧教训本质重复时，填 same_as 并输出改进后的合并版（覆盖旧版）。\n"
+    "7. action 三选一：能转成可执行/可检查门槛（测试、lint、架构断言、\n"
+    "   文档校验、验证命令）的教训填 check，并填 check.kind（test|lint|arch|\n"
+    "   doc|verify）/target/description；只适合留作原则文字的填 rule；\n"
+    "   一次性、无行动价值的填 drop。非 check 时 check 给 {}。\n"
     "只输出 JSON，第一个字符必须是 `{`。"
 )
 
@@ -107,29 +115,90 @@ def _as_obj(raw):
     return {}
 
 
-def _validate(obj: dict) -> tuple[dict, str]:
-    """三道闸的代码侧。返回 `(教训, 拒因)`；拒因非空 = 这条不许落盘。"""
+def _txt(obj: dict, key: str, limit: int) -> str:
+    """取字符串字段：去空白并截断到 limit。"""
+    return str(obj.get(key) or "").strip()[:limit]
+
+
+def _txt_list(obj: dict, key: str, item_limit: int, count: int) -> list:
+    """取字符串列表字段：逐项去空白截断，最多 count 项。"""
+    return [str(x).strip()[:item_limit] for x in (obj.get(key) or [])[:count]]
+
+
+def _lesson_applies(obj: dict) -> list:
+    """解析 applies：去空白、丢弃空项。"""
+    return [str(x).strip() for x in (obj.get("applies") or []) if str(x).strip()]
+
+
+def _lesson_fields(obj: dict) -> tuple[str, str, list, str]:
+    """归一化四个字段：category/principle/applies/action（action 缺省 rule）。"""
     cat = str(obj.get("category") or "").strip().lower()
     principle = str(obj.get("principle") or "").strip()
-    applies = [str(x).strip() for x in (obj.get("applies") or []) if str(x).strip()]
-    if cat not in CATEGORIES:
-        return {}, f"category 非法：{cat!r}"
-    if len(principle) < 12:
-        return {}, "principle 太短，不像一条原则"
-    if _has_artifact(principle):
-        return {}, "principle 含具体路径/文件名（过拟合，拒绝落盘）"
-    if not applies:
-        return {}, "没有适用边界（applies 为空的原则是口号）"
+    applies = _lesson_applies(obj)
+    action = str(obj.get("action") or "").strip().lower() or "rule"
+    return cat, principle, applies, action
+
+
+def _lesson_record(obj: dict, *, cat: str, principle: str, applies: list,
+                   action: str, check: dict) -> dict:
+    """组装落盘教训对象（截断与字段白名单集中在此）。"""
     return {
         "category": cat,
         "principle": principle[:240],
-        "why": str(obj.get("why") or "").strip()[:600],
-        "compare": str(obj.get("compare") or "").strip()[:600],
+        "why": _txt(obj, "why", 600),
+        "compare": _txt(obj, "compare", 600),
         "applies": applies[:3],
-        "avoid": [str(x).strip()[:160] for x in (obj.get("avoid") or [])[:2]],
-        "evidence": [str(x).strip()[:200] for x in (obj.get("evidence") or [])[:4]],
-        "same_as": str(obj.get("same_as") or "").strip()[:200],
-    }, ""
+        "avoid": _txt_list(obj, "avoid", 160, 2),
+        "evidence": _txt_list(obj, "evidence", 200, 4),
+        "same_as": _txt(obj, "same_as", 200),
+        "action": action,
+        "check": check,
+    }
+
+
+def _lesson_gate(cat: str, principle: str, action: str, applies: list) -> str | None:
+    """字段闸（action/category/principle 长度与过拟合/applies 边界）：返回拒因或 None。"""
+    if action not in ACTIONS:
+        return f"action 非法：{action!r}"
+    if cat not in CATEGORIES:
+        return f"category 非法：{cat!r}"
+    if len(principle) < 12:
+        return "principle 太短，不像一条原则"
+    if _has_artifact(principle):
+        return "principle 含具体路径/文件名（过拟合，拒绝落盘）"
+    if not applies:
+        return "没有适用边界（applies 为空的原则是口号）"
+    return None
+
+
+def _lesson_check_spec(obj: dict) -> tuple[dict, str | None]:
+    """action=check 的 check 规格闸：返回 (check, 拒因)。"""
+    raw = obj.get("check")
+    if not isinstance(raw, dict):
+        return {}, "action=check 但 check 不是对象"
+    ckind = str(raw.get("kind") or "").strip().lower()
+    ctarget = str(raw.get("target") or "").strip()
+    cdesc = str(raw.get("description") or "").strip()
+    if ckind not in _GATE_KINDS:
+        return {}, f"check.kind 非法：{ckind!r}"
+    if not ctarget or not cdesc:
+        return {}, "check 缺少 target/description"
+    return {"kind": ckind, "target": ctarget, "description": cdesc}, None
+
+
+def _validate(obj: dict) -> tuple[dict, str]:
+    """三道闸的代码侧。返回 `(教训, 拒因)`；拒因非空 = 这条不许落盘。"""
+    cat, principle, applies, action = _lesson_fields(obj)
+    why = _lesson_gate(cat, principle, action, applies)
+    if why:
+        return {}, why
+    check: dict = {}
+    if action == "check":
+        check, why = _lesson_check_spec(obj)
+        if why:
+            return {}, why
+    return _lesson_record(obj, cat=cat, principle=principle, applies=applies,
+                          action=action, check=check), ""
 
 
 def lesson_path(life_dir: Path, category: str) -> Path:
@@ -220,6 +289,22 @@ def distill(store, name: str, *, kind: str, life_dir: Path,
             out["why"] = why
             log(f"  ⊘ 教训被拒（{why}），不落盘")
             return out
+        if lesson["action"] == "drop":
+            out["why"] = "action=drop"
+            log(f"  ⊘ 教训判为 drop（{kind}:{name}），不落盘")
+            return out
+        if lesson["action"] == "check":
+            import agent_stack.flow.gate_candidates as GC
+            ck = lesson["check"]
+            cand = GC.make_candidate(
+                kind=ck["kind"], target=ck["target"],
+                description=ck["description"], principle=lesson["principle"],
+                category=lesson["category"], topic=name,
+                source=f"lesson:{kind}:{name}", evidence=lesson.get("evidence"))
+            rec, _new = GC.record_candidate(cand, life_dir=life_dir)
+            out.update(ok=True, action="check", candidate_id=rec["id"], path="")
+            log(f"  ✓ 闸门候选 {rec['id']}")
+            return out
         if lesson.get("same_as") and not _changed(lesson, old):
             out["why"] = "same_as 且无实质更新"
             return out
@@ -246,4 +331,4 @@ def _defects_of(store, name: str) -> list[str]:
     return _review_defects(store, name)
 
 
-__all__ = ["distill", "lesson_path", "CATEGORIES", "LESSON_SCHEMA"]
+__all__ = ["distill", "lesson_path", "CATEGORIES", "ACTIONS", "LESSON_SCHEMA"]

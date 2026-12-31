@@ -65,7 +65,6 @@ def _reclaim_expired(usage: dict, reservations: dict, settled: dict,
         for e in reservations.values())
     legacy = usage["reserved_tokens"] - ledger_tokens
     if legacy > 0:
-        # 旧版本无账预留：无法按 id 结算，留着即永久泄漏。
         usage["reserved_tokens"] -= legacy
         reclaimed.append({"id": "", "role": "legacy",
                           "tokens": legacy, "legacy": True})
@@ -260,7 +259,6 @@ class QuadBudgetMixin:
             budgets = budgets or {}
             reclaimed: list[dict] = []
 
-            # ── 结算判重/未知先行：重复结算整笔幂等返回，未知 id 不改账 ──
             settle_entry: dict | None = None
             if settle_reservation_id:
                 sid = str(settle_reservation_id)
@@ -275,7 +273,6 @@ class QuadBudgetMixin:
                     raise RuntimeError(f"budget:unknown_reservation:{sid}")
                 settle_entry = dict(reservations[sid] or {})
 
-            # ── 预留前对账回收过期租约 + legacy 余量 ──
             reclaimed_settle = False
             if budgets:
                 reclaimed, reclaimed_settle = _reclaim_expired(

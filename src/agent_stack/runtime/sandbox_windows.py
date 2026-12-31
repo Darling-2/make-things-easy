@@ -129,9 +129,7 @@ _PROFILE_NAME_RE = re.compile(r"^[-_. A-Za-z0-9]{3,64}$")
 _PROFILE_PREFIX = "AgentStackSandbox-"
 
 
-# ---------------------------------------------------------------------------
 # 纯路径/规格函数（macOS 本地也可测试）
-# ---------------------------------------------------------------------------
 
 def profile_name(session_id: str | None = None) -> str:
     """生成满足 CreateAppContainerProfile 限制的唯一 profile 名。"""
@@ -705,9 +703,7 @@ def build_spec(
     }
 
 
-# ---------------------------------------------------------------------------
 # 公共 API
-# ---------------------------------------------------------------------------
 
 def _unavailable(reason: str) -> None:
     raise _sandbox_module().SandboxUnavailable(reason)

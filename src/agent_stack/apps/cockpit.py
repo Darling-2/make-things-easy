@@ -49,7 +49,6 @@ from agent_stack.store.topic import TopicStore, parse_ts
 
 CONTRACT = "task-cockpit/v1"
 
-#: 人类状态枚举：code 稳定（机器读），label 人话，severity 排序用。
 STATE_LABEL = {
     "needs_you": "需要你决定",
     "blocked": "卡住了",
@@ -65,7 +64,6 @@ _SEVERITY = {"needs_you": 0, "blocked": 1, "failed": 2, "paused": 3,
              "running": 4, "queued": 5, "unknown": 6, "legacy": 7,
              "done": 8}
 
-#: Topic phase → 人话。唯一翻译表：CLI/dashboard/通知共用。
 TOPIC_PHASE_LABEL = {
     "received": "已收到，等待调度",
     "tagged": "已分级，等待调度",
@@ -90,7 +88,6 @@ TOPIC_PHASE_LABEL = {
     "legacy": "旧版遗留",
 }
 
-#: Quad Unit phase → 人话（不出现 C1/C4 等闸门黑话）。
 UNIT_PHASE_LABEL = {
     "INIT": "等待开始",
     "MICRO_PLANNING": "在想怎么做",
@@ -103,11 +100,6 @@ UNIT_PHASE_LABEL = {
     "FAILED": "已失败",
 }
 
-#: 短标签（徽章/步进条/表格用）：与上面的句子版同住本模块、
-#: 同为唯一事实源。2026-12-30 批4 前 console.js 自带一份
-#: PHASE_CN/PHASE_EN/WS_CN/WS_EN，措辞与后端漂移（tagged 后端
-#: 「已分级」前端「已标记」）；现由 labels() 随投影下发，
-#: 前端只渲染、缺失回退英文原词不编造。
 PHASE_LABEL = {
     "received": "收到", "tagged": "已分级", "discovering": "探索",
     "planning": "规划", "dispatched": "已派发", "running": "执行",
@@ -127,7 +119,6 @@ PHASE_LABEL = {
     "AGGREGATING": "汇总", "MACRO_PLANNING": "宏规划",
     "WAITING_CHILDREN": "等待子单元",
     "COMPLETED": "完成", "FAILED": "失败",
-    # workstream 状态（与 phase 同表下发，前端不再分两份查）
     "succeeded": "成功", "verifying": "验收中",
     "reviewing": "审查中", "revising": "返工中",
     "exploring": "探索中", "explorer_check": "回执待检",
@@ -191,16 +182,9 @@ _RUNNING_PHASES = frozenset({
     "execution_dispatching", "merged_verify", "tail_planning"})
 _QUEUED_PHASES = frozenset({"received", "tagged"})
 
-#: 驾驶舱 snooze 按钮的固定挂起时长。卡片文案、cmd 与服务端
-#: （agent-dashboard _cockpit_action）必须同口径——此前服务端写死
-#: 168h 而卡片只说「一段时间」，人点「稍后再说」等于挂一周却不知情。
 SNOOZE_DURATION = "168h"
 SNOOZE_LABEL = "7 天"
 
-#: needs-human 动作的人话语义与后果。resolve/snooze 不唤醒工作，
-#: 必须明说——旧 UI 只给按钮名，人以为点了任务就会继续。
-#: allow/deny 是 gate 镜像行的真裁决（直达 decision_gate），
-#: 与 resolve 的「只关提醒」完全不同，必须分开讲清。
 DECISION_OPTIONS = {
     "resolve": ("标记已处理", "只关闭提醒，不会唤醒任务"),
     "snooze": ("稍后再说",
@@ -219,9 +203,7 @@ DECISION_OPTIONS = {
                         "裁决为无此信息继续：执行者换一条路推进"),
 }
 
-#: attention 队列上限（防账本异常时整页爆炸）；超出部分计数明说。
 ATTENTION_LIMIT = 50
-#: 「最近完成」分区默认条数（验收入口，够回看近期交付即可）。
 RECENT_DONE_LIMIT = 10
 
 
@@ -293,7 +275,6 @@ def _decision_cmd(action: str, item_id: str) -> str:
     生成的是不存在的命令。
     """
     if action not in ("resolve", "snooze", "retry", "recover"):
-        # gate 裁决选项（allow/deny/自定义）统一走 resolve 带选项。
         return f"agent-stack needs-human resolve {item_id} {action}"
     if action == "snooze":
         return (f"agent-stack needs-human snooze {item_id} "
@@ -335,7 +316,6 @@ def _decision_options(item: dict) -> list:
     options = []
     for action in item.get("actions") or []:
         if action in raw_choices and item.get("gate_id"):
-            # gate 自定义裁决选项：文案以 gate 写者为准。
             label = _clip(raw_choices[action].get("label")
                           or action, 80)
             effect = _clip(raw_choices[action].get("effect")
@@ -442,9 +422,6 @@ def _next_actions(state: str, name: str, *, has_decision: bool) -> list[dict]:
         return acts
     add("watch", "查看进展", f"python3 scripts/flow.py watch {name}")
     if state in ("running", "queued", "blocked"):
-        # submit 只受理不推进：没常驻推进器时 queued 任务不会自己动，
-        # run 必须出现在下一步里（与 onboarding/submit 同一口径）。
-        # 常驻在跑时 run 会被租约明确拒绝，不会双跑。
         add("run", "没人推进时手动推进一轮",
             f"python3 scripts/flow.py run --topic {name}")
         add("pause", "暂停（可带新要求重规划）",
@@ -636,8 +613,6 @@ def task_view(store: TopicStore, topic, *, decisions: list[dict],
         },
         "spend": _spend(topic, live),
         "decision": decision,
-        # 该任务全部待决条数：decision 只放第一条（卡片主问题），
-        # attention 队列含全部；条数让任务卡能明说「另有 N 件」。
         "decision_count": len(decisions),
         "next_actions": _next_actions(
             state, name, has_decision=bool(decision)),
@@ -686,7 +661,6 @@ def _load_pending_decisions(store: TopicStore, life: Path | None):
     quarantined: dict = {}
     try:
         from agent_stack.flow import human_actions as HA
-        # list_pending 已透传结构化 decision，不再回账本二次合并。
         pending = HA.list_pending(life=life, store=store)
         decisions_by_topic, orphan_decisions = _group_pending_items(
             store, pending.get("items") or [])
@@ -755,8 +729,6 @@ def _recent_done(store: TopicStore,
     if limit <= 0:
         return []
     closed = [t for t in store.list() if t.phase == "closed"]
-    # 同一秒内关闭多条时 updated_at 分不出先后，名作确定性 tie-break，
-    # 不让分区顺序随 store.list() 的内部次序漂移。
     closed.sort(key=lambda t: (str(t.updated_at or ""), t.name),
                 reverse=True)
     return [task_view(store, t,
@@ -782,8 +754,6 @@ def _verdict(counts: dict[str, int], tasks: list[dict],
     if counts.get("blocked"):
         return f"{counts['blocked']} 个任务卡住了"
     if counts.get("running"):
-        # 超过 1 小时没有状态更新的 running 任务要点名：否则页面说
-        # 「正在推进，无需介入」，实际早就停死在旧账本上。
         stale = sum(1 for t in tasks
                     if (t.get("state") or {}).get("code") == "running"
                     and (t.get("freshness") or {}).get("stale"))
@@ -840,8 +810,6 @@ def snapshot(store: TopicStore | None = None, *,
     }
 
 
-#: console 总览内嵌摘要的 attention 显示条数（总数另计，
-#: 超出部分前端明说「还有 N 件，去驾驶舱」）。
 SUMMARY_ATTENTION_LIMIT = 4
 
 
@@ -886,7 +854,6 @@ def task_snapshot(store: TopicStore, name: str, *,
                     list_cmd="python3 scripts/flow.py cockpit")
 
 
-# ── 人话渲染 ─────────────────────────────────────────────────
 
 def _spend_text(spend: dict) -> str:
     bits = [f"调用 {spend['calls']} 次"]
@@ -963,7 +930,6 @@ def render(snap: dict) -> str:
     return "\n".join(lines)
 
 
-# ── 人话控制：只报任务名，内部参数系统自解 ───────────────────
 
 def _root_unit(store: TopicStore, name: str):
     units, _ = _units(store, name)
@@ -1022,8 +988,6 @@ def _resume_self_paused_topic(store: TopicStore, name: str, topic,
     prev = topic.paused_by or ""
     store.set_phase(name, back, paused_by="", paused_at_phase="",
                     control_state="active")
-    # 自暂停还会把根 Unit 标成 blocked_by=infra/budget；清掉它，
-    # 否则 resume 后到下一拍前驾驶舱仍显示「卡住了」。
     try:
         from agent_stack.store.quad import QuadStore
         qs = QuadStore(store, name)
@@ -1033,8 +997,6 @@ def _resume_self_paused_topic(store: TopicStore, name: str, topic,
                 and str(root.schedule_state) == "blocked"
                 and set(root.blocked_by or ()) <= {"infra", "budget"}):
             fields.update(schedule_state="ready", blocked_by=[])
-        # 人工显式 resume = 「根因已处理，立即再试一次」：清掉熔断计数，
-        # 否则旧 streak 残留会让修好环境后的第一次普通故障再次立刻暂停。
         if not root.terminal and (root.infra_streak or root.last_infra_at):
             fields.update(infra_streak=0, last_infra_at="")
         rounds = dict(root.rounds or {})
@@ -1068,7 +1030,6 @@ def resume_task(store: TopicStore, name: str, *, steer: str = "",
             code="invalid_state", what=f"任务 {name} 不在暂停状态",
             why="没有处于 paused 的子任务（可能还在暂停中或已在推进）",
             next_cmd=f"python3 scripts/flow.py cockpit {name}")
-    # 暂停闭包的根 = 被暂停且父级未被同一 pause_id 暂停的那个
     paused_ids = {u.unit_id for u in paused}
     roots = [u for u in paused if u.parent_id not in paused_ids]
     target = sorted(roots or paused, key=lambda u: u.created_seq)[0]

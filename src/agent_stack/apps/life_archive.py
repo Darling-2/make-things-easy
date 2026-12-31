@@ -25,14 +25,7 @@ def archive(aid: str, proposal: dict, verdict: dict, integ: dict,
     rec = {
         "attempt": aid,
         "ts": _H().now(),
-        # finding id 必须记下来，否则 `finding_recently_tried()` 永远匹配不到，
-        # 按 id 退避就是一整段死代码——实测（2026-10-31）这里一直是空的。
         "finding": finding_id or proposal.get("finding") or "",
-        # **发现的原标题，必须单独记**。`problem` 是提案模型改写过的文本，
-        # 而退避和静音都是拿"发现的标题"去比对档案——两边用词一旦不同就
-        # 永远匹配不上。实测（2026-11-02）：「实现阶段反复失败（不是提议模型的
-        # 问题）」被改写成了「实现阶段反复失败，超时 900s，缺少产物」，
-        # 于是这条发现每 9 分钟被重试一次、每次都判 manual，一天烧掉几十轮。
         "finding_title": finding_title,
         "problem": proposal.get("problem"),
         "kind": proposal.get("kind"),
@@ -42,25 +35,12 @@ def archive(aid: str, proposal: dict, verdict: dict, integ: dict,
         "confidence": verdict.get("confidence"),
         "defects": verdict.get("defects") or [],
         "integrated": bool(integ.get("applied")),
-        # 「交给人」不是「失败」。三种结局必须能分开，否则下游会误读：
-        #   integrated=true    → 落地了
-        #   needs_human=true   → 这件事本来就该人来（权限 / 冻结区 / 需决策）
-        #   其余 integrated=false → 试过了没通过，这才是真失败
-        #
-        # 混在一起的后果（实测 2026-11-01）：manual 被 curiosity 的
-        # _failure_seeds() 当成「这次改动没通过」，于是长出一个新种子
-        # （id 带 attempt 时间戳 → seen 查不到 → 排序值恒为 0 → 永远排第一），
-        # 每轮都去反思一个「需要 docker 权限」的问题，而它无解。
-        # 表现是每 5 分钟空转一次，日志写着「没有新的、值得动手的问题」。
         "needs_human": bool(
             verdict.get("verdict") == "manual" or proposal.get("kind") == "manual"
         ),
         "why_not": integ.get("why"),
         "commit": integ.get("commit"),
     }
-    # 给这次尝试打分（0..1）。没有分数，档案就只是流水账——
-    # 无法回答"同类问题上次是怎么解决的""这类事成功率多少"。
-    # manual/infra/error 一律 0 且不进排名：它们不是"做得差"，是不该做/没跑成。
     rec["score"] = _H().FITNESS.score_of(
         rec.get("verdict"), bool(rec.get("integrated")),
         rec.get("confidence"), rounds=int(rec.get("rounds") or 1),
@@ -98,8 +78,6 @@ def record_needs_human(aid: str, proposal: dict, reason: str) -> None:
         "reason": reason[:300],
         "needs": needs,
         "frozen_hit": proposal.get("frozen_hit") or [],
-        # 结构化决策：系统判断不该自己做，请人拍板做/不做；
-        # needs 原文作问题（为空退回 problem），不编造细节。
         "decision": build_decision(
             question=(needs or problem or "这件事需要你决定")[:200],
             options=[
@@ -130,8 +108,6 @@ def record_needs_human(aid: str, proposal: dict, reason: str) -> None:
     _H().NEEDS_HUMAN.write_text(
         "\n".join(json.dumps(x, ensure_ascii=False) for x in merged) + "\n",
         encoding="utf-8")
-    # 推到手机。**按 problem 去重 24 小时**：同一件事反复提没有意义，
-    # 而"需要人"最怕的就是"提了但没人看见"。
     try:
         import notify as NOTIFY
         NOTIFY.send(f"🙋 需要你决定\n{rec['problem']}\n原因：{reason[:200]}",
@@ -282,7 +258,6 @@ def finding_recently_tried(fid: str, hours: int) -> bool:
                     return True
         except Exception:  # noqa: BLE001  # noqa: swallow（归档文件读不动就跳过它，只是少一个"近期已做过"的证据）
             continue
-    # 状态里的 attempts 也记了 finding（archive 可能被轮转掉）
     try:
         for x in (_H().load_state().get("attempts") or [])[-60:]:
             if (x.get("finding") or "") != fid:
@@ -306,8 +281,6 @@ def recently_attempted(title: str, hours: int) -> bool:
     if hours <= 0:
         return False
     cutoff = time.time() - hours * 3600
-    # 去掉数字再比对：标题里常带会变的量（"失败率 43%" → "56%"），
-    # 直接比对前缀会让同一个问题每轮都被当成新问题重试一遍。
     key = re.sub(r"\d+(\.\d+)?", "#", (title or ""))[:24]
     if not key:
         return False
@@ -316,13 +289,7 @@ def recently_attempted(title: str, hours: int) -> bool:
             for line in f.read_text(encoding="utf-8", errors="replace").splitlines():
                 rec = json.loads(line)
                 if rec.get("infra"):
-                    # 上游故障**不算"试过了"**。否则一次 429 就让这个问题
-                    # 冷却 12 小时——而它根本没被真正审查过。
                     continue
-                # **先比发现的原标题，再退回提案改写后的 problem。**
-                # 只比 problem 时，系统自检类发现永远匹配不上（提案会改写用词），
-                # 于是它们每轮都被当成"新问题"重试一遍——实测那条
-                # 「实现阶段反复失败」被重试了 9 次，每次都判 manual。
                 _hay = (str(rec.get("finding_title") or "") + "\n"
                         + str(rec.get("problem") or ""))
                 if key not in re.sub(r"\d+(\.\d+)?", "#", _hay):

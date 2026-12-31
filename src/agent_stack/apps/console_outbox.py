@@ -31,19 +31,16 @@ from __future__ import annotations
 
 import time
 
-#: 网页归并桶 → 队列状态集合。
 _BUCKET_STATES = {
     "pending": ("queued", "sending"),
     "sent": ("delivered", "acked"),
     "dead": ("dead",),
 }
-#: 任务结果桶（outcome）。
 _OUTCOMES = ("succeeded", "partial", "failed", "cancelled")
 
 DEFAULT_LIMIT = 50
 MAX_LIMIT = 200
 MAX_TOPIC_LEN = 200
-#: 单行字段截断，避免把完整 summary/错误正文塞进列表接口。
 _CLIP = {"summary": 240, "goal": 160, "last_error": 240,
          "reply_to": 160, "id": 32, "topic": 120}
 
@@ -118,7 +115,6 @@ def _counts_from_stats(stats: dict | None, rows: list[dict] | None) -> dict | No
         "delivered": delivered,
         "acked": acked,
         "dead": dead,
-        # 归并桶：任一分量读不到，桶也不假装是 0。
         "pending": _sum(queued, sending),
         "sent": _sum(delivered, acked),
         "failed": outcomes["failed"] if outcomes is not None else None,
@@ -188,8 +184,6 @@ def delivery_outbox_view(*, limit: int = DEFAULT_LIMIT,
 
     rows: list[dict] | None = None
     try:
-        # 全量扫描：outcome 计数与桶过滤都需要全集；store 自身有上限与
-        # 坏行隔离，list 是只读入口（隔离移动是 store 既有行为）。
         rows = OUT.list(limit=10_000)
     except Exception as exc:  # noqa: BLE001  # noqa: swallow（行扫描失败：recent 空，错误透给前端）
         errors.append(f"list: {type(exc).__name__}: {exc}")
@@ -203,12 +197,9 @@ def delivery_outbox_view(*, limit: int = DEFAULT_LIMIT,
             if states is not None and str(r.get("state") or "") not in states:
                 continue
             filtered.append(r)
-        # OUT.list 已按 created_ts 倒序；过滤不改变相对顺序。
         out["recent_total"] = len(filtered)
         out["recent_truncated"] = len(filtered) > lim
         out["recent"] = [_row_view(r) for r in filtered[:lim]]
-        # 坏行隔离清单（list 扫描时填充的模块级全局）；只给路径/原因，
-        # 不回传文件内容。
         out["corrupt_rows"] = [
             {"path": str(x.get("path") or ""), "why": str(x.get("why") or "")}
             for x in (getattr(OUT, "corrupt_rows", []) or [])

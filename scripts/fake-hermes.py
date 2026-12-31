@@ -41,7 +41,6 @@ def main() -> int:
     scen = os.environ.get("FAKE_SCENARIO", "ok").strip() or "ok"
     role = os.environ.get("AGENT_STACK_SELF", "")
 
-    # 规划者：返回任务图
     if "只输出 JSON" in prompt and "tasks" in prompt:
         if scen == "bad_json":
             print("这不是 JSON，只是一段话")
@@ -55,7 +54,6 @@ def main() -> int:
         print(json.dumps(tasks, ensure_ascii=False))
         return 0
 
-    # 执行者：按场景造产物
     if scen == "verify_fail":
         Path("notes.md").write_text("内容不对\n", encoding="utf-8")
         print("DONE")

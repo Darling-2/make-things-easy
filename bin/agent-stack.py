@@ -44,7 +44,6 @@ MIN_PY = (3, 10)
 EXIT_PYTHON_MISSING = 127
 EXIT_UNKNOWN_COMMAND = 1
 
-# flow.py 自带 argparse 子命令（scripts/flow.py::main）。
 FLOW_COMMANDS = {
     "run", "submit", "result", "brief", "retry", "intervene", "reorder",
     "quad-pause", "quad-resume", "quad-escalations", "quad-escalation-resolve",
@@ -54,13 +53,11 @@ FLOW_COMMANDS = {
     "steer", "ask", "amend", "accept", "reject",
 }
 
-# 顶层简写 → flow.py 默认子命令（与 bin/agent-stack 的 case 一致）。
 FLOW_ALIASES = {
     "flow": "run",
     "stack": "status",
 }
 
-# 子命令名与 scripts/ 下脚本文件名不一致时的映射（POSIX 入口同样映射）。
 SCRIPT_ALIASES = {
     "arch": "arch-map.py",
     "entrypoint-check": "entrypoint-check.py",
@@ -71,12 +68,10 @@ SCRIPT_ALIASES = {
     "mcp": "mcp-tools.py",
 }
 
-# 经 python -m 调用的模块入口。
 MODULE_COMMANDS = {
     "config": "agent_stack.apps.config_cli",
 }
 
-# 第一批与 POSIX bash 共享 src/agent_stack/apps/stack_cli.py 的轻量命令。
 STACK_CLI_COMMANDS = {
     "version", "tasks", "keys", "unit", "tools", "inbox", "agents", "task",
 }
@@ -140,7 +135,6 @@ def _utf8_stdio() -> None:
 def _python_candidates() -> list[list[str]]:
     """返回候选解释器前缀（含可选的版本参数），按优先级排列。"""
     if os.name == "nt":
-        # Windows 官方安装器提供 py.exe；py -3.x 选指定版本。
         prefixes = [["py", f"-{MIN_PY[0]}.{v}"] for v in (14, 13, 12, 11, 10)]
         prefixes += [["python"], ["python3"]]
     else:
@@ -190,7 +184,6 @@ def _prepare_env(root: Path) -> dict[str, str]:
     env["PYTHONPATH"] = src + (os.pathsep + old if old else "")
     env["AGENT_STACK_PYSRC"] = src
     env["AGENT_STACK_ROOT"] = str(root)
-    # 注意：不覆盖调用方设置的 AGENT_STACK_HOME（运行数据根）。
     env.setdefault("PYTHONIOENCODING", "utf-8")
     return env
 
@@ -239,7 +232,6 @@ def main(argv: list[str] | None = None) -> int:
 
     cmd, rest = args[0], args[1:]
 
-    # 第一批 POSIX/Python 共享轻量命令。
     if cmd in STACK_CLI_COMMANDS:
         return _run(
             prefix,
@@ -248,8 +240,6 @@ def main(argv: list[str] | None = None) -> int:
             env,
         )
 
-    # doctor：完整配置体检是 bash 函数（S3/配置段），Windows 原生先委托
-    # 可移植的 setup 体检；--quick 仅用于 POSIX 兼容（被消费，不向下传）。
     if cmd == "doctor":
         rest = [a for a in rest if a != "--quick"]
         flow = root / "scripts" / "flow.py"
@@ -260,7 +250,6 @@ def main(argv: list[str] | None = None) -> int:
             "完整 POSIX 配置/profile doctor 请用 Git Bash/WSL。\n")
         return _run(prefix, [str(flow), "setup", *rest], root, env)
 
-    # flow 全家（含 flow/stack 别名与直接子命令）。
     if cmd in FLOW_COMMANDS or cmd in FLOW_ALIASES:
         flow = root / "scripts" / "flow.py"
         if not flow.is_file():
@@ -270,19 +259,15 @@ def main(argv: list[str] | None = None) -> int:
                 "`agent-stack-bootstrap` 与 `python -m agent_stack.apps.*`。\n")
             return EXIT_UNKNOWN_COMMAND
         if cmd in FLOW_ALIASES:
-            # 无参数时补默认子命令（flow→run、stack→status）；有参数原样透传，
-            # 与 POSIX 的 "${@:-run}" / "${@:-status}" 一致。
             sub_args = rest if rest else [FLOW_ALIASES[cmd]]
         else:
             sub_args = [cmd, *rest]
         return _run(prefix, [str(flow), *sub_args], root, env)
 
-    # python -m 模块入口。
     if cmd in MODULE_COMMANDS:
         module = MODULE_COMMANDS[cmd]
         return _run(prefix, ["-m", module, *rest], root, env)
 
-    # 通用脚本转发（skills/search/memory/topic/autonomy/...）。
     script = _script_path(root, cmd)
     if script is not None:
         return _run(prefix, [str(script), *rest], root, env)

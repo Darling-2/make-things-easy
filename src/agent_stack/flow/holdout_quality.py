@@ -25,10 +25,7 @@ import tempfile
 from pathlib import Path
 
 QUALITY_SCHEMA = "holdout_quality_v1"
-#: 初始态实测单条超时（秒）：判据应是快速断言，慢命令在终审
-#: 同样会 censored；超时标 unknown 不剔除。
 PROBE_TIMEOUT_S = 15
-#: token Jaccard 冗余阈值（未校准初值，只剔近重复不剔同主题）。
 REDUNDANT_JACCARD = 0.85
 
 _EXISTENCE_RX = re.compile(
@@ -41,8 +38,6 @@ _BEHAVIOR_RX = re.compile(
     r"\bin\s+(open|Path|json|text|content|output|result)\b|"
     r"json\.load|read_text|read_bytes|\.stdout\b|\bsubprocess\b|"
     r"\bcurl\b|\bwget\b|\bdiff\b|\bcmp\b|\bsha256")
-# 目标只收文件路径（已知扩展名或带 /）：app.answer 这类模块属性
-# 不是文件目标，收进来会把判据内部细节带进账本。
 _TARGET_RX = re.compile(
     r"[\w./-]+\.(?:py|js|ts|tsx|jsx|json|md|txt|html|css|toml|yaml|yml|"
     r"sh|bin|so|dll|exe|csv|db|sqlite|png|jpg|svg|pdf|zip|lock|cfg|ini)\b|"
@@ -111,8 +106,6 @@ def probe_initial(commands: list[str], *, timeout_s: int = PROBE_TIMEOUT_S,
     with tempfile.TemporaryDirectory(prefix="holdout-probe-") as tmp:
         base = Path(tmp)
         for i, cmd in enumerate(commands):
-            # 每条命令独立空子目录：前一条留下的文件不能影响后一条的
-            # 初始态实测结果（否则剔除/保留排序会互相污染）。
             wd = base / f"probe-{i}"
             wd.mkdir(parents=True, exist_ok=True)
             try:

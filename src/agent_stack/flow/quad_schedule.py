@@ -74,9 +74,7 @@ def _project_topic(ctx: QuadContext) -> None:
         total_units=len(ctx.store.list()),
     )
     if terminal:
-        # 关单即收口 + 外部回执：Quad 此前只改 Topic 相位，交付包与回执
-        # 要等维护任务/人工补发。这里把收口放进同一拍，失败只留痕，
-        # 不反向影响 Unit 终态。
+        # 这里把收口放进同一拍，失败只留痕，不反向影响 Unit 终态。
         try:
             from agent_stack.flow import delivery_dispatch as DD
             DD.finalize_topic(ctx.topics, ctx.topic)

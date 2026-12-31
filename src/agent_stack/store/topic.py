@@ -73,7 +73,6 @@ _ROSTER_REQUIRED = ("unit_id", "unit_kind", "required_for_join",
                     "order_key", "created_seq")
 _ROSTER_KINDS = {"topic", "workstream"}
 
-#: 记录类型标记（第八批 serde 逐面迁移）：新写带 ``_record_type``，
 #: 旧格式无标记兼容读但同样过校验；坏 JSON/坏字段明确 SerdeError，
 #: 不再静默当空账（旧行为会把损坏 meta 当 legacy topic 并可能覆盖写）。
 FEATURE_RECORD = "feature.v1"
@@ -128,8 +127,7 @@ def _validate_workstreams_file(d: dict) -> None:
 
 SERDE.register_record(WORKSTREAMS_RECORD, _validate_workstreams_file)
 
-# 功能账本（第九批）：行 status 值集钉死；坏账明确报错，不再静默
-# 当空账本重建（旧行为会把已 passing 的事实整表抹掉重跑）。
+# 功能账本：行 status 值集钉死；坏账明确报错，不再静默当空账本重建（旧行为会把已 passing 的事实整表抹掉重跑）。
 SERDE.register_record(FEATURE_RECORD, SERDE.field_validator(
     str_fields=("id", "part", "goal", "evidence", "model", "updated_at"),
     int_fields=("rounds",),
@@ -261,8 +259,6 @@ class TopicStore:
         self._root = Path(root) if root else None
         #: 最近一次 list() 隔离的坏 topic（name + 原因），与 quad
         #: corrupt_units / delivery corrupt_rows 同口径：隔离但留
-        #: 清单，不静默吞、不砖全表（第十二批历史账本模拟抓到：
-        #: 一份坏 meta 此前让 list()/open_topics()/控制台全砖）。
         self.corrupt_topics: list[dict] = []
 
     @property
@@ -289,7 +285,6 @@ class TopicStore:
         ws.mkdir(parents=True, exist_ok=True)
         return ws
 
-    # ── 原子读写 ──────────────────────────────────────────
     @staticmethod
     def _quarantine_copy(path: Path, raw: bytes) -> Path | None:
         """坏账隔离副本：同内容只留一份（hash 入名，重复读不刷屏）。
@@ -408,7 +403,6 @@ class TopicStore:
             return SERDE.check_record(record_tag, d, where=str(path))
         return d
 
-    # ── topic ─────────────────────────────────────────────
     def load(self, name: str) -> Topic:
         d = self._read(self.dir(name) / META_FILE, {}, TOPIC_RECORD)
         d.setdefault("name", name)
@@ -590,13 +584,11 @@ class TopicStore:
             0 if t.queue_boost else 1,   # boost 过的在同档最前
             -(int(parse_ts(t.queue_boost).timestamp())
               if t.queue_boost and parse_ts(t.queue_boost) else 0),
-            # 同优先级轮转：**最近没跑过的先跑**。只用 created_at 的 FIFO
-            # 会让一个卡住的老 topic 永久占住单通道调度器（m3 实测饿 20h）。
+            # 同优先级轮转：**最近没跑过的先跑**。
             t.last_started_at or t.created_at or "",
         ))
         return ts
 
-    # ── 工作流 ────────────────────────────────────────────
     def load_workstreams(self, name: str) -> list[Workstream]:
         # 坏行明确报错（check_record 在 _read 内逐行校验），
         # 不再 isinstance 过滤静默丢行。
@@ -615,7 +607,6 @@ class TopicStore:
                                 for x in ws]
             d["updated_at"] = now()
 
-    # ── 功能账本（v6.24）────────────────────────────────────
     def load_feature_list(self, name: str) -> dict:
         """读 feature-list.json；不存在返回空账本，坏文件 fail-closed
         报错（坏 JSON/非 dict CorruptStoreError + 隔离副本，坏字段/
@@ -658,7 +649,6 @@ class TopicStore:
             d["updated_at"] = now()
         return out
 
-    # ── 状态转移 CAS（B2，修订版 R5）─────────────────────────
     @staticmethod
     def _extra_for(fields_all: set[str], extra: dict, where: str,
                    reserved: tuple = ()) -> dict:
@@ -754,7 +744,6 @@ class TopicStore:
             d["updated_at"] = now()
         return out
 
-    # ── 单元名册（B2，修订版 B2：加入集/退役留痕）────────────────
     def roster_add(self, name: str, entry: dict) -> None:
         """登记一个子单元入册（meta.json 的 `roster`，走 _locked+_atomic）。
 
@@ -819,7 +808,6 @@ class TopicStore:
             raise KeyError(
                 f"roster 条目不存在：unit_id={unit_id}（topic={name}）")
 
-    # ── 事件 ──────────────────────────────────────────────
     def append_event(self, name: str, ev: dict) -> None:
         """`events.jsonl` 追加。**只追加，不改写**——事件是历史，不是状态。
 

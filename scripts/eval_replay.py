@@ -28,7 +28,6 @@ sys.path.insert(0, str(ROOT / "src"))
 
 LIFE = Path(os.environ.get("AGENT_STACK_HOME") or Path.home()) / "life"
 EVAL_DIR = LIFE / "eval"
-#: 同一个 golden 48h 内只重放一次：防重放风暴（每次都是真金白银的额度）。
 REPLAY_COOLDOWN_H = 48.0
 
 

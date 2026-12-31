@@ -25,7 +25,6 @@ sys.path.insert(0, str(ROOT / "scripts"))
 from agent_stack.ports import exec as PEXEC     # noqa: E402
 from agent_stack.ports import gitcmd as GITCMD  # noqa: E402  宿主 git 硬化入口
 from agent_stack.ports import state as PSTATE   # noqa: E402
-# 根路径推导的唯一出处（原逐字重复的 _stack/_life，2026-11-15 收编）。
 from agent_stack.runtime.paths import life_dir as _life, stack_root as _stack  # noqa: E402
 
 
@@ -55,7 +54,6 @@ def _clone_sandbox(main: Path, ts: str) -> Path:
     """整流程克隆（v6.5 起的旁路模式）：现役系统零接触。"""
     import uuid
     sandbox = Path.home() / f"sbx-evolve-{ts}-{uuid.uuid4().hex[:6]}"
-    # clone 核查源仓库 config（config_root=main）：预置命令型配置不进沙盒
     r = _gitrun(["clone", "--quiet", str(main), str(sandbox)],
                 config_root=main, timeout=300)
     if not r.ok:
@@ -154,7 +152,6 @@ def _swap(main: Path, out: Path, diff_path: Path, ts: str) -> dict:
     if not r1.ok:
         return {"applied": False, "why": r1.tail(200)}
     _gitrun(["add", "-A"], cwd=main, timeout=60)
-    # commit 身份显式给（硬化关全局配置）；其余参数保持原样
     r2 = _gitrun(["-c", "user.name=self-evolve",
                   "-c", "user.email=self-evolve@local", "commit", "-q",
                   f"self-evolve({ts}): 自动替换（沙盒证明回归 0 失败）"],

@@ -86,8 +86,6 @@ def main_table_tex(rep: dict) -> str:
             f"{_fmt_num(pk, 3)} \\\\")
     audit = rep.get("equal_budget") or {}
     claim = bool(rep.get("capability_claim"))
-    # caption 不许比证据强：只有 live+同预算+隐藏验收齐全才配叫
-    # Equal-budget comparison；fake/证据不齐明确写 descriptive。
     caption = ("Equal-budget comparison across orchestration arms "
                if claim else
                "Descriptive comparison across orchestration arms "
@@ -168,8 +166,6 @@ def cmd_report(a) -> int:
     rep["runs"] = str(a.runs)
     outdir = Path(a.outdir).expanduser()
     outdir.mkdir(parents=True, exist_ok=True)
-    # 图数据（纯函数）：① Pareto 散点（x=token 中位，y=first_pass）
-    # ② 消融条形（first_pass） ③ 缺陷捕获层级三段堆叠。
     pareto = scatter_coords([
         {"arm": arm, "x": m.get("tok_all_median") or 0,
          "y": m.get("first_pass") or 0.0}

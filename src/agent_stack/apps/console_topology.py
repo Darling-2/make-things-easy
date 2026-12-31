@@ -26,8 +26,6 @@ from agent_stack.store.jsonio import read_json
 from agent_stack.store.topic import TopicStore
 
 
-# ── 拓扑 ────────────────────────────────────────────────────
-#: 拓扑页的流水线节点顺序（= `TopicPhase` 的主线生命周期）。
 PIPELINE = ("received", "tagged", "discovering", "planning", "dispatched",
             "running", "assembling", "merging", "final_review", "closed")
 PIPELINE_CN = {
@@ -36,10 +34,6 @@ PIPELINE_CN = {
     "assembling": "汇总拼装", "merging": "合并", "final_review": "终审",
     "closed": "交付完成",
 }
-#: 异常态也给人话；项目树/阶段轨共用，避免前端各写一份。
-#: B2 容器相位（contracts/enums.py TopicPhase 新增 7 值）在这里备好中文：
-#: 现在没有任何 topic 会处于这些相位（unit_runner round2 才消费），
-#: 备而不发 = 展示层零变化；B2 一接线，pill/树/详情自动出中文。
 PHASE_LABEL = {**PIPELINE_CN,
                "skeleton_planning": "骨架规划", "expanding": "递归展开",
                "research_dispatching": "探索派发", "interface_refining": "接口精炼",
@@ -50,19 +44,11 @@ PHASE_LABEL = {**PIPELINE_CN,
 WS_LABEL = {"succeeded": "成功", "running": "在跑", "verifying": "验收中",
             "reviewing": "审查中", "revising": "返工中", "pending": "等待",
             "blocked": "阻塞", "stalled": "停滞", "cancelled": "取消",
-            # B2 单元角色相位：explorer 两阶段派发的在飞态（非终态）。
             "exploring": "探索中", "explorer_check": "回执待检"}
-#: 旁路节点：不在主线上，但拓扑页必须看见（卡住的东西要显眼）。
 SIDES = ("paused", "failed", "legacy")
-#: 容器相位（B2）：unit_runner 接管的主题走递归流水线，参考轨按
-#: unit.phase 事件轨迹画，不走经典主线。
 CONTAINER_PHASES = ("skeleton_planning", "expanding", "research_dispatching",
                     "interface_refining", "execution_dispatching",
                     "merged_verify", "tail_planning")
-#: 工作流"真的在跑"的状态。只数 running 会把 verifying/reviewing/revising
-#: 画成空闲——那几步恰恰是控制面验收与检查者在干活的时候。
-#: B2 的 exploring/explorer_check 同理：explorer 在飞 ≠ 空闲，unit_runner
-#: 派发回执期间节点必须亮着。默认值语义不变（今天没有工作流处于这两态）。
 INFLIGHT_WS = ("running", "verifying", "reviewing", "revising",
                "exploring", "explorer_check")
 
@@ -87,9 +73,6 @@ def _topology_phase_rows(by_name: dict[str, list]):
                         "quarantine_reason": t.quarantine_reason}
                        for t in rows[:4]],
         })
-    # 隔离不是"判死"：它保留失败史与产物、不占 open_topics，但必须出现在
-    # 系统图上——不然一条被隔离的 topic 在控制台里等于消失。测试锁的是
-    # `sides` 的三项旁路，所以单独给一格，不混进那条契约。
     _quar = by_name.get(TopicPhase.QUARANTINED.value, [])
     quarantine = {
         "phase": TopicPhase.QUARANTINED.value, "count": len(_quar),
@@ -166,19 +149,15 @@ def topology(store: TopicStore | None = None) -> dict:
 
     store = store or TopicStore()
 
-    # ① 流水线节点：每个阶段的 topic 数与最新几条名字
     by_name: dict[str, list] = {}
     for t in store.list():
         by_name.setdefault(t.phase, []).append(t)
     phases, sides, quarantine = _topology_phase_rows(by_name)
 
-    # ② 角色活动：谁有会话在账、哪个角色的工作流在跑
     roles = _topology_roles(store)
 
-    # ③ 网关：今天的调用账 + 消息积压 + 外部闸门
     calls, back, gate = _topology_gateways(store, U)
 
-    # ④ 输入端：人 / 外部 / 自主
     auto = {}
     try:
         auto = AUTO.status()
@@ -241,7 +220,6 @@ def _quad_runtime_summary(store: TopicStore, topic) -> dict | None:
     }
 
 
-# ── 运行架构 / 运行逻辑 ─────────────────────────────────────
 def _runtime_phases(rows):
     by_phase: dict[str, int] = {}
     for t in rows:
@@ -536,7 +514,6 @@ def runtime(store: TopicStore | None = None) -> dict:
     }
 
 
-# ── 项目树 ──────────────────────────────────────────────────
 def _tree_rev_sub(rv) -> str:
     if not rv:
         return "未发生"
@@ -799,8 +776,6 @@ def _pt_ws_agent_kwargs(w, sk) -> dict:
         scope="workstream", target=w.id, phase="running",
         session_keys=sk, event_prefixes=["execute.", "workstream."],
         part=w.part,
-        # 递归三角单元（B0b 字段；explorer/active 是默认值，
-        # 前端只对偏离值渲染徽章——零行为期视觉不变）。
         via="派发")
     fields.update(_pt_ws_collection_fields(w))
     fields.update(_pt_ws_scalar_fields(w))
@@ -815,8 +790,6 @@ def _pt_workstream_node(view, w, rev_by_target):
         w.state, **_pt_ws_agent_kwargs(w, sk))
     ck_state = _pt_ck_state(w)
     ck_keys = view.keys(scope="workstream", target=w.id, role="checker")
-    # 这条工作流自己的审查史（execute.review target=<id>）：判过
-    # 几次、最近结局——sub 用真实判次，不再用"薄调用"猜。
     wrv = rev_by_target.get(w.id)
     ck_sub = _pt_ws_check_sub(w, wrv, ck_keys)
     wnode["children"].append(view.agent(
@@ -981,10 +954,6 @@ def _pt_ref_row(p: str, rounds: int, seen: bool, t, view) -> dict:
 def _pt_reference(view, evs):
     t = view.t
     rounds = dict(view.t.rounds or {})
-    # 参考轨（2026-11-18）：容器主题（unit_runner 接管）走递归流水线，
-    # 经典主线对它几乎全"未走"——照画就是误导。容器主题的相位轨迹来自
-    # unit.phase 事件（CAS 推进的唯一审计源），按首次到达顺序铺开；
-    # 经典主题照旧走经典轨。形状两轨一致，前端零改动。
     container_seq, container_counts = _pt_container_phases(evs)
     if t.phase in CONTAINER_PHASES or container_seq:
         seq = _pt_container_seq(t, container_seq)
@@ -1001,8 +970,6 @@ def _pt_topic_payload(view, rounds):
     return {
         "name": t.name, "goal": t.goal, "phase": t.phase,
         "priority": t.priority, "origin": t.tag.origin,
-        # 队列控制（提前/复原）要的字段：主题详情收口到项目树后，队列
-        # 控制落在这里（renderProjectHead），不再依赖旧主题表页。
         "queue_boost": t.queue_boost,
         "created_at": t.created_at, "updated_at": t.updated_at,
         "closed_reason": t.closed_reason,
@@ -1011,9 +978,6 @@ def _pt_topic_payload(view, rounds):
         "quarantine_reason": t.quarantine_reason,
         **_auto_retry_fields(t),
         "rounds": rounds,
-        # 递归三角单元字段（B0b 起落库，B2 起才有非默认值）。默认值语义
-        # = "本项目无单元行为"，前端对默认值一律不渲染——今天视觉零
-        # 变化，递归引擎接线后控制台自动点亮，不用再改前端。
         "unit_id": t.unit_id, "depth": int(t.depth or 0),
         "unit_kind": t.unit_kind, "children": list(t.children or []),
         "control_state": t.control_state,
@@ -1027,19 +991,11 @@ def _pt_topic_payload(view, rounds):
         "total_units": int(t.total_units or 0),
         "degraded": list(t.degraded or []),
         "roster_count": len(t.roster or []),
-        # B3 budget_tick 起 suspend_ts 才有非零值：挂起起点的 72h 计时
-        # 是"整树 quarantine 倒计时"的输入——先透出，前端按需渲染。
         "suspend_ts": float(t.suspend_ts or 0),
     }
 
 
 def _pt_child_units(store, t):
-    # 递归子树（B2 起 children 才非空）：每个子容器给一份轻量摘要，
-    # 让项目树能把"根项目横跨多个 topic"画成一棵可点击跳转的树。
-    # 摘要只来自已提交的 store API（load/load_workstreams），不耦合
-    # unit_runner 的 WIP 视图。诚实纪律：children 声明了但账本读不到
-    # 的子容器是**异常状态**，必须以 missing 标记原样出现——静默丢弃
-    # 会把账本不一致藏进一个好看的空。
     return [
         {"name": str(cname), "missing": True}
         if not store.exists(str(cname))
@@ -1093,7 +1049,6 @@ def _pt_root_node(view, t, name, branches, exception):
         "root", "topic", name, subtitle, root_state,
         scope="topic", event_prefixes=["topic."],
         session_keys=view.keys(scope="topic"), children=branches,
-        # 递归三角单元字段：抽屉详情直接读节点字段；默认值前端不渲染。
         **_pt_root_fields(t))
 
 

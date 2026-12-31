@@ -20,21 +20,15 @@ from pathlib import Path
 
 from agent_stack.core import token_count as TC
 
-#: 默认预算由当前模型窗口动态推导（min(window*0.15, soft_cap)），
-#: 不再保留固定 2400 字符截断常量。
 GOAL_MAX = 120
 ENV_MAX_CHARS = "AGENT_STACK_CHILD_CONTEXT_MAX_CHARS"
 ENV_WINDOW_CHARS = "AGENT_STACK_MODEL_WINDOW_CHARS"
 ENV_SOFT_CAP = "AGENT_STACK_CHILD_CONTEXT_SOFT_CAP"
 ENV_MODEL = "AGENT_STACK_CHILD_CONTEXT_MODEL"
 
-#: 动态预算比例与软上限（字符）。软上限仍可由环境变量覆盖。
 WINDOW_RATIO = 0.15
 DEFAULT_SOFT_CAP = 12000
-#: Tier 1（必看/常驻）硬预算：核心摘要注入控制在 ~2KB，保护 Attention。
 TIER1_MAX_CHARS = 2048
-#: 粗略换算：1 token ≈ 4 字符（只用于预算推导，不参与计费）。
-#: 与 session 回放 / handoff 裁剪共用 core/token_count 这一份。
 CHARS_PER_TOKEN = TC.CHARS_PER_TOKEN
 
 
@@ -69,7 +63,6 @@ def model_window_chars(model: str = "") -> int:
             return max(1024, int(raw))
         except (TypeError, ValueError):  # noqa: swallow（环境变量写坏时回退面板窗口）
             pass
-    # 若配置了具体模型的窗口表，可在此扩展；当前使用统一面板窗口。
     _ = model
     return max(1024, model_window_tokens() * CHARS_PER_TOKEN)
 
@@ -88,7 +81,6 @@ def dynamic_max_chars(model: str = "", *, soft_cap: int | None = None,
     return max(256, min(int(window * max(0.01, float(ratio))), soft_cap))
 
 
-#: typed handoff 进父级 prompt 的字段（顺序即保真优先级）。
 HANDOFF_FIELDS = ("decisions", "risks", "open_questions",
                   "assumptions", "evidence_refs", "verification")
 
@@ -181,12 +173,8 @@ def _bounded_handoff(row: dict, item_limit: int, item_chars: int,
         detail = _handoff_trace_detail(dropped, truncated_chars)
         if detail is not None:
             trace[field_name] = detail
-    # complete/incomplete 口径随行：父级不能把未 complete 的交接
-    # 当成已完成整合（缺 risks/open_questions 等由 incomplete_reasons 说明）。
     if "complete" in src and (out or src.get("incomplete_reasons")
                               or src.get("incomplete_reason")):
-        # 只有 complete 一个布尔、语义字段全被裁时不单独占预算；
-        # incomplete 原因在场时必须保留（父级要知道不能当完成）。
         out["complete"] = bool(src.get("complete"))
     reasons = src.get("incomplete_reasons") or (
         [src["incomplete_reason"]] if src.get("incomplete_reason") else [])
@@ -217,10 +205,6 @@ def _deliverables_view(row: dict) -> list[dict]:
 
 
 def _handoff_truncation_view(handoff_trace: dict) -> dict:
-    # 紧凑留痕（与 truncated 的 s/a/f 同口径）：字段首字母=
-    # dropped 条数，<首字母>c=truncated_chars。详细留痕在
-    # child_deliverables.json 的 handoff.truncation 里；这里
-    # 用长键名会让留痕本身把小预算撑破、把语义字段全挤掉。
     keys = {"decisions": "d", "risks": "r", "open_questions": "q",
             "assumptions": "a", "evidence_refs": "e", "verification": "v"}
     compact = {}
@@ -239,8 +223,6 @@ def _base_shape(row: dict, goal_max: int, artifacts_max: int | None,
     files = list(row.get("deliverable_files") or [])
     models = list(row.get("producer_models") or [])
     if artifacts_max is not None:
-        # 压缩态只留可回查的 URI 与类别；完整 sha256 在
-        # child_deliverables.json 里，父级要校验时按 ref 取。
         artifacts = [{"uri": str(x.get("uri") or "")}
                      for x in artifacts[:artifacts_max]]
     return {
@@ -259,15 +241,9 @@ def _shape(row: dict, goal_max: int, artifacts_max: int | None,
            verification_max: int = 8) -> dict:
     out = _base_shape(
         row, goal_max, artifacts_max, files_max, models_max)
-    # 失败状态是父级决策的第一信息，此前被 shape 整个丢掉：
-    # phase/failure_reason 必须进有界摘要（截断但不消失）。
-    # spec 关键字段随行：父级整合要核对子 acceptance/interface/
-    # write_set，此前有界视图整体丢 spec，只能翻全量文件。
     spec_view = _spec_view(row)
     if spec_view:
         out["spec"] = spec_view
-    # handoff.deliverables 指纹随行（path+sha 前缀+snapshot），
-    # snapshot 语义不再在有界视图消失。
     deliverables = _deliverables_view(row)
     if deliverables:
         out["deliverables"] = deliverables
@@ -304,10 +280,6 @@ def _default_per_child(max_chars: int, n_rows: int) -> int:
 
 def _shape_with_budget(rows: list[dict], max_chars: int
                        ) -> tuple[list[dict], int]:
-    # 从完整元数据开始；超预算就逐级压：目标→工件/文件/模型数量→只留身份。
-    # 每级同时压 handoff 条数/单条长：decisions/risks 等语义字段
-    # 与 summary 同为父级决策输入，不能只压 summary 保元数据、或
-    # 反过来让 handoff 把硬预算撑破。最后一级只留截断留痕。
     stages = (
         (GOAL_MAX, None, None, None, 8, 300, 8),
         (60, 1, 1, 1, 4, 160, 4),
@@ -321,8 +293,6 @@ def _shape_with_budget(rows: list[dict], max_chars: int
     base_len = 0
     for stage in stages:
         base = [_shape(row, *stage) for row in rows]
-        # 计量口径走 TC.measure 单一源（整合仓）；预留截断标注与
-        # 最低摘要空间（能力线），元数据不能把摘要挤没。
         base_len = TC.measure(
             json.dumps(base, ensure_ascii=False, sort_keys=True))
         if base_len + 20 * len(rows) <= max_chars:
@@ -346,9 +316,6 @@ def _apply_summary_allocations(rows: list[dict], base: list[dict],
         if n_files > 0:
             dropped["f"] = n_files
         if dropped:
-            # 紧凑标注 s=summary/a=artifacts/f=files 丢弃量
-            # （全量 ref 在 context.child_deliverables_ref）：
-            # 标注本身不能把硬预算撑破。
             out["truncated"] = dropped
 
 
@@ -358,8 +325,6 @@ def _measure_base(base: list[dict]) -> int:
 
 def _shrink_base_summaries(base: list[dict], plan: list[dict],
                           max_chars: int) -> None:
-    # 标注本身占预算：超限时从低 tier 摘要回收，直到总长达标
-    # （失败/关键路径最后动），不让标注把硬预算撑破。
     while _measure_base(base) > max_chars:
         cands = [(plan[i]["floor"], i) for i in range(len(base))
                  if base[i]["summary"]]
@@ -387,14 +352,10 @@ def bounded_child_results(results: list[dict], *,
     if not rows:
         return []
     if per_child_max is None:
-        # 动态份额：总预算在若干子节点间均分，避免固定 500 把关键结论截废。
         per_child_max = _default_per_child(max_chars, len(rows))
     per_child_max = int(per_child_max)
     base, base_len = _shape_with_budget(rows, max_chars)
-    # 预留截断标注空间（约 90 字符/行），否则标注撑破硬预算。
     remaining = max(0, max_chars - base_len - 25 * len(rows))
-    # 份额按权重分配（失败/关键路径保底、健康叶子压缩），不再均分；
-    # 截断显式标注丢了什么，父级知道去 child_deliverables.json 取全量。
     from agent_stack.flow import context_allocation as CA
     plan = CA.allocate(rows, remaining, per_row_max=per_child_max)
     _apply_summary_allocations(rows, base, plan)
@@ -402,12 +363,6 @@ def bounded_child_results(results: list[dict], *,
     return base
 
 
-# ── 三分区目录与双向可见性装配 ─────────────────────────────────────
-#: Unit 目录三分区（nodes/<unit_id>/ 下）：
-#:   private/     单元内多 Worker 原始草稿，永不对外；
-#:   forward_out/ 正向汇总产物：summary.md + details/；
-#:   reverse_out/ 反向构建与逐层汇总产物：manifest.md + artifacts/；
-#:   contracts/   仅父节点持有，存放直接子节点的兄弟接口约定。
 ZONES = ("private", "forward_out", "reverse_out", "contracts")
 
 
@@ -595,7 +550,6 @@ def assemble_visibility(topic_dir: Path | str, *, unit_id: str,
     recommended += anc_files
     contracts = _contracts_for(topic, parent_id or (ancestors[-1] if ancestors else ""),
                                unit_id=unit_id)
-    # Tier 1 硬预算：核心摘要总长 ≤ ~2KB；明细走 Tier 2 清单与 Tier 3 逃生舱。
     used = _clip_tier1_items(items, tier1_budget)
     recommended = list(dict.fromkeys(recommended))[:40]
     return {
@@ -644,8 +598,6 @@ def _append_tier1_items(lines: list[str], items) -> None:
 def _append_contracts(lines: list[str], contracts) -> None:
     if not contracts:
         return
-    # 给 agent 读的可见性材料：契约渲染成一行一条的人话；完整 JSON 仍
-    # 在 contracts/current.json，超预算时写明还有几条未展开。
     from agent_stack.flow import agent_brief as AB
     brief = AB.sibling_contracts_brief(contracts, limit=1600)
     if not brief:

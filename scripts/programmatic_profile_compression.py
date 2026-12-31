@@ -116,12 +116,10 @@ def fix_fallbacks(c: dict) -> tuple[bool, str]:
     added = _added_concrete(keep, concrete, base_url, api_key)
     if not added and not keep:
         return False, "没有可替换的具体模型（保留原样）"
-    # 具体模型排前面，g4f 之类的兜底留在最后
     c["fallback_providers"] = added + keep
     return True, f"auto:* {len(bad)} 个 → 具体模型 {len(added)} 个"
 
 
-# 精简 toolset：够干活，但不含 browser/computer_use/tts/vision 这些大 schema
 LEAN_TOOLSETS = ["terminal", "file", "skills", "memory", "todo",
                  "web", "kanban", "agent_stack"]
 
@@ -140,11 +138,6 @@ def fix_toolsets(c: dict) -> tuple[bool, str]:
 
 
 def _check_profile(c: dict, name: str, pending: dict) -> int:
-    # --check 是这套系统唯一的体检入口，必须先算完再决定说什么。
-    # 原来把"没有 pending 就 continue"放在这里之前，而 check 模式下
-    # fb_changed/ts_changed 恒为 False —— 于是只要辅助调用都已关闭，
-    # 就直接打印"回退链正常"走人，`has_auto` 永远检查不到。
-    # 而回退链里含 auto:* 正是会话被判 error 的直接原因。
     fbs = c.get("fallback_providers") or []
     has_auto = any(str((f or {}).get("model", "")).startswith("auto:") for f in fbs)
     pt = (c.get("platform_toolsets") or {}).get("cli")
@@ -189,13 +182,6 @@ def _process_profile(name: str, p, check: bool, yaml_mod) -> tuple[int, int]:
         return 0, 0
     comp = c.setdefault("compression", {})
     aux = c.setdefault("auxiliary", {})
-    # 这几个辅助角色都要**吃整段对话**：review（回合终检）、
-    # approval（工具审批分类）、title_generation（会话标题）、
-    # triage_specifier（一句话扩写）。它们的模型窗口一旦小于系统提示，
-    # 每个调用都会失败，而失败会顺着 fallback_providers 一路回退，
-    # 最后把整个会话判成 error：
-    #   "This conversation is too long for auto:reviewer ..."
-    # 一次性会话不需要它们，全部关掉。
     todo = {"compression": comp}
     for k in ("review", "approval", "title_generation",
               "triage_specifier", "background_review"):
@@ -234,8 +220,6 @@ def main() -> int:
     if not check:
         print(f"  共修改 {changed} 个 profile")
         return 0
-    # --check 要有可判断的退出码，否则它只能靠人眼看输出。
-    # 这是本项目唯一的 profile 体检入口，也是 functest 的回归项。
     if issues:
         print(f"  发现 {issues} 个 profile 不符合一次性会话形态")
         return 1

@@ -488,10 +488,7 @@ def classify(profile: str, session: dict | None,
 
     # **只有属于本次进程树的租约才能用来杀进程。**
     #
-    # 续跑时旧会话可能还留着一行过期 lease（实测 t2/t3 结束后行仍在），
-    # 新进程刚启动、还没重新拿到 lease 的瞬间，如果直接按这行判 orphaned，
-    # 就会把正在启动的新会话杀掉。所以先确认 owner 属于 root_pid 的进程树；
-    # 不属于就只是"旧租约"，继续等新租约出现。
+    # 所以先确认 owner 属于 root_pid 的进程树；不属于就只是"旧租约"，继续等新租约出现。
     in_tree = _owner_in_current_tree(host, root_pid)
     if root_pid and not in_tree:
         return "starting", (

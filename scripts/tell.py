@@ -15,25 +15,10 @@ import os
 import sys
 from pathlib import Path
 
-# 与 runtime.paths.home() 同一 env 口径（此处 agent_stack 还不在
-# sys.path 上，不能 import）：AGENT_STACK_HOME 隔离时不读真 ~/.hermes。
 AUTONOMOUS = (Path(os.environ.get("AGENT_STACK_HOME") or Path.home()).expanduser()
               / ".hermes" / "autonomous")
 sys.path.insert(0, str(AUTONOMOUS))
 
-# ── 防循环嵌套（脚本层闸门）──────────────────────────────────
-# 插件层已经有一道闸门，但 agent 可以绕过插件、直接用 terminal 敲
-# `agent-stack tell ...`。所以闸门必须下沉到这一层——无论从哪条路进来，
-# 只要超限就拒绝。
-#
-# **深度不以环境变量为准**：agent 可以 `AGENT_STACK_DEPTH=0 hermes -z` 把
-# 自己伪装成第 0 层。现在由 delegation.current_depth() 沿 /proc 的 ppid 链
-# 找 bridge 登记过的祖先任务，环境变量只在找不到祖先时作兜底。
-#
-# **数字不在这里写**：以前这一层是 MAX_DEPTH=3 / MAX_CHILDREN=6，插件层是
-# 3 / 2，消息桥是 3——同一个闸门三份刻度，面板调到 8 也管不到 agent 派同伴
-# 这条路。现在深度与并发都从面板读（turns.recursion_max_depth /
-# turns.session_max_children），并发还再和"当前内存还敢开几个"取小值。
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
@@ -80,9 +65,6 @@ def _running_children() -> int:
         return 0
 
 
-# 消息层优先用 Hermes 的 agent_communication（bridge 读的是同一份队列目录）；
-# 没装 Hermes 的机器上不再直接退出：退回仓库自己的队列数据层兼容实现
-# （agent_stack.gateways.message.hermes_compat，磁盘契约同一份）。
 try:
     from agent_communication import (
         MESSAGE_TYPES,
@@ -124,7 +106,6 @@ def _knock() -> None:
 
 
 def cmd_tell(args: argparse.Namespace) -> int:
-    # 在落盘/广播前拒绝工作标记，防止 verify 补写与 bridge 认领竞态。
     if args.type == "task_assignment" or getattr(args, "verify", []):
         print("tell 仅只读问答/信息；创建工作或验收请用 stack_submit")
         return 2
@@ -206,14 +187,10 @@ def cmd_agents(_: argparse.Namespace) -> int:
     if not agents:
         print("还没有任何 agent 有消息队列")
         return 0
-    # 这里只能看到「消息队列」视角：谁有队列、多少条、最后一条什么时候。
-    # 「谁正在跑」要看进程，不在这个脚本的职责里——写清楚，免得读者以为
-    # 0 条消息就是没在干活。
     print("已知 agent（消息队列视角）")
     for a in agents:
         msgs = receive_messages(a)
         n = len(msgs)
-        # Message 是 dataclass，不是 dict —— 用 getattr 兼容字段缺失
         unread = sum(1 for m in msgs if not getattr(m, "read", False))
         ts = [str(getattr(m, "timestamp", "") or "") for m in msgs]
         last = (max(ts)[:16].replace("T", " ") if ts else "") or "—"

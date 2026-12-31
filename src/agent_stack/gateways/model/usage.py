@@ -33,7 +33,6 @@ from ... import config
 from ...ports.state import fsync_dir
 
 
-# ── 1. token 水位（原样保留）──────────────────────────────────
 def token_mark() -> dict:
     """记每个库当前的最大 rowid。"""
     out: dict[str, int] = {}
@@ -89,7 +88,6 @@ def tokens_since(ts: float) -> dict:
     return agg
 
 
-# ── 2. 调用账本 ──────────────────────────────────────────────
 # 目录与 policy 的 model-policy.json 同一个 runtime state 根，但单独一个子目录：
 # 不跟别人的文件名抢，也让"模型层的运行态"能被一眼认出来。
 # 用 JsonState 而不是自己 open()：分层护栏（test-layering.py）要求新代码
@@ -223,11 +221,8 @@ def record(model: str, *, provider: str = "", agent: str = "", kind: str = "chat
             row["model_mismatch"] = 1
     _rotate_if_big()
     _store().append(LEDGER, row)
-    # **不在这里清聚合缓存**。清了的话，每调一次模型，下一次选型就要把
-    # 整个账本重解析一遍（实测 1.5 万行 = 126ms）。让 TTL 自然过期即可：
-    # 额度判定最多滞后 CACHE_TTL 秒，对"这一分钟打了多少次"毫无影响。
-    # 代价是刚记的一笔要等最多 3 秒才出现在统计里——统计不是实时仪表盘，
-    # 而选型是热路径。
+    # **不在这里清聚合缓存**。让 TTL 自然过期即可：额度判定最多滞后 CACHE_TTL 秒，对"这一分钟打了多少次"毫无影响。
+    # 代价是刚记的一笔要等最多 3 秒才出现在统计里——统计不是实时仪表盘，而选型是热路径。
 
 
 def today() -> dict:

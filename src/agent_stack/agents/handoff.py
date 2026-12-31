@@ -30,12 +30,8 @@ from pathlib import Path
 from agent_stack.contracts import HandoffPackage
 from agent_stack.contracts.handoff import REQUIRED_FIELDS
 from agent_stack.core import token_budget as _TB
-# 落盘下沉到 store 层：外部 API 只想读一个已存的交接包，不该被迫 import
-# agents（那是向上依赖）。这里 re-export，老调用方（base.py 的 HF.save /
-# HF.next_seq）写法不变。
 from agent_stack.store.handoff import load, next_seq, root, save
 
-# ── 摘要提示词 ──────────────────────────────────────────────
 SUMMARY_SYS = """你是交接书记员。你的唯一任务是把一段进行中的工作，压缩成
 下一个 agent 能**直接接着干**的交接包。
 
@@ -49,10 +45,6 @@ SUMMARY_SYS = """你是交接书记员。你的唯一任务是把一段进行中
 
 只输出 JSON，不要解释。"""
 
-#: 交给**旧会话本人**的自总结指令（handoff 是程序不是 agent，2026-11-07
-#: 用户口径：程序创建新 agent、给旧 agent 发消息让它总结、把信息与产物
-#: 交给新 agent、新 agent 顶替旧 agent 且角色不变）。旧会话经历过全程，
-#: 比事后读会话库的转述少一层失真；失败自动退回"读库+内联压缩"。
 SELF_SUMMARY_TIMEOUT_S = int(os.environ.get("HANDOFF_SELF_SUMMARY_TIMEOUT_S", "300"))
 
 
@@ -125,7 +117,6 @@ def facts(cwd: Path | str, write_set: list[str],
         else:
             files.append({"path": rel, "sha256": "", "bytes": 0})
     vr = verify_results or {}
-    # 命令清单：显式传入的（任务定义）优先，其次才是"有返回码的那些"。
     cmds_src = list(verify_commands or []) or list(vr)
     cmds: list[dict] = []
     for c in cmds_src:
@@ -137,13 +128,6 @@ def facts(cwd: Path | str, write_set: list[str],
     return {"key_files": files, "verify_commands": cmds}
 
 
-# ── 校验层（代码判）──────────────────────────────────────────
-# 角色提示词要求会话的最后一行写 `DONE` / `BLOCKED: 原因` / `QUESTION: 问题`。
-# 上一任正好在收尾时被上下文超限切断，转述者就把这一行**原样抄进 next_step**。
-# 而 `rotate()` 的提示词结尾是"现在开始执行 `next_step`"——于是接手的人收到的
-# 命令是"去执行 DONE"，也就是什么都别做。实测 2026-11-04 08:08 生产包
-# `wp7e-entrypoints-docs-p2-02.json` / `-p3-02.json` 的 next_step 就是 "DONE"。
-# 所以这类字符串按"没给"处理，由事实层兜底，别让一个收尾协议冒充动作。
 _TERMINAL_PAT = re.compile(
     r"^\s*(done|finished|complete(?:d)?|nothing|n/?a|none|ok|"
     r"完成|已完成|做完了|结束|无|没有|不需要)\s*[!.。！。、]*\s*$", re.I)
@@ -158,9 +142,6 @@ def _is_action(s: str) -> bool:
     return not (_TERMINAL_PAT.match(s) or _STATUS_PAT.match(s))
 
 
-# "这条已完成是在说**产出**了某个文件"。只认产出类动词：探索者常写
-# "读取并分析了 X"，那种句子提到写集里的文件不说明文件已经存在，
-# 把它判成虚假完成会把正确的交接包改坏。
 _WRITE_PAT = re.compile(
     r"创建|新建|建了|写入|写了|写好|落成|生成|产出|输出|撰写|整理出|"
     r"修改|补充|编辑|更新|完成")
@@ -256,8 +237,6 @@ def _llm_summary(llm, *, role: str, task_id: str, topic: str,
             obj = llm.complete_json(
                 f"{SUMMARY_SYS}\n\n{prompt}", kind="review",
                 agent="handoff", max_tokens=_TB.HANDOFF_TOKENS) or {}
-            # 重试的判据是"拿到了能执行的 next_step"，不是"next_step 非空"：
-            # 抄来的 `DONE` 非空，但它不是动作（见 `_TERMINAL_PAT`）。
             if (isinstance(obj, dict)
                     and _is_action(str(obj.get("next_step") or ""))):
                 break
@@ -278,10 +257,6 @@ def _summary_items(obj: dict, key: str) -> list:
 
 
 def _merge_constraints(constraints: list[str] | None, obj: dict) -> list[str]:
-    # 摘要层的 prompt 里就带着硬约束，模型于是常常原样复述一遍。两层直接相加
-    # 会让同一条约束在交接包里出现两次——2026-11-04 07:22 生产包实测：
-    # ["只能改：fragments/intake.md", "只能改：fragments/intake.md"]。
-    # 新 agent 读到重复会以为自己有漏读的条件，所以保留原序、只去重。
     fact_c = [str(x).strip() for x in (constraints or []) if str(x).strip()]
     seen = set(fact_c)
     sum_c = [str(x).strip() for x in _summary_items(obj, "constraints")]
@@ -291,11 +266,6 @@ def _merge_constraints(constraints: list[str] | None, obj: dict) -> list[str]:
 def _reconcile_ghost_claims(done_list: list[str], pending_list: list[str],
                             evidence_list: list[str], key_files: list[dict],
                             log) -> tuple[list[str], list[str], list[str]]:
-    # 事实层与摘要层必须**对得上**。实测 2026-11-04 08:08 的两份生产包：摘要
-    # 的 `done` 写着"创建了 fragments/engine.md"，同一份包的 `key_files` 写着
-    # `sha256=""`、`bytes=0`，`pending` 是空数组——接手的人读到的是"活已干完"，
-    # 而磁盘上一个字节都没有。以事实层为准，但不删信息：虚假的完成挪进
-    # evidence（可核对的历史），要做的事补进 pending（下一步的依据）。
     ghosts, ghost_files = _ghost_claims(done_list, key_files)
     if not ghosts:
         return done_list, pending_list, evidence_list
@@ -319,20 +289,11 @@ def _build_handoff_package(base: dict, obj: dict, *,
     evidence_list = [str(x) for x in _summary_items(obj, "evidence")]
     done_list, pending_list, evidence_list = _reconcile_ghost_claims(
         done_list, pending_list, evidence_list, f["key_files"], log)
-    # `next_step` 必须是**动作**。抄来的收尾协议 `DONE` 非空，但不是动作，
-    # 而 `rotate()` 的提示词结尾是"现在开始执行 next_step"——于是接手的人
-    # 收到的命令变成"去执行 DONE"，即什么都别做。
     next_step = str(obj.get("next_step") or "")
     if not _is_action(next_step):
         log(f"  ! 摘要给的 next_step 不是动作（{next_step[:40]}），改用事实层兜底")
         next_step = _fact_next_step(f, goal)
 
-    # `base` 里已经有 `goal` 与 `constraints`（事实层），摘要层要么覆盖它们
-    # 要么原样留着。**不能**再当关键字显式传一次：`HandoffPackage(**base,
-    # goal=…)` 是"同一个参数给了两遍"，Python 直接 TypeError。
-    # 2026-11-04 07:15 实测：常驻循环撞上这条时**每 20 秒重演一次**，
-    # 而每次重演都已经花掉一次真模型调用（摘要写在前面，炸在构造上）。
-    # 以前只有"没有对话可总结"的降级分支被跑到，所以没人发现。
     pkg = HandoffPackage(**{
         **base,
         "goal": str(obj.get("goal") or goal or ""),
@@ -351,7 +312,6 @@ def _build_handoff_package(base: dict, obj: dict, *,
     missing = pkg.validate()
     if missing:
         log(f"  ! 交接包缺 {missing}，退化为事实包")
-        # 补上"能补的"：next_step 与 pending 由事实层兜底
         pkg = HandoffPackage(
             **{**pkg.to_dict(),
                "pending": pkg.pending or ["（摘要缺失，见 key_files 与 evidence）"],
@@ -386,19 +346,12 @@ def summarize(*, role: str, task_id: str, topic: str = "",
         key_files=f["key_files"], verify_commands=f["verify_commands"],
         tokens_used=int(tokens_used), window=int(window),
     )
-    # ① 用户口径（2026-11-07）：handoff 是**程序**不是 agent——程序给旧
-    # agent 发消息让它**自己**总结（它有全程记忆，比事后读会话库的转述少
-    # 一层失真），程序负责创建新 agent、搬运信息与产物、让新会话顶替旧
-    # 会话（角色不变）。跑不成（会话死了/输出不可解析）落回第②条：
-    # 读会话库 + 内联压缩。三层保证不变：事实层永远在。
     obj, via_self = _self_summary(
         resume, session_id, role=role, task_id=task_id, topic=topic,
         workstream=workstream, goal=goal, constraints=list(constraints or []),
         write_set=list(write_set or []), reason=reason, log=log)
     text = "" if via_self else _read_transcript(session_id, topic, log)
     if not via_self and not text:
-        # 没有对话可总结（会话已被清理 / 刚起就超限）。
-        # 这时**不要**让模型凭空写，直接给事实包 + 明确的降级说明。
         return HandoffPackage(
             **base,
             pending=["（无对话记录，无法总结进度，请从工作目录现状判断）"],
@@ -427,12 +380,8 @@ def _now() -> str:
     return datetime.now().strftime("%Y-%m-%d %H:%M:%S")
 
 
-# ── 落盘 ────────────────────────────────────────────────────
-# root/save/load/next_seq 已下沉到 `store/handoff.py`（见文件顶部 re-export）。
-# 这里只留"造包"的逻辑：facts（算指纹）、summarize（调模型总结）。
 
 
-# ── 交接 agent ──────────────────────────────────────────────
 def handoff_count(store, topic: str, key: str) -> int:
     """这个会话槽已经发生过几次**上下文交接**。
 

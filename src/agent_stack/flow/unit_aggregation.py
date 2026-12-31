@@ -40,7 +40,6 @@ def _relative(rel: str) -> str:
 
 def _path(root: Path, rel: str) -> Path:
     target = root / _relative(rel)
-    # Reject links in every component, including the workspace mount point.
     if root.is_symlink() or getattr(root, "is_junction", lambda: False)():
         raise ValueError(f"export_symlink:{rel}")
     current = root
@@ -76,9 +75,6 @@ def _fd_real_path(fd: int) -> str:
             path = path[4:]
         return path
     if sys.platform == "darwin":
-        # Python 3.12 的 fcntl.fcntl 接受 bytes（上限 1024 字节，macOS
-        # PATH_MAX=1024）并返回内核填充后的缓冲区；bytearray 要到 3.14
-        # 才支持，不能直接用。
         import fcntl
         buf = fcntl.fcntl(fd, fcntl.F_GETPATH, bytes(1024))
         return buf.split(b"\x00", 1)[0].decode("utf-8", "surrogateescape")
@@ -89,9 +85,6 @@ def _fd_real_path(fd: int) -> str:
 
 
 def _same_real_path(actual: str, expected: Path) -> bool:
-    # macOS/Windows 文件系统默认大小写不敏感，fd 返回的真实路径大小写
-    # 可能与期望不同（REPORT.md 与 report.md 是同一个文件）；用 samefile
-    # 按 inode 判定，父目录被替换成另一个文件时 inode 不同仍会判否。
     try:
         return os.path.samefile(actual, str(expected))
     except OSError:  # noqa: swallow（samefile 失败=退回下面的大小写口径字符串比较）
@@ -103,8 +96,6 @@ def _same_real_path(actual: str, expected: Path) -> bool:
 
 
 def _read(root: Path, rel: str) -> bytes:
-    # 先固定受信根的真实位置，再做逐段检查；即使检查后某父目录被换成
-    # junction，打开句柄的最终路径也必须仍位于这个根的相对位置。
     root_real = root.resolve(strict=True)
     target = _path(root, rel)
     expected = root_real / Path(rel)
@@ -119,13 +110,10 @@ def _read(root: Path, rel: str) -> bytes:
             raise ValueError(f"export_parent_replaced:{rel}")
         data = stream.read()
         after = os.fstat(stream.fileno())
-    # 末路径已由 _path 拒绝符号链接；这里用 follow_symlinks=False 再问一次。
     now = os.stat(target, follow_symlinks=False)
 
     def signature(s):
         base = (s.st_dev, s.st_ino, s.st_size, s.st_mtime_ns, s.st_nlink)
-        # Windows 的 ctime 在杀毒/索引器读文件时会被刷新；Linux 保留 ctime
-        # 作为“读的过程中被替换/改元数据”的额外证据。
         return base if os.name == "nt" else base + (s.st_ctime_ns,)
 
     if signature(before) != signature(after) or signature(after) != signature(now):
@@ -312,8 +300,6 @@ def _accept(ctx, stage: Path, commands: list[str], state: JsonState,
         if enabled:
             argv, sandbox_note = SANDBOX.wrap(
                 cmd, stage, read_only_paths=(stage / ".git",))
-        # Persist intent first. A crash in the command/receipt gap cannot safely
-        # be retried: arbitrary acceptance commands are not necessarily idempotent.
         record.update(phase="accepting", evidence=evidence, command=cmd,
                       sandbox=sandbox_note)
         _save(state, record)
@@ -436,8 +422,6 @@ def _import_finish(ctx, child_ctx, view, roster: list, plan_pin: str,
         _unchanged(ctx, child_ctx, view, roster, plan_pin)
         return WorkstreamResult.from_dict(record["result"])
     check()
-    # No allowance for journal/pycache files here: only exact declared files
-    # may enter this branch, including changes committed by a command/hook.
     changed = set(WS.changed_files(stage))
     introduced = set(_git(stage, "diff", "--name-only", record["parent_head"],
                           "HEAD").splitlines())
@@ -515,8 +499,6 @@ def _import_one(ctx, plan: dict, roster: list, uid: str) -> WorkstreamResult:
             ctx, child_ctx, view, roster, plan_pin, uid, key, contract, task,
             parent, paths, files, state, stage, check, record)
     except (OSError, ValueError, RuntimeError, KeyError, TypeError) as exc:
-        # Preserve the last recoverable phase on IO failure (e.g. publication
-        # after merge). Validation failures are terminal for this evidence pin.
         if record is not None and not isinstance(exc, OSError):
             record.update(phase="failed", failure=str(exc))
             _save(state, record)

@@ -23,13 +23,6 @@ _HISTORY_NAME = re.compile(
 
 
 
-# snapshot 历史存档（第五十六批）：显式 opt-in 写盘。存档内容
-# 就是 snapshot 原文（可直接喂 --diff），文件名带 UTC 时间戳
-# 定序（不靠 mtime，拷贝/恢复不乱序）。原子落盘：先写同目录
-# 临时文件 fsync，再 os.link 到唯一终名（已存在则换序号，
-# 永不覆盖旧存档），最后删临时名。轮转只删严格命名存档，
-# 外来文件永不碰。并发两进程同存：唯一命名不互覆，轮转
-# 删已不存在文件忽略；不另加锁，与账本轮转纪律一致。
 
 
 def list_history(history_dir: Path | str) -> list[Path]:

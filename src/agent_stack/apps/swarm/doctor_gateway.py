@@ -362,7 +362,6 @@ def _gw_duplicate_issues(issues, providers_file, agents_file, life_file):
 
 
 def _gw_secret_inputs(e, base, env_injected, issues):
-    # 密钥分区：private 可由 env 改址（config.private_dir 口径）
     private_raw = _raw(e, "AGENT_STACK_PRIVATE_DIR")
     if private_raw:
         private_dir = _expand_injected_path(
@@ -389,7 +388,6 @@ def _gw_secret_inputs(e, base, env_injected, issues):
 
 
 def _gw_life_gateway(life_file, issues):
-    # life gateway_url（providers 缺失时的回落基址）
     life_data = life_file["data"] if isinstance(
         life_file["data"], dict) else None
     if life_file["exists"] and life_file["error"]:
@@ -463,7 +461,6 @@ def _gw_registry_egress(reg_data: dict, issues) -> str | None:
 
 
 def _gw_registry(providers_file, life_url_raw, issues):
-    # providers 注册表：缺失/坏/空对象时运行时回落隐式 gateway
     reg_data = providers_file["data"]
     source = "registry"
     specs: dict = {}
@@ -535,7 +532,6 @@ def _gw_provider_checks(specs, e, base, env_injected, secret_files,
 
 
 def _gw_agents_state(agents_file, e, issues):
-    # agents 驱动面
     agents_data = agents_file["data"] if isinstance(
         agents_file["data"], dict) else None
     if agents_file["exists"] and agents_file["error"]:
@@ -617,7 +613,6 @@ def _gw_cross_agent_row(row, match, provider, agent_keys, provider_keys,
 
 def _gw_cross_agents(agents_summary, agent_keys, provider_by_name,
                      provider_keys, issues):
-    # provider ↔ 同名 agent 驱动互核（api-model 对 gateway）
     for row in agents_summary["drivers"]:
         if row["type"] not in ("api", "http"):
             continue
@@ -729,7 +724,6 @@ def _gw_consistency(gateway_related: list, gateway_usable) -> bool | None:
 def _gw_gateway_summary(provider_by_name, provider_keys, e, secret_files,
                         life_file, life_endpoint, life_key, agent_by_name,
                         source, issues):
-    # gateway 四处声明汇总
     gateway_row = provider_by_name.get("gateway")
     gateway_issues: list[dict] = []
     _gw_gateway_missing_issue(gateway_row, gateway_issues, issues)
@@ -877,7 +871,6 @@ def _magpie_consistency(row, agent, related: list, usable) -> bool | None:
 
 def _gw_magpie_summary(provider_by_name, provider_keys, agent_by_name,
                        agent_keys, issues):
-    # magpie 汇总：provider + 同名 agent 驱动 + preset 参照
     magpie_row = provider_by_name.get("magpie")
     magpie_agent = agent_by_name.get("magpie")
     magpie_issues: list[dict] = []

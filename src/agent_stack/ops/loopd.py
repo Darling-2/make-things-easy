@@ -39,11 +39,8 @@ from agent_stack.ports import state as PSTATE
 
 _NOOP: Callable = lambda m: None  # noqa: E731 （默认日志：什么都不写）
 
-#: 心跳间隔。必须显著小于 supervisor 的"心跳停 → 判定卡死"阈值（STUCK_S），
-#: 否则阈值一到、心跳还没跟上，正在干长活的进程会被误杀。
 BEAT_EVERY = 30
 
-#: 睡得太碎会把 topic 扫成忙等；这里再兜一次（面板的 FLOORS 是同一件事的上游）。
 _MIN_TICK_S = 5
 
 
@@ -227,16 +224,10 @@ def read_state(engine: str = "") -> dict:
     return d if isinstance(d, dict) else {}
 
 
-# ── 空闲维护：两个引擎共用的那一个钩子 ───────────────────────
-#: 到期维护用**固定**单元名。一次只跑一件，所以"现在有没有维护在跑"必须有一个
-#: 确定的问法；每次起新名（`agent-due-backup-1735`）就变成没人答得出这件事。
 DUE_UNIT = "agent-due"
 
-#: 这几个状态都算"还在跑"。`activating` 必须算进去：`systemd-run` 返回的那一刻
-#: 单元可能还没进 active，把这一瞬读成"没在跑"就会在同一秒把同一件事再派一遍。
 _DUE_RUNNING = frozenset({"active", "activating"})
 
-#: 原生 is-active 文本状态（含 transient 单元的 activating/reloading）。
 _KNOWN_STATES = frozenset(
     {"active", "activating", "reloading", "inactive", "failed",
      "deactivating", "unknown"})
@@ -273,14 +264,9 @@ def service_state_text(st, *, failed: bool = False) -> str:
     if active is True:
         return "active"
     if installed is False and not probe_failed:
-        # 本地单元文件/任务确实不存在（且不是查询失败）：这是"未安装"，
-        # 不是"总线断了"，也不该被算成需要重启的掉线。active=False 的
-        # not-found / task not registered 也归这一类。
         return "not-installed"
     if active is False:
-        # 后端明确给了"没在跑"（单元已安装但停止/failed）。
         return "inactive"
-    # active is None：探针没拿到确定的运行态（总线断/输出无法识别）。
     return "unknown"
 
 
@@ -360,7 +346,6 @@ def service_remedy(action: str, unit: str = "", *, log: bool = False) -> str:
     base = _service_base(label)
     if log:
         return _remedy_log(backend, label, base)
-    # action 可能带参数（如 "disable --now"），平台分支只看主动词。
     verb = str(action or "").split()[0] if action else ""
     if backend == "launchd":
         return _remedy_launchd(action, verb, _remedy_uid(), label)
@@ -478,8 +463,6 @@ def idle_maintenance(*, due, log: Callable = _NOOP,
     if sys.platform == "linux":
         progress = f"journalctl --user -u {DUE_UNIT} 看进度"
     else:
-        # transient 派发目前仅 Linux 实现；非 Linux 成功分支理论上不可达，
-        # 给通用提示而不是硬编码 journalctl。
         progress = "在本机服务日志中看进度"
     log(f"· 到期维护：{name}（{t.get('reason')}）→ 派给 {where}"
         f"（不占推进器，{progress}）")

@@ -62,9 +62,7 @@ LIFE = HOME / "life"
 PATROL_DIR = LIFE / "patrol"
 STACK = Path(__file__).resolve().parent.parent
 
-#: 动作上限——巡检是纠偏不是接管，一轮改太多说明该升级而不是继续改
 CAPS = {"retry": 2, "intervene": 2, "escalate": 2, "govern": 2}
-#: 异常最小年龄（小时）：比这新的异常可能是引擎正在处理，抢跑会重复派发
 MIN_AGE_H = {"never_dispatched": 2.0, "closed_unfinished": 1.0,
              "stale_running": 3.0, "stalled_burnout": 2.0,
              "quad_escalation": 0.0}
@@ -90,8 +88,6 @@ def _age_h(ts: str | None) -> float:
         return 1e9
 
 
-#: 授权类动作的关键词（用户口径 2026-11-07：唯一合法的"等人"是等授权——
-#: 上传/对外发布/花钱/动账号这类需要人点头的步骤）。命中才允许 escalate。
 AUTH_WORDS = ("上传", "发布", "推送", "发送到", "提交到", "购买", "付费",
               "充值", "授权", "绑定", "账号", "密码", "支付", "publish",
               "upload", "post to", "purchase", "payment", "credential")
@@ -175,13 +171,9 @@ def _append_never_dispatched(store: TopicStore, t, wss,
 
 
 def _scan_legacy(store: TopicStore, t, wss, states, out: list[dict]) -> None:
-    # ① closed/failed 但工作流没收敛（含"陪葬的 pending"）
     _append_closed_unfinished(t, wss, out)
-    # ② 在飞失联：running 的工作流 + topic 久无更新
     _append_stale_running(t, wss, out)
-    # ③ 烧尽：非 closed topic 全部工作流卡死且轮数燃尽
     _append_stalled_burnout(t, wss, states, out)
-    # ④ 参与缺岗：pending 0 轮且该角色从无会话（该来的 agent 没来过）
     _append_never_dispatched(store, t, wss, out)
 
 
@@ -286,8 +278,6 @@ def _append_quad_escalations(quad_qs, t, out: list[dict]) -> None:
 
 
 def _scan_quad(store: TopicStore, t, out: list[dict]) -> None:
-    # ④b Quad 巡检：Quad 没有 legacy workstreams，旧信号看不到它的
-    # 未收敛/失联/烧尽；这里直接读活跃 nodes 的单元真实状态。
     is_quad = getattr(t, "engine_version", "") == QUAD_ENGINE
     quad_qs = None
     quad_units: list = []
@@ -302,20 +292,15 @@ def _scan_quad(store: TopicStore, t, out: list[dict]) -> None:
                             if u.phase != "COMPLETED"
                             and u.unit_id not in quad_disposed]
         _append_quad_unfinished_signals(t, unfinished_units, out)
-    # ⑤ Quad 失败升级：等待树外 Topic Manager 自动治理裁决
     if is_quad and quad_qs is not None:
         _append_quad_escalations(quad_qs, t, out)
 
 def _scan_needs_human(out: list[dict]) -> None:
-    # ⑥ 转人工积压：needs-human 里躺了 48h+ 的（走 StatePort 行级读）
     if not (LIFE / "needs-human.jsonl").exists():
         return
     try:
         for row in PSTATE.JsonState(LIFE).read_lines(
                 "needs-human.jsonl", limit=40):
-            # 已拍板的（带 resolved 块，如 2026-11-13 供应链三包逐包升级）
-            # 不算积压：控制台的 needs_human 计数会看 resolved，这里不看
-            # 就成了两边对不上——控制台 0、巡检却报"76h 无人复核"。
             if row.get("resolved"):
                 continue
             age = _age_h(row.get("at") or row.get("ts"))
@@ -336,10 +321,6 @@ def scan(store: TopicStore) -> list[dict]:
     for t in store.list():
         if t.phase in ("legacy", "quarantined"):
             continue
-        # 跳过续做/部分交付是**合法结局**（2026-11-07 口径 73917d1：不需要人
-        # 的环节不存在，过不去的部分主动取消、报告如实声明）——其中的
-        # cancelled 不是"未收敛"，是决定。巡检把它们当异常反复复活，
-        # 实测 wp7e-ops-kit 一天被恢复 4 次、同一条任务在列表里反复出现。
         if t.phase in ("closed", "failed") and (
                 "跳过续做" in str(t.closed_reason or "")
                 or "部分交付" in str(t.closed_reason or "")):
@@ -349,7 +330,6 @@ def scan(store: TopicStore) -> list[dict]:
         _scan_legacy(store, t, wss, states, out)
         _scan_quad(store, t, out)
     _scan_needs_human(out)
-    # 新鲜异常滤掉（引擎正在干），paused_by 人手的不碰
     store_rows = {t.name: t for t in store.list()}
     return [a for a in out
             if a["signal"] == "needs_human_backlog"
@@ -440,8 +420,6 @@ def _patrol_gate(row: dict, act: str, t, name: str, why: str,
         row["done"] = True
         row["note"] = "非 Quad Topic 不走树外治理，降级 watch"
     elif act == "escalate" and not _is_auth(why + " " + name):
-        # 授权闸（2026-11-07 口径）：唯一合法的"等人"是等授权。
-        # 非授权类异常交人=把自动能做的事推给人——降级为记录在案。
         row["action"] = "watch"
         row["done"] = True
         row["note"] = "非授权类异常不交人（口径），降级 watch"
@@ -526,10 +504,8 @@ def execute(decisions: list[dict], store: TopicStore, *,
         why = str(d.get("why") or "")[:160]
         row = {"action": act, "topic": name, "ws": d.get("ws") or [],
                "why": why, "done": False, "note": ""}
-        # ── 硬边界（拒绝不计上限）与上限预检；note 非空 = 已落行跳过 ──
         if _patrol_gate(row, act, t, name, why, exec_ok, used):
             _patrol_execute(row, act, d, store, name, why)
-        # 留痕：动作本身进 topic 事件账（watch 不留）
         if t is not None and row["done"] and act in CAPS:
             store.append_event(name, {"event": "patrol.action", "action": act,
                                       "ws": row["ws"], "why": why})
@@ -541,9 +517,7 @@ def main() -> int:
     ap.add_argument("--report", action="store_true", help="只打印异常报告")
     a = ap.parse_args()
     store = TopicStore()
-    # 树外治理待审请求自动轮询：升级/契约僵局/打回触顶 → Manager 决策 → 安全点队列。
     gov_results = []
-    # --report 是严格只读的观察入口：不轮询治理、不写队列、不执行动作。
     if (not a.report
             and __import__("os").environ.get("AGENT_STACK_PATROL_EXEC", "1") != "0"):
         try:
@@ -576,10 +550,6 @@ def main() -> int:
     except Exception as exc:  # noqa: swallow（管理者不可用：报告落盘+程序降级，下一班再试会话决策）
         print(f"管理者会话失败：{type(exc).__name__}: {exc}")
         rec["why"] = f"decide-failed: {type(exc).__name__}: {exc}"
-        # 程序降级（2026-11-10 实测：上游慢时 600s 会话超时，决策空转，
-        # 扫到 10 个异常连一条记录都没留）。全部异常降级 watch——零风险
-        # 动作（记录在案，不动手），retry/intervene/escalate 仍留给下一班
-        # 的会话决策；by 标记 program-fallback 以便事后区分。
         _exec = __import__("os").environ.get("AGENT_STACK_PATROL_EXEC", "1") != "0"
         fallback = fallback_watch(anoms)
         if fallback:

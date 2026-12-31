@@ -49,25 +49,19 @@ PRIVATE_ENV = CONFIG / "private" / "secrets.env"  # 敏感密钥分区：优先�
 DB = HOME / "free-llm-stack" / "flm-data" / "freeapi.db"
 TODAY = date.today().isoformat()
 
-#: 官方/社区已核实的限额覆盖。DB 里已有数的地方取更紧的那个；这里是"DB
-#: 没写、但官方文档明确"的补充。来源见每条的 source。
 OFFICIAL_LIMITS = {
-    # Groq 免费层（官方控制台按模型；2026-10 起 gpt-oss-safeguard 降到 3 RPM）
     ("groq", "openai/gpt-oss-20b"): {
         "rpm": 30, "rpd": 1000, "tpm": 8000, "tpd": 200000,
         "daily_reset": "utc", "source": "https://console.groq.com/docs/rate-limits"},
     ("groq", "openai/gpt-oss-safeguard-20b"): {
         "rpm": 3, "rpd": 1000, "tpm": 2000, "tpd": 200000,
         "daily_reset": "utc", "source": "https://console.groq.com/docs/rate-limits"},
-    # OpenRouter 免费模型：20 RPM / 50 RPD（充值 $10 后 1000 RPD）
     ("openrouter", "*:free"): {
         "rpm": 20, "rpd": 50, "daily_reset": "utc",
         "source": "https://openrouter.ai/docs/api_reference/limits"},
-    # NVIDIA NIM 免费档：40 RPM（按模型独立）
     ("nvidia", "*"): {
         "rpm": 40, "daily_reset": "utc",
         "source": "https://build.nvidia.com/"},
-    # Google AI Studio 免费档（2026-11 实测：3.8/3.7/3.6 flash 5 RPM / 20 RPD / 250K TPM）
     ("google", "gemini-3.8-flash"): {
         "rpm": 5, "rpd": 20, "tpm": 250000, "daily_reset": "utc",
         "source": "https://ai.google.dev/gemini-api/docs/rate-limits"},
@@ -80,13 +74,11 @@ OFFICIAL_LIMITS = {
     ("google", "gemini-3.5-flash"): {
         "rpm": 5, "rpd": 20, "tpm": 250000, "daily_reset": "utc",
         "source": "https://ai.google.dev/gemini-api/docs/rate-limits"},
-    # Cohere trial key：20 RPM（chat）/ 1000 次/月 ≈ 33/天 / 100K TPM
     ("cohere", "*"): {
         "rpm": 20, "rpd": 33, "tpm": 100000, "daily_reset": "utc",
         "source": "https://docs.cohere.com/docs/rate-limits"},
 }
 
-#: 已知有凭据的平台（DB key_id 为空时仍可作为乐观兜底）。
 _KEYED_PLATFORMS = {
     "custom", "nvidia", "groq", "kilo", "ovh", "aihorde", "keenable",
     "aisense", "halx", "parallel", "radeon", "openrouter", "google",
@@ -162,8 +154,6 @@ def _recent_stats() -> dict[tuple[str, str], dict]:
                                "last_age_s": None, "last_ok_age_s": None})
         ts = str(r["created_at"] or "")
         try:
-            # FreeLLMAPI 的 created_at 是 **UTC**；用本地 now() 会凭空多出
-            # 8 小时时差，把刚刚的失败误判成"6 小时前的旧失败"。
             _now_utc = datetime.now(timezone.utc).replace(tzinfo=None)
             age = (_now_utc
                    - datetime.strptime(ts, "%Y-%m-%d %H:%M:%S")).total_seconds()
@@ -239,9 +229,6 @@ def _rank_maps(rank: dict) -> tuple[dict, dict]:
 
 def _fail_is_newer(recent_fail: bool, recent_ok: bool,
                    age, ok_age) -> bool:
-    # 关键：**比较最近一次失败和最近一次成功谁更新**。只看"7 天内有过成功"
-    # 会让一个昨天成功、今天全部 5xx 的模型继续标 ok，然后被排到表头——
-    # 实测 gemini-3.8-pro 就是这样被反复选中又失败的。
     return bool(recent_fail and (
         not recent_ok
         or (age is not None and ok_age is not None
@@ -279,28 +266,22 @@ def _state_of(row: dict, gw: dict, st: dict) -> tuple[str, str]:
     last_err = str(st.get("last_err") or "")
     recent_fail = bool(st.get("fail"))
     recent_ok = bool(st.get("ok"))
-    # busy 是有保鲜期的：一次 429/超时是"当时忙"，7 天窗口里一直记着
-    # 会让模型永久沉底。超过 6 小时没有新失败且没有新成功，按可恢复处理
-    # （乐观 alive，运行时冷却仍然会挡住真坏的模型）。
     _age = st.get("last_age_s")
     _ok_age = st.get("last_ok_age_s")
     stale_busy = _age is not None and float(_age) > 6 * 3600
     fail_newer = _fail_is_newer(recent_fail, recent_ok, _age, _ok_age)
     if g and avail is not False:
         if fail_newer:
-            # 网关列了它但最近一次是失败：按错误类型判
             return _new_failure_state(last_err, stale_busy, gateway=True)
         return "ok", "网关目录可用"
     if recent_ok and not fail_newer:
         return "unlisted", "网关规范名没列出，但最近一次调用成功"
-    # 网关外的鉴权错误优先于"是否新失败"判定。
     auth = _auth_error_note(last_err, gateway=False)
     if auth is not None:
         return auth
     if fail_newer:
         return _new_failure_state(last_err, stale_busy, gateway=False)
     if row.get("key_id") or plat in _KEYED_PLATFORMS or g:
-        # 有 key / 网关认识这个平台：乐观（运行时冷却兜底）
         return "unlisted", "有凭据/网关认识，但暂未观测到调用"
     return "no_key", "平台没配密钥（留档）"
 
@@ -351,7 +332,6 @@ def _limits_of(row: dict) -> dict:
     return out
 
 
-# ── 按 kind 的本地排行 ───────────────────────────────────────
 _KIND_WEIGHTS = {
     "code":     {"q": .55, "ok": .18, "spd": .10, "tools": .08, "ctx": .04, "quota": .05},
     "review":   {"q": .65, "ok": .15, "ctx": .10, "spd": .03, "quota": .07},
@@ -506,9 +486,6 @@ def _catalog_entry(r: dict, old: dict, bmc, gw, stat: dict,
     mid, plat = str(r["model_id"]), str(r["platform"])
     score = float(old.get("score") or bmc.proxy_score(mid))
     src = str(old.get("score_src") or "proxy")
-    # 家族必须按**名字**归一，不能沿用旧条目的写法：旧表里同一个 qwen
-    # 底座出现过 `Qwen3.5-397B-A17B` / `qwen` 两种 family，组内投票
-    # 一旦选中长名，`providers.family()` 就会把跨家族盲审拆成两家。
     family = bmc.guess_family(mid)
     group = str(old.get("group") or bmc.group_of(mid))
     state, note = _state_of(r, gw, stat)
@@ -520,15 +497,9 @@ def _catalog_entry(r: dict, old: dict, bmc, gw, stat: dict,
                     ("strong" if score >= 43 else "fast" if score <= 36 else "")),
         "free": free_for_row(
             r, provider_models.get((plat, mid)), provider_specs.get(plat)),
-        # busy 仍可被选中（_dead 只杀 no_key/gone），但 alive=false 让
-        # `_by_pool_group` 把它排到真正平静的模型之后——第一次调用
-        # 不该先去撞一个刚 429/超时的模型。
         "alive": state in ("ok", "unlisted"),
         "state": state,
         "probed_at": TODAY,
-        # 与 build-model-catalog 的历史口径一致：聚合器目录里的上游标签
-        # （custom/electronhub/kilo…）不是 providers.json 注册名，但
-        # resolve() 会兜底到网关；source 明确标注它们是目录条目。
         "source": "gateway-catalog",
         "catalog_rank": r.get("intelligence_rank"),
         "speed_rank": r.get("speed_rank"),
@@ -562,8 +533,6 @@ def _declared_entry(pname: str, m: dict, old: dict, bmc,
         "score_src": str(old.get("score_src") or "proxy"),
         "family": bmc.guess_family(mid),
         "tier": str(old.get("tier") or ""),
-        # 尊重逐模型 free 标记与 provider 的 free_default；正面收费
-        # 策略不能被 rank 快照重建为免费。
         "free": declared_free(m, spec),
         "alive": state in ("ok", "unlisted"),
         "state": state,
@@ -579,7 +548,6 @@ def _declared_entry(pname: str, m: dict, old: dict, bmc,
 
 def _build_rank_doc(entries: list[dict], rows: list[dict], gw: dict,
                     limits: dict) -> tuple[dict, list[dict]]:
-    # 与 policy.entries() 的排序契约一致：可用优先，再按分数；同 group 相邻。
     buckets: dict[str, list[dict]] = {}
     order: list[str] = []
     for e in entries:
@@ -734,11 +702,6 @@ def build() -> tuple[dict, dict, dict]:
         rows, bmc=bmc, gw=gw, stats=stats, exact=exact, byname=byname,
         provider_models=provider_models, provider_specs=provider_specs,
         limits=limits, state_map=state_map, entries=entries)
-    # providers.json 里显式声明、但网关 DB 目录没有的模型（nous / amd /
-    # openrouter 的 :free 名单、magpie 角色路由）。它们不读 DB，但仍是
-    # 合法的路由名；漏掉会让 `providers.resolve()` 能解析、rank 表却找不到，
-    # 等于把已声明的额度白扔。magpie 的伪模型保留但标 gone：网关不认它，
-    # 放成 alive 会让它顶到候选表头（2026-11-12 实测 route_miss）。
     _collect_declared_entries(
         provider_specs, bmc=bmc, exact=exact, byname=byname,
         state_map=state_map, entries=entries, seen=seen)

@@ -21,11 +21,8 @@ import os
 import urllib.parse
 import urllib.request
 
-#: 响应体上限：card/任务结果/token 响应都该是小 JSON，超了就是
-#: 对面不对劲。a2a_client/a2a_oauth 共用，定义在基础层防循环。
 MAX_RESPONSE_BYTES = 1_000_000
 
-#: 私网/回环 push URL 的测试/本机部署开关；默认拒绝 SSRF 面。
 PUSH_PRIVATE_URL_ENV = "AGENT_STACK_A2A_ALLOW_PRIVATE_PUSH_URLS"
 PUSH_PRIVATE_URL_ALIASES = (
     "AGENT_STACK_A2A_PUSH_ALLOW_PRIVATE",
@@ -33,15 +30,9 @@ PUSH_PRIVATE_URL_ALIASES = (
     "AGENT_STACK_A2A_ALLOW_LOCAL_PUSH_URLS",
 )
 
-#: OAuth tokenUrl 异 origin allowlist（显式配置才放宽，默认空=只认
-#: 同 origin）。值是逗号/空白分隔的 origin 列表，只接受
-#: scheme://host[:port] 形状（无路径/查询/userinfo、无通配符）；
-#: 条目形状非法 = fail-closed 报错，不静默忽略拼错的放行意图。
 OAUTH_TOKEN_ORIGIN_ALLOWLIST_ENV = \
     "AGENT_STACK_A2A_OAUTH_TOKEN_ORIGIN_ALLOWLIST"
 
-#: 云元数据端点：任何来源声明指向它都拒绝（SSRF 硬线，用户配置
-#: 的 base_url 也不例外——把凭据/请求发给元数据服务没有合法用途）。
 _METADATA_HOSTS = frozenset({
     "169.254.169.254", "169.254.170.2", "fd00:ec2::254",
     "metadata.google.internal", "metadata.goog"})
@@ -152,8 +143,6 @@ def _validate_url(url: str, what: str) -> str:
         raise A2AClientError(
             "bad_url", f"{what} 带 userinfo 凭据，拒绝（凭据走 token_env）")
     host = _host_of(parts)
-    # 非常规 IP 编码一律拒绝：解析器之间口径不一（urllib/系统
-    # resolver/代理各认各的），是 SSRF 硬线的经典绕过面。
     loose = _loose_ipv4(host)
     if loose is not None and _canonical_ip(host) is None:
         raise A2AClientError(
@@ -164,7 +153,6 @@ def _validate_url(url: str, what: str) -> str:
             canon is not None and str(canon) in _METADATA_HOSTS):
         raise A2AClientError(
             "bad_url", f"{what} 指向云元数据端点，拒绝（SSRF 硬线）")
-    # query/fragment 凭据：会进日志/账本/错误回显，拒绝。
     for key, _val in urllib.parse.parse_qsl(
             parts.query + "&" + parts.fragment):
         if key.lower() in ("token", "api_key", "apikey", "secret",
@@ -195,8 +183,6 @@ def _require_same_origin(url: str, reference_url: str, what: str) -> None:
             f"{what} 与 card 来源不同 origin（{url[:120]!r} vs "
             f"{reference_url[:120]!r}），拒绝把凭据/请求发往远端"
             "自报的异地端点；跨 origin 请改配置 card_url 重新拉卡")
-    # 同 origin 但私网：origin 本身是用户配置的 card_url，属显式
-    # 本地/LAN 部署，放行；元数据已在 _validate_url 硬拒。
 
 
 def _parse_origin_allowlist(raw: str) -> set[tuple[str, str, int]]:
@@ -254,8 +240,6 @@ def _require_token_origin(url: str, reference_url: str, what: str,
     if _origin(url) == _origin(reference_url):
         return
     if _origin(url) in _token_origin_allowlist(env):
-        # allowlist 条目本身已保证 https/回环 http；再过一遍凭据
-        # 传输硬线，口径不分叉。
         _require_credential_transport(url, what)
         return
     raise A2AClientError(
@@ -288,13 +272,10 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
 
 
 def _urlopen(req, timeout: float):
-    # ProxyHandler({}) 禁用环境代理：HTTP_PROXY 能把带凭据请求
-    # 整体搬给代理，且绕过本模块的 SSRF/同源判定。
     return urllib.request.build_opener(
         _NoRedirect, urllib.request.ProxyHandler({})).open(
         req, timeout=timeout)
 
-#: 硬拉闸开关：AGENT_STACK_A2A_CLIENT=off 时显式调用也拒绝联网。
 _KILL_SWITCH = "AGENT_STACK_A2A_CLIENT"
 
 

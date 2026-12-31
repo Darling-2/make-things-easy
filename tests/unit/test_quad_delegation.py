@@ -94,7 +94,40 @@ class DelegationPolicyTests(unittest.TestCase):
             "shared_state": 0.2, "independent_slices": 0.1,
             "budget_pressure": 0.2,
         })
-        self.assertEqual(isolated.shape, "tournament")
+        self.assertLessEqual(isolated.net_value, 0.02)
+        self.assertNotEqual(isolated.shape, "tournament")
+
+        worthwhile = assess({
+            "risk": 0.95, "verifiability": 0.2,
+            "interface_clarity": 0.4, "coupling": 0.1,
+            "shared_state": 0.1, "independent_slices": 0.4,
+            "context_load": 0.8, "uncertainty": 0.7,
+            "latency_pressure": 0.8, "budget_pressure": 0.1,
+        })
+        self.assertGreater(worthwhile.net_value, 0.02)
+        self.assertEqual(worthwhile.shape, "tournament")
+
+    def test_static_split_economics_gate_requires_net_value(self):
+        from types import SimpleNamespace
+        from agent_stack.flow.quad_runner_planning import (
+            _economics_gate_problems,
+        )
+
+        uneconomic = SimpleNamespace(
+            net_value=-0.2032, split_benefit=0.1288,
+            coordination_cost=0.332, max_children=3, shape="fanout")
+        problems = _economics_gate_problems(
+            uneconomic, coupling=0.2, child_count=2, net_threshold=0.02,
+            grounded_complete=True, has_dependency_edges=False)
+        self.assertTrue(any("未超过门槛" in p for p in problems), problems)
+
+        worthwhile = SimpleNamespace(
+            net_value=0.08, split_benefit=0.5,
+            coordination_cost=0.42, max_children=3, shape="fanout")
+        self.assertEqual(_economics_gate_problems(
+            worthwhile, coupling=0.2, child_count=2,
+            net_threshold=0.02, grounded_complete=True,
+            has_dependency_edges=False), [])
 
     def test_dynamic_delegation_uses_grounded_workspace_signals(self):
         from types import SimpleNamespace
@@ -539,9 +572,15 @@ class DynamicDelegationIntegrationTests(unittest.TestCase):
         children = [
             {"name": "good", "goal": "build good module", "kind": "build",
              "deliverable": "good.txt", "acceptance": "good.txt exists",
+             "interface": "模块规格输入，输出 good.txt",
+             "independence": "独立写 good.txt，不依赖 bad 模块",
+             "write_set": ["good.txt"],
              "depends_on": []},
             {"name": "bad", "goal": "build bad module", "kind": "build",
              "deliverable": "bad.txt", "acceptance": "bad.txt exists",
+             "interface": "模块规格输入，输出 bad.txt",
+             "independence": "独立写 bad.txt，不依赖 good 模块",
+             "write_set": ["bad.txt"],
              "depends_on": []},
         ]
         aspects = [
@@ -562,6 +601,16 @@ class DynamicDelegationIntegrationTests(unittest.TestCase):
                 if "目标：integrate two modules" in prompt:
                     return {"schema": "decomposition_v2", "subdivide": True,
                             "reason": "two independent modules",
+                            "signals": {
+                                "independent_slices": 0.95,
+                                "coupling": 0.1,
+                                "shared_state": 0.1,
+                                "interface_clarity": 0.95,
+                                "context_load": 0.8,
+                                "uncertainty": 0.4,
+                                "verifiability": 0.8,
+                                "risk": 0.3,
+                            },
                             "aspects": aspects, "children": children}
                 return {"subdivide": False, "reason": "leaf", "children": []}
             if "retry bad module" in prompt:

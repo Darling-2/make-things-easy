@@ -18,7 +18,6 @@ from __future__ import annotations
 import hashlib
 from pathlib import Path
 
-#: 分块大小：1MiB。既不让大文件把内存吃满，也不因块太小把 IO 切碎。
 CHUNK_BYTES = 1024 * 1024
 
 

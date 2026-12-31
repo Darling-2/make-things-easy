@@ -19,12 +19,9 @@ import json
 import os
 from pathlib import Path
 
-# 路径常量不在 import 时冻结（第二梯队收敛）：HOME/STACK/TOPICS/
-# LIFE/HERMES/CONFIG 经模块 __getattr__ 调用时求值，唯一推导在
-# runtime.paths。旧版 import 时定死——进程内改 AGENT_STACK_HOME/
-# ROOT（测试隔离、eval overlay）后，本模块仍读真 ~/ 与源码树，
-# 与走 paths 的模块分叉。外部显式赋值（eval/test 重绑 CONFIG 等）
-# 即覆盖：赋值进模块命名空间后解析器优先认它，删掉恢复动态。
+# 路径常量不在 import 时冻结（第二梯队收敛）：HOME/STACK/TOPICS/ LIFE/HERMES/CONFIG 经模块
+# __getattr__ 调用时求值，唯一推导在runtime.paths。外部显式赋值（eval/test 重绑 CONFIG 等）即覆盖：
+# 赋值进模块命名空间后解析器优先认它，删掉恢复动态。
 from agent_stack.runtime.paths import config_dir as _config_dir
 from agent_stack.runtime.paths import hermes_dir as _hermes_dir
 from agent_stack.runtime.paths import home as _home

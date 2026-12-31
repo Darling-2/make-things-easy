@@ -178,9 +178,7 @@ GITHUB_ISSUE = "github_issue"
 FILE_DROP = "file_drop"
 KINDS = (WEBHOOK, SCHEDULE, GITHUB_ISSUE, FILE_DROP)
 
-#: 签名变体（空 = 通用 HMAC 旧口径）。各平台头形状见模块头。
 SIGNATURE_SCHEMES = ("github", "slack", "linear")
-#: scheme → gateway 该读的签名头（单一事实源，gateway 不自拼）。
 SIGNATURE_HEADERS = {
     "github": ("X-Hub-Signature-256",),
     "slack": ("X-Slack-Signature",),
@@ -188,27 +186,11 @@ SIGNATURE_HEADERS = {
     "": ("X-Hub-Signature-256", "X-Signature-256",
          "X-Webhook-Signature", "X-Signature"),
 }
-#: Slack 防重放时间窗（官方口径 5 分钟）；Linear 官方建议 60 秒。
 SLACK_REPLAY_WINDOW_S = 300
-#: Slack 可受理事件类型（slack_events 开关的合法域）；其余合法
-#: 事件走过滤（None），不报错。默认两类全开 = 旧行为。
 SLACK_EVENT_TYPES = ("app_mention", "message")
-#: Slack slash command 名形状（slack_slash_commands 白名单合法域）：
-#: 斜杠 + 小写字母/数字开头，其后小写字母/数字/连字符/下划线。
 _SLACK_SLASH_COMMAND = re.compile(r"^/[a-z0-9][a-z0-9_-]*$")
-#: Linear 可受理对象类型（linear_events 开关的合法域，值是
-#: payload type 的小写）；默认只开 issue = 旧行为，comment /
-#: project / cycle / document 配置开启才受理。其余类型
-#: （Initiative 等）过滤不报错。
-#: GitHub 可受理事件类型（github_events 开关的合法域）；默认
-#: issues/pull_request/push = 旧行为，workflow_run / release /
-#: discussion 配置开启才受理（workflow_run 只受理
-#: completed+失败结论、release 只 published、discussion 只
-#: created）。ping 与其余事件类型过滤不报错。
-#: workflow_run 受理的失败结论词表（CI 变红才是任务）。
 LINEAR_REPLAY_WINDOW_S = 60
 
-#: api.submit 的目标长度上限（gateways/external/api.py 同口径）。
 
 
 
@@ -247,10 +229,6 @@ def _validate_trigger_name(name: object) -> None:
     """name 非空且能解析为合法主体实例名（与手拼标注逐字节一致）。"""
     if not str(name or "").strip():
         raise TriggerError("触发源缺 name")
-    # name 即主体实例名（submitted_by=trigger:<name>）：走 flows
-    # 构造器校验，拼不出通信矩阵认得的主体就在配置期明确报错，
-    # 不等派发时才产出不可解析的标注。构造结果须与手拼逐字节
-    # 一致，带首尾空白的名字同样拒绝（标注与 name 不许漂移）。
     try:
         subject = trigger_subject(name)
     except ValueError as exc:
@@ -342,46 +320,18 @@ class TriggerConfig:
     name: str
     kind: str
     enabled: bool = True
-    #: schedule 必填；其余类可作目标模板（{title}/{body} 占位）。
     goal_template: str = ""
-    #: webhook HMAC 密钥所在环境变量名；空 = 不验签（仅限内网自用，
-    #: 配置里写明才生效，缺省不自动开）。
     secret_env: str = ""
-    #: 显式允许无签名 webhook（仅限可信内网自用）。默认 False：
-    #: webhook/github_issue 无 secret_env 配置期拒绝——旧版无
-    #: secret 默认不验签，未鉴权即可建 topic 驱动 agent 烧配额。
     allow_unsigned: bool = False
-    #: 签名变体 github/slack/linear；空 = 通用 HMAC。声明 scheme
-    #: 必须同时配 secret_env，且只对 webhook/github_issue 有意义。
     signature_scheme: str = ""
-    #: slack 源受理的事件类型（app_mention/message 独立开关）；
-    #: 默认两类都受理。只对 signature_scheme=slack 有意义，
-    #: 非 slack 源声明非默认值是配置错误（拒绝假装生效）。
     slack_events: tuple[str, ...] = SLACK_EVENT_TYPES
-    #: slack 源受理的 slash command 白名单（如 ("/agent",)）；
-    #: 默认空 = 不受理 slash command（旧行为不变）。只对
-    #: signature_scheme=slack 有意义，非 slack 源声明非空
-    #: 白名单是配置错误（拒绝假装生效）。
     slack_slash_commands: tuple[str, ...] = ()
-    #: linear 源受理的对象类型（issue/comment/project/cycle/
-    #: document）；默认只开 issue。只对 signature_scheme=linear
-    #: 有意义，非 linear 源声明非默认值是配置错误（拒绝假装生效）。
     linear_events: tuple[str, ...] = LINEAR_DEFAULT_EVENTS
-    #: github webhook 源受理的事件类型（issues/pull_request/
-    #: push/workflow_run/release/discussion）；默认前三类。
-    #: 只对 kind=webhook +
-    #: signature_scheme=github 有意义，其余源声明非默认值是
-    #: 配置错误（github_issue kind 只认 issues 形状）。
     github_events: tuple[str, ...] = GITHUB_DEFAULT_EVENTS
-    #: github_issue：只受理这些 action（默认 opened/reopened）与
-    #: 带任一指定 label 的 issue（空 = 不过滤 label）。
     actions: tuple[str, ...] = ("opened", "reopened")
     labels: tuple[str, ...] = ()
-    #: file_drop：投递目录；处理后归档目录（空 = 不移动，靠幂等去重）。
     directory: str = ""
     archive_dir: str = ""
-    #: schedule：间隔分钟（与 cron 二选一，都配时 interval 优先；
-    #: cron 为五字段表达式，trigger_pump 按本地时间求值派发）。
     interval_minutes: int = 0
     cron: str = ""
     reply_to: str = ""
@@ -538,7 +488,6 @@ def load_triggers(path: Path | str | None = None) -> list[TriggerConfig]:
 
 
 
-# ── 四类归一化 ─────────────────────────────────────────────────────
 
 
 def normalize_webhook(cfg: TriggerConfig, payload: dict) -> NormalizedRequest:
@@ -565,9 +514,6 @@ def normalize_schedule(cfg: TriggerConfig, payload: dict | None = None
     slot = str(payload.get("slot") or payload.get("scheduled_for") or "")
     if not slot:
         raise TriggerError("定时触发缺时隙标识 slot/scheduled_for，无法幂等")
-    # 目标必须带时隙区分：intake 按同名目标去重，模板每槽一字不差
-    # 会让周期任务只建第一个 topic、后续时隙静默落回旧账。模板可用
-    # {slot} 占位自控位置；没写占位就追加时隙行。
     template = cfg.goal_template.replace("{slot}", slot)
     if "{slot}" not in cfg.goal_template:
         template = template.rstrip() + f"\n\n（定时时隙 {slot}）"
@@ -599,12 +545,9 @@ def is_due(cfg: TriggerConfig, *, last_run: datetime | None,
 
 
 
-# ── 平台 payload 归一化（验签之后，形状随 scheme 选）──────────────
 
 
 
-#: message 子类型里只有广播回复是真人新消息，其余（编辑/删除/
-#: bot/入群等）过滤，防 bot 自触发回环与旧消息重复建账。
 _SLACK_MESSAGE_SUBTYPES = ("", "thread_broadcast")
 
 
@@ -684,20 +627,14 @@ def _slack_event_body(event: dict) -> tuple[str, str]:
     cleaned, body_source = cleaned_text, "text"
     attachments_text = ""
     if event.get("attachments") is not None:
-        # attachments 形状坏掉在此抛错明确拒绝，不因有
-        # blocks/text 兜底就静默忽略附件面（与 blocks 同口径）。
         attachments_text = _strip_slack_mention_prefix(
             extract_slack_attachments_text(event["attachments"]))
     if event.get("blocks") is not None:
-        # blocks 形状坏掉在此抛错明确拒绝，不因有 text 兜底
-        # 就静默忽略富文本面；提取只剩 @提及/为空才回退。
         blocks_text = extract_slack_blocks_text(event["blocks"])
         cleaned_blocks = _strip_slack_mention_prefix(blocks_text)
         if cleaned_blocks:
             cleaned, body_source = cleaned_blocks, "blocks"
     if body_source == "text" and attachments_text:
-        # 优先链 blocks > attachments > text：blocks 提取
-        # 为空时附件面优先于 text 兜底字段。
         cleaned, body_source = attachments_text, "attachments"
     if not cleaned:
         raise TriggerError(
@@ -1030,7 +967,6 @@ def normalize(cfg: TriggerConfig, payload: dict | None = None
     raise TriggerError(f"{cfg.kind} 触发源用 scan_file_drop 批量扫描，不走单事件归一化")
 
 
-# ── webhook 签名 ───────────────────────────────────────────────────
 
 
 def _hmac_hex(secret: str, data: bytes) -> str:
@@ -1063,8 +999,6 @@ def _verify_linear_signature(secret: str, raw: bytes, sig: str,
     """Linear 变体：裸 hex 摘要 + body 内 webhookTimestamp 防重放。"""
     if not hmac.compare_digest(_hmac_hex(secret, raw), sig.lower()):
         return False
-    # 防重放：签名覆盖 body，webhookTimestamp 在签名内不可伪造；
-    # 缺字段/非数值说明不是 Linear 形状，fail-closed。
     try:
         payload = json.loads(raw.decode("utf-8"))
     except (UnicodeDecodeError, ValueError):
@@ -1116,7 +1050,6 @@ def verify_webhook_signature(cfg: TriggerConfig, body: bytes,
     return _verify_generic_signature(secret, raw, sig)
 
 
-# ── 接线：走现有外部 intake ────────────────────────────────────────
 
 
 def dispatch(req: NormalizedRequest, *, store=None):
@@ -1134,8 +1067,6 @@ def dispatch(req: NormalizedRequest, *, store=None):
                           reply_to=req.reply_to, store=store)
 
 
-#: 账本事件标签的 action 白名单：标签只认已知词表，外部
-#: payload 的任意字符串不进账本（防账本被投递方灌词表）。
 _LEDGER_ACTIONS = ("create", "update", "remove", "opened",
                    "reopened", "closed", "edited", "published",
                    "created", "completed")

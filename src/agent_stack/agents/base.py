@@ -17,10 +17,8 @@ import re
 from dataclasses import dataclass, field
 from pathlib import Path
 
-# 根路径推导的唯一出处（原三份逐字重复的 _stack_root 之一，2026-11-15 收编）。
 from agent_stack.runtime.paths import stack_root as _stack_root
 
-# ── 输入 / 输出 ─────────────────────────────────────────────
 @dataclass(frozen=True)
 class AgentTask:
     """交给一个 agent 的一轮工作。"""
@@ -34,10 +32,6 @@ class AgentTask:
     material: str = ""              # 额外材料（探索发现 / 计划 / 产物摘要）
     difficulty: str = "normal"
     timeout: int = 0
-    #: 这次会话的**时间预算**（秒），会写进提示词。0 = 不告诉模型。
-    #: 为什么要告诉它：会话有硬超时，而模型不知道——实测 2026-11-04 17:30
-    #: 的探索会话跑满 420 秒被 SIGTERM，输出只有 19 字。一个知道"还有 2 分钟"
-    #: 的 agent 会先给结论再补证据；不知道的会一直查到被杀。
     time_budget: int = 0
     session: tuple[str, str] | None = None   # (topic, key)
     task_id: str = ""               # 交接包用它做文件名
@@ -55,17 +49,12 @@ class AgentResult:
     output_tokens: int = 0
     elapsed: float = 0.0
 
-    # 解析出来的语义
     done: bool = False
     blocked: bool = False
     reason: str = ""                # BLOCKED 的原因 / 失败原因
     questions: list[str] = field(default_factory=list)
     handed_off: bool = False        # 这一轮是否发生了交接
-    #: **进程正在停止**，这一轮根本没跑（或被停止信号打死）。
-    #: 和 `blocked` / `rc!=0` 都不同：它不携带任何关于产物的信息，
-    #: 调用方要用它来"不记缺陷、不重试、马上收手"。见 `runtime/shutdown.py`。
     stopped: bool = False
-    #: 资源/API 闸暂缓：本轮没跑，调用方应退回待办而不记产物失败。
     deferred: bool = False
 
     @property
@@ -73,7 +62,6 @@ class AgentResult:
         return self.rc == 0 and not self.blocked
 
 
-# ── 输出解析 ────────────────────────────────────────────────
 _BLOCKED_RE = re.compile(r"^\s*BLOCKED\s*[:：]\s*(.+)$", re.M)
 _QUESTION_RE = re.compile(r"^\s*QUESTION\s*[:：]\s*(.+)$", re.M)
 _DONE_RE = re.compile(r"^\s*DONE\s*$", re.M)
@@ -95,7 +83,6 @@ def parse_output(out: str) -> tuple[bool, bool, str, list[str]]:
     return bool(_DONE_RE.search(tail)), False, "", qs
 
 
-# ── Agent ───────────────────────────────────────────────────
 class Agent:
     """角色基类。子类只实现 `prompt_body()`，其余全部继承。
 
@@ -106,11 +93,9 @@ class Agent:
 
     role: str = ""
 
-    # ── 子类实现 ──────────────────────────────────────────
     def prompt_body(self, task: AgentTask) -> str:
         raise NotImplementedError
 
-    # ── 共用 ──────────────────────────────────────────────
     def prompt(self) -> str:
         """角色说明（`roles/<role>.md`）。缺失时返回空串，不抛。"""
         from agent_stack.core import capabilities as CAP
@@ -132,11 +117,6 @@ class Agent:
 
         if not budget.should_handoff:
             return None
-        # 交接次数闸：同一个槽位反复交接说明任务本身在膨胀（或交接
-        # 出的新会话还是装不下），到顶按**预算问题**报 BLOCKED——
-        # 预算问题的处置是转人工，不是让"交接-超限-再交接"滚成
-        # 死循环烧额度。只数真交接（note=="handoff"）；worktree 重建、
-        # 续会话失败换新都不算（它们不是超限引起的）。
         cap = _flow_limit("max_handoffs", 3)
         done = HF.handoff_count(store, topic, key) if task.session else 0
         if done >= cap:
@@ -149,9 +129,6 @@ class Agent:
         log(f"  ⇢ {self.role} 需要交接：{budget.explain()}")
 
         def _self_resume(sid_: str, prompt_: str, timeout_: int):
-            # handoff 是程序不是 agent（用户口径 2026-11-07）：程序
-            # 给**旧会话本人**发总结指令（resume 同一槽位=旧 sid，
-            # 角色不变）。它跑不成时 summarize 自会退回读库压缩。
             r = S.run(self.role, prompt_, task.cwd, timeout=timeout_,
                       session=task.session, store=store, log_fn=log,
                       toolsets=toolsets, sandbox=sandbox)
@@ -169,9 +146,6 @@ class Agent:
             reason="context", tokens_used=budget.input_tokens,
             window=budget.window, llm=llm, resume=_self_resume, log=log)
         HF.save(pkg)
-        # session=task.session：新会话 id 记到**同一个 (topic,key) 槽**，
-        # 顶掉那条超限的旧 id。少了这一步，下一轮 store.get 拿到的还是
-        # 旧 id → 再判超限 → 再交接，就是"交接死循环"，活永远干不完。
         rotated = HF.rotate(role=self.role, cwd=task.cwd, pkg=pkg,
                             store=store, log=log,
                             difficulty=task.difficulty,
@@ -179,10 +153,6 @@ class Agent:
                             session=task.session,
                             toolsets=toolsets,
                             model=model, sandbox=sandbox)
-        # rotate 的提示词已要求新 agent"从 next_step 开始执行"，所以
-        # 这一轮**是有产出的**：按正常一轮解析它的收尾约定。硬编码
-        # done=False 会把新 agent 真的干完了也判成"只是交底"，白白
-        # 让工作流多跑一轮验证/返工。
         if rotated.deferred:
             return AgentResult(
                 rc=rotated.rc, out=rotated.out, model=rotated.model,
@@ -191,9 +161,6 @@ class Agent:
                 reason=rotated.error or "API 饱和：交接后暂缓")
         done, blocked, reason, qs = parse_output(rotated.out)
         if rotated.stopped:
-            # 摘要跑完之后才收到停止：新会话没起来，交接包已经落盘。
-            # 这一样不算白做（包是给下一班人看的），但不能把
-            # "没人接手"报成正常一轮。
             return AgentResult(
                 rc=rotated.rc, out=rotated.out, model=rotated.model,
                 session_id=rotated.session_id, elapsed=rotated.elapsed,
@@ -240,9 +207,6 @@ class Agent:
         from agent_stack.runtime import shutdown as SHUTDOWN
 
         log = log or (lambda m: None)
-        # **停止中连交接都不做**。交接要跑一次摘要（模型调用）再起一条新会话，
-        # 而那条新会话一定会被 `session.run` 的闸门拦下——白等一次摘要，
-        # 还把"这一轮为什么没跑成"糊成"交接失败"。
         if SHUTDOWN.requested():
             log(f"  ⇢ 停止中：{self.role} 这一轮不跑，也不交接"
                 f"（{SHUTDOWN.reason()}）")
@@ -250,15 +214,12 @@ class Agent:
                                reason=f"停止中：{SHUTDOWN.reason()}")
         _ts = self.toolsets() if toolsets is None else toolsets
         tracker = tracker or CTX.tracker()
-        # 统一存储类型：调用方可能传 TopicStore（管 topic），也可能传
-        # SessionStore（管会话）。传错时退化成默认根目录，不抛 AttributeError。
         store = PSESSION.as_session_store(store)
 
         topic, key = task.session or ("", "")
         fresh = bool(fresh_reason)
         sid = "" if fresh else ((store.get(topic, key) if task.session else ""))
 
-        # ① 预算检查：超了就先交接，本轮直接在新会话里接着干
         if sid:
             b = tracker.budget(sid)
             handoff_result = self._maybe_handoff(
@@ -268,24 +229,17 @@ class Agent:
             if handoff_result is not None:
                 return handoff_result
 
-        # ② 正常一轮
         body = self.prompt_body(task)
         if task.time_budget and task.time_budget > 0:
             body += (f"\n\n## 时间预算\n你有约 {int(task.time_budget)} 秒。"
                      "到点前必须交出**可用的部分结果**（该输出的 JSON / DONE / "
                      "BLOCKED 先写出来），不要为了查全而拖到被强制中断——"
                      "被中断的一轮等于什么都没做。")
-        # 有界用户画像/长期记忆（默认关，见 store/user_memory.py）：会话开始
-        # 冻结一次快照注入；关着时返回空串，提示词与接线前一致。
         from agent_stack.store import user_memory as UM
         memory_block = UM.prompt_block()
         if memory_block:
             body += "\n\n" + memory_block
         sysmsg = self.prompt()
-        # 角色提示词只许出现**一份**。`S.run` 在"新开一条会话"时自己会拼
-        # （新会话没有身份就说明不了它是谁），续会话时不拼（记忆里已经有了，
-        # 再塞一遍等于每轮重复几百字节）。所以 fresh 的这条路交给它拼，
-        # 这里再拼就是两份。
         prompt = body if (fresh and sysmsg) else (
             f"{sysmsg}\n\n---\n\n{body}" if sysmsg else body)
         res = S.run(self.role, prompt, task.cwd, timeout=task.timeout,
@@ -297,8 +251,6 @@ class Agent:
                                elapsed=res.elapsed, deferred=True,
                                reason=res.error or "API 饱和：暂缓新会话")
         if res.stopped:
-            # 被停止信号打死的会话**不解析收尾约定**：半截输出里可能正好有一行
-            # `DONE`，那也只是模型在自言自语，不是"活干完了"。
             return AgentResult(rc=res.rc, out=res.out, model=res.model,
                                session_id=res.session_id, elapsed=res.elapsed,
                                stopped=True,
@@ -328,7 +280,6 @@ def _flow_limit(key: str, fallback: int) -> int:
         return fallback
 
 
-# ── 公共提示词片段 ──────────────────────────────────────────
 def common_rules(write_set: list[str], verify_commands: list[str]) -> str:
     """所有执行类角色共用的硬约束。统一写成函数，避免各自复制。
 

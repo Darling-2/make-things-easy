@@ -90,8 +90,6 @@ def _tokens(text: str) -> set[str]:
     words: set[str] = set()
     for w in re.findall(r"[a-z][a-z0-9_-]{2,}", t):
         words.add(w)
-        # 连字符词也要拆开：OPS-CHEATSHEET 和 "ops cheatsheet" 是同一个意思，
-        # 不拆的话合法改写会被误判成"跑偏"，白白多跑一轮。
         if "-" in w or "_" in w:
             words.update(x for x in re.split(r"[-_]", w) if len(x) >= 3)
     zh = re.sub(r"[^\u4e00-\u9fff]", "", t)
@@ -124,7 +122,6 @@ def _write_last_failure(integ: dict) -> None:
             "checks": [str(x)[:300] for x in (integ.get("checks") or [])][:6],
         }, ensure_ascii=False), encoding="utf-8")
     except Exception as exc:  # noqa: BLE001
-        # 这份证据是给下一次提案看的；丢了它，循环会重提同一个已经失败过的改动。
         print(f"! 落地失败证据没存下（下一次提案会重犯同一个错）："
               f"{type(exc).__name__}: {exc}", file=sys.stderr, flush=True)
 
@@ -193,7 +190,6 @@ def alloc_model(task_type: str, agent: str, priority: str = "background",
                         max_p95_ms=int(budget_s * 1000) if budget_s else 0)
         return str((e or {}).get("model") or "")
     except Exception as exc:  # noqa: BLE001
-        # 退回旧分配器：policy 读不到排序表时，至少还有一条能用的链。
         print(f"[warn] policy 选型失败（{type(exc).__name__}），退回 model-allocator")
     try:
         r = _H().PEXEC.run(

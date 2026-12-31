@@ -86,7 +86,6 @@ def snapshot_html(out: Path) -> bool:
         print(f"✗ 读页面/资源失败：{exc}", file=sys.stderr)
         return False
 
-    # 数据：直接 import 快照模块，不经过 HTTP（省一次请求，也不依赖服务在跑）
     try:
         sys.path.insert(0, str(STACK / "scripts"))
         import json as _json
@@ -103,7 +102,6 @@ def snapshot_html(out: Path) -> bool:
         '<script src="/vendor/light-ui/light-ui.js"></script>',
         f"<script>\n{js}\n</script>", 1)
 
-    # fetch 垫片：命中 /api/obs 就返回内嵌数据，其它照旧
     shim = ("<script>window.__OBS__=" + data + ";"
             "(function(){var f=window.fetch;window.fetch=function(u,o){"
             "if(String(u).indexOf('/api/obs')>=0){return Promise.resolve({"
@@ -112,7 +110,6 @@ def snapshot_html(out: Path) -> bool:
             "return f(u,o);};})();</script>")
     html = html.replace("</head>", shim + "\n</head>", 1)
 
-    # 顶栏写死一句"这是快照"，免得有人以为在看实时
     html = html.replace(">LIVE<", ">快照<", 1)
     try:
         out.write_text(html, encoding="utf-8")

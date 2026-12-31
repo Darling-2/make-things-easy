@@ -40,13 +40,6 @@ TOPICS = Path(os.environ.get("AGENT_STACK_TOPICS") or HOME / "topics")
 WORKTREES = HOME / "builder" / "worktrees"
 STACK = Path(__file__).resolve().parent.parent
 
-#: 在飞相位：这些 topic 的 worktree 一个都不许碰。
-#: **枚举派生，不硬编码**（2026-11-22 实锤）：原九相位清单是经典机词表，
-#: 递归容器的 11 个相位（skeleton_planning/expanding/research_dispatching/
-#: interface_refining/execution_dispatching/merged_verify/tail_planning…）
-#: 全被当「终态」——在飞容器的成员 worktree 被 tidy 回收，后续会话 spawn
-#: 到已删除的目录全部 rc=127（Popen FileNotFoundError），僵尸容器的补探索
-#: nudge 全灭。改从 TopicPhase 全集减终态派生，新相位自动纳入，词表不再漂移。
 def _active_phases() -> frozenset[str]:
     from agent_stack.contracts.enums import TopicPhase
     terminal = {TopicPhase.CLOSED.value, TopicPhase.FAILED.value,
@@ -55,9 +48,6 @@ def _active_phases() -> frozenset[str]:
 
 
 ACTIVE_PHASES = _active_phases()
-#: life 根下的死残留允许清单（2026-11-12 逐个 grep 过：src/scripts/bin 零引用）
-#: 注意：允许清单**不含** apt-rollback.log——它被 tests/test-install-perm
-#: 钉着（装过东西就一定有记录）；引用核查要连 tests/ 一起扫。
 RESIDUE = ("autonomy.jsonl.bak-*", "hypothesis-results.bak-*",
            "needs-human.jsonl.bak", "seed.log", "seed[2-9].log")
 

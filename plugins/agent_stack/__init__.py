@@ -25,10 +25,6 @@ import sys
 from pathlib import Path
 from typing import Any
 
-# 仓库根从**本文件位置**推导：装到 ~/.hermes/plugins/ 下时 parents[2] 是
-# ~/.hermes，不是仓库——那才是回落到 ~/agent-stack 的时机（运行时读的
-# 本来就应该是部署副本的 docs）。写死 home 的老问题是：在仓库/worktree
-# 里跑测试，读的也是部署副本，绿灯绿的是别处的文件。
 STACK = Path(os.environ.get("AGENT_STACK_ROOT")
              or Path(__file__).resolve().parents[2]).expanduser()
 if not (STACK / "src" / "agent_stack").is_dir():
@@ -36,22 +32,6 @@ if not (STACK / "src" / "agent_stack").is_dir():
              / "agent-stack")
 SCRIPTS = STACK / "scripts"
 
-# ── 防循环嵌套 ────────────────────────────────────────────────
-# 本质问题：agent 调 agent_tell → 起一个 hermes 子进程 → 子进程也有 agent_tell
-# → 可以再调 → 无限递归。每次递归都是一个完整 Hermes 进程（峰值 200-700MB），
-# 4G 内存几分钟就 OOM。
-#
-# 三道闸门，各挡一种失败模式：
-#   1. 深度闸：超过 MAX_DEPTH 拒绝。**判据是进程树，不是环境变量**——
-#      agent 可以 `AGENT_STACK_DEPTH=0` 伪装成第 0 层，但伪造不了 /proc 里的
-#      ppid 链。详见 scripts/delegation.py。
-#   2. 自调用闸：不允许 agent 给自己发消息（最常见的死循环起点）
-#   3. 并发闸：同时运行的 hermes 子进程数超限时拒绝
-#
-# 数字不在这里写：面板的 turns.recursion_max_depth / turns.session_max_children
-# 才是来源（旧版这三处各写各的：本层 3/2、tell.py 3/6、消息桥 3——
-# 面板拖到 8 也管不到 agent 派同伴这条路）。并发还会再和"当前内存还敢开
-# 几个"取小值，拒绝理由里会说是哪一条绑住的。
 
 sys.path.insert(0, str(SCRIPTS))
 try:
@@ -128,7 +108,6 @@ def _self() -> str:
     return os.environ.get("AGENT_STACK_SELF") or "external-hermes"
 
 
-# ── 工具实现 ──────────────────────────────────────────────────
 def agent_tell(args: dict[str, Any], **_: Any) -> str:
     agent = str(args.get("agent") or "").strip()
     message = str(args.get("message") or "").strip()
@@ -240,7 +219,6 @@ def agent_list(args: dict[str, Any], **_: Any) -> str:
     return _run([str(SCRIPTS / "tell.py"), "agents"])
 
 
-# ── 可用性检查 ────────────────────────────────────────────────
 def _available() -> bool:
     """只有装了 agent-stack 才暴露这些工具，否则不占上下文。"""
     return (SCRIPTS / "tell.py").exists() and (SCRIPTS / "room.py").exists()
@@ -250,12 +228,6 @@ def _str(desc: str) -> dict[str, Any]:
     return {"type": "string", "description": desc}
 
 
-# ── v3：外部接入（只读为主 + 一个受控的提交入口）────────────────
-# 为什么单独一组工具、不让 agent 去敲 `agent-stack flow`：
-# 外部会话（Telegram / 企业微信 / 子 agent）里没有"这个仓库有什么命令"
-# 的上下文。注册成原生工具，任何会话都能直接问系统状态。
-#
-# 边界：前四个只读，最后一个写。写入口单独一个名字，模型不会"顺手"调用它。
 def _ext():
     """延迟导入 gateways/external。导入失败返回 None，工具退化为提示语。"""
     try:
@@ -369,7 +341,6 @@ def stack_guide(**_: Any) -> str:
             "不要直接改 ~/topics 与 ~/life 下的文件。")
 
 
-# ── 注册 ──────────────────────────────────────────────────────
 _TOOLS: dict[str, tuple[Any, str, dict[str, Any], list[str]]] = {
     "agent_tell": (
         agent_tell,
@@ -423,7 +394,6 @@ _TOOLS: dict[str, tuple[Any, str, dict[str, Any], list[str]]] = {
         {},
         [],
     ),
-    # ── v3 流程 ────────────────────────────────────────────
     "stack_status": (
         stack_status,
         "【v3 流程】系统总览：各阶段的 topic 数量、在飞的工作流、"

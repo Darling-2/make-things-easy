@@ -54,7 +54,6 @@ SUMMARY_RATIO = 0.05
 SUMMARY_MIN_TOKENS = 2000
 SUMMARY_MAX_TOKENS = 10000
 COOLDOWN_LADDER = (60, 300, 900)
-#: 窗口小于这个数时连摘要预算下限（2000）都装不下：明确跳过，不硬压。
 MIN_WINDOW = 4000
 TRIM_PLACEHOLDER = "[已修剪的旧工具结果，原始内容见同轮转录]"
 SUMMARY_PREFIX = "[会话压缩摘要]\n"
@@ -141,7 +140,6 @@ def _message_text(message: dict) -> str:
 def message_tokens(message: dict) -> int:
     if not isinstance(message, dict):
         return 0
-    # 每条消息的角色/封装开销按 4 token 计，避免低估消息头。
     return 4 + estimate_tokens(_message_text(message))
 
 
@@ -281,7 +279,6 @@ class SessionCompressor:
         self.last_reason = ""
         self._cooldown_until = float(self._state.get("until") or 0)
 
-    # ── 冷却状态（按 key 持久化） ────────────────────────────
     def _port(self) -> JsonState:
         return JsonState(self._state_root)
 
@@ -324,7 +321,6 @@ class SessionCompressor:
         self._state = state
         self._cooldown_until = 0.0
 
-    # ── 主入口 ──────────────────────────────────────────────
     def maybe_compress(self, messages: list[dict], *,
                        force_hygiene: bool = False
                        ) -> tuple[list[dict], dict | None]:
@@ -353,9 +349,6 @@ class SessionCompressor:
                       "hygiene": hygiene}
         if n_trim:
             self.trims += 1
-        # ② 修剪后已回到阈值内：免费收工，不调摘要模型。
-        # 上游明确报上下文超长（force_hygiene）时不走这条：即使估算没到
-        # 卫生线也要真的摘要一次，否则重试还是同一份超长请求。
         if hygiene and not force_hygiene:
             if trim_ratio < self.hygiene_threshold:
                 event = {"action": "trim", "reason": "below_hygiene",
@@ -373,7 +366,6 @@ class SessionCompressor:
 
     def _unavailable_event(self, now: float, n_trim: int,
                            base_event: dict) -> dict | None:
-        # ③ 冷却中：主阈值不再调模型；卫生线也只剩免费修剪。
         if self._in_cooldown(now):
             event = {"action": "trim" if n_trim else "skip",
                      "reason": "cooldown",
@@ -383,7 +375,6 @@ class SessionCompressor:
             self.last_reason = "cooldown"
             self.events.append(event)
             return event
-        # ④ 摘要模型窗口必须 ≥ 主模型；没有摘要器则只能修剪。
         if self.summarizer is None:
             event = {"action": "trim" if n_trim else "skip",
                      "reason": "no_summarizer", "changed": bool(n_trim),
@@ -405,18 +396,14 @@ class SessionCompressor:
         return None
 
     def _summary_split(self, trimmed: list[dict], force_hygiene: bool):
-        # ⑤ 切分：头部系统提示 + 待摘要中段 + 受保护尾部（工具调用成对）。
         head_len = 0
         while head_len < len(trimmed) \
                 and str(trimmed[head_len].get("role") or "") == "system":
             head_len += 1
         protect = self.protect_tail
         if force_hygiene:
-            # 上游已经报超长：尾部保护不能把整段会话都罩住（否则永远无段可压）。
             protect = min(protect, max(2, len(trimmed) // 2))
         tail_start = max(head_len, len(trimmed) - protect)
-        # 尾部保护最多 20 条，但不能自己撑爆窗口：超过窗口 40% 就从
-        # 前端收缩（保留至少最后 1 条），否则永远没有可摘要的中段。
         max_tail = max(1, int(self.window * 0.4))
         while tail_start < len(trimmed) - 1 \
                 and estimate_messages(trimmed[tail_start:]) > max_tail:
@@ -437,7 +424,6 @@ class SessionCompressor:
 
     def _request_summary(self, request: str, budget: int, now: float,
                          n_trim: int, base_event: dict):
-        # ⑥ 调摘要器（失败不丢消息，进冷却阶梯）。
         try:
             summary = self.summarizer(request, budget)
         except Exception as exc:  # noqa: BLE001（摘要器失败/超时：原消息保留，进冷却）
@@ -487,7 +473,6 @@ class SessionCompressor:
         if not original:
             return _skip("empty")
 
-        # ① 免费动作：先修剪旧工具结果（保留最近若干条；卫生线更狠）。
         trimmed, n_trim, after_trim, base_event, trim_event = self._trim_stage(
             original, tokens, ratio, hygiene, force_hygiene)
         if trim_event is not None:
@@ -526,7 +511,6 @@ class SessionCompressor:
         self.events.append(event)
         return merged, event
 
-    # ── 观测 ────────────────────────────────────────────────
     def add_summary_usage(self, input_tokens: int, output_tokens: int) -> None:
         self.summary_input_tokens += max(0, int(input_tokens or 0))
         self.summary_output_tokens += max(0, int(output_tokens or 0))

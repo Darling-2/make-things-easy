@@ -1217,7 +1217,6 @@ def wrap_quad_bwrap(argv: list[str], wd: Path, *, profile: str,
     return wrap_argv_bwrap(argv, wd, env=env, pydeps_key=pydeps_key, **kw)
 
 
-# ---------------------------------------------------------------------------
 # 平台分发（S1：Linux bwrap / macOS Seatbelt / Windows AppContainer）
 #
 # 公共 API 签名与历史一致；Linux 实现原样保留在 ``*_bwrap`` 函数里，
@@ -1226,7 +1225,6 @@ def wrap_quad_bwrap(argv: list[str], wd: Path, *, profile: str,
 # 后端不可用 / profile 建不起来时，strict 与 macOS 调用一律
 # ``SandboxUnavailable`` fail-closed，不返回未隔离 argv（显式
 # ``enabled=False`` 的运维关闭除外，仍走降级留痕）。
-# ---------------------------------------------------------------------------
 
 def backend_name(platform: str | None = None) -> str:
     """当前平台的沙箱后端名：bwrap / seatbelt / windows / unknown。"""

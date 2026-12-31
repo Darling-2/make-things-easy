@@ -47,9 +47,6 @@ LAYER_DESC = {
     "flow": "编排。Quad 唯一引擎：Unit 递归拆解、C1/C2/E1/C3/C4/F1 闸门与交付收口；角色以数据字段描述，不写 if role 分支。",
     "apps": "看板与活动流水（只读）。",
 }
-#: **真正的项目 agent**（可被规划者派成一个部分、有独立会话/写集/审查环）。
-#: handoff 是程序机制，scribe 已并入 assembler 的汇编/交付报告职责，
-#: manager 是系统体检/提议角色——三者都不在这个名册里。
 ROLE_FILE = {
     "explorer": "带着未知点探索，产出证据与 unknowns",
     "planner": "按可独立交付的子目标拆解（C1 微观 / C4 宏规划），指定执行者与验收",
@@ -58,16 +55,10 @@ ROLE_FILE = {
     "assembler": "收拢子 Unit 交付、拼接产物、跑集成测试、写交付报告",
     "manager": "管流程/设备/架构，只提议不立项",
 }
-#: 系统机制（不是 agent）：控制台单独展示，不画进项目拓扑。
 SERVICE_FILE = {
     "handoff": "上下文超限时总结并派生接手的会话（程序机制）",
     "scribe": "历史记录者职责，已并入 assembler（保留档案，不再派活）",
 }
-#: 壳/驱动支持的后端类型目录（`agents/drivers/__init__.py::build_named` +
-#: `agents/shell.py::resolve` 接受的 kind）。执行者页用它回答
-#: "除了 CLI，还能接什么 agent"——不是宣传，是当前代码真能构建的种类。
-#: `console` 单测会逐项调 `DRIVERS.build_named` 锁死"目录 == 代码支持"，
-#: 两边漂移（加了驱动没进目录 / 目录里写了不支持的 kind）都会炸。
 DRIVER_KINDS = [
     {"kind": "cli", "aliases": ["hermes", "command"],
      "label": "本机 CLI agent", "label_en": "Local CLI agent",
@@ -201,7 +192,6 @@ def _sh(argv: list[str], timeout: float = 6.0) -> tuple[int, str]:
         return -1, ""
 
 
-# ── 服务 ────────────────────────────────────────────────────
 def _strip_unit_prefix(raw: str) -> str:
     """launchd/任务计划前缀与 .service 后缀剥掉，拿单元短名。"""
     b = str(raw or "")
@@ -215,7 +205,6 @@ def _service_row(services, raw: str, backend: str,
                  failed: set) -> dict | None:
     """单个用户服务单元的状态行；不属本系统/探针异常/未安装无证据 → None。"""
     from agent_stack.ops.loopd import service_state_text
-    # 旧表只列 service 单元（--type=service）；path/timer 等不进这张表。
     if str(raw).endswith((".path", ".timer", ".socket", ".target")):
         return None
     try:
@@ -223,8 +212,6 @@ def _service_row(services, raw: str, backend: str,
     except Exception:  # noqa: BLE001  # noqa: swallow（单个单元状态探针异常时跳过该行，不拖垮整个服务表；该单元下次刷新再试）
         return None
     base = str(getattr(st, "unit", "") or _strip_unit_prefix(raw))
-    # 只列**这套系统自己的**单元。用户级服务里还有 dbus、gnome 等
-    # 几十个桌面服务；混进来会把真正的 "agent-flow failed" 淹掉。
     if not (base.startswith("agent-") or base.startswith("hermes-")
             or base.startswith("bot-")):
         return None
@@ -233,7 +220,6 @@ def _service_row(services, raw: str, backend: str,
             base == f.removesuffix(".service") for f in failed):
         text = "failed"
     installed = getattr(st, "installed", None)
-    # 未安装且没有运行/失败证据的不展示（等价旧 --all 只列 loaded）。
     if installed is False and text not in (
             "active", "activating", "reloading", "failed"):
         return None
@@ -273,17 +259,12 @@ def _services_context(services) -> tuple[str, list, set, str, str]:
     except Exception:  # noqa: BLE001  # noqa: swallow（枚举失败按空处理）
         names = []
 
-    # status 的 active=False 不区分 failed/inactive；用 failed_units()
-    # 补回 failed 子态（Linux 等价旧 list-units --state=failed）。
     failed: set[str] = set()
     try:
         failed = set(services.failed_units() or [])
     except Exception:  # noqa: BLE001  # noqa: swallow（failed_units 查询失败只少一项「失败单元」增强提示，不阻断服务状态总览）
         failed = set()
 
-    # 推进器的单元名**不在这里写死**：`ops/engine` 是唯一事实源。
-    # 写死一份的后果是"换了引擎名字，控制台把两个都排到最后"，
-    # 而界面上看不出排序错了。`tests/unit/test_engine.py` 用 AST 锁这条。
     try:
         from agent_stack.ops import engine as EN
         flow_u = EN.ENGINE_UNITS["flow"].removesuffix(".service")
@@ -305,8 +286,6 @@ def units(*, refresh: bool = False) -> dict:
     def _load():
         try:
             from agent_stack.ops import services
-            # 先在这里守卫一次 loopd 导入（_service_row 内引用）：
-            # loopd 坏掉时同 services 一样返回 unavailable 占位。
             from agent_stack.ops import loopd as _loopd  # noqa: F401
         except Exception as exc:  # noqa: BLE001  # noqa: swallow（服务层导入失败时返回 unavailable 占位，控制台按无服务状态展示，不阻断总览）
             return {"available": False, "backend": "unknown",
@@ -346,7 +325,6 @@ def units(*, refresh: bool = False) -> dict:
     return _cached("units", 8.0, _load)
 
 
-# ── 总览 ────────────────────────────────────────────────────
 def _series_row_bucket(r: dict, edge: float, minutes: int):
     """判定一条模型调用行的去向。
 
@@ -559,7 +537,6 @@ def agents_usage() -> dict:
     import time as _t
     out: dict = {"hermes": [], "gateway": None}
     cutoff = _t.time() - 86400
-    # 源 1：calls.jsonl 尾部 512KB（账本 2MB 轮转，尾部即最近的）
     try:
         p = hermes_dir() / "state" / "llm" / "calls.jsonl"
         with p.open("rb") as f:
@@ -601,10 +578,7 @@ def agents_usage() -> dict:
         out["hermes_ok"] = True
     except OSError:  # noqa: swallow（账本读不到：留痕而非冒充空——前端必须能说"读不到"）
         out["hermes_ok"] = False
-    # 源 2：llmhub request_hourly（只读，24h 汇总）
     try:
-        # 保留裸 Path.home()：free-llm-stack 是宿主上独立部署的外部网关，
-        # 不随 AGENT_STACK_HOME 隔离搬家；跟随会去临时家读空库冒充无流量。
         db = Path.home() / "free-llm-stack" / "flm-data" / "freeapi.db"
         con = sqlite3.connect(f"file:{db}?mode=ro", uri=True, timeout=2)
         try:
@@ -645,8 +619,6 @@ def eval_quality() -> dict:
         row = {"day": day,
                "first_pass_rate": d.get("first_pass_rate"),
                "skip_continue_rate": d.get("skip_continue_rate"),
-               # 近 7 天流量口径（2026-11-13）：库存口径被旧政策时代的跳过
-               # 压住，修复后的行为变化要等稀释；前端双卡并列才不误导。
                "skip_continue_recent": d.get("skip_continue_recent"),
                "closed_recent": d.get("closed_recent"),
                "median_hours": d.get("median_hours"),
@@ -712,8 +684,6 @@ def pulse() -> dict:
             return {"engine": None, "why": f"读不到：{type(exc).__name__}: {exc}",
                     "lease": {}, "halted": None}
 
-    # labels 随心跳下发：非总览页深链进来时 phase 标签也要有
-    # 单一事实源（批4 前 console.js 自带 PHASE_CN 表）。
     from agent_stack.apps import cockpit as _CK
     return {"engine": _cached("pulse_engine", 2.0, _load_engine),
             "services": units(), "labels": _CK.labels()}
@@ -751,9 +721,6 @@ def overview(store: TopicStore | None = None) -> dict:
     except Exception as exc:  # noqa: BLE001
         auto = {"error": f"{type(exc).__name__}: {exc}"}
 
-    # 今日调用：模型网关账本里今天（本地日）的调用数与成败。
-    # 账本不记 token，所以 tokens 恒为 None——那是"账本没记"，
-    # 不是"今天没花"；控制台头部展示的是 calls。
     tokens = {"calls": None, "ok": None, "fail": None, "tokens": None}
     try:
         from agent_stack.gateways.model import usage as U
@@ -762,14 +729,9 @@ def overview(store: TopicStore | None = None) -> dict:
             tokens = {"calls": u.get("calls"), "ok": u.get("ok"),
                       "fail": u.get("fail"), "tokens": u.get("tokens")}
     except Exception as exc:  # noqa: BLE001
-        # 读不到就必须写成"读不到"——留成 0 会被读成"今天没调用"，
-        # 那是相反的结论。面板要能区分"零"和"不知道"。
         tokens = {"calls": None, "ok": None, "fail": None, "tokens": None,
                   "error": f"{type(exc).__name__}: {exc}"}
 
-    # 驾驶舱摘要内嵌（批4 同源收敛）：hero 主结论与待办卡改渲染
-    # 这一份，与 /cockpit 同 verdict/attention 口径，不再前端现算。
-    # 读不到写 null + 原因，前端明说未知，不拿机器健康冒充任务结论。
     cockpit_summary = None
     cockpit_error = ""
     try:
@@ -783,7 +745,6 @@ def overview(store: TopicStore | None = None) -> dict:
         "at": base.get("at"),
         "cockpit": cockpit_summary,
         "cockpit_error": cockpit_error,
-        # 标签表与摘要成败无关，独立下发（前端删自有表后靠它）。
         "labels": _labels(),
         "engine": eng,
         "states": states,

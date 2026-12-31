@@ -87,8 +87,8 @@ COVERAGE = {
     "labels_are_upstreams": False,
 }
 
-# 与 providers.json / model-supply.json 同一处 config/。不在 import
-# 时冻结 config.CONFIG：__getattr__ 调用时求值，显式赋值优先。
+#与 providers.json / model-supply.json 同一处 config/。不在 import
+#时冻结 config.CONFIG：__getattr__ 调用时求值，显式赋值优先。
 #: 逐模型限额（由 scripts/model-supply-sync.py 从网关 freeapi.db 生成）。
 #: 上游把 RPM/RPD/TPM/TPD 写在模型级而不是供应商级（Google/Groq/NVIDIA
 #: 都是按模型限速），只靠 rateplan 的手写供应商条目会漏掉绝大多数模型。
@@ -109,7 +109,6 @@ def __getattr__(name: str):
 # 可用时它照样会被选中（和 over_quota 挪末尾同一哲学）。
 OVER_PENALTY = 100.0
 
-# ── 上游过载软退避（strain）────────────────────────────────
 # 没有声明限额的社区上游（llmhub 的大多数上游）没有 rateplan 可依——
 # 唯一能提前感知"上游正在饱和"的信号，是看自己刚挨的打：近 5 分钟内
 # 429 是限流信号（权重高），5xx/超时/垃圾是繁忙信号（权重低）。
@@ -119,7 +118,6 @@ STRAIN_429_W = 0.34          # 3 个 429 / 5min ≈ 饱和
 STRAIN_BUSY_W = 0.12         # ~8 个繁忙 / 5min ≈ 饱和
 STRAIN_MAX_PEN = 4.0         # 饱和时最多压 4 个位次
 
-# ── 稀缺日额度配速（pacing）────────────────────────────────
 # rpd 型额度最怕"上午烧完下午干瞪眼"。按当日时间进度配速：用量超过
 # 进度的 1.5 倍就轻推（≤2 位）。cap 太小（<20）不配速——那种额度每一发
 # 都紧张，配速没有意义。只对 utc/local 重置生效（rolling24 本身就是滑窗）。
@@ -143,8 +141,7 @@ _DAILY_RESETS = ("utc", "local", "rolling24")
 # 没有缓存：order_penalty 一轮要对几百条候选查额度，每个都重扫账本太浪费。
 # 按 (行集合签名, key) 缓存快照——账本变了签名变，自动失效。
 _SNAP_CACHE: dict[tuple, dict] = {}
-# 缓存对应的账本签名。换了账本就整体失效——只清一次，而不是每来一个新
-# (key,now) 就 clear()（那等于让缓存永远命中不了，实测选型一轮重扫账本 339 次）。
+# 缓存对应的账本签名。
 _SNAP_SIG: tuple | None = None
 
 
@@ -350,7 +347,6 @@ def plan_for(model: str, provider_label: str) -> tuple[dict, str]:
     return _merge_plan(model, key, provider_plan, model_plan)
 
 
-# ── 计数（usage 账本 → 每个记账键一份快照）──────────────────
 def _day_cut(daily_reset: str, now: float) -> tuple[float, float]:
     """(当日窗口起点, 到重置还有多少秒)。daily_reset 见模块 docstring。"""
     if daily_reset == "rolling24":
@@ -559,9 +555,7 @@ def headroom(model: str, provider_label: str) -> dict:
     """
     plan, _key = plan_for(model, provider_label)
     if not plan or not _has_caps(plan):
-        # 没有声明限额 = 预测不了 ⇒ 消费方（policy._insufficient）按"充足"
-        # 处理。这里直接返回全 None，省掉整本账 + 预留文件的扫描：实测
-        # _sustain_penalty 在 339 条候选上因此从 1.3s 降到毫秒级。
+        # 没有声明限额 = 预测不了 ⇒ 消费方（policy._insufficient）按"充足"处理。
         w = {k: {"cap": None, "used": None, "remaining": None,
                  "reset_in_s": None, "observed_fraction": None}
              for k in ("rpm", "rpd", "tpm", "tpd")}
@@ -579,7 +573,6 @@ def headroom(model: str, provider_label: str) -> dict:
             "windows": w, "coverage": dict(COVERAGE)}
 
 
-# ── 出口硬闸（gateway._Client.post 调用）─────────────────────
 def _enabled() -> bool:
     try:
         return bool(limits.get("models.rateplan"))
@@ -1064,7 +1057,6 @@ def gate(model: str, provider: str, *, agent: str = "",
     return why
 
 
-# ── 选型压位（policy._order 消费）────────────────────────────
 def _model_plan_keys() -> dict[str, str]:
     """模型名 → 有计划的 exit 键（一次构建，整轮复用）。
 
@@ -1165,7 +1157,6 @@ def order_penalty(rows: list[dict]) -> list[dict]:
         return rows
 
 
-# ── 状态与报告 ───────────────────────────────────────────────
 def status() -> dict:
     """一页"计划 vs 实际"。CLI / nightly / 控制台共用。
 

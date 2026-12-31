@@ -14,7 +14,6 @@ from agent_stack.gateways.external import a2a_server as A2AS
 from agent_stack.gateways.external.agent_card import A2A_PROTOCOL_VERSION
 from agent_stack.store.topic import TopicStore
 
-#: 显式声明 Agent Card 的 A2A JSON-RPC 接口地址（缺省由 CARD_URL 派生）。
 A2A_URL_ENV = "AGENT_STACK_CARD_A2A_URL"
 
 

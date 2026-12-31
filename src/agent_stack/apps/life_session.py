@@ -78,9 +78,6 @@ def _session_profile(role: str) -> str:
 
 
 def _session_read_only(role: str) -> tuple[Path, ...]:
-    # 角色要读的宿主路径显式点名只读挂入，不再靠全盘只读顺带可见：
-    # 探索者读归档与 needs-human，提案者读 attempts 历史；盲审审计
-    # 恰恰相反，attempts 不挂载（沙箱里不存在，见 ROLE_SESSIONS）。
     _role_read = {"explore": (_H().LIFE / "archive", _H().NEEDS_HUMAN),
                   "propose": (_H().ATTEMPTS,)}.get(role, ())
     return tuple(p for p in _role_read if p.exists())
@@ -136,8 +133,6 @@ def _wait_session_result(argv, wd, profile: str, timeout: float,
     except Exception as exc:  # noqa: BLE001
         return f"{type(exc).__name__}: {exc}", -1
     if rc == 124 and out:
-        # 走到这里只有两种：会话账本判定为 orphaned（没有合法持有者），
-        # 或者运维显式设了上限。原因由 liveness 写在 out 里，原样带出去。
         return out, rc
     return (out or "").strip(), rc
 
@@ -165,30 +160,13 @@ def agent_session(prompt: str, *, role: str, model: str = "",
         return (f"停止中：不起 {role} 会话（{_H().SHUTDOWN.reason()}）",
                 _H().SHUTDOWN.STOPPED_RC)
     spec = _H().ROLE_SESSIONS.get(role) or {}
-    # **工具集只有一份来源**：所有角色同一套完整工具（见 capabilities）。
-    # 角色表里不再有 "toolsets"，想临时调就走 AGENT_STACK_TOOLSETS。
     toolsets = _H().CAP.role_toolsets(role)
     hide = tuple(hide or spec.get("hide") or ())
-    # 可写目录：调用方显式给优先，否则用角色默认（propose/audit/explore）。
-    # 目录先建出来：bwrap 的 `--bind` 要求目标存在，不存在会直接失败。
     target = _prepare_session_target(writable, spec)
 
-    # **盲审不能和实现者共用一个 profile。**
-    # 实现者用 `life` profile，`state.db` 里存着完整执行会话；审计带工具后
-    # 如果也绑 `profiles/life`，它可以直接读那个库，`attempts/` 不挂载
-    # 就白遮了（其它 profile 另由 _session_hide 在树内遮掉）。
-    # 审计改用 worker profile（任务线执行者用的那个），它看不到
-    # life 实现者的历史；每条审计都是 `-z` 新会话，也不续审计自己的历史。
     profile = _H()._session_profile(role)
     inner = _build_session_argv(prompt, profile, toolsets, model)
 
-    # **cwd 一律是仓库根**，不是可写目录。
-    #
-    # 实测 2026-11-02 15:28：探索者第一版报告开头写「`ls scripts/` 报 No such
-    # file，`tests/` 也不存在，`flow-check.py` 在全盘找不到」——它说的是真话，
-    # 因为 cwd 被设成了 `~/life/notes`。仓库是显式 overlay 挂着的，绝对路径能读，
-    # 但相对路径全废。**给了工具却给错工作目录，等于工具没用。**
-    # 可写目录靠 `--bind` 单独挂，不靠 cwd。
     wd = _prepare_session_workdir(workdir)
 
     writable_paths = tuple(
@@ -202,8 +180,6 @@ def agent_session(prompt: str, *, role: str, model: str = "",
         hide_paths=(*hide, *_H()._session_hide(profile)),
         env=_H()._provider_env(),
         enabled=bool(_H().cfg().get("sandbox", True)),
-        # pydeps 按角色隔离（life-explore/propose/audit 互不可见），
-        # 旧共享 ~/life/pydeps 不再挂入——跨会话投毒面关闭。
         pydeps=True, pydeps_key=f"life-{role}",
         label=f"life-{role}")
     if "降级" in note or "未隔离" in note:
@@ -369,8 +345,6 @@ def _impl_retry_on_model_fail(c: dict, attempt_dir: Path, prompt: str,
                           for k in _H()._IMPL_MODEL_FAIL_MARKS):
         return model, rc, out
     _H().release_model("life")
-    # **重试也要带预算**。这里原来漏了 budget_s，于是"换一个模型重试"
-    # 会退回不判延迟的选法——正好在最需要快模型的时刻把约束丢掉。
     alt = _H().alloc_model("code", "life", budget_s=float(c["implement_timeout"]))
     if not alt or alt == model:
         return model, rc, out
@@ -452,9 +426,6 @@ def _relocate_impl_targets(proposal: dict, sandbox: Path,
         if want.exists():
             continue
         base = Path(name).name
-        # 先在本目录搜，再往上一层（attempt 目录）搜。
-        # 后者是给"cwd 和提示词不一致"那类事故兜底的：文件建在了
-        # `<attempt>/tests/x.py`，而这里期待 `<attempt>/artifact/tests/x.py`。
         _cands = list(sandbox.rglob(base))
         if not any(c.is_file() for c in _cands):
             _cands = [c for c in attempt_dir.rglob(base)
@@ -516,13 +487,6 @@ def implement(proposal: dict, aid: str) -> dict:
 
     prompt = _H().implement_prompt(proposal, aid)
 
-    # 挑模型：把**这一轮的时间预算**一起传下去。
-    #
-    # 原来这里按"用户忙不忙"决定让不让出链头（background/agent）。那个思路
-    # 在 policy 接管后是多余的：用户真在用的时候整轮已经 defer 了
-    # （`defer_when_user_busy`），而额度/冷却/`free_only` 由 policy 自己管。
-    # 现在真正要传的是预算——多回合任务的单次延迟会乘上回合数，
-    # 不传预算就必然挑到"单次 47 秒、20 回合撑爆 900 秒"的模型。
     model = _H().alloc_model("code", "life", budget_s=float(c["implement_timeout"]))
     if model:
         print(f"            model={model}")
@@ -542,14 +506,11 @@ def implement(proposal: dict, aid: str) -> dict:
     _H()._relocate_impl_targets(proposal, sandbox, attempt_dir)
     files = _H()._collect_impl_artifacts(proposal, sandbox)
     selftest = attempt_dir / "selftest.txt"
-    # 实现者的完整输出必须落盘：失败时只有 rc 码根本查不出原因
     try:
         (attempt_dir / "impl_output.txt").write_text(
             f"rc={rc}\nmodel={model}\n\n{out}", encoding="utf-8")
         (attempt_dir / "model.txt").write_text(model or "", encoding="utf-8")
     except Exception as exc:  # noqa: BLE001
-        # 不静默：这份输出是"失败时唯一能查出原因的东西"，写不下必须让人知道，
-        # 否则下一轮只剩一个 rc，跟以前一样查不动。
         print(f"! 实现输出落盘失败（{aid}）：{type(exc).__name__}: {exc}",
               file=sys.stderr, flush=True)
     _H().release_model("life")
@@ -584,9 +545,6 @@ def sandboxed_cmd(profile: str, prompt: str, model: str, workdir: Path) -> list[
     """
     hermes = str(_H().HOME / ".local" / "bin" / "hermes")
     inner = [hermes, "--profile", profile]
-    # 工具集只有一个来源（与 propose/audit/explore 相同）。`implement_toolsets`
-    # 保留为**显式覆盖**：某些 auto:* 辅助模型窗口装不下全量提示时，运维可以
-    # 临时收窄；不写就跟随注册表，不再默认把实现者锁在 3 个 toolset 上。
     ts = (_H().cfg().get("implement_toolsets") or "").strip()
     if not ts:
         ts = _H().CAP.role_toolsets("implement")
@@ -596,20 +554,9 @@ def sandboxed_cmd(profile: str, prompt: str, model: str, workdir: Path) -> list[
     if model:
         inner += ["-m", model]
 
-    # **pip 的可写点**走 wrap_overlay_session 的隔离 pydeps（用户
-    # 2026-11-02 追问"为什么 pip 还没有权限"——原来这条路径另写一份
-    # bwrap 参数、漏了 pydeps）。按 workdir 派生：attempt 在
-    # topics/<name> 下时与该 topic 的 verify/Quad 会话共用同一隔离
-    # 目录，其它 topic 互不可见；旧共享 ~/life/pydeps 不再挂入。
     writable_paths = tuple(
         p for p in (_H()._profile_dir(profile), workdir)
         if p is not None)
-    # **cwd 必须是 `artifact/`，不是 attempt 目录。**提示词里写的是
-    # "当前工作目录：<attempt>/artifact"，而这里原来 `--chdir` 到
-    # attempt 目录——实测 2026-11-02 05:51 实现者按提示词建了
-    # `tests/test-gen-gc.py`，实际落到 `<attempt>/tests/`，收集产物
-    # 只看 `<attempt>/artifact/`，于是"活干完了被判没产出"。
-    # 说法和实际必须一致，否则模型再听话也没用。
     cmd, note = _H().SANDBOX.wrap_overlay_session(
         inner, wd=workdir / "artifact",
         overlay_paths=(_H().HERMES, _H().STACK),

@@ -95,16 +95,12 @@ def gate_from_orca_notice(notice: dict, *, topic: str = "",
     options = None if kind == "permission" else [
         {"id": "provided", "label": "已提供所需信息（见裁决备注）"},
         {"id": "proceed_without", "label": "无此信息继续（换路）"}]
-    # 绑定维度：unit_id 优先，其次 topic，再次 Orca task_id；
-    # 已有 topic/unit 绑定时不再用 task_id，避免无主维度歧义。
     bound_task_id = "" if (topic or unit_id) else task_id
     return _core_module().create_gate(
         question, kind=kind, options=options,
         topic=topic, unit_id=unit_id, task_id=bound_task_id,
         asked_by="orca-worker", external=external,
         dedupe_key=dedupe_key, life=life,
-        # Orca escalation 此前不镜像：gate 挡住人却在
-        # needs-human/驾驶舱完全不可见。统一镜像出口。
         mirror_needs_human=True)
 
 
@@ -136,23 +132,6 @@ def install_orca_gate_sink(*, life: Path | None = None) -> bool:
     return True
 
 
-# ── Orca 裁决回推（第十批，命令面已核源码） ──────────────────────────
-#
-# 核实结论（stablyai/orca @1766ecb，2026-12-22，docs/cli/orchestration
-# + src/cli/orchestration/workers/worker-terminal-handlers.ts）：
-#   · `orchestration approve|deny --dispatch <id> --prompt <approvalId>
-#     --reason <text>` 真实存在，三旗皆必填；deny 恒可用，approve 仅当
-#     用户在 Orca 设置开启「Let coordinators approve worker permission
-#     prompts」时才被接受（人仍可见 Allow/Deny，先答者胜）。
-#   · escalation 消息携带 approval payload（approvalId/allowedActions/
-#     personOnly，src/shared/orchestration/approvals/
-#     worker-approval-payload.ts）；personOnly 时 Orca 拒绝 agent 的
-#     allow，本侧不试、直接留痕 unsupported。
-#   · question 回复走 `orchestration send --for <messageId>
-#     --subject ... --body ...`（--for 须 message id，源码核实）。
-# 回推默认关（AGENT_STACK_ORCA_APPROVE_PUSHBACK）：裁决权威在本系统，
-# 回推只是把结果送回 Orca worker；失败/不支持只留痕，不改裁决、
-# 不把 gate 打回 pending。worker 等待期 driver 轮询语义不变。
 
 _PUSHBACK_ENV = "AGENT_STACK_ORCA_APPROVE_PUSHBACK"
 

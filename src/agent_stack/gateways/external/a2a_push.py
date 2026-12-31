@@ -46,14 +46,9 @@ from agent_stack.ports.obslog import redact
 from agent_stack.store.jsonio import atomic_json, read_json_object as _read_json_object
 
 LEDGER_ENV = "AGENT_STACK_A2A_PUSH_LEDGER"
-#: 本机已发出 A2A taskId 归属账本（JSON）。默认放在 stack home/life。
 SENT_TASKS_ENV = "AGENT_STACK_A2A_SENT_TASKS"
-#: 显式 taskId 白名单（逗号分隔）；设置后只接受名单内 taskId。
 ALLOWED_TASKS_ENV = "AGENT_STACK_A2A_PUSH_ALLOWED_TASK_IDS"
-#: 网关是否强制 taskId 归属校验。默认只在存在本机发送账本/显式名单时
-#: 强制；测试可设 off 保留旧的纯形状回调语义。
 REQUIRE_OWNERSHIP_ENV = "AGENT_STACK_A2A_PUSH_REQUIRE_TASK_OWNERSHIP"
-#: supervisor 巡检读账本给轮询互斥提示的开关（第十九批，默认关）。
 HINTS_ENV = "AGENT_STACK_A2A_PUSH_HINTS"
 _TERMINAL_STATES = frozenset({
     "completed", "failed", "canceled", "cancelled", "rejected",
@@ -178,7 +173,6 @@ def _canonical_kind(kind: str, body: dict) -> str:
     }
     if lowered in aliases:
         return aliases[lowered]
-    # 没有 kind 时，v1.0 可能把事件体放在 statusUpdate/artifactUpdate。
     if isinstance(body.get("statusUpdate"), dict):
         return "status-update"
     if isinstance(body.get("artifactUpdate"), dict):
@@ -255,8 +249,6 @@ def load_sent_tasks(path: Path | str | None = None) -> dict:
     data = _read_json_object(target)
     if not isinstance(data, dict) or (
             not data and target.exists() and target.stat().st_size > 2):
-        # 注册表损坏按空处理 = 归属/凭据校验整体失效（fail-open）。
-        # 损坏必须 fail-closed 抛错，运维修文件后恢复。
         raise A2APushError(
             "A2A sent-tasks 注册表损坏，拒绝按空账本放行回调",
             status_code=500)
@@ -301,7 +293,6 @@ def record_sent_task(task_id: str, *, push_config: dict | None = None,
         "credential_sha256": digest,
         "authentication_schemes": schemes,
     }
-    # 有界保留：异常情况下也不让归属账本无限增长。
     if len(tasks) > 5000:
         for old_id in sorted(
                 tasks, key=lambda x: float(
@@ -388,7 +379,6 @@ def verify_push_authentication(body: dict, *, auth_header: str = "",
     else:
         digest = _credential_digest(str(expected))
     if not digest:
-        # 期望凭据为空摘要不等于验签通过（旧版 fail-open）。
         return False
     for candidate in _incoming_credentials(body, auth_header):
         if hmac.compare_digest(_credential_digest(candidate), digest):
@@ -455,8 +445,6 @@ def record_push_event(payload: dict, *,
     expected = expected_credentials
     if isinstance(expected_credentials, dict):
         expected = expected_credentials.get(row["task_id"])
-    # 登记时无凭据的任务（digest 空）不在此层验签，靠网关层
-    # push 专用凭据/角色令牌；登记了凭据就必须对上。
     _has_expected = bool(expected) and not (
         isinstance(expected, dict)
         and not _text(expected.get("credential_sha256")
@@ -469,11 +457,6 @@ def record_push_event(payload: dict, *,
             status_code=401)
     row["event_id"] = _event_id(row)
     target = ledger_path(path)
-    # 跨保留段判重（第三十七批）：事件轮转进归档段后重放
-    # 仍是 duplicate；只扫现役段会漏判。保留窗口即判重
-    # 窗口（超保留数被清理的事件重放会重新落账，模块头
-    # 明示）。任一段读不出来抛 OSError 让对面重试，不在
-    # 判重不完整时假装新事件落账。
     for line in ROT.read_ledger_lines(target)["lines"]:
         try:
             old = json.loads(line)

@@ -35,10 +35,6 @@ from agent_stack.store.jsonio import atomic_json, read_json_object
 from agent_stack.store.topic import (
     TopicStore, resolve_topic_name, slug, tag_for)
 
-#: 与 flow/intake 同一份受理 journal（同文件名、同字段口径）：两条入口
-#: 谁先崩溃，另一条重提都能续完未尽步骤。gateways 不能 import flow
-#: （分层单向），所以锁文件路径/ journal 形状/磁盘闸阈值在这里按同一
-#: 口径实现——改 flow 侧口径时必须同步这里，反之亦然。
 INTAKE_JOURNAL = "intake-journal.json"
 ENV_MIN_FREE_MB = "AGENT_STACK_INTAKE_MIN_FREE_MB"
 ENV_MIN_FREE_PCT = "AGENT_STACK_INTAKE_MIN_FREE_PCT"
@@ -141,9 +137,6 @@ def _prepare_new_submission(store: TopicStore, goal: str, name: str,
                             quota_check):
     tname = resolve_topic_name(store, goal, name)
     created = not store.exists(tname)
-    # 受理 journal 与 flow 入口同一份：未完成且目标不一致
-    # fail-closed 拒绝覆盖；同目标崩溃续提以 journal 的
-    # created 事实为准，未尽步骤（init_root/pause_lower）补完。
     goal_sha = hashlib.sha256(goal.encode("utf-8")).hexdigest()
     journal = read_json_object(store.dir(tname) / INTAKE_JOURNAL)
     resuming = bool(journal) and not journal.get("complete") \
@@ -175,10 +168,6 @@ def _check_existing_external(store: TopicStore, tname: str, created: bool,
     existing = None if created else store.load(tname)
     if existing is not None and not str(existing.unit_id or "").strip() \
             and str(existing.tag.origin or "") != Origin.EXTERNAL.value:
-        # 同名撞上非容器的旧账（旧系统遗留，且不是外部来源的历史
-        # 请求）：外部入口不能把它的归属改写成 external，也不能给它
-        # 挂上回执身份。外部来源的旧账不在此列——下方兼容路径继续
-        # 迁移请求索引（多请求 / 旧 reply_to 的回执身份要延续）。
         raise ValueError(
             f"目标名 {tname} 撞上非容器的旧账（旧系统已退役，旧账在"
             " ~/topics-archive/）：换名字或先归档清理。")
@@ -189,8 +178,6 @@ def _check_existing_external(store: TopicStore, tname: str, created: bool,
             reply_to=existing.tag.reply_to,
             submitted_by=existing.tag.submitted_by)
     if existing is not None and str(existing.tag.request_id or ""):
-        # 升级前的 Topic 只有 tag 上的最后一个请求；第一次走新索引时
-        # 先把它补回来，不能在接入多请求支持时把旧回执身份丢掉。
         old_rid = str(existing.tag.request_id)
         if REQ.get(index, old_rid) is None:
             REQ.add(index, request_id=old_rid, topic=tname,
@@ -215,8 +202,6 @@ def _create_external_topic(store: TopicStore, tname: str, goal: str,
     QuadStore(store, tname).init_root(uid, goal, {"root_goal": goal})
     journal.update(stage="rooted")
     atomic_json(store.dir(tname) / INTAKE_JOURNAL, journal)
-    # external 与人同档 P0：提交即抢占在飞工作流（同一优先队列）。
-    # 抢占语义与 flow/intake.submit 完全一致（store 层同一份实现）。
     preempted = store.pause_lower(tname, topic.priority)
     journal.update(preempt_done=True, preempted=preempted)
     return topic
@@ -226,8 +211,6 @@ def _resume_existing_topic(store: TopicStore, tname: str, topic,
                            created: bool, resuming: bool, journal: dict,
                            goal: str):
     if resuming and created and not journal.get("preempt_done"):
-        # 崩溃续提：受理没走完就崩了，补完 init_root 与抢占，
-        # 不能因为 meta 已存在就把 pause_lower 永久漏掉。
         uid = str(topic.unit_id or "").strip()
         if uid:
             from agent_stack.store.quad import QuadStore
@@ -243,11 +226,6 @@ def _resume_existing_topic(store: TopicStore, tname: str, topic,
 def _refresh_existing_external(store: TopicStore, tname: str, topic,
                                created: bool, resuming: bool, journal: dict,
                                goal: str, tag, submitted_by: str, note: str):
-    # 已存在的 Topic 不重写 goal/相位/交付账——运行中与终态的是
-    # 审计记录，不能被后来同名请求改写。只有还没开跑（received/
-    # tagged）的才刷新来源标签（发起人/备注）；已有请求的回执
-    # 身份（request_id/reply_to）也不允许被后来的同名请求抹掉，
-    # 完整多请求关系以 external_requests 索引为准。
     store.ensure_workspace(tname)
     topic = _resume_existing_topic(
         store, tname, topic, created, resuming, journal, goal)
@@ -270,8 +248,6 @@ def _record_external_request(index: dict, rid: str, reply_to: str,
         REQ.add(index, request_id=rid, topic=tname, goal=goal,
                 reply_to=reply_to, submitted_by=submitted_by)
     elif str(reply_to or "").strip():
-        # 匿名调用没有 request_id：按 reply_to 稳定归并，连续提交
-        # 不会只保留最后一个地址，也不会在 finalize 时丢失当前请求。
         REQ.add_legacy_reply(index, topic=tname, goal=goal,
                              reply_to=reply_to, submitted_by=submitted_by)
 
@@ -300,15 +276,9 @@ def submit(goal: str, *, submitted_by: str = "external-hermes",
         raise ValueError(
             f"request_id 超过 {REQ.MAX_REQUEST_ID} 字符；请使用稳定短 ID，"
             "完整外部关联可放在 note/reply_to 中，避免 tag 静默截断")
-    # 受理准入与 flow.intake.submit 同一份（limits.intake_admission）：
-    # cutover 未开 / unit 配置违规 / max_depth 为负 → 拒绝。外部入口是
-    # 第二条写入口，漏掉它，人入口的 fail-closed 闸就能从这边绕过去。
     ul = intake_admission()
     tname = name or slug(goal)
 
-    # 查重、配额、Topic 创建与索引登记必须在同一临界区，否则并发重放可能
-    # 同时判为 created，或让后到请求覆盖先到请求的回执身份。配额由调用方
-    # 传入回调，避免 gateways 层反向依赖外部 API/flow。
     candidate = name or slug(goal)
     with _candidate_lock(store, candidate), REQ.locked(store) as index:
         prior = REQ.get(index, rid)
@@ -317,8 +287,6 @@ def submit(goal: str, *, submitted_by: str = "external-hermes",
                 store, prior, rid, goal, tname, REQ)
             created = False
         else:
-            # 撞名保护放在临界区内：显式 name 撞不同目标 → ValueError；
-            # 自动 slug 撞不同目标（24 字截断等）→ 稳定后缀另开新 topic。
             tname, created, journal, resuming = _prepare_new_submission(
                 store, goal, name, quota_check)
             existing = _check_existing_external(

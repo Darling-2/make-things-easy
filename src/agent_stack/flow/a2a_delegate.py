@@ -51,16 +51,10 @@ from agent_stack.gateways.external import a2a_client as A2A
 ENV_ENABLE = "AGENT_STACK_A2A_DELEGATE"
 ENV_CONFIG = "AGENT_STACK_A2A_DELEGATES_CONFIG"
 ON_FAILURE_POLICIES = ("fallback_local", "fail")
-#: 远端结果进材料前的上限（checker 材料本身另有截断口径）。
 MAX_RESULT_CHARS = 60_000
 _TERMINAL_OK = "completed"
 _TERMINAL_BAD = {"failed", "canceled", "cancelled", "rejected"}
-#: 可恢复中断：远端要补充输入/授权，不是失败终态。建 decision
-#: gate 转 needs-human 可见，保留 task_id/context_id 与已产文本，
-#: 人补齐后凭 task_id 续跑，不丢已做工作。
 _RECOVERABLE = {"input-required", "auth-required"}
-#: 单次调用 timeout 上限与委派总时长硬上限（配置再大也钳制，
-#: 防 fetch/send/每 poll 各吃满一个无上限 timeout 叠成数小时）。
 MAX_TIMEOUT_S = 600.0
 MAX_TOTAL_TIMEOUT_S = 3600.0
 _POLL_BACKOFF_CAP_S = 30.0
@@ -302,9 +296,6 @@ def build_prompt(unit, *, role: str = "") -> str:
         value = redact(str(spec.get(key) or "").strip())
         if value:
             lines.append(f"## {title}\n{value[:2000]}")
-    # 验收命令/rubric/写集必须给远端：此前只带 deliverable/
-    # acceptance/interface，远端不知道验收命令与接口细节，回来被
-    # checker 按完整合同判，信息不对称。
     for key, title in (("verify_commands", "验收命令（控制面会真实执行）"),
                        ("rubric", "证据核验清单 rubric"),
                        ("write_set", "写集（软分工）")):
@@ -321,8 +312,6 @@ def build_prompt(unit, *, role: str = "") -> str:
         lines.append("## 父树契约 child_contract\n" + redact(json.dumps(
             child_contract, ensure_ascii=False, default=str))[:2000])
     if isinstance(inherit, dict) and inherit:
-        # 外发前脱敏：敏感键整值打码、密钥形状 redact（与账本
-        # 同口径），此前原样截 3000 字外发与模块头承诺不符。
         summary = redact(json.dumps(
             clean_fields(inherit), ensure_ascii=False,
             sort_keys=True, default=str))[:3000]
@@ -457,8 +446,6 @@ def _poll_until_terminal(card, result, cfg: DelegateConfig,
             and polls < cfg.poll_attempts:
         if remaining() <= 0:
             break
-        # 指数退避（封顶 30s）：远端长任务不被高频轮询打爆，
-        # 睡眠也不越过总 deadline。
         wait = min(cfg.poll_interval_s * (2 ** polls),
                    _POLL_BACKOFF_CAP_S, max(0.0, remaining()))
         if wait:
@@ -507,8 +494,6 @@ def run_delegation(cfg: DelegateConfig, unit, *, role: str = "",
     stream: dict = {"stream_requested": bool(cfg.stream),
                     "stream_used": False, "stream_fallback": "",
                     "stream_events": 0, "stream_event_kinds": {}}
-    # 总 deadline：fetch+send+poll 合计有界，每次调用 timeout
-    # 取 min(配置, 剩余)，不再各吃满一个 timeout 叠加。
     deadline = clock() + _total_budget_s(cfg)
 
     def remaining() -> float:
@@ -526,8 +511,6 @@ def run_delegation(cfg: DelegateConfig, unit, *, role: str = "",
     try:
         card = A2A.fetch_card(cfg.card_url, timeout=call_timeout(),
                               token_env=cfg.token_env)
-        # card 声明 oauth2 → 任务面走 OAuth，token_env 只拉了
-        # card；同时传给 send 会被 client 判口径冲突。
         task_token_env = "" if card.declares_oauth else cfg.token_env
         oauth_kw = {
             "oauth_client_id_env": cfg.oauth_client_id_env,
@@ -543,8 +526,6 @@ def run_delegation(cfg: DelegateConfig, unit, *, role: str = "",
             cfg, card, unit, result, polls=polls, stream=stream, life=life)
     except A2A.A2AClientError as exc:
         if cfg.stream and not stream["stream_used"]:
-            # 流式中途失败：回调计数随异常丢失，client 带的
-            # events_received 是已解析事件数的权威口径。
             stream["stream_used"] = exc.events_received > 0
             stream["stream_events"] = exc.events_received
         return DelegationOutcome(

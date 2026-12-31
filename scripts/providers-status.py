@@ -32,7 +32,6 @@ except Exception as exc:  # noqa: BLE001
 
 egress = providers.egress_name()
 for d in providers.describe():
-    # "必需" = 请求真的会从它出网：默认兜底，或它自己就是 hermes 出口。
     required = bool(d["default"] or (d.get("hermes") and d.get("hermes_route")
                                      and d.get("route") == d["name"]))
     print(f"{d['name']}\t{d.get('usable', d['has_key'])}\t{d['has_key']}\t"

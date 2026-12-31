@@ -107,7 +107,6 @@ def _slack_inline_date(el: dict, at: str) -> str:
 
 
 def _slack_inline_color(el: dict, at: str) -> str:
-    # 颜色不承载任务文本，校验形状后不拼进正文。
     if not isinstance(el.get("value"), str):
         raise TriggerError(f"Slack blocks {at} color 缺 value")
     return ""
@@ -137,7 +136,6 @@ def _slack_inline_part(el: object, at: str) -> str:
     el = _slack_inline_shape(el, at)
     renderer = _SLACK_INLINE_RENDERERS.get(el["type"])
     if renderer is None:
-        # 未知内联类型：跳过，不编造其文本。
         return ""
     return renderer(el, at)
 
@@ -190,7 +188,6 @@ def _slack_rich_text_lines(block: dict, where: str) -> list[str]:
                     item.get("elements"), f"{at}[{j}]")
                 mark = f"{j + 1}. " if style == "ordered" else "- "
                 lines.append(f"{pad}{mark}{text}")
-        # 未知 rich_text 子类型：跳过，不编造。
     return lines
 
 
@@ -234,7 +231,6 @@ def _slack_context_lines(block: dict, where: str) -> list[str]:
                 raise TriggerError(f"Slack {at} alt_text 不是字符串")
             if alt:
                 parts.append(alt)
-        # 未知 context 元素跳过不编造。
     if parts:
         return [" ".join(parts)]
     return []
@@ -269,7 +265,6 @@ def _slack_block_lines(block: object, where: str) -> list[str]:
         raise TriggerError(f"Slack {where} 不是带 type 的对象")
     handler = _SLACK_BLOCK_HANDLERS.get(block["type"])
     if handler is None:
-        # divider/actions/input 等无任务文本与未知类型：跳过。
         return []
     return handler(block, where)
 
@@ -342,8 +337,6 @@ def _slack_attachment_field_lines(fields: object,
 def _slack_attachment_lines(att: dict, where: str) -> list[str]:
     """单个 attachment 的正文行（blocks 优先，其次结构化字段，
     fallback 仅在提取不到其它文本时使用）。"""
-    # 先把已知文本字段全部校验一遍：形状坏掉明确拒绝，
-    # 不因内嵌 blocks 优先就静默忽略坏字段。
     pretext = _slack_attachment_str(att, "pretext", where)
     title = _slack_attachment_str(att, "title", where)
     title_link = _slack_attachment_str(att, "title_link", where)

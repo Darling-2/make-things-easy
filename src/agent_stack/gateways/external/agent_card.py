@@ -65,9 +65,7 @@ from pathlib import Path
 
 from agent_stack.store.jsonio import atomic_text
 
-#: A2A 发现入口的 well-known 路径（供 gateway 挂载时引用）。
 WELL_KNOWN_PATH = "/.well-known/agent-card.json"
-#: 本投影当前对齐的 A2A Agent Card 版本。旧 v0.2 字段继续保留。
 A2A_PROTOCOL_VERSION = "1.0.1"
 A2A_JSONRPC_BINDING = "JSONRPC"
 
@@ -88,7 +86,6 @@ def _str_list(value) -> list[str]:
     return [s for s in (_text(v) for v in value) if s]
 
 
-#: 可声明的鉴权方式。声明面只认这两类，其余当场报错不猜形状。
 SECURITY_KINDS = ("bearer", "oauth2")
 
 
@@ -338,7 +335,6 @@ def card_field_consistency_problems(card: dict) -> list[str]:
     if "capabilities" in card and not isinstance(capabilities, dict):
         problems.append("capabilities 必须是对象")
     problems.extend(_security_requirement_problems(card))
-    # 旧字段与新字段同时出现时，安全要求必须一致，避免客户端选到另一套。
     if isinstance(card.get("securityRequirements"), list) \
             and isinstance(card.get("security"), list) \
             and card["securityRequirements"] != card["security"]:
@@ -358,7 +354,6 @@ def _descriptor_extensions(descriptor: dict) -> dict:
             ext[key] = descriptor[key]
     if isinstance(descriptor.get("available"), bool):
         ext["available"] = descriptor["available"]
-    # command 是本机路径：只记"有本地命令"这一事实，不记路径本身。
     if _text(descriptor.get("command")):
         ext["local_command"] = True
     return ext
@@ -386,9 +381,6 @@ def descriptor_to_card(descriptor: dict, *, url: str = "",
     card_version = _first_text(version, descriptor.get("version"))
     if card_version:
         card["version"] = card_version
-    # v1.0.1 发现契约：协议版本、接口、能力、模态与技能数组都是必填面。
-    # 未知模态不编造：文本是当前系统唯一统一保证的输入/输出形态；
-    # 描述符显式给了模态时以描述符为准。
     card["protocolVersion"] = A2A_PROTOCOL_VERSION
     provider_block = _provider_card(provider)
     if provider_block is not None:
@@ -400,11 +392,7 @@ def descriptor_to_card(descriptor: dict, *, url: str = "",
     output_modes = _str_list(descriptor.get("output_modes"))
     card["defaultOutputModes"] = output_modes or ["text"]
     card["skills"] = _skill_cards(descriptor)
-    # 鉴权声明只在部署方显式给出时发射；旧 security 与新
-    # securityRequirements 同时保留，便于 v0.2/v1.0 客户端各取所需。
     schemes, requirements = build_security_schemes(security)
-    # v1.0.1 必填面始终存在；无鉴权声明时为空数组。旧 security 仅在
-    # 确有声明时发射，保持旧客户端“无 security 字段即无鉴权要求”的口径。
     card["securityRequirements"] = requirements
     if schemes:
         card["securitySchemes"] = schemes

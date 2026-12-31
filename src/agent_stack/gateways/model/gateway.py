@@ -60,10 +60,8 @@ TRUNCATED_MARK = f"{ERR} TRUNCATED"
 DOWN_CODES = (429, 500, 502, 503, 504)
 
 
-# 上游坏了会返回 HTML 而不是模型输出。**HTTP 200 + HTML 比 502 更危险**：
-# 502 会被当成"上游挂了"处理，HTML 却会被当成正常回复继续往下传——
-# 审计会把 <audio controls> 当产物内容读，然后给出莫名其妙的判定。
-# 实测（2026-10-31）：deepseek-v4.1-flash / glm-5.3-flash / deepseek-v4-flash
+# 上游坏了会返回 HTML 而不是模型输出。**HTTP 200 + HTML 比 502 更危险**：502 会被当成"上游挂了"处理，HTML
+# 却会被当成正常回复继续往下传——审计会把 <audio controls> 当产物内容读，然后给出莫名其妙的判定。
 # 三个模型都返回 `<audio controls src="http://...">`。
 GARBAGE_MARKS = ("<audio controls", "<!DOCTYPE", "<html", "<?xml", "<head>")
 
@@ -293,12 +291,8 @@ def _finish_post_response(d, model: str, max_tokens: int, allow_empty: bool,
                 in_tok, out_tok)
     if _looks_like_garbage(text):
         return f"{ERR} BAD_BODY 上游返回了 HTML/垃圾内容：{text[:80]}", in_tok, out_tok
-    # 空回复**不是成功**。推理模型会把 token 全花在思考上，正文为空；
-    # `{"choices":[]}` / `content: null` 也走这条。原来直接 return ""，
-    # 调用方判 `startswith(ERR)` 判不出来，于是当成功往下传：
-    # 上层看到"没有产出"，策略还顺手 `ok()` 把失败计数清了。
-    # 实测依据：models.json 的 `_nvidia_note` 记着 NIM 57 个 chat 模型里
-    # 13 个"空返回"；tests/test-chat.py 记着 2026-10-31 02:03/02:05 空转两轮。
+    # 空回复**不是成功**。推理模型会把 token 全花在思考上，正文为空；`{"choices":[]}` / `content: null`
+    # 也走这条。tests/test-chat.py 记着，02:03/02:05 空转两轮。
     #
     # `allow_empty` 只给 `health()` 用：max_tokens=4 的 ping 对推理模型
     # 天然是空的，那不是"不能用"——把可用模型误杀的代价是任务白跑一轮。

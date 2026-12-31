@@ -144,7 +144,6 @@ def enforce_cross_family(c: dict) -> list[str]:
         return notes
     if family(code[0]) != family(rev[0]):
         return notes
-    # 找 review 链里第一个不同家族的，提到最前
     for i, m in enumerate(rev):
         if family(m) != family(code[0]):
             tts["review"]["chain"] = [m] + [x for j, x in enumerate(rev) if j != i]
@@ -170,10 +169,6 @@ def reorder_by_probe(c: dict, timeout: int) -> tuple[dict, list[str]]:
             ok, dt = probe(m, timeout)
             measured.append((m, ok, dt))
             notes.append(f"  {tt:<10}{m:<26}{'✓' if ok else '✗'}  {dt}s")
-        # 成功优先 → **具体模型优先于档位别名** → 延迟升序。
-        # 为什么档位靠后：auto:executor 底下是 qwen/gpt-oss 的轮换，
-        # 两个 agent 一个用 qwen3.8-27b、一个用 auto:executor，很可能落在
-        # 同一个底层模型上，错峰就失效了。具体名字才保证真的错开。
         measured.sort(key=lambda x: (
             0 if x[1] else 1,
             1 if x[0].startswith("auto:") else 0,
@@ -228,7 +223,6 @@ def research(c: dict, dry_run: bool) -> dict | None:
         print(f"✗ 产出不是合法 JSON：{exc}", file=sys.stderr)
         return None
 
-    # 硬校验：链里每个模型必须真实存在（归一化比较，见 _model_exists）
     bad = []
     for tt, spec in (new.get("task_types") or {}).items():
         for m in spec.get("chain") or []:
@@ -262,13 +256,6 @@ def probe_mode(c: dict, timeout: int) -> int | None:
         c, int((c.get("refresh") or {}).get("probe_timeout_s", timeout)))
     print("\n".join(notes))
 
-    # 一个都没探通就不要写盘。
-    #
-    # 排序键是「成功优先 → 具体模型优先 → 延迟升序」。网关整个不通时
-    # 每个模型都是 ok=False，排序退化成"谁超时得快谁排前面"——等于把
-    # 人工调好的链打乱成随机顺序，然后覆盖 models.json。备份带时间戳、
-    # 没人会去回滚，坏链就一直用下去。
-    # 全失败只说明**探测本身失败**（网关挂了/key 过期），不说明模型不可用。
     probed = [ln for ln in notes if "✓" in ln or "✗" in ln]
     if probed and not any("✓" in ln for ln in probed):
         print(f"\n✗ {len(probed)} 个模型全部探活失败——这多半是网关或 GATEWAY_KEY 的问题，"

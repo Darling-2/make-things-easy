@@ -51,7 +51,6 @@ def detect_cycles(edges: dict[str, list[str]]) -> list[list[str]]:
                 parent[neighbor] = node
                 dfs(neighbor)
             elif neighbor in rec_stack:
-                # Found a cycle, reconstruct it
                 cycle = [neighbor]
                 cur = node
                 while cur != neighbor:
@@ -73,18 +72,14 @@ def detect_cycles(edges: dict[str, list[str]]) -> list[list[str]]:
 def generate_mermaid(workstreams: list[dict], edges: dict[str, list[str]], cycles: list[list[str]]) -> str:
     """Generate mermaid flowchart text."""
     lines = ["flowchart TD"]
-    # Add nodes with labels
     for ws in workstreams:
         nid = ws["id"]
         label = ws.get("part", nid)
-        # Escape special characters for mermaid
         label = label.replace('"', '\\"')
         lines.append(f'    {nid}["{label}"]')
-    # Add edges
     for src, deps in edges.items():
         for dst in deps:
             lines.append(f"    {src} --> {dst}")
-    # Add cycle annotations
     if cycles:
         lines.append("")
         lines.append("    %% Cycle detection annotations")
@@ -92,9 +87,7 @@ def generate_mermaid(workstreams: list[dict], edges: dict[str, list[str]], cycle
             cycle_str = " -> ".join(cycle)
             lines.append(f'    style cycle{i} fill:#ffcccc,stroke:#ff0000,stroke-width:2px')
             lines.append(f'    classDef cycle{i} fill:#ffcccc,stroke:#ff0000,stroke-width:2px')
-            # Add a clickable note for the cycle
             lines.append(f'    click cycle{i} "javascript:alert(\'Cycle detected: {cycle_str}\')"')
-            # Apply class to nodes in cycle
             for node in cycle[:-1]:  # exclude the duplicate closing node
                 lines.append(f"    class {node} cycle{i}")
     return "\n".join(lines)

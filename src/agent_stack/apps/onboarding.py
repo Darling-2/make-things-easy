@@ -165,15 +165,11 @@ def quick_check(*, backend=None, topics_root: Path | None = None,
             "python3 scripts/flow.py setup"))
     blocked = [c for c in checks if c["status"] == "blocked"]
     if not blocked:
-        # 只在主阻塞项已解决时补严格沙箱预检（warn 不阻塞 ready）：后端
-        # 缺失时清单保持原三项口径（坏后端优先，不拿次级警告干扰新用户）。
         checks.append(_sandbox_check())
     blocked = [c for c in checks if c["status"] == "blocked"]
     ready = not blocked
     if ready:
         verdict = "可以开始了：后端可用，提交第一个任务试试"
-        # submit 只受理不推进：三步必须连着给，漏 run 任务会 queued
-        # 不动（与 submit 输出、cockpit next_actions 同一口径）。
         next_step = {
             "label": "提交示例任务、推进一轮、看驾驶舱",
             "cmd": f'python3 scripts/flow.py submit "{EXAMPLE_GOAL}"'
@@ -217,11 +213,8 @@ def render(report: dict) -> str:
     return "\n".join(lines)
 
 
-#: 旧版 setup --init 的 PATH 探测清单；现役发现走 registry manifest
-#: （discovery 能力矩阵），此常量保留给既有引用方，不再是判定面。
 AGENT_CLIS = ("hermes", "claude", "codex", "gemini", "aider")
 
-#: 探测不到任何后端时的安装指引：说清装什么、装完重跑哪一条。
 NO_BACKEND_NEXT = (
     "装一个 CLI agent（claude/codex/gemini/opencode/aider/hermes 任一，"
     "装到 PATH 上）或起本地网关（magpie/LiteLLM/Ollama）后重跑："
@@ -250,8 +243,6 @@ def init_minimal(*, config_dir: Path | None = None,
     import shutil
     which = which or shutil.which
     if config_dir is None:
-        # 唯一推导走 runtime.paths.config_dir()：认 AGENT_STACK_ROOT，
-        # 不再把源码树写死（隔离环境下曾把配置写回源码树）。
         from agent_stack.runtime.paths import config_dir as _paths_config_dir
         config_dir = _paths_config_dir()
     config_dir = Path(config_dir)
@@ -270,9 +261,6 @@ def init_minimal(*, config_dir: Path | None = None,
             steps.append({"step": label, "result": "created",
                           "detail": str(path)})
 
-    # 与 bootstrap 同一份发现逻辑：能力矩阵（CLI agent + 本地网关
-    # 探活）→ build_agents_config。root 取 config_dir 的父级
-    # （配置根布局 <root>/config/agents.json，与 discovery 同形）。
     from agent_stack.apps import bootstrap as BS
     from agent_stack.apps import discovery
     matrix = discovery.report(
@@ -319,8 +307,6 @@ def init_minimal(*, config_dir: Path | None = None,
     ready, verdict = report["ready"], report["verdict"]
     next_step = report["next_step"]
     if not has_backend and not agents_json.exists():
-        # 阻塞原因就是「没后端」：结论与下一步以安装指引为准，
-        # 不让 quick_check 的后端 hint 把人绕回 bootstrap。
         ready = False
         verdict = "还差 1 步：先装一个 agent CLI（或起本地网关）"
         next_step = {"label": "解决：Agent 后端",

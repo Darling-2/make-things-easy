@@ -87,7 +87,6 @@ def get_models() -> list[str]:
         return []
 
 
-# ── 1. 模型探活 ───────────────────────────────────────────────
 def cmd_models(_args) -> int:
     if not KEY:
         print("✗ 密钥分区里没有 GATEWAY_KEY（config/private/secrets.env 或 config/stack.env），先跑 ./install.sh")
@@ -98,9 +97,6 @@ def cmd_models(_args) -> int:
         print("✗ 网关没返回模型列表")
         return 1
 
-    # 网关把上游模型归一化成不带 provider 前缀的别名，其中混着组合别名
-    # （auto / fusion / free-router）和我们的档位（auto:*）。
-    # 这些不是真实模型，探活没意义，排除掉。
     skip = {"auto", "fusion", "free-router"} | set(TIERS)
     targets = [m for m in models if m not in skip][:8]
     print(f"\n网关共 {len(models)} 个名字，其中 {len(models) - len(skip)} 个可探；探前 {len(targets)} 个：\n")
@@ -123,7 +119,6 @@ def cmd_models(_args) -> int:
     return 0 if ok else 1
 
 
-# ── 2. 三档路由 ───────────────────────────────────────────────
 def cmd_tiers(_args) -> int:
     if not KEY:
         print("✗ 密钥分区里没有 GATEWAY_KEY（config/private/secrets.env 或 config/stack.env）")
@@ -155,7 +150,6 @@ def cmd_tiers(_args) -> int:
     return 0 if all_ok else 1
 
 
-# ── 3. 连打压测 ───────────────────────────────────────────────
 def cmd_burst(args) -> int:
     if not KEY:
         print("✗ 密钥分区里没有 GATEWAY_KEY（config/private/secrets.env 或 config/stack.env）")
@@ -206,7 +200,6 @@ def main() -> int:
     if args.cmd == "burst":
         return cmd_burst(args)
 
-    # 无参数：全跑
     rc = cmd_models(args)
     rc |= cmd_tiers(args)
     rc |= cmd_burst(argparse.Namespace(n=8))

@@ -66,27 +66,15 @@ LOG = LIFE / "events" / "supervisor.jsonl"
 HEARTBEAT = LIFE / "heartbeat.json"
 LOCK = LIFE / "supervisor.lock"
 
-#: 推进器单元**不在这里写死**：`agent-conductor`（v2）与 `agent-flow`（v3）
-#: 二选一，判定唯一在 `agent_stack.ops.engine`。这里再钉一个常量，就等于
-#: 让监督者在一个没人跟着更新的地方做"该看谁"的决定——切了引擎之后它会把
-#: 刚被关掉的 v2 又拉起来，而这件事正好发生在切换的那一刻。
 GATEWAY_UNIT = "hermes-gateway.service"
 GATEWAY_PORT = 3001
 
-# 心跳超过这么久没更新 = 卡死（不是崩溃）。
-# 取 45 分钟：conductor 单件任务实测最长 ~40 分钟（3 轮返工 × 盲审重试），
-# 设太短会把"正在干活"误判成"卡死"并杀掉——那比不杀更糟。
 STUCK_S = int(os.environ.get("SUPERVISOR_STUCK_S", "2700"))
-# 健康时多久醒一次（只做 stat/心跳检查，代价微秒级）；有事件时立刻醒。
 IDLE_TICK = int(os.environ.get("SUPERVISOR_IDLE_TICK", "60"))
-# 网关探测：健康时退避到 5 分钟一次；连续失败则缩短到 30 秒
 PROBE_MIN = 30
 PROBE_MAX = 300
 DISK_FLOOR_MB = int(os.environ.get("SUPERVISOR_DISK_FLOOR_MB", "2048"))
 
-# inotify 常量与封装的唯一出处：runtime/liveness.py（原两份逐字重复之一，
-# 2026-11-15 收编）。liveness 的 watch() 比本地旧版多一层 OSError 防护与
-# is_dir() 预检——收编后监督者自动获得这层健壮性。
 from agent_stack.runtime.liveness import Inotify  # noqa: E402
 from agent_stack.runtime.liveness import (  # noqa: E402
     IN_CLOSE_WRITE,
@@ -149,7 +137,6 @@ def sh(cmd: list[str], timeout: int = 60) -> tuple[int, str]:
     return r.rc, r.all
 
 
-# ── 动作限速：同类动作每小时最多 N 次 ───────────────────────────
 def _panel_per_hour(legacy: int) -> int:
     """每小时最多几次同类自愈动作——**调用时**读面板。
 
@@ -183,7 +170,6 @@ class Limiter:
         return True
 
 
-# ── 进程监视（pidfd：内核在进程退出时把它标可读，零轮询）─────────
 class ProcWatch:
     def __init__(self, unit: str) -> None:
         self.unit = unit
@@ -229,8 +215,6 @@ def heartbeat_age() -> float:
     d = read_heartbeat()
     if not d:
         return float("inf")
-    # 单调钟优先：墙钟跳变（NTP 校时/手动改时）时 ts 差会误报
-    # "心跳停了几小时"或负龄永不判死；mono 同机跨进程可比。
     mono = d.get("mono")
     if isinstance(mono, (int, float)) and mono > 0:
         age = time.monotonic() - float(mono)
@@ -242,7 +226,6 @@ def heartbeat_age() -> float:
         return float("inf")
 
 
-#: 这些 stage 是"主动不接活"，progress 不动是预期行为，不判卡死。
 _PROGRESS_EXEMPT_STAGES = frozenset({"halted", "stopping"})
 
 
@@ -270,8 +253,6 @@ def heartbeat_verdict(hb: dict, *, now_mono: float, now_wall: float,
         out["reason"] = "no-heartbeat"
         return out
     mono = hb.get("mono")
-    # 单调钟是开机秒数：刚开机时 mono 可以接近 0，>0 守卫会把合法的
-    # 早期心跳当坏数据；负数才是坏数据（或异机/重启前的残留文件）。
     if isinstance(mono, (int, float)) and 0 <= float(mono) <= now_mono:
         beat_age = now_mono - float(mono)
     else:
@@ -313,9 +294,6 @@ def disk_free_mb() -> int:
     return -1 if free is None else free
 
 
-#: 磁盘低水位旗：supervisor 写、intake 磁盘闸与状态页读。低水位时
-#: 新受理被 intake 按数据根可用空间拒绝（真闸在 intake），此旗是
-#: 给自治/运维的显式信号——"暂停开新活"不能只活在 supervisor 日志里。
 DISK_LOW_FLAG = LIFE / "DISK-LOW"
 
 
@@ -378,12 +356,7 @@ def queue_health() -> dict:
         try:
             for f in root.glob("*/*.json"):
                 pending += 1
-                # 分开数：只有 request / task_assignment 会真的拉起会话，
-                # 其余是给人看的回执。混在一起报"积压 68 条"会让人误以为
-                # 投递卡死了（实测 2026-11-01：68 条里只有 14 条是触发类）。
                 try:
-                    # 变量名不能叫 t：上面 t 是 time.time()，这里覆盖掉会让
-                    # 后面的 `t - st_mtime` 变成 str - float（实测 19:29 崩了一次）。
                     mtype = str(json.loads(f.read_text(encoding="utf-8")).get("type") or "")
                 except Exception:  # noqa: BLE001  # noqa: swallow（半截消息文件解析不了记空类型不计触发数，监督巡检继续扫）
                     mtype = ""
@@ -417,7 +390,6 @@ def probe_gateway(timeout: float = 2.0) -> bool:
 
 def _handle_kernel_events(events, *, read_fd, ino, cond, gw, poller,
                           state: dict, limiter) -> object:
-    # ── 1. 内核事件：进程退出 / 文件变化 ──
     for fd, _ev in events:
         if fd == read_fd:
             try:
@@ -434,15 +406,9 @@ def _handle_kernel_events(events, *, read_fd, ino, cond, gw, poller,
                                      "unit": cond.unit})
             want = EN.loop_unit()
             if want != cond.unit:
-                # **切换，不是崩溃。** `agent-stack switch` 会 stop 掉
-                # 刚下车的那个单元，那个 stop 一定会变成一个 pidfd 退出
-                # 事件；按"崩了"处理就会把刚关掉的车重新拉起来，
-                # 于是两个推进器又同时在跑（注释与文档都拦不住这一刻）。
                 log(f"当前该跑的是 {want} → 不复活 {cond.unit}，改为跟随")
                 cond = _adopt_loop(poller, cond, want, state)
             elif (LIFE / "HALTED").exists():
-                # 急停期间推进器会主动 return 0 退出。这时候拉起它
-                # 就是和"急停"对着干——而且会变成每 15 秒一次的空转。
                 log("系统处于急停（HALTED）→ 不拉起推进器")
             elif limiter.allow("restart-loop"):
                 services.reset_failed(want)
@@ -468,10 +434,6 @@ def _handle_kernel_events(events, *, read_fd, ino, cond, gw, poller,
 
 
 def _supervise_heartbeat(cond, state: dict, limiter, beat_watch: dict) -> None:
-    # ── 2. 心跳+进度：进程活着但没进展（systemd 看不见）──
-    # age 可能是 inf（没有心跳文件 = 从未跑过，例如刚部署/刚清过状态）。
-    # 直接 `int(age)` 会抛 OverflowError，把整个监督循环打断——
-    # 实测 2026-11-01 19:17 部署后每轮都炸一次，日志刷屏但系统看起来"正常"。
     age = heartbeat_age()
     state["last_beat_age"] = round(age, 1) if age != float("inf") else -1
     verdict = heartbeat_verdict(
@@ -499,7 +461,6 @@ def _supervise_heartbeat(cond, state: dict, limiter, beat_watch: dict) -> None:
 
 
 def _supervise_disk(state: dict, limiter, next_rotate: float) -> float:
-    # ── 3. 磁盘水位（长时间运行最常见的静默死法）──
     free = disk_free_mb()
     state["disk_free_mb"] = free
     disk_low = 0 <= free < DISK_FLOOR_MB
@@ -510,8 +471,6 @@ def _supervise_disk(state: dict, limiter, next_rotate: float) -> float:
             "新受理已被 intake 磁盘闸拒绝，自治新活暂停（DISK-LOW 旗）")
         sh([sys.executable, str(STACK / "scripts" / "queue-gc.py")], 120)
         state["actions"].append({"at": now(), "do": "disk-gc", "free_mb": free})
-    # 账本轮转：events/supervisor 日志按大小轮转（attempts 在
-    # append 时自轮转）。每小时查一次足够，stat 代价可忽略。
     if time.time() >= next_rotate:
         next_rotate = time.time() + 3600
         _rotate_ledgers(state)
@@ -520,7 +479,6 @@ def _supervise_disk(state: dict, limiter, next_rotate: float) -> float:
 
 def _supervise_queue_bridge(state: dict, limiter,
                             next_queue_check: float) -> float:
-    # ── 3.5 队列与桥：事件驱动的入口不能死 ──
     q = queue_health()
     state["queue"] = q
     if time.time() < next_queue_check:
@@ -537,10 +495,6 @@ def _supervise_queue_bridge(state: dict, limiter,
         if limiter.allow("requeue-stuck"):
             log(f"{q['stuck']} 个 .processing 卡超 15 分钟 → 改回 .json")
             _requeue_stuck()
-    # 单元 active ≠ 投递活着：见 _delivery_liveness 的实测教训。
-    # 这里**不**替 bridge 跑队列（队列里可能有依赖未满足的消息，
-    # 盲目 kick 比卡着更糟，理由同 queue_health 的说明），
-    # 只做一件确定安全的事：重挂 inotify。
     dl = _delivery_liveness()
     state["delivery"] = dl
     if dl["broken"] and limiter.allow("restart-bridge-path"):
@@ -558,9 +512,6 @@ def _supervise_queue_bridge(state: dict, limiter,
 
 
 def _supervise_triggers(state: dict, next_trigger_pump: float) -> float:
-    # ── 3.6 触发源巡检：定时到期 + 文件投递扫描 ──
-    # 无 config/triggers.json 时 pump_once 直接返回空汇总，
-    # 不建状态文件、不碰 intake，默认部署行为不变。
     if time.time() < next_trigger_pump:
         return next_trigger_pump
     next_trigger_pump = time.time() + 60
@@ -576,15 +527,12 @@ def _supervise_triggers(state: dict, next_trigger_pump: float) -> float:
                 "dispatched": len(acted),
                 "errors": summary["errors"]}
     except Exception as exc:  # noqa: BLE001
-        # 配置坏了要喊出来，但不能拖死监督循环。
         log(f"触发源巡检失败（已忽略）：{type(exc).__name__}: {exc}")
     return next_trigger_pump
 
 
 def _supervise_push_hints(state: dict, next_push_hints: float,
                           push_hints_seen: set) -> float:
-    # ── 3.7 A2A push 轮询互斥提示：只留痕，不改推进 ──
-    # 开关 AGENT_STACK_A2A_PUSH_HINTS 默认关，关时不读账本。
     if time.time() < next_push_hints:
         return next_push_hints
     next_push_hints = time.time() + 60
@@ -598,7 +546,6 @@ def _supervise_push_hints(state: dict, next_push_hints: float,
                 "at": now(), "count": len(fresh),
                 "tasks": [h["task_id"] for h in fresh]}
     except Exception as exc:  # noqa: BLE001
-        # 账本读坏要喊出来，但不能拖死监督循环。
         log(f"A2A push 提示巡检失败（已忽略）："
             f"{type(exc).__name__}: {exc}")
     return next_push_hints
@@ -606,7 +553,6 @@ def _supervise_push_hints(state: dict, next_push_hints: float,
 
 def _probe_gateway_loop(state: dict, limiter, probe_every: float,
                         next_probe: float, gw_fail: int):
-    # ── 4. 网关可达性（唯一的时间驱动，且自适应退避）──
     if time.time() < next_probe:
         return probe_every, next_probe, gw_fail
     up = probe_gateway()
@@ -628,7 +574,6 @@ def _probe_gateway_loop(state: dict, limiter, probe_every: float,
 
 
 def _check_config_change(cfg, cfg_sig, state: dict, limiter):
-    # ── 5. 配置文件变更（stat + 哈希）──
     sig = _file_sig(cfg)
     if sig and sig != cfg_sig:
         cfg_sig = sig
@@ -643,8 +588,6 @@ def _check_config_change(cfg, cfg_sig, state: dict, limiter):
 
 def _supervise_loop_rearm(cond, poller, state: dict,
                           next_rearm: float):
-    # ── 6. 推进器：换引擎要跟、pid 变了要重挂 ──
-    # 限频：`systemctl show` / `is-enabled` 都是 fork，不能每个 tick 都来一遍。
     if time.time() < next_rearm:
         return cond, next_rearm
     next_rearm = time.time() + 30
@@ -679,9 +622,6 @@ def main() -> int:
     fh.flush()
 
     stop = {"flag": False}
-    # 自管道：SIGTERM 只设一个布尔量是**唤不醒** poll() 的。
-    # 实测 2026-11-01 19:21：restart 时 systemd 等了 20s 拿不到退出，
-    # 直接 "Failed with result 'timeout'" 把它杀掉——优雅退出形同虚设。
     _r, _w = os.pipe()
     os.set_blocking(_r, False)
     os.set_blocking(_w, False)
@@ -698,9 +638,6 @@ def main() -> int:
 
     ino = Inotify()
     ino.watch(EVENTS)
-    # 配置文件用"stat + 哈希"而不是 inotify：apply-config 走的是
-    # 写临时文件再 os.replace，inotify 的 watch 会跟着 inode 失效（IN_IGNORED）。
-    # 代价只是一次 stat，比反复重挂 watch 可靠。
     cfg = HOME / ".hermes" / "config.yaml"
     cfg_sig = _file_sig(cfg)
 
@@ -712,8 +649,6 @@ def main() -> int:
     limiter = Limiter(per_hour=3)
     state = {"started": now(), "pid": os.getpid(), "actions": [],
              "loop_pid": cond.pid, "gateway_pid": gw.pid,
-             # `loop_unit` = 现在该看着哪个推进器。它是**每次判定现算的**，
-             # 这一格只是把最后一次结论留给状态页看。
              "loop_unit": cond.unit,
              "last_beat_age": 0, "gateway_up": None}
     _save_state(state)
@@ -721,9 +656,6 @@ def main() -> int:
     log("supervisor 启动", pid=os.getpid(), loop=cond.unit, loop_pid=cond.pid, gateway=gw.pid,
         stuck_s=STUCK_S, tick=IDLE_TICK)
 
-    # 先探一次再进循环：poll() 会阻塞到 IDLE_TICK（默认 60s），
-    # 如果不在进循环前做一次，`agent-stack supervisor` 头一分钟看到的
-    # 全是 None（实测 2026-11-01 19:18 就是这样）。
     state["gateway_up"] = probe_gateway()
     state["disk_free_mb"] = disk_free_mb()
     state["last_beat_age"] = (lambda a: round(a, 1) if a != float("inf") else -1)(
@@ -771,7 +703,6 @@ def main() -> int:
                 cond, poller, state, next_rearm)
             _save_state(state)
         except Exception as exc:  # noqa: BLE001
-            # 监督者自己不能死：单次异常记下来继续。
             log(f"监督循环异常（已忽略）：{type(exc).__name__}: {exc}")
 
     log("supervisor 退出")
@@ -822,9 +753,6 @@ def _delivery_liveness() -> dict:
         out["never_invoked"] = out["broken"] = True
         return out
     out["last_run_age_s"] = int(time.time() - last)
-    # 门敲过 3 分钟、而 bridge 最后一次启动还在这之前 → 事件没传下去。
-    # 阈值按"一次处理"给而不是按"一条消息"给：服务激活期间的触发会被
-    # systemd 合并，bridge 自己有排空循环兜住那一段。
     out["broken"] = (w - last) > 180
     return out
 
@@ -833,7 +761,6 @@ def _unit_active(unit: str) -> bool:
     status = services.status(unit)
     if status.active is not True:
         return False
-    # Preserve the old strict semantics: "activating" is not yet active.
     return (status.substate or "").strip().lower() in ("active", "running", "")
 
 
@@ -904,8 +831,6 @@ def _rearm(poller: select.poll, w: ProcWatch) -> None:
     try:
         poller.register(w.fd, select.POLLIN)
     except (KeyError, ValueError) as exc:
-        # 挂不上 = 这个推进器死了不会有任何人知道，就是 `_adopt_loop` 上面
-        # 那段说的失效方式。
         log(f"pidfd 挂不进 poller（盯不住 {w.unit}）：{type(exc).__name__}: {exc}",
             fd=w.fd, pid=w.pid)
 
@@ -931,9 +856,6 @@ def _on_fs_event(d: Path, name: str, mask: int, state: dict, limiter: Limiter) -
     except Exception:  # noqa: BLE001  # noqa: swallow（半截文件：下一轮事件会补上）
         return
     kind = str(payload.get("event") or payload.get("kind") or name)
-    # 一次 `echo > file` 会同时触发 IN_MODIFY + IN_CLOSE_WRITE，
-    # 一次 `mv` 会触发 IN_MOVED_TO —— 同一文件 2 秒内只记一次，
-    # 否则日志会被同一个事件刷三遍（实测 2026-11-01 19:18）。
     key = f"{p}"
     last = _EVENT_SEEN.get(key, 0.0)
     if time.time() - last < 2.0:
@@ -941,7 +863,6 @@ def _on_fs_event(d: Path, name: str, mask: int, state: dict, limiter: Limiter) -
     _EVENT_SEEN[key] = time.time()
     log(f"收到事件：{kind}", payload=str(payload)[:300])
     state["actions"].append({"at": now(), "do": f"event:{kind}"})
-    # 事件只在"需要外部动作"时才处理；其余由 conductor 自己读。
     if kind in ("model-exhausted", "gateway-down") and limiter.allow("event-recover"):
         sh([sys.executable, str(STACK / "scripts" / "recover.py")], 300)
 

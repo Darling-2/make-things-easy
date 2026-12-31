@@ -34,11 +34,6 @@ def _file_sha(root: Path, rel: str) -> str:
     return hashlib.sha256(target.read_bytes()).hexdigest()
 
 
-#: 存在性判据：只证明"文件/路径在"，不证明"能用"。
-#: 词表口径（程序可判，不是语义猜测）：test/[/ls/stat 的元查询类命中
-#: existence；其余（pytest/curl/python/构建/运行类）一律 behavioral——
-#: 宁可把 grep -q 这类内容检查算成 behavioral 的高估侧，也不把运行类
-#: 误标成"已验证存在"。混合 = mixed（有行为也有存在性，弱项按存在性算）。
 _EXISTENCE_RE = re.compile(
     r"^(?:sudo\s+)?(?:test|\[)\s+(?:-[a-zA-Z]+\s+)*-[fdesxwre]\b"
     r"|^ls\s|^stat\s")
@@ -289,10 +284,6 @@ def record(ctx, gate: str, passed: bool, *, before: dict | None = None,
         problems.append({"id": ctx.unit, "note": "evidence_changed_during_gate"})
     state = JsonState(ctx.store.dir(ctx.unit))
     path = ctx.store.dir(ctx.unit) / RECORD
-    # 损坏账本 fail-closed（2026-11-22 深检实锤：'{truncated-json' 直接崩掉
-    # 整拍推进——record 是相位推进的必经点，读崩=容器卡死）。读不出/形状不对
-    # =「没有有效的已过闸证据」：按空账重记，闸门语义不松（passed 由本次
-    # snapshot 真算，不由旧账继承）。
     records: dict = {}
     if path.exists():
         try:

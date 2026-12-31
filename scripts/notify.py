@@ -63,7 +63,6 @@ def _seen(event: str, hours: float) -> bool:
     if last and (time.time() - last) < hours * 3600:
         return True
     st.setdefault("events", {})[key] = time.time()
-    # 只留最近 200 条，避免状态文件无限长
     ev = st["events"]
     if len(ev) > 200:
         keep = sorted(ev.items(), key=lambda kv: kv[1], reverse=True)[:200]

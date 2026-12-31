@@ -8,7 +8,6 @@ from __future__ import annotations
 from agent_stack.apps.swarm.views_common import Path, TopicStore
 
 
-# ── handoff / 通信账本汇总（第六十七批）──────────────────────────────
 
 def _capped_pairs(counter: dict, cap: int = 20) -> tuple:
     """计数 dict → 封顶明细行（count 降序、名升序定序）+

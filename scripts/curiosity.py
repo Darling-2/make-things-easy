@@ -79,7 +79,6 @@ except Exception as e:
 '''
 
 
-# ── 搜索（失败就退化，不重试）─────────────────────────────────
 def _run_json(argv: list[str], timeout: float,
               pick: str = "") -> list[dict]:
     """跑一个子进程，把 stdout 当 JSON 读回来；失败一律当作"没查到"。
@@ -146,7 +145,6 @@ def github_search(query: str, n: int = 3, timeout: int = 25) -> list[dict]:
     return out
 
 
-# ── 种子：从真实信号里挑"该好奇什么" ───────────────────────────
 def _load_state() -> dict:
     try:
         return json.loads(STATE.read_text(encoding="utf-8"))
@@ -423,10 +421,8 @@ def _failure_seeds(limit: int = 2) -> list[dict]:
                 # 拿它长种子会得到一句假教训："审计未通过：error——是做法不对，
                 # 还是方向本身错了？" 模型会认真地回答一个不存在的问题。
                 #
-                # verdict=="error" 同理：那是审计调用失败（上游 429/超时/
-                # 返回不可解析），不是产物有问题。老归档里没有 `infra` 字段，
-                # 只查 infra 会漏掉它们——实测 2026-11-01 剩下的两颗种子
-                # 全是这种假教训，问题描述一模一样、只有 attempt 不同。
+                # verdict=="error" 同理：那是审计调用失败（上游 429/超时/返回不可解析），不是产物有问题。老归档里没有 `infra` 字段，只查
+                # infra 会漏掉它们——实测，剩下的两颗种子全是这种假教训，问题描述一模一样、只有 attempt 不同。
                 if (r.get("integrated") is False and r.get("attempt")
                         and not r.get("infra")
                         and r.get("verdict") not in ("error", "infra")
@@ -443,10 +439,7 @@ def _failure_seeds(limit: int = 2) -> list[dict]:
         problem = str(r.get("problem") or "（未记录）")
         # id 必须由**问题内容**决定，不能用 attempt 时间戳。
         #
-        # 原来用 f"fail-{attempt}"：每次尝试都是新 id，而 pick_seed() 按
-        # `seen.get(id) or 0` 升序排——新 id 查不到，值恒为 0，永远排第一。
-        # 结果同一个坑被无限追问，后面的种子永远轮不到（活锁）。
-        # 换成内容哈希后，同一个问题第二次出现时 seen 里有记录，会退到后面。
+        # 结果同一个坑被无限追问，后面的种子永远轮不到（活锁）。换成内容哈希后，同一个问题第二次出现时 seen 里有记录，会退到后面。
         sid = f"fail-{_h6(problem)}"
         if sid in seen_ids:
             continue
@@ -518,7 +511,6 @@ def pick_seed() -> dict | None:
     return cands[0]
 
 
-# ── 一次好奇 ──────────────────────────────────────────────────
 CURIOUS_SCHEMA = """只输出 JSON：{"insight":"一句话新认识",
 "gap":"我们原来差在哪","hypothesis":"一句可验证的假设",
 "test":"怎么测（分步骤写清楚）",
@@ -559,8 +551,7 @@ def _note_tried(seed: dict) -> None:
     try:
         st = _load_state()
         st.setdefault("last", {})[seed["id"]] = time.time()
-        # 尝试计数：`pick_seed()` 用它算指数退避。没有这一项，"被选过几次"就无从得知，
-        # 而实测同一颗种子被连试了 4 次（见 pick_seed 的 _energy）。
+        # 尝试计数：`pick_seed()` 用它算指数退避。
         att = st.setdefault("attempts", {})
         att[seed["id"]] = int(att.get(seed["id"]) or 0) + 1
         _save_state(st)
@@ -761,10 +752,7 @@ def explore(chat, seed: dict | None = None, use_web: bool = True) -> dict | None
         _fail(f"模型返回的不是 JSON：{str(raw)[:160]}")
         return None
 
-    # 本机做不到的假设，worth_trying 一律置 false。
-    # 实测：不加这道闸，模型会给出"用 locust 压测 1000 并发"这类
-    # 听起来很专业、在这台 4GB 单机树莓派上完全做不到的方案。
-    # 那种产物比不探索更糟——它浪费的是人的注意力。
+    # 本机做不到的假设，worth_trying 一律置 false。那种产物比不探索更糟——它浪费的是人的注意力。
     feasible = bool(d.get("local_feasible", True))
     if not feasible:
         d["worth_trying"] = False

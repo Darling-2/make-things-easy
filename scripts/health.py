@@ -47,8 +47,6 @@ import msgtypes as MSGTYPES  # noqa: E402  消息类型口径
 
 import priv as PRIV  # noqa: E402  特权动作唯一通路（docker 组已摘）
 
-# docker stats 的输出单位 → MB。docker 用 1024 进制（MiB/GiB），
-# 但也有镜像会打 "MB"，两种都按 1024 算，误差在判断阈值面前可以忽略。
 _TO_MB = {
     "B": 1 / 1048576, "KB": 1 / 1024, "KIB": 1 / 1024,
     "MB": 1.0, "MIB": 1.0,
@@ -125,7 +123,6 @@ def _service_fields() -> dict:
             "services_state": {n: "unknown" for n in SERVICES},
         }
 
-    # failed 单元在非运行态不回填 substate，需用 failed_units 成员判定补。
     failed_bases: set[str] = set()
     try:
         if services.has_bus():
@@ -143,7 +140,6 @@ def _service_fields() -> dict:
         except Exception:  # noqa: BLE001  # noqa: swallow（单单元异常=unknown）
             states[n] = "unknown"
 
-    # 与旧实现一致：除 active / unknown / 明确未安装外，都算"不在跑"。
     down = [n for n, s in states.items()
             if s not in ("active", "unknown", "not-installed")]
     unknown = [n for n, s in states.items() if s == "unknown"]
@@ -161,8 +157,6 @@ def _service_fields() -> dict:
         "services_not_installed": not_installed,
         "services_not_installed_n": len(not_installed),
         "services_state": states,
-        # 所有服务都报掉线、但没有失败单元 —— 这只可能是采集失败（没有 user bus），
-        # 不是真的全挂了。标记出来，避免 digest 和自愈被假数据带偏。
         "collector_suspect": collector_suspect,
     }
 
@@ -179,13 +173,6 @@ def _failed_units_n():
 
 
 def _containers_mem_mb() -> int:
-    # 容器总内存
-    #
-    # 单位必须按真表换算。原来的写法是 `unit[-3:]` 再判断 `"GI" in unit`：
-    # docker 对小容器输出 "512KiB"，unit 变成 "KIB"，`"GI" in "KIB"` 为假
-    # → 512 KiB 被当成 512 **MB** 累加，虚高 1000 倍。
-    # 这个数字直接喂给"内存压力"判断，而内存压力又决定自愈要不要动手，
-    # 所以量纲错一次，行为就错一次。
     st = _sh(PRIV.docker(["docker", "stats"]), timeout=25)
     total_mb = 0.0
     for line in st.splitlines():
@@ -206,14 +193,7 @@ def _containers_mem_mb() -> int:
 
 
 def _queue_sample() -> tuple[int, int]:
-    # 队列与 agent
-    #
-    # 只算"可执行的积压"。message_queue 里有 response 类型的消息——它们本来就
-    # 不触发执行，会永远停在 pending。按全部 pending 算的话，积压数会一直是 6，
-    # 看起来像队列堵了，实际什么也没堵。
     q = HOME / ".hermes" / "autonomous" / "message_queue"
-    # 口径统一到 msgtypes：原来这里写 {request, broadcast, task}，
-    # 把真实的 task_assignment 排除在外 → 积压恒为 0，队列永远"健康"。
     TRIGGERING = MSGTYPES.TRIGGERING
     pending = 0
     inert = 0
@@ -243,7 +223,6 @@ def _agent_procs() -> int | None:
 
 
 def _dashboard_ms() -> int | None:
-    # 看板响应（证明服务真的能用，不只是 active）
     t0 = time.time()
     try:
         with urllib.request.urlopen("http://127.0.0.1:9200/api/state", timeout=5) as r:
@@ -336,8 +315,6 @@ def digest(days: int = 7) -> dict:
         except Exception:  # noqa: BLE001  # noqa: swallow（这一对时间戳算不出就差分出这一对，中断检测看能算的那些）
             continue
 
-    # 只统计可信的掉线：全挂但没失败单元 = 采集失败（没有 user bus），
-    # 不是真事故。老样本没有 collector_suspect 字段，按 services_down_n 判。
     def _real_down(r: dict) -> bool:
         n = r.get("services_down_n") or 0
         if n <= 0:

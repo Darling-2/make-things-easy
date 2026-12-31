@@ -38,14 +38,9 @@ __all__ = [
 
 ENV_TOKENIZER = "AGENT_STACK_TOKENIZER"
 ENV_ENCODING = "AGENT_STACK_TOKENIZER_ENCODING"
-#: 字符当量折算：1 token ≈ 4 字符（与 context_budget 既有口径一致，
-#: 现在三处共用这一份，不再各写一份）。
 CHARS_PER_TOKEN = 4
 _DEFAULT_ENCODING = "cl100k_base"
 
-#: 编码器缓存：encoding 名 → encoder 或降级原因字符串。
-#: 失败也缓存，避免每次 measure 都重试 import 刷慢额度判定；
-#: env 改编码名自然换键。测试用 _reset_cache 清。
 _cache: dict[str, object] = {}
 
 

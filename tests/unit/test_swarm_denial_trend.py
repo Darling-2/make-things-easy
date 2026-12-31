@@ -87,8 +87,9 @@ html = HTML.read_text(encoding="utf-8")
 check("trend API + doctor/dashboard 接线",
       "denial_trend" in DL.__all__
       and "denial_category_surge" in
-      (ROOT / "src/agent_stack/apps/swarm/doctor.py")
+      (ROOT / "src/agent_stack/apps/swarm/doctor_snapshot.py")
       .read_text(encoding="utf-8")
+      and hasattr(SD, "_warnings_denial_trend")
       and "拒绝激增" in html and "Denial trend" in html)
 
 print("[B] 分类激增（基线完整）")

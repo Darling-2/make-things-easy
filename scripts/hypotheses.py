@@ -45,29 +45,18 @@ from agent_stack.core.jsonx import extract_json  # core 层纯函数，不回指
 from agent_stack.core import token_budget as _TB
 
 HOME = _paths_home()
-# 仓库根：优先 env，否则按本文件定位（写死 ~/agent-stack 会在仓库不在
-# 默认位置时把验证命令的 cwd 指到不存在的目录，命令全部 rc=126）。
 STACK = Path(os.environ.get("AGENT_STACK_ROOT")
              or Path(__file__).resolve().parents[1])
 LIFE = life_dir()
 HYPOTHESES = LIFE / "hypotheses.jsonl"
 RESULTS = LIFE / "hypothesis-results.jsonl"
 
-# 一条验证命令最多跑多久。好奇的假设都要求 ≤60 秒，这里留一点余量；
-# 再长就不是"验证"而是"实验"，不该在闲时跑。
 TIMEOUT = 90
 
 VERDICTS = ("confirm", "refute", "inconclusive", "failed", "timeout",
             "refused", "no-cmd")
 
 
-# ── 读 ────────────────────────────────────────────────────────
-#
-# 所有读取都接受一个可选的 hyp_path。为什么：测试会把
-# `curiosity.HYPOTHESES` 指到临时目录，如果这里硬编码生产路径，
-# `curiosity.stats()` 转发过来就会读到真实文件——测试于是"通过"了，
-# 但测的是生产数据。实测踩过一次同类坑（test-providers 把冷却写进
-# 生产状态，导致真系统用不了最好的模型）。
 def _results_path(hyp_path: Path | None = None) -> Path:
     """结果文件和假设文件放同一个目录，这样指哪读哪，不用改两处。"""
     if hyp_path is None:
@@ -124,7 +113,6 @@ def pending(limit: int = 3, hyp_path: Path | None = None) -> list[dict]:
     return out[:limit]
 
 
-# ── 写 ────────────────────────────────────────────────────────
 def _record(rec: dict, hyp_path: Path | None = None) -> None:
     try:
         path = _results_path(hyp_path)
@@ -135,14 +123,9 @@ def _record(rec: dict, hyp_path: Path | None = None) -> None:
         pass
 
 
-# ── 判读 ──────────────────────────────────────────────────────
 CMD_SCHEMA = """只输出 JSON：{"cmd":"一条 bash 命令；实在写不出就空字符串",
 "why":"一句话说明它测什么、怎么判真假"}"""
 
-# 模型有时会给**占位符**而不是命令：`...`、`…`、`<command>`、`TODO`。
-# 实测（2026-10-31 02:18）一条 `...` 被当成真命令执行，rc=127
-# "not found"，结果被记成 failed——看起来像"命令跑挂了"，实际是模型
-# 根本没写命令。这种噪声会污染失败率，也会让下一次提案看到假证据。
 JUNK_CMD = re.compile(r"^\s*(?:\.{2,}|…+|todo|tbd|n/?a|<[^>]*>|\{[^}]*\})\s*$",
                       re.IGNORECASE)
 
@@ -227,7 +210,6 @@ def judge_verdict(chat, h: dict, output: str) -> str:
     return v if v in ("confirm", "refute", "inconclusive") else "inconclusive"
 
 
-# ── 跑一条 ────────────────────────────────────────────────────
 def _early_result(rec: dict, verdict: str, why: str,
                   hyp_path: Path | None) -> dict:
     """命令不可执行/被拒等早退分支统一落账并返回。"""
@@ -271,7 +253,6 @@ def run_one(h: dict, chat=None, timeout: int = TIMEOUT,
                  "hypothesis": (h.get("hypothesis") or "")[:300],
                  "test_cmd": cmd}
 
-    # 没给命令但有模型可用 → 请它把步骤压成一条命令（一次机会）。
     if not cmd and chat is not None:
         got, note = propose_cmd(chat, h)
         if got:
@@ -300,8 +281,6 @@ def run_one(h: dict, chat=None, timeout: int = TIMEOUT,
     t0 = time.time()
     rc, out, verdict, note, secs = _execute_test_cmd(cmd, timeout, t0)
 
-    # 跑通了才有资格谈"假设成立与否"。跑挂了就记 failed，不判读——
-    # 让模型对着一段报错去猜结论，只会得到一段编出来的因果。
     if verdict == "ran" and chat is not None:
         verdict = judge_verdict(chat, h, out)
 
@@ -310,7 +289,6 @@ def run_one(h: dict, chat=None, timeout: int = TIMEOUT,
     return rec
 
 
-# ── 统计 ──────────────────────────────────────────────────────
 def stats(hyp_path: Path | None = None) -> dict:
     """转化率：提了多少、验了多少、其中多少被支持。
 
@@ -324,10 +302,6 @@ def stats(hyp_path: Path | None = None) -> dict:
                  if v.get("verdict") in ("confirm", "refute", "ran"))
     confirmed = sum(1 for v in res.values() if v.get("verdict") == "confirm")
     untestable = sum(1 for v in res.values() if v.get("verdict") == "no-cmd")
-    # 命令跑了但判不出真假（比如 `ls | grep -q` 这种恒真的命令）。
-    # 必须单列：它既不是"验过了"也不是"测不了"，混进任何一边都会让
-    # 转化率说谎——实测 02:11 两条都判了 inconclusive，如果只统计
-    # tested/untestable，这两条会凭空消失。
     inconclusive = sum(1 for v in res.values() if v.get("verdict") == "inconclusive")
     return {"hypotheses": total, "tested": tested, "confirmed": confirmed,
             "untestable": untestable, "inconclusive": inconclusive,

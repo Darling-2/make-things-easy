@@ -127,7 +127,6 @@ class Topic(Contract):
     #: 它把「这条 topic 原本要交付什么」从一句目标文本变成可执行、可回查的账。
     delivery: dict = field(default_factory=dict)
 
-    # ── 递归三角单元字段（B0b，W2 契约层迁移）──────────────────
     #: 全部带默认值，默认值语义 = "本批无单元行为"：旧代码路径完全不变，
     #: from_dict 对不含这些字段的旧 meta.json 补默认（contracts/base.py 的
     #: 只取认识字段/缺省补默认机制），downgrade 删键后重读也不炸。

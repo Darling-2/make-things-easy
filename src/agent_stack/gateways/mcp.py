@@ -132,7 +132,6 @@ __all__ = [
 ALLOW_UNSANDBOXED_ENV = "AGENT_STACK_ALLOW_UNSANDBOXED_MCP"
 
 PROTOCOL_VERSION = "2024-11-05"
-#: 2026-07-28 stateless streamable HTTP：每请求协议头与 _meta 协商。
 STATELESS_PROTOCOL_VERSION = "2026-07-28"
 PROTOCOL_MODE_AUTO = "auto"
 PROTOCOL_MODE_LEGACY = "legacy"
@@ -716,7 +715,6 @@ class McpClient:
         merged["_meta"] = meta
         return merged
 
-    # ── 生命周期 ──────────────────────────────────────────────
     def start(self) -> "McpClient":
         """拉起子进程并完成 initialize 握手。失败即清理进程后抛错。"""
         if self._proc is not None:
@@ -810,7 +808,6 @@ class McpClient:
     def __exit__(self, *exc) -> None:
         self.close()
 
-    # ── 管道泵 ────────────────────────────────────────────────
     def _pump_stdout(self, stream) -> None:
         # 独立线程读行 + 队列：超时等待在 Windows 上也成立
         # （select 不能等管道），且不阻塞调用线程。
@@ -831,7 +828,6 @@ class McpClient:
         except (OSError, ValueError):  # noqa: swallow（管道被关是关闭流程的一部分，尾巴留多少算多少）
             pass
 
-    # ── JSON-RPC 核心 ─────────────────────────────────────────
     def _send(self, payload: dict) -> None:
         proc = self._proc
         if proc is None or proc.stdin is None:
@@ -947,7 +943,6 @@ class McpClient:
             payload["params"] = params
         self._send(payload)
 
-    # ── MCP 方法 ──────────────────────────────────────────────
     def _initialize(self) -> None:
         result = self._request("initialize", {
             "protocolVersion": self.protocol_version or PROTOCOL_VERSION,
@@ -1044,15 +1039,13 @@ class McpHttpClient(McpClient):
         self._session_id = ""
         self._http_lock = threading.RLock()
 
-    # ── 生命周期 ──────────────────────────────────────────────
     def start(self) -> "McpHttpClient":
         """initialize 握手。失败即尽力终止会话后抛错。"""
         if self._started:
             return self
         self._started = True
         if self.protocol_mode == PROTOCOL_MODE_STATELESS:
-            # 2026-07-28 无会话核心：不发 initialize/initialized，
-            # 不依赖 Mcp-Session-Id；每个请求自行带版本/_meta。
+            # 无会话核心：不发 initialize/initialized，不依赖 Mcp-Session-Id；每个请求自行带版本/_meta。
             self.protocol_version = (
                 self.protocol_version or STATELESS_PROTOCOL_VERSION)
             self._meta_enabled = True
@@ -1078,7 +1071,6 @@ class McpHttpClient(McpClient):
         except McpError:  # noqa: swallow（终止会话是尽力而为，失败不掩盖调用方已拿到的结果）
             pass
 
-    # ── HTTP 传输核心 ─────────────────────────────────────────
     def _request_headers(self, session_id: str | None = None,
                          rpc_method: str = "",
                          rpc_name: str = "") -> dict:
@@ -1086,7 +1078,7 @@ class McpHttpClient(McpClient):
                    for k, v in self._cfg["headers"].items()}
         headers["Accept"] = "application/json, text/event-stream"
         sid = self._session_id if session_id is None else session_id
-        # 2026-07-28 已移除协议级会话；无状态模式不再回带 session。
+        # 已移除协议级会话；无状态模式不再回带 session。
         if sid and not self._meta_enabled:
             headers["Mcp-Session-Id"] = sid
         protocol_version = (
@@ -1095,9 +1087,7 @@ class McpHttpClient(McpClient):
             or PROTOCOL_VERSION)
         if protocol_version:
             headers["MCP-Protocol-Version"] = protocol_version
-        # Mcp-Method/Mcp-Name 是 2026-07-28 stateless 的每请求头；
-        # legacy/auto 未协商到新版前不发——不发未协商的头，严格
-        # server 可能拒未知头（此前 legacy 请求无条件带）。
+        # Mcp-Method/Mcp-Name 是，stateless 的每请求头；
         if self._meta_enabled and rpc_method:
             headers["Mcp-Method"] = rpc_method
         if self._meta_enabled and rpc_name:
@@ -1261,7 +1251,6 @@ class McpHttpClient(McpClient):
         flush()
         return messages
 
-    # ── JSON-RPC 核心（与 stdio 同语义）───────────────────────
     def _request(self, method: str, params: dict | None = None,
                  *, timeout: float | None = None):
         if not self._started:

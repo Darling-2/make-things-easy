@@ -46,7 +46,6 @@ class IntakeResult:
     created: bool
     priority: int
     preempted: list[str]
-    # 入口路径标记：新任务 quad_unit；unit_container 只用于旧账兼容。
     source: str = ""
 
     @property
@@ -54,9 +53,6 @@ class IntakeResult:
         return bool(self.topic.name)
 
 
-#: 受理 journal 文件名（topic 目录内）。记录受理阶段与 created 事实：
-#: 进程在 init_root 后、pause_lower 前崩溃时，重提靠它续完未尽步骤，
-#: 而不是因为 meta 已存在就判 created=False 把抢占永久漏掉。
 INTAKE_JOURNAL = "intake-journal.json"
 _TERMINAL_PHASES = {TopicPhase.CLOSED.value, TopicPhase.FAILED.value,
                     TopicPhase.QUARANTINED.value}
@@ -101,10 +97,6 @@ def _journal_path(store: TopicStore, tname: str) -> Path:
     return store.dir(tname) / INTAKE_JOURNAL
 
 
-#: 磁盘水位闸配置：`AGENT_STACK_INTAKE_MIN_FREE_MB` 绝对下限、
-#: `AGENT_STACK_INTAKE_MIN_FREE_PCT` 比例下限（任一设 0 关闭该维，
-#: 两维都关 = 关闸）。缺省阈值 = clamp(5% 总量, 256MB, 1GB)：
-#: 小盘按比例、大盘封顶 1GB、tmpfs 测试根不被绝对值误伤。
 ENV_MIN_FREE_MB = "AGENT_STACK_INTAKE_MIN_FREE_MB"
 ENV_MIN_FREE_PCT = "AGENT_STACK_INTAKE_MIN_FREE_PCT"
 
@@ -189,9 +181,6 @@ def _intake_apply_delivery(store: TopicStore, tname: str, cur, created: bool,
                            delivery: dict | None, log) -> object:
     from agent_stack.flow.engine_const import QUAD_ENGINE
     if delivery and not dict(cur.delivery or {}):
-        # 交付契约是这次目标的"可执行验收账"。消费方按 key 读，多出的
-        # cutover 标记不碍事；planning/final_review 从同一份账读。已有契约
-        # 不整体替换——幂等续提不能偷换验收标准，只在还没有契约时挂上。
         return store.set_phase(
             tname, cur.phase,
             delivery={**delivery, "intake_cutover": (
@@ -209,8 +198,6 @@ def _intake_root_stamp(cur, uid: str, ul: dict) -> dict:
                    "root_topic_id": str(cur.root_topic_id or "") or uid,
                    "depth": 0}
     if not cur.parent and int(cur.depth or 0) == 0 and not cur.budget:
-        # 根预算只在首次受理时定下；幂等续提不重算（不能借重提把已消耗的
-        # 预算上限刷新回新值）。
         stamp["budget"] = unit_budget(ul)
     stamp["engine_version"] = QUAD_ENGINE
     return stamp
@@ -263,7 +250,6 @@ def _intake_journal_resume(store: TopicStore, tname: str, goal_sha: str,
                    "stage": "started", "preempt_done": not created,
                    "preempted": [], "complete": False,
                    "idempotency_key": idempotency_key}
-        # journal 先于 create 落盘：create 后崩溃，created 事实不丢。
         _write_journal(store, tname, journal)
     return journal, resuming, created
 
@@ -287,9 +273,6 @@ def _accept_quad_root(store: TopicStore, tname: str, cur, goal: str,
     from agent_stack.store.quad import QuadStore
     if cur.engine_version == QUAD_ENGINE \
             and str(cur.unit_id or "").strip():
-        # 已盖 Quad 戳的 received topic：init_root 幂等（已存在原样返回），
-        # 不重写预算/事件——续提不是重新受理。崩溃续提时 created 以
-        # journal 为准，未做的 pause_lower 在这里补完。
         QuadStore(store, tname).init_root(uid, goal, {"root_goal": goal})
         _stage_intake_journal(store, tname, journal, "rooted")
         preempted = _finish_intake_preempt(
@@ -304,9 +287,6 @@ def _accept_quad_root(store: TopicStore, tname: str, cur, goal: str,
     _stage_intake_journal(store, tname, journal, "rooted")
     store.append_event(tname, {"event": "intake.cutover", "path": "quad_unit"})
     log(f"  ⬡ Quad-Step：{tname} 已建立根 Unit（INIT）")
-    # 人/外部同为 P0：新任务到达即把在跑的更低优先级 topic 标记为暂停
-    # （只标记不打断，让位发生在阶段边界；与外部入口同一份 store 实现）。
-    # journal 保证崩溃后重提能补完这一步，且不重复抢占。
     preempted = _finish_intake_preempt(
         store, tname, log, journal, created, cur.priority)
     return IntakeResult(topic=store.load(tname), created=created,
@@ -348,16 +328,9 @@ def _submit_container(store: TopicStore, goal: str, *, origin: str,
     from agent_stack.flow.engine_const import QUAD_ENGINE
     from agent_stack.store.quad import QuadStore
     tag = tag_for(origin, submitted_by=submitted_by, channel=channel, note=note)
-    # 撞名保护：显式 name 撞不同目标 → ValueError；自动 slug 撞不同目标
-    # （24 字截断等）→ 稳定后缀另开新 topic，不覆盖已有 goal。
-    # 调用方已持候选名提交锁，这里的 resolve/exists 判定不会被并发改写。
     tname = resolve_topic_name(store, goal, name)
     if force_new and store.exists(tname) \
             and store.load(tname).phase in _TERMINAL_PHASES:
-        # 带新 idempotency_key 重提终态同目标 = 新任务：另开带 key
-        # 后缀的 topic（同 key 崩溃重试靠 journal 里的 key 找回同一
-        # 个，不会每次重试都新开一个）。无 key 重提保持旧口径：
-        # 返回终态账本，不改写。
         tname = _force_new_topic_name(store, tname, idempotency_key)
     goal_sha = _goal_sha(goal)
     journal, resuming, created = _intake_journal_resume(
@@ -366,25 +339,15 @@ def _submit_container(store: TopicStore, goal: str, *, origin: str,
     existed = store.exists(tname)
     topic = store.create(tname, goal, tag) if created else store.load(tname)
     _stage_intake_journal(store, tname, journal, "created")
-    # 工作区必须在**提交时**就建出来（同经典路径的理由）。
     _ensure_intake_workspace(store, tname)
     if created and not existed:
-        # 只给真正新建的 topic 盖 received；崩溃续提时 topic 可能已被
-        # runner 推进，不能 set_phase 打回起点。
         topic = store.set_phase(tname, TopicPhase.RECEIVED.value)
     cur = store.load(tname)
     if cur.phase != TopicPhase.RECEIVED.value:
-        # 幂等续提：容器已在链上（重跑不打回起点，同经典路径口径）。运行中/
-        # 终态的账不改写：换目标或换验收要求请开新 Topic。
-        # 例外是崩溃续提（created 且 journal 未完成）：受理还没走完，
-        # 不能因为 runner 已推进就把 pause_lower 漏掉——补完再返回。
         log(f"  ⬡ D2 切换闸开：{tname} 已在容器链上（{cur.phase}），原样返回")
         return _intake_existing_result(
             store, tname, cur, created, resuming, journal, log)
     cur = _intake_apply_delivery(store, tname, cur, created, delivery, log)
-    # 任务书：把一句高级目标落成可验收的交付合同（目标/交付物/验收标准/
-    # 默认假设/质量 rubric/DoD）。确定性构建、幂等落盘；C1/C4/F1 与交付包
-    # 都从同一份合同对齐，避免同一目标在不同阶段被理解成不同的东西。
     from agent_stack.flow import task_brief as TB
     TB.ensure_brief(store, tname, goal=goal,
                     delivery=dict(cur.delivery or {}), log=log)
@@ -470,21 +433,7 @@ def submit(goal: str, *, origin: str, submitted_by: str = "",
     if not goal:
         raise ValueError("目标为空")
 
-    # ── 复杂度闸门已退役（2026-11-19 深度升级：全量三角）──────────
-    # 简单/复杂目标**一律走递归容器**：简单目标=单叶子容器（努力标度
-    # 由分解闸处理，一个叶子、少量调用），行为一致、全链审计。
-    # skip_complexity_gate 参数保留兼容旧调用方（CLI --force/自主线/桥），
-    # 不再影响路由。
 
-    # ── 入口路由（2026-11-19 旧系统退役）：复杂目标只有容器路径 ──────
-    # 经典/epic 管道与 golden 回放台已从工作树删除（Git 历史可查）。
-    # golden 回放台——它钉的 v6.24 轨迹属于被退役的旧系统，随系统退役；
-    # 新系统回归=tests/unit/ 单元套件）。闸关/配置违规/撞旧账 =
-    # fail-closed 诚实拒绝，**不再退回旧管道**。force（skip_complexity_
-    # gate）只跳过「简单目标」启发式，路由本身无条件——force 的简单
-    # 目标也走容器（单叶子完成，合法但浪费，行为一致优先）。
-    # 准入闸与外部 gateway 入口共用 limits.intake_admission 这一份（cutover
-    # 未开 / unit 配置违规 / max_depth 为负 / 引擎不是 quad → ValueError）。
     ul = intake_admission()
     candidate = name or slug(goal)
     key = str(idempotency_key or "").strip()
@@ -493,16 +442,11 @@ def submit(goal: str, *, origin: str, submitted_by: str = "",
         note=note, name=name, delivery=delivery)
 
     def _submit_locked(force_new: bool) -> IntakeResult:
-        # 候选名锁内重做全部判定：并发同目标/同名提交在此串行，
-        # 第二个进来时看到的是第一个落完的账，不会双建根 Unit。
         with _candidate_lock(store, candidate):
             cur = store.load(candidate) if store.exists(candidate) else None
-            # 磁盘水位闸只闸新受理：同目标续提/已受理推进不拦，
-            # 新 topic（含 slug 撞名另开、终态后新任务）先过水位。
             if cur is None or force_new \
                     or str(cur.goal or "").strip() != goal:
                 _disk_gate(store, candidate=candidate, origin=origin)
-            # 判别用 unit_id，**不是 unit_kind**（dataclass 默认值陷阱）。
             if cur is not None and not str(cur.unit_id or "").strip() \
                     and not force_new:
                 OBS.log_event(OBS.get_logger(__name__), "intake.rejected",
@@ -527,7 +471,6 @@ def submit(goal: str, *, origin: str, submitted_by: str = "",
             key=key, goal=goal, candidate=candidate,
             payload_sha=payload_sha, store=store,
             submit_locked=_submit_locked)
-    # 结构化受理事件（obslog）：goal 原文不进日志，只记 topic 与路由事实。
     OBS.log_event(OBS.get_logger(__name__), "intake.accepted",
                   topic=result.topic.name, created=result.created,
                   origin=str(origin), priority=result.priority,
@@ -537,8 +480,6 @@ def submit(goal: str, *, origin: str, submitted_by: str = "",
                  "created": str(result.created).lower()})
     return result
 
-    # 经典单-topic 创建路径已随旧系统退役（2026-11-19）：上面的路由
-    # 要么返回容器 IntakeResult，要么 fail-closed 抛错，不再有第三条路。
     raise RuntimeError("intake.submit 路由未覆盖的分支（fail-closed）")
 
 
@@ -547,7 +488,6 @@ def _slug(goal: str, limit: int = 24) -> str:
     return slug(goal, limit)
 
 
-# ── 抢占 ────────────────────────────────────────────────────
 
 
 def pause_lower(store: TopicStore, p0: Topic) -> list[str]:
@@ -558,14 +498,7 @@ def pause_lower(store: TopicStore, p0: Topic) -> list[str]:
     return store.pause_lower(p0.name, p0.priority)
 
 
-#: 连续冷却型自暂停周期的计数键：每进入一次暂停 +1（note_pause_cycle：容器
-#: 推进 unit:error、Quad 根预算/基建/步骤异常暂停、budget.tick 子预算暂停），
-#: 有实际进展清零（clear_pause_cycles）。resume_paused 按它把冷却指数拉长——
-#: 确定性卡死的阶段（例：终审会话槽被交接闸封死）不该每 15 分钟醒一次秒败
-#: 一次，空转的每一次都要起会话、过网关。
 PAUSE_CYCLES = "pause_cycles"
-#: 退避倍率封顶（1<<4 = 16×）：resume_cooldown_s=900s 档封顶 4h，
-#: 自愈通道保持常开，不设"永不恢复"的终点。
 PAUSE_BACKOFF_MAX_SHIFT = 4
 
 
@@ -580,11 +513,6 @@ def clear_pause_cycles(store: TopicStore, name: str) -> None:
     if int((t.rounds or {}).get(PAUSE_CYCLES, 0) or 0):
         store.set_round(name, PAUSE_CYCLES, 0)
 
-# resume.deferred 留痕节流（2026-11-22 实锤：冷却/让位中的 topic 每 tick
-# 一条，单日 4800+ 条）。同 (topic, by, why) 30 分钟最多一条；恢复成功时
-# 清键。sig=实质变化签名（cooldown 用 wait_s 5 分钟分桶）：退避跳档
-# （900→7200）是新信息，桶变即重记——test-audit-recovery 钉着这个语义。
-# 进程内状态：重启后可能多出一条留痕，无害。
 _DEFER_NOTED: dict[str, tuple[float, str]] = {}
 _DEFER_NOTE_INTERVAL_S = 1800
 
@@ -640,29 +568,19 @@ def resume_paused(store: TopicStore, *, cooldown_s: int = 0) -> list[str]:
     cands = store.list(phase=TopicPhase.PAUSED.value)
     cands.sort(key=lambda t: t.updated_at or "", reverse=True)
     now_dt = CLOCK.now()
-    # 只在需要判"抢占者还在不在"时读一次账本。
     open_names = {t.name for t in store.open_topics()} if cands else set()
     out: list[str] = []
     for t in cands:
         by = t.paused_by or ""
         if by == PausedBy.MANUAL.value:
-            # 人按下的暂停不会自己醒。见 `PausedBy.MANUAL` 的理由。
             continue
         if by == PausedBy.FAIR.value:
-            # 同档时间片让位：只看 peer 还在不在，不套 15 分钟冷却。
-            # 否则一个 30 分钟时间片会让每个 topic 多等 15 分钟，
-            # 轮转变成"每人跑半小时、睡半小时"。
             if has_waiting_peer(store, t):
                 _defer_note(store, t.name, by, "peer-open")
                 continue
         elif by in PausedBy.cooldown():
             if cooldown_s > 0:
                 at = parse_ts(t.paused_at)
-                # 读不出时间戳就当"刚刚才暂停"，不是当"早就冷却够了"：宁可在一个
-                # 坏字段上少恢复一次，也不要拿 1970 年的时钟把冷却整个跳过。
-                # 连续暂停周期（pause_cycles，1 起）每多一个冷却 ×2：第一次
-                # 暂停照常 base，连续卡死翻倍封顶 16×。有实际进展时计数清零
-                # （note_pause_cycle / clear_pause_cycles），节拍回到 base。
                 cycles = int((t.rounds or {}).get(PAUSE_CYCLES, 0) or 0)
                 eff = cooldown_s * (1 << min(max(cycles - 1, 0),
                                              PAUSE_BACKOFF_MAX_SHIFT))
@@ -673,8 +591,6 @@ def resume_paused(store: TopicStore, *, cooldown_s: int = 0) -> list[str]:
                                 sig=str(int(left) // 300), wait_s=int(left))
                     continue
         else:
-            # 抢占留痕：`by` 是抢占者 topic 的名字（`pause_lower` 写的），
-            # 或一个没记下名字时的 `flow:p0`。
             holder = by if by != PausedBy.P0.value else ""
             waiting = ((holder in open_names) if holder
                        else higher_priority_waiting(store, t.priority) is not None)
@@ -739,9 +655,6 @@ def should_yield(store: TopicStore, topic: Topic) -> Topic | None:
     return higher_priority_waiting(store, topic.priority)
 
 
-# ── 人处理完判死的 topic，把它放回队列 ───────────────────────
-#: 受控重开（quad-escalation-resolve / human_actions.recover）可回到的阶段。
-#: 终态不在其中：CLOSED 是交付完了，FAILED 是这次要重开的那个状态本身。
 RETRY_PHASES = {
     TopicPhase.TAGGED.value, TopicPhase.RECEIVED.value,
     TopicPhase.DISCOVERING.value, TopicPhase.PLANNING.value,

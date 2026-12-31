@@ -73,8 +73,6 @@ def assess(rows: list[dict], *, window: int = 8) -> dict:
                 "n": 0, "success_rate": None}
     outcomes = [str(r.get("outcome") or "") for r in recent]
     successes = sum(1 for o in outcomes if o in _SUCCESS_OUTCOMES)
-    # 只看「最近一次成功之后」仍活跃的失败：历史里同关三次失败后来已通过
-    # 不应继续被当成停滞；pass 行本身也不携带缺陷指纹。
     last_ok = _last_success_index(outcomes)
     fingerprints = _active_fingerprints(recent, outcomes, last_ok)
     repeated = [fp for fp, c in Counter(fingerprints).items() if c >= 3]

@@ -27,25 +27,16 @@ REPO = Path(__file__).resolve().parents[3]
 _SELF = REPO / "scripts" / "eval_paper.py"
 
 RANK_FILE = "model-rank.json"
-#: R5 统计方案钉死的参数：bootstrap 10k 重采样、seed 预注册（改 seed = 改协议）。
 BOOTSTRAP_N = 10000
 BOOTSTRAP_SEED = 20271117
 WILSON_Z = 1.96
-#: 配对置换检验（E2 扩展）：同一 10k 预算、同一预注册 seed；p 值只对主指标
-#: 报（R5：次指标不做 p 值声明，只报效应量）。
 PERMUTATION_N = 10000
-#: 两比例检验样本量近似的钉死口径（R5 样本量预估：α=0.05 双侧、power=0.8）。
-#: 改口径 = 改协议，须先改 PREREGISTRATION——函数会拒绝其他取值。
 POWER_ALPHA = 0.05
 POWER_TARGET = 0.8
 Z_ALPHA = 1.959964    # Φ⁻¹(1−α/2)，α=0.05 双侧
 Z_BETA = 0.841621     # Φ⁻¹(power)，power=0.8
-#: 缺陷捕获层级（R4 次指标）：按捕获阶段自早到晚排序（堆叠图自下而上）。
 CAPTURE_STAGES = ("root", "checking", "merged_verify")
-#: R2 变体矩阵的臂集合。Q1 是现役 Quad 臂（唯一可新跑）；R0 仅作显式
-#: 报错占位，S0/C0/R1 已退役只留历史数据（见模块 docstring）。
 ARMS = ("S0", "C0", "R1", "R0", "Q1", "S1")
-#: 终态相位集合（经典链与容器链同值；paused/quarantined 也算停住）。
 TERMINAL_PHASES = {"closed", "failed", "paused", "quarantined"}
 
 
@@ -59,8 +50,6 @@ def default_out() -> str:
     return str(_paths.life_dir() / "eval" / "paper" / "runs.jsonl")
 SUBMITTER = "eval-paper"
 
-# MAST 三类十四模式（Cemri et al. 2025, "Why Do Multi-Agent LLM Systems
-# Fail?", arXiv 2503.13601）。标注本体人工，本表只做格式与一致性检查。
 MAST_CATEGORIES = {
     "C1": "Specification and System Issues",
     "C2": "Inter-Agent Misalignment",
@@ -106,9 +95,6 @@ def wilson_ci(k: int, n: int, z: float = WILSON_Z) -> tuple[float, float]:
     p = k / n
     denom = 1.0 + z * z / n
     center = p + z * z / (2.0 * n)
-    # 标准 Wilson 记法：中心 = p̂ + z²/2n，半宽 = z·√(p̂(1−p̂)/n + z²/4n²)，
-    # 两者同除 (1 + z²/n)。注意只有第一项带 /n——曾把 z²/4n² 也除过 n，
-    # 0/5 的下界会跑出 0.12（正确恒为 0）。
     spread = z * math.sqrt(p * (1.0 - p) / n + z * z / (4.0 * n * n))
     return (max(0.0, (center - spread) / denom),
             min(1.0, (center + spread) / denom))
@@ -455,9 +441,6 @@ def exclude_candidates(rows: list[dict], tries: int = 3) -> list[str]:
     return sorted(flagged)
 
 
-# ── SVG 生成（stdlib-only；坐标计算与字符串渲染分离，可测纯函数）──
-# 确定性纪律：不含时间戳/随机元素——同输入逐字节同输出（report 产物可
-# 复现、可 diff，论文重绘走 summary.json 的机读数字）。
 
 _SVG_NS = "http://www.w3.org/2000/svg"
 _SVG_COLORS = {"root": "#2a9d8f", "checking": "#e9c46a",

@@ -449,14 +449,6 @@ def export_topic(topic_dir, *, topic: str = "",
     return pipe.flush()
 
 
-# ── 生产发送点：Topic 关闭/交付收口时可选导出 ────────────────────────
-# 接线：flow.delivery_dispatch 的 topic-closed hook 注册表（flow 不能
-# import apps，组合根 scripts/flow.py 与 scripts/agent-dashboard.py
-# 在 endpoint 配置时调 register_export_hook——console 关单与 CLI
-# 收口同走 finalize_topic，哪个进程关单哪个进程须已注册）。
-# endpoint 未配置 → 不注册、不发送、行为不变。
-# 重复收口（幂等 finalize / 对账重试）靠 topic 目录 marker 去重：
-# 同一终态键只成功导出一次；failed/degraded 不写 marker，下次收口重试。
 EXPORT_MARKER = "otel-exported.json"
 
 
@@ -616,8 +608,6 @@ def export_topic_on_close(store, topic: str, *,
 
     trace_ok = result.status == "sent" or (
         pipe.enabled and previous.get("status") == "sent")
-    # 任一面成功/明确空队列就写 marker 记各面状态：成功面去重，
-    # 失败面下次重试。
     if (result.status == "sent"
             or metrics_status in ("sent", "skipped")
             or logs_status in ("sent", "skipped")):

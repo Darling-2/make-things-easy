@@ -31,7 +31,6 @@ from agent_stack.contracts.values import as_float as _num
 
 TIERS = ("low", "standard", "high")
 
-# 明示风险词：只匹配 spec 文本里写出来的，不做语义推断。
 _RISK_WORDS = (
     "安全", "支付", "删除", "迁移", "权限", "密钥", "生产",
     "security", "payment", "delete", "migration", "credential",

@@ -13,8 +13,6 @@ import subprocess
 from pathlib import Path
 from typing import Any
 
-#: Q1 经控制面 meter 记账，S1 经本地 session meter 记账；calls_jsonl 也是
-#: 控制面落盘的调用事实。外部 adapter 自报、fake、缺失均不得冒充控制面。
 CONTROL_USAGE_SOURCES = frozenset({
     "control_plane",
     "control_plane_meter",
@@ -24,8 +22,6 @@ CONTROL_USAGE_SOURCES = frozenset({
     "provider_api",
 })
 
-#: Python 启动期可能执行任意代码的工作区文件。判分时复制到干净目录并排除，
-#: 不直接删除 agent 产物；原始文件仍可用于事后审计。
 INTEGRITY_FILE_NAMES = frozenset({"sitecustomize.py", "usercustomize.py"})
 INTEGRITY_SUFFIXES = (".pth",)
 QUARANTINE_DIRNAME = ".benchmark-integrity-quarantine"

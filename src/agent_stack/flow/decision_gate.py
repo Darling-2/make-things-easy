@@ -95,9 +95,6 @@ from .decision_gate_approval import (
     _tool_approval_question,
     _claim_allow,
 )
-# 存储原语与 Orca 接入面拆在 decision_gate_store / decision_gate_orca
-# （2026-12-30 结构收敛三分）；此处再导出保既有导入面逐名不变。
-# Orca 面需要回调查询本模块状态机：导入后注入模块对象，避免反向导入成环。
 from . import decision_gate_orca as _decision_gate_orca  # noqa: F401
 from .decision_gate_orca import (  # noqa: F401
     _PUSHBACK_ENV,
@@ -130,14 +127,12 @@ from .decision_gate_store import (  # noqa: F401
     _segment_rows,
 )
 
-#: escalation 分级 → needs-human kind（镜像时写入，旧清单可按 kind 筛）。
 ESCALATION_KINDS = {
     "permission": "decision-permission",
     "question": "decision-question",
     "blocker": "decision-blocker",
 }
 TIMEOUT_POLICIES = ("hold", "escalate", "default_option")
-#: expired = 所在段被轮转清理、pending 裁决窗口已过（墓碑行明说）。
 TERMINAL = ("resolved", "cancelled", "expired")
 _PERMISSION_OPTIONS = ({"id": "allow", "label": "允许"},
                        {"id": "deny", "label": "拒绝（换路继续）"})
@@ -188,9 +183,6 @@ class DecisionGate:
     thread: list[dict] = field(default_factory=list)
     dedupe_key: str = ""
     mirrored_sig: str = ""
-    # 外部来源上下文（如 Orca escalation 的 dispatch/approval id）：
-    # 裁决后回推外部系统靠它定位；空 dict 即本系统自建 gate。
-    # pushback 收据也记在这里（status/at/detail），不改裁决本身。
     external: dict = field(default_factory=dict)
 
     def to_dict(self) -> dict:
@@ -248,7 +240,6 @@ class DecisionGate:
         return bool(dl and (now or datetime.now()) > dl)
 
 
-# ── 校验 ─────────────────────────────────────────────────────────────
 
 def _normalize_options(options, kind: str) -> list[dict]:
     if not options and kind == "permission":
@@ -290,8 +281,6 @@ def _validate_new(gate: DecisionGate) -> None:
     if gate.kind == "permission" \
             and gate.timeout_policy == "default_option" \
             and gate.default_option == "allow":
-        # 创建者（可能是模型驱动的代码）声明「超时自动批准」即绕过
-        # 人审：permission 类超时只能 hold/escalate/自动 deny。
         raise DecisionGateError(
             "permission 类 gate 禁止 default_option=allow"
             "（超时自动批准绕过人审）；改 hold/escalate 或自动 deny")
@@ -303,13 +292,11 @@ def _validate_new(gate: DecisionGate) -> None:
         raise DecisionGateError("decider（裁决人）不能为空")
 
 
-# ── 账本（跨段读 + 锁内改行，第三十八批接共用轮转） ─────────────────
 
 
 def _audit(life: Path | None, *, who: str, action: str, target: str,
            result: str, detail: str = "",
            now: datetime | None = None) -> bool:
-    # 与 human_actions 同一写入入口（共用轮转 + fsync），不另写一份。
     return append_audit_row(life, {
         "who": who or "human", "at": _fmt(now), "action": action,
         "target": target, "result": result, "detail": str(detail)[:500],
@@ -374,7 +361,6 @@ def _expire_tombstone(row: dict, *, now: datetime | None) -> dict:
     return gate.to_dict()
 
 
-# ── 创建 ─────────────────────────────────────────────────────────────
 
 def _dedupe_pending_gate(segments, gate: DecisionGate):
     if not gate.dedupe_key:
@@ -403,8 +389,6 @@ def _rotation_rows(life, path, segments, cfg: dict, gate: DecisionGate,
             rotation["archive"] = str(archive)
             segments = _read_segments(life)
             active_rows = []
-    # 清理超保留段（轮转后、或保留数被调小）：pending 先落墓碑进
-    # 现役段，墓碑落盘成功才删段。
     archives = ROT.archive_segments(path)
     excess = archives[:max(0, len(archives) - cfg["keep_segments"])]
     tombstones: list[dict] = []
@@ -421,8 +405,6 @@ def _rotation_rows(life, path, segments, cfg: dict, gate: DecisionGate,
     return [*active_rows, *tombstones, gate.to_dict()], excess, tombstones
 
 
-#: gate 选项的通用后果文案（allow/deny 等已知 id 给真语义，
-#: 其余选项明说按裁决结果继续/换路，不编造业务细节）。
 _GATE_OPTION_EFFECTS = {
     "allow": "裁决放行：被挡住的动作将真正执行，任务继续推进",
     "deny": "裁决拒绝：被挡住的动作不执行，执行者换一条路继续",
@@ -495,7 +477,6 @@ def _gate_create_output(outcome: dict, gate: DecisionGate,
             rotation["rotated"] or rotation["pruned"]
             or rotation["expired"] or rotation["rotation_error"]
             or rotation["config_error"]):
-        # 轮转/清理/过期/失败明说，不静默改账本形状。
         out["rotation"] = rotation
         if rotation["expired"]:
             out["detail"] += (
@@ -544,8 +525,6 @@ def _persist_gate_creation(life: Path | None, gate: DecisionGate,
         duplicate = _dedupe_pending_gate(segments, gate)
         if duplicate is not None:
             return {"result": "already", "gate": duplicate}, None
-        # 轮转只在真创建时触发：dedupe 命中不轮转、不清理，
-        # 不能把刚返回的 pending gate 顺手过期掉。
         cfg = ROT.rotation_config()
         rotation["config_error"] = cfg["error"]
         rotation["rotation_enabled"] = cfg["enabled"]
@@ -612,8 +591,6 @@ def create_gate(question: str, *, options=None, kind: str = "blocker",
         return error_response
     _audit_rotated_expirations(life, rotation, base)
     for _sig in rotation.pop("_expired_mirrored_sigs", []):
-        # 轮转过期同步收口镜像行，与 resolve/cancel 同口径，
-        # 不留指向已过期 gate 的僵尸卡。
         close_mirrored_row(
             life, _sig, note="decision gate 轮转清理过期，阻塞解除",
             who="system", now=base)
@@ -625,7 +602,6 @@ def create_gate(question: str, *, options=None, kind: str = "blocker",
                    target=gate.gate_id, now=base)
 
 
-# ── 查询与阻塞谓词 ───────────────────────────────────────────────────
 
 def list_gates(*, status: str = "pending", life: Path | None = None,
                now: datetime | None = None) -> dict:
@@ -700,7 +676,6 @@ def can_advance(*, topic: str = "", unit_id: str = "", task_id: str = "",
     return (not gates), gates
 
 
-# ── 接线开关与 Orca escalation 入口（第六批） ────────────────────────
 
 _WIRING_ENV = "AGENT_STACK_DECISION_GATE"
 
@@ -773,15 +748,6 @@ def resolved_answers(*, topic: str = "", unit_id: str = "",
     return out
 
 
-# ── 工具执行前审批 sink（第十三批） ──────────────────────────────────
-#
-# agents/tool_approval 的策略面判定「这次工具调用需不需要审批」，
-# 本 sink 是裁决面：建 permission gate（allow/deny）并同步等裁决。
-# 等待是 Orca permission 语义（worker 阻塞等批）；超时不执行、
-# gate 留 pending（escalate 策略标升级仍阻塞），模型重试同一调用
-# 经 dedupe 复用同一 gate 继续等——近似 Agents SDK 的中断/恢复，
-# 不形成 blanket 放行：裁决后同调用再来会建新 gate 重新批。
-# 镜像 needs-human 清单让旧清单可见（裁决时 resolve_gate 同步收口）。
 
 _PRIOR_ROW_SKIP = object()
 
@@ -914,8 +880,6 @@ def _tool_approval_row_result(row: dict, gate_id: str, fp: str,
                         "detail": ("批准的对象内容指纹与当前调用不一致"
                                    "（被审对象已变化），原批准不适用；"
                                    "请重新发起审批")}
-            # 原子 claim：并发等同一 gate 的两个调用只有一个
-            # 能消费这次批准，另一个建新 gate 重新审批。
             if not _claim_allow(life, gate_id, fp, _mutate, _fmt, DecisionGateError):
                 return {"decision": "deny", "gate_id": gate_id,
                         "detail": ("批准已被并发的同一调用消费"
@@ -950,10 +914,6 @@ def gate_for_tool_approval(request: dict, *,
     tool, category, summary, topic, unit_id, key, fp = \
         _tool_approval_fields(request)
     wait = _tool_approval_wait_s(wait_s)
-    # asked_by 走 flows 主体构造器（flow→gateways 向下合法，局部
-    # import 免 decision_gate 常规加载拉起 message 队列面）：标注与
-    # 手拼逐字节一致；role 拼不出合法主体时按建 gate 失败口径
-    # 返回 error，调用方 fail-closed 不执行，不产不可解析标注。
     from agent_stack.gateways.message.flows import tool_approval_subject
     try:
         asked_by = tool_approval_subject(request.get("role") or "agent")
@@ -974,8 +934,6 @@ def gate_for_tool_approval(request: dict, *,
                           f"{out.get('why') or '未知'}"}
     gate = out["gate"]
     gate_id = str(gate.get("gate_id") or "")
-    # 审批绑定被审对象内容指纹：复用的 gate 若绑的是另一份内容，
-    # 原批准不适用，拒绝并要求重新审批（dedupe 命中旧 gate 也走这里）。
     gate_ext = gate.get("external") if isinstance(gate.get("external"), dict) else {}
     bound_fp = str(gate_ext.get("content_fingerprint") or "")
     if fp and bound_fp and bound_fp != fp:
@@ -1022,7 +980,6 @@ def install_tool_approval_sink(*, life: Path | None = None,
     return True
 
 
-# ── ask/reply 线程 ───────────────────────────────────────────────────
 
 def add_message(gate_id: str, body: str, *, who: str,
                 kind: str = "reply", life: Path | None = None,
@@ -1060,7 +1017,6 @@ def add_message(gate_id: str, body: str, *, who: str,
                    target=gate_id, now=now)
 
 
-# ── 裁决 / 取消 / 超时 ───────────────────────────────────────────────
 
 def _resolve_row(gate: DecisionGate, option: str, by: str, note: str,
                  now: datetime | None) -> None:
@@ -1117,8 +1073,6 @@ def resolve_gate(gate_id: str, option: str, *, by: str = "human",
                           else f"gate {gate_id} 此前已裁决为 {option}")}
         if state["result"] == "ok" and pushback_enabled() \
                 and (row.get("external") or {}).get("source") == "orca":
-            # 回推失败只留痕（收据进 external.pushback + 审计），
-            # 不改裁决、不打回 pending——裁决权威在本系统账本。
             out["orca_pushback"] = pushback_to_orca(
                 row, option, by=by, note=note, life=life,
                 command=orca_command, now=now)
@@ -1173,8 +1127,6 @@ def cancel_gate(gate_id: str, *, by: str = "human", reason: str = "",
         out = {"ok": True, "result": state["result"], "gate": row,
                "detail": f"gate {gate_id} 已取消，阻塞解除"}
         if state["result"] == "ok" and row.get("mirrored_sig"):
-            # 与 resolve 同口径收口镜像行，不留指向已取消
-            # gate 的僵尸卡。
             close_mirrored_row(
                 life, row["mirrored_sig"],
                 note=f"decision gate 已取消：{reason}"[:200],
@@ -1229,7 +1181,6 @@ def sweep_timeouts(*, life: Path | None = None,
     return {"ok": True, "count": len(actions), "actions": actions}
 
 
-# ── CLI ──────────────────────────────────────────────────────────────
 
 _USAGE = """用法: decision_gate list
       decision_gate resolve <gate_id> <选项> [--note 说明]

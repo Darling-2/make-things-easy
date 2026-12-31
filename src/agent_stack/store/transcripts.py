@@ -33,7 +33,6 @@ from agent_stack.ports import obslog as OBSLOG
 MAX_TEXT = 64 * 1024
 MAX_CAPTURE_BYTES = 32 * 1024 * 1024
 MAX_CAPTURE_FILES = 100
-#: 记录类型标记（第九批 serde 逐面迁移）：每行转录带
 #: ``_record_type``，旧行无标记兼容读但同样过校验。转录是审计
 #: 旁路、永不抛：坏行（坏 JSON/类型漂移）跳过但计数进
 #: corrupt_count，不静默当没发生，也不砖掉整槽其余轮次。

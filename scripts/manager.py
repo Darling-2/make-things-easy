@@ -50,10 +50,8 @@ from agent_stack.runtime.sandbox import secret_partition_paths  # noqa: E402
 from agent_stack.runtime.sandbox import wrap_overlay_session  # noqa: E402
 
 
-# v2「全局影响复核」岗位的提示词，**冻结副本**（2026-11-04 从 roles/manager.md
-# 原文迁入）。roles/manager.md 现在是 v4 体检岗位（agents/manager.py 用）的
-# 提示词——两个岗位不同、话术不同，不再互相读取。legacy 引擎仍在这里跑
-# 复核会话，所以这份副本必须跟着 v2 的预期行为走，不跟 md 漂移。
+# v2「全局影响复核」岗位的提示词，**冻结副本**。roles/manager.md 现在是 v4 体检岗位（agents/manager.py
+# 用）的提示词——两个岗位不同、话术不同，不再互相读取。legacy 引擎仍在这里跑复核会话，所以这份副本必须跟着 v2 的预期行为走，不跟 md 漂移。
 MANAGER_REVIEW_SYS = """你是"全局影响复核者"。
 
 > 你不是执行者，也不是"再跑一遍检查者"。
@@ -387,7 +385,6 @@ def snapshot() -> dict:
     }
 
 
-# ── 审查会话 ────────────────────────────────────────────────────
 
 
 def _ensure_profile() -> Path:
@@ -720,7 +717,6 @@ def review_proposal(aid: str, proposal: dict, verdict: dict, *,
                   log_fn=log_fn)
 
 
-# ── CLI ─────────────────────────────────────────────────────────
 def diff_text(wd: Path, paths: list[str], limit: int = 8000) -> str:
     """真实改动：已跟踪文件给 `git diff`，未跟踪的新文件给内容。
 

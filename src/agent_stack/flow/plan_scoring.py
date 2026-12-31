@@ -128,7 +128,6 @@ def _estimate_fit(children: list[dict], envelope_remaining) -> tuple:
         cap = float(envelope_remaining)
     completeness = declared / len(children) if children else 0.0
     if cap is None or cap <= 0 or total <= 0:
-        # 无从判断拟合：中性分乘完整度，缺估计本身就是信息缺口。
         return 0.5 * completeness, total, completeness
     ratio = total / cap
     fit = 1.0 if ratio <= 1.0 else max(0.0, 1.0 - (ratio - 1.0))
@@ -141,8 +140,6 @@ def _evidence_coverage(decision: dict, children: list) -> float:
     if isinstance(ledger, dict) and ledger.get("children"):
         return float(ledger.get("coverage") or 0.0)
     if children:
-        # 未经账本标注的候选（如第二候选原始形）：按显式引用率计，
-        # 推断映射此时不存在，不给半权重。
         return sum(1 for c in children if c.get("evidence_refs")) / len(children)
     return 0.0
 
@@ -170,8 +167,6 @@ def score_candidate(decision: dict, grounded_signals: dict | None = None,
     """
     decision = decision if isinstance(decision, dict) else {}
     children = _children(decision)
-    # 候选必须按当前契约校验：缺 schema 时补上强制走 tree_problems，
-    # 不让旧形状绕过硬闸拿分。
     probe = dict(decision)
     if children:
         probe.setdefault("schema", TREE_SCHEMA)
@@ -191,8 +186,6 @@ def score_candidate(decision: dict, grounded_signals: dict | None = None,
     uncovered_req = PC.requirement_uncovered(reqs, tasks)
     coverage = 1.0
     if uncovered_goal or uncovered_req:
-        # 未覆盖项越多分越低；分母用未覆盖+已覆盖下界估计，
-        # 只做候选间相对比较，不冒充绝对覆盖率。
         coverage = 1.0 / (1.0 + len(uncovered_goal) + len(uncovered_req))
     overlap = _overlap_rate(children)
     path = _critical_path(children)
@@ -202,7 +195,6 @@ def score_candidate(decision: dict, grounded_signals: dict | None = None,
 
     evidence_cov = _evidence_coverage(decision, children)
     dimensions = {
-        # net 典型区间约 [-0.6, 0.6]，线性压到 0..1 只为加权。
         "economics": max(0.0, min(1.0, (econ.net_value + 0.6) / 1.2)),
         "coverage": coverage,
         "write_disjoint": 1.0 - overlap,

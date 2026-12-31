@@ -217,6 +217,39 @@ macOS 菜单栏托盘数字与「需要你决定」列表、新的待决定事�
   Quad 主题的真实 agent 账本通常为空（执行记录在单元树/会话里），此时会显示
   阶段分布流水线与空状态说明，不会伪造节点。
 
+### 视觉优先的信息组织
+
+界面以卡片、图标、进度条、门禁轨、步骤卡与数据指标承载信息，单个区域内不铺大段纯文字：
+`renderer/components/visual-blocks.js` 提供与业务无关的 `metricStrip / progressRail / gateRail /
+visualGoal / specGrid / eventRail / digestBanner / messageDistribution`，长原文一律折进按需展开的
+`<details>`（默认不占可见面积）。任务目标、单元契约、门禁结论、会话转录与交付文件预览均已接入；
+`smoke.mjs` 的 `assertVisualDensity` 对关键区域做可见长文本与视觉块密度断言。
+
+### 层级小窗口（通用交互模式）
+
+不做整页跳转，也不把全部内容一次铺开：`renderer/components/layered-window.js` 提供与业务无关的
+**嵌套局部窗口**引擎——每一层都作为有界小窗口嵌在父层内容区里（DOM 嵌套 == 层级关系），
+只有最顶层可交互（祖先层保留为可见上下文并置为 `inert`），逐层面包屑可回退任一层，
+`Esc` / `⌘[` / 返回按钮退一层，关闭按钮关本层及后代并把焦点归还触发元素。
+
+复用方式：`new LayeredWindowHost(el)` 后，用 `createChain(host, { levels })` 声明任意场景的层级链
+（每层只需 `{ kind, title, subtitle, badge, render }`），导航、面包屑、焦点、键盘与生命周期全部复用。
+当前已接入三条链：
+
+- **任务**：`主题 → 单元 → 具体会话`（任务详情的「层级展开」、单元树检查器的「进入单元小窗口」与本单元会话卡片；顶层不再有平铺「会话」页签；支持 `{ topic, unit, session }` 深链参数，通知/托盘可直达失败单元或会话）。
+- **交付物**：`交付包 → 文件清单 → 文件内容`（「层级展开」按钮；文件读取按所属交付包定位，不受列表当前选中项影响）。
+- **项目抽屉**：`详情对象 → 会话列表 → 会话详情`（单元/节点/边抽屉的「会话」页改为卡片底层 + 嵌套转录层，与全局交互一致）。
+
+层级路径同时同步到标题栏面包屑（`主题 › 单元 › 会话`），每段可点击整体回退；切视图自动清空。
+引擎边界均已处理：层级深度上限、重复打开、未知层级类型给出 Toast 提示；层内容渲染失败显示
+可重试错误块；`refresh()` 保留各层滚动位置；关闭时焦点归还触发元素或父层。
+单元树画布在画布真正入 DOM 后立即挂载（纯 rAF 在窗口被遮挡时会被节流导致空白）。
+
+其他可用性补全：⌘K 命令面板支持子序列模糊匹配、最近使用置顶、输入 `?` 直接进入快捷键速查；
+项目抽屉左缘可拖拽调宽（340–680px，持久化到 `settings.drawerWidth`）；诊断页资源指标卡化、
+修复建议 chip 化、领域分组渐进披露（错误/警告默认展开、通过/未知默认折叠且按组记忆）；
+标题栏轮询重绘后原位归还按钮焦点；弹窗触发元素已卸载时把焦点交还主视图容器。
+
 ## 写动作与安全边界
 
 桌面端**不发明第二条控制路径**，写动作全部走既有控制面：
@@ -281,7 +314,9 @@ desktop/
 │   │   ├── unit-tree.js       Quad Unit 树图表（布局/连线/缩放/折叠）+ 阶段分布流水线
 │   │   ├── topology-graph.js  真实 agent 拓扑 SVG（流水线布局/检查者折叠/边与抽屉）
 │   │   ├── session-card.js    agent 卡片（标题/状态药丸/摘要/meta/详情折叠/筛选排序）
-│   │   └── transcript.js      会话转录气泡（任务详情与项目抽屉共用）
+│   │   ├── transcript.js      会话转录气泡（任务详情与项目抽屉共用）
+│   │   ├── layered-window.js  通用「层级小窗口」引擎（嵌套局部展开/单焦点/面包屑/回退关闭）
+│   │   └── visual-blocks.js   视觉优先信息块（指标卡/进度轨/门禁轨/步骤卡/契约格/事件点阵/文档摘要）
 │   └── views/           cockpit / projects / topics / deliveries / agents / live / diagnostics / settings
 ├── scripts/
 │   ├── make-icons.mjs   纯 Node 生成应用图标与托盘模板（SDF + PNG 编码）
@@ -313,7 +348,7 @@ SMOKE_APP_BIN="$PWD/dist/Make Things Easy-darwin-arm64/Make Things Easy.app/Cont
 交付与文件预览 / 时间线）→ 交付物 + 文件预览 + 外部回执 → 执行者 → 实时消息拓扑 →
 诊断 → 设置 → 新建任务弹窗 → 命令面板 → **真实拓扑图组件合成数据回归**
 （16 个节点/检查者折叠/边标签）→ 深色与浅色主题；截图落在 `desktop/.smoke/`
-（已忽略）。它断言页面无 `Runtime.exceptionThrown` / `console.error` / `Log error`，
+（已忽略）；另覆盖「任务 → 单元 → 会话」与「交付包 → 文件清单 → 文件内容」两条层级小窗口链的嵌套、单焦点、返回与关闭断言。它断言页面无 `Runtime.exceptionThrown` / `console.error` / `Log error`，
 合成拓扑图的节点/边/折叠检查者数量正确，并断言 agent 卡片：项目抽屉 `.as-head`
 存在、任务会话页 `.as-card` 卡片与「已完成/已开始」药丸、`.as-head-title` 存在且不
 再露出裸 `.session-key`、超长 prompt 有 `.msg-toggle` 折叠按钮。

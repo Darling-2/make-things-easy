@@ -96,8 +96,6 @@ def _schedule_decision(cfg, now, last, last_runs):
             return slot, "未到期"
         return slot, None
     if cfg.cron.strip():
-        # cron 型：时隙 = 最近触发时刻（本地时间），幂等
-        # 与间隔型同口径。表达式非法抛 CronError 进 errors 明说，不跳过装没事。
         cron = CRON.parse(cfg.cron)
         due = CRON.due_slot(cron, now, last_run=last)
         if due is None:
@@ -176,7 +174,6 @@ def pump_once(*, now: datetime | None = None,
                               last_runs=last_runs, summary=summary):
                 dirty = True
         except Exception as exc:  # noqa: BLE001
-            # 单源失败不连坐其余源，但必须进汇总明说，不静默吞。
             summary["errors"].append(
                 {"trigger": cfg.name,
                  "error": f"{type(exc).__name__}: {exc}"})

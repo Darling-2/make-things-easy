@@ -41,8 +41,6 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))   # notify.py 同目录
 from agent_stack.apps import console as CONSOLE      # noqa: E402
 import notify                                        # noqa: E402
 
-#: 测试隔离口径：AGENT_STACK_HOME 挪走"本地备份"落点，AGENT_STACK_OFFSITE_LOG
-#: 挪走异地日志（真路径在 ~/.hermes 下，测试环境没有也不该有）。
 HOME = Path(os.environ.get("AGENT_STACK_HOME") or Path.home())
 OFFSITE_LOG = Path(os.environ.get(
     "AGENT_STACK_OFFSITE_LOG") or (Path.home() / ".hermes" / "memory"
@@ -62,7 +60,6 @@ def _expected_units() -> list[str]:
 
 
 def _gather_services(d: dict) -> None:
-    # ① 服务（来源：systemctl --user，同控制台）
     try:
         res = CONSOLE.units(refresh=True)
         if not res.get("available"):
@@ -73,7 +70,6 @@ def _gather_services(d: dict) -> None:
               for u in items}
         d["down"] = [n for n in expected if not up.get(n, False)]
         d["up_n"] = len(expected) - len(d["down"])
-        # 分母是"期待在岗数"，不是 systemd 里全部单元——桌面服务不算在逃
         d["total_n"] = len(expected)
     except Exception as exc:  # noqa: swallow（systemd 问不到：写说明不编数）
         d["down"] = None
@@ -81,7 +77,6 @@ def _gather_services(d: dict) -> None:
 
 
 def _gather_topics(d: dict) -> None:
-    # ② 任务（来源：topics 账本）
     try:
         counts: dict[str, int] = {}
         for t in CONSOLE.topics():
@@ -105,7 +100,6 @@ def _gather_topics(d: dict) -> None:
 
 
 def _gather_device(d: dict) -> None:
-    # ③ 设备（来源：平台资源遥测、shutil，同控制台 _device）
     try:
         dev = CONSOLE._device()
         if dev.get("mem_avail_mb") is not None:
@@ -123,11 +117,6 @@ def _gather_device(d: dict) -> None:
 
 
 def _backup_age_h(path: Path) -> float:
-    # 年龄从**目录名**解析（YYYYMMDD-HHMMSS 就是备份时刻）——
-    # 目录 mtime 会被目录内任何文件的一瞬创建/删除重置（实测：
-    # 对 state.db 跑一次只读 integrity_check 都会留下一瞬
-    # journal，目录 mtime 变成「现在」，备份年龄变 0.0h——
-    # 死人开关当场瞎掉）。
     import re as _re
     m = _re.match(r"(\d{8})-(\d{6})$", path.name)
     if m:
@@ -138,7 +127,6 @@ def _backup_age_h(path: Path) -> float:
 
 
 def _gather_backup(d: dict) -> None:
-    # ④ 备份新鲜度（来源：~/backups/auto/，同 backup.py 落点）
     try:
         base = HOME.joinpath("backups", "auto")
         subs = sorted((p for p in base.iterdir() if p.is_dir()),
@@ -153,11 +141,6 @@ def _gather_backup(d: dict) -> None:
 
 
 def _offsite_conclusion(text: str) -> str:
-    # 摘要要的是**结论行**（Archive created / FATAL），tar 转发与
-    # 脚本中间行（socket ignored / Backing up / Creating archive）
-    # 整类剔除。找不到结论行就明说——拿絮叨行充数等于把"异地
-    # 备份没跑完"这个最高级别信号藏起来（实测 2026-11-09 起日志
-    # 只剩中间行：脚本没跑到结论）。
     rows = [x.strip() for x in text.splitlines()
             if x.strip() and "tar:" not in x
             and "Backing up" not in x and "Creating archive" not in x]
@@ -169,7 +152,6 @@ def _offsite_conclusion(text: str) -> str:
 
 
 def _gather_offsite(d: dict) -> None:
-    # ⑤ 异地备份最近一次结果（来源：offsite-backup.log 末行；它由 02:30 cron 写）
     try:
         if OFFSITE_LOG.is_file():
             d["offsite"] = _offsite_conclusion(
@@ -195,7 +177,6 @@ def _gather() -> dict:
     return d
 
 
-#: 账本里的相位是小写（TopicPhase 值），这里只挑"值得出现在日报里"的。
 _INTERESTING = ("running", "planning", "dispatched", "assembling", "merging",
                 "final_review", "blocked", "stalled", "failed", "paused",
                 "received", "discovering")

@@ -69,10 +69,8 @@ REVIEW_TOOLSETS = "file,web,search"
 # 在同一份副本里重放校验。
 REVIEW_EXEC_TOOLSETS = "terminal,file,web,search,code_execution"
 
-# 深度下限（V5 设计值，非实测；会话中位 2 次工具调用 / 524 输出 token 的
-# 直接对策）。低于下限的评审判 shallow_review——不合格的是评审者，重派
-# 而不是放行。放 checker 模块常量而不是面板旋钮：它们是"评审算不算数"
-# 的定义的一部分，改动应走测试而不是滑块。
+# 低于下限的评审判 shallow_review——不合格的是评审者，重派而不是放行。放 checker 模块常量而不是面板旋钮：
+# 它们是"评审算不算数"的定义的一部分，改动应走测试而不是滑块。
 REVIEW_DEPTH = {"min_tool_calls": 12, "min_exec": 1, "min_output_tokens": 1500}
 
 # 角色 → 提示词文件（相对仓库根）。
@@ -106,9 +104,7 @@ LIFE_ROLES = {"propose", "audit", "explore", "implement"}
 MANAGER_ROLES = {"manager"}
 ALL_ROLES = PIPELINE_ROLES | LIFE_ROLES | MANAGER_ROLES | SERVICE_ROLES
 
-# 环境变量覆盖沿用旧语义：运维可以现场调，不用改代码。
-# **在调用时读**，不是 import 时读——测试要能改完环境变量立刻生效，
-# 而模块级常量会让"改了 env 却没变"看起来像 bug。
+# **在调用时读**，不是 import 时读——测试要能改完环境变量立刻生效，而模块级常量会让"改了 env 却没变"看起来像 bug。
 ENV_OVERRIDE = "AGENT_STACK_TOOLSETS"
 
 

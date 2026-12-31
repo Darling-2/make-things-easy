@@ -25,7 +25,6 @@ from agent_stack.core import workspace_paths as WP
 from agent_stack.flow.unit_tasks import (plan_parallelism,
                                          MIN_VERIFY_TIMEOUT, MAX_VERIFY_TIMEOUT)
 
-#: 新生成计划的 schema 标记。旧版本落盘的 plan/decision 没有这个标记，
 #: 仍按旧契约调度（兼容运行中的 Topic）；新生成的必须满足本模块。
 TREE_SCHEMA = "decomposition_v2"
 MICRO_SCHEMA = "micro_plan_v2"

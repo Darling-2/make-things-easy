@@ -142,7 +142,6 @@ def _run_streaming(argv: list[str], log_path: Path, *, cwd=None) -> int:
         return proc.wait()
 
 
-# ── (a) equal-budget pilot k=1 smoke ─────────────────────────────
 
 def _pilot_validate(args, task_path: Path) -> tuple[dict, list, list[str]]:
     """pilot 前置校验；返回 (payload, tasks, missing)。missing 非空即拒绝。"""
@@ -237,8 +236,6 @@ def cmd_pilot(args) -> int:
         return _finish(args, "pilot", EXIT_MISSING, missing=missing)
 
     ev = _evidence_dir(args, "pilot")
-    # smoke 只取前 N 题写独立子集：不进正式 pilot 账本，
-    # 题数 <10 时 capability_claim 按既有口径恒不成立（预期内）。
     subset = dict(payload)
     subset["tasks"] = tasks[:args.tasks]
     subset["note"] = (str(payload.get("note") or "")
@@ -301,7 +298,6 @@ def cmd_pilot(args) -> int:
                    checks=checks, notes=notes, artifacts=artifacts)
 
 
-# ── (b) Orca 真派 agent 无害任务 ─────────────────────────────────
 
 def _orca_validate(args) -> dict:
     """Orca 前置校验：二进制 / agent|terminal / 终端身份 / cwd。
@@ -402,7 +398,6 @@ def cmd_orca(args) -> int:
                    checks=checks, notes=notes, artifacts=artifacts)
 
 
-# ── (c) magpie 真账号 429 消化 ───────────────────────────────────
 
 def _safe_failure_verdict(module, text: str, session: str) -> dict:
     """failure_verdict 抛错时如实报 unknown+error，不冒充判读。"""
@@ -548,7 +543,6 @@ def cmd_magpie(args) -> int:
         return _finish(args, "magpie", EXIT_MISSING, checks=checks,
                        missing=missing)
 
-    # 一条真请求：极小补全 + 独立 session（route 证据按 session 取）。
     run_id = time.strftime("%Y%m%d-%H%M%S") + f"-{os.getpid()}"
     session = M.session_id("live-proof", "magpie-429", run_id)
     try:
@@ -596,7 +590,6 @@ def cmd_magpie(args) -> int:
                    artifacts=artifacts)
 
 
-# ── (d) overlay bwrap ≥0.10 三断言 ───────────────────────────────
 
 _OVERLAY_INNER = """
 import json, sys

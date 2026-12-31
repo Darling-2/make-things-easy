@@ -86,7 +86,6 @@ __all__ = ["unit_topology", "pending_gates", "panel_summary",
            "OVERVIEW_DIFF_SCHEMA_VERSION"]
 
 
-# ── unit 树拓扑投影 ──────────────────────────────────────────────────
 
 def unit_topology(store: TopicStore | None = None, name: str = "") -> dict:
     """单 topic 的 unit 树：流语法投影字符串 + 结构化节点/边。
@@ -193,7 +192,6 @@ def panel_summary(store: TopicStore | None = None, name: str = "",
         "source": "topic events.jsonl 的 panel 字段（review_loop 账本）",
     }
 
-# ── guardrail 助手已拆至 guardrail_ledger.py；此处保留公开入口与裁决 payload ──
 
 
 def _reason_list(raw) -> list[str]:
@@ -287,7 +285,6 @@ def guardrail_summary(store: TopicStore | None = None, name: str = "",
                   "session_items_guardrail）",
     }
 
-# ── handoff / 通信账本汇总（第六十七批）──────────────────────────────
 
 def _collect_comm_ledger(env_map: dict, env, queue_root, policy,
                          cap: int, recent: int) -> dict:
@@ -311,7 +308,6 @@ def _collect_comm_ledger(env_map: dict, env, queue_root, policy,
                   "denied": None, "denied_reasons": None,
                   "denied_recent": None, "recent": None,
                   "denial_ledger": None}
-    # 矩阵解析：参数优先，env 声明次之；声明坏掉明说不回退全通。
     pol = policy
     if pol is None:
         raw_flows = str(env_map.get("AGENT_STACK_COMM_FLOWS")
@@ -353,7 +349,6 @@ def _collect_comm_ledger(env_map: dict, env, queue_root, policy,
         else:
             comm.update(payload)
 
-    # ── 拒绝真账（第六十八批，与复核 denied 并列不相加）──
     denial = DLEDGER.denial_summary(queue_root=qroot, env=env_map,
                                     scan_limit=cap, recent=recent)
     denial.pop("path", None)  # 队列根路径不进投影（同历史面纪律）

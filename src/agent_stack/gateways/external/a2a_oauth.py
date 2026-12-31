@@ -37,19 +37,13 @@ from agent_stack.gateways.external.a2a_guard import (
     _validate_url,
 )
 
-#: OAuth client 凭据缺省环境变量名（调用方可点名覆盖）。
 OAUTH_CLIENT_ID_ENV = "AGENT_STACK_A2A_OAUTH_CLIENT_ID"
 OAUTH_CLIENT_SECRET_ENV = "AGENT_STACK_A2A_OAUTH_CLIENT_SECRET"
-#: 显式强制 token 端点客户端认证方式：basic/post。
 OAUTH_TOKEN_AUTH_METHOD_ENV = "AGENT_STACK_A2A_OAUTH_TOKEN_AUTH_METHOD"
-#: RFC 6749 §2.3.1 / RFC 8414 §2 的两种 client_secret 认证方式。
 OAUTH_AUTH_METHOD_BASIC = "client_secret_basic"
 OAUTH_AUTH_METHOD_POST = "client_secret_post"
-#: token 响应没给 expires_in 时的保守缓存秒数（不猜长命）。
 _OAUTH_DEFAULT_TTL = 60.0
 
-#: RFC 8414 metadata 路径插入时，从常见 token URL 反推 issuer path 的
-#: 已知后缀；只用于在 token origin 内尝试标准 metadata 位置。
 _OAUTH_ISSUER_PATH_SUFFIXES = (
     "/protocol/openid-connect/token",
     "/oauth/token",
@@ -57,11 +51,7 @@ _OAUTH_ISSUER_PATH_SUFFIXES = (
 )
 
 
-# --- OAuth2 client-credentials（第二十一批） -------------------------
-# 缓存键 (token_url, client_id, scope)：secret 不进键、不进日志；
-# 值 (token, valid_until_monotonic)。进程内缓存，重启即失效重取。
 _OAUTH_CACHE: dict[tuple, tuple[str, float]] = {}
-#: token URL → RFC 8414 metadata（不含 client secret）。
 _OAUTH_METADATA_CACHE: dict[str, dict] = {}
 _OAUTH_LOCK = threading.RLock()
 
@@ -114,10 +104,6 @@ def _oauth_requirement(card: "RemoteCard") -> dict | None:
             "client-credentials，拒绝降级匿名发送")
     token_url = _validate_url(flow["tokenUrl"], "oauth tokenUrl")
     source_url = card.source_url or card.url
-    # client_secret 只发给与 card 来源同 origin 的 token 端点，
-    # 或用户显式 allowlist 列名的 https IdP origin；无来源时至少
-    # 与 card.url 同 origin（两者都是远端自报时，https 硬线在
-    # 发送前再挡明文外发）。
     _require_token_origin(
         token_url, source_url, "oauth tokenUrl")
     _require_credential_transport(token_url, "oauth tokenUrl")
@@ -210,8 +196,6 @@ def _validate_oauth_metadata(metadata: dict, *, expected_issuer: str,
             endpoint, source_url, "oauth metadata token_endpoint")
         _require_credential_transport(
             endpoint, "oauth metadata token_endpoint")
-        # metadata 是远端自报输入；即使同 origin，也不静默把凭据请求换到
-        # 另一条 token 路径。需要换端点时由调用方显式更新 card。
         if endpoint != token_url:
             raise A2AClientError(
                 "oauth",
@@ -372,13 +356,9 @@ class _OAuthTokenProvider:
         headers = {"Accept": "application/json",
                    "Content-Type": "application/x-www-form-urlencoded"}
         if auth_method == OAUTH_AUTH_METHOD_POST:
-            # RFC 6749 §2.3.1：post 方式把 client_id/secret 放入 form body，
-            # 不发送 Authorization 头；secret 不进日志/错误消息/缓存键。
             form["client_id"] = self._client_id
             form["client_secret"] = self._client_secret
         else:
-            # RFC 6749 §2.3.1：basic 方式先 form-urlencode 再用冒号拼进
-            # HTTP Basic。secret 只进这个头，不进 body/日志。
             basic = base64.b64encode(
                 f"{urllib.parse.quote_plus(self._client_id)}:"
                 f"{urllib.parse.quote_plus(self._client_secret)}"

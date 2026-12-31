@@ -140,7 +140,6 @@ def _collect_versions(store, project_path: Path) -> list[dict]:
             out.append(dict(row))
     if out:
         return out
-    # 未启用 RSI 的普通项目没有 project.json：按已物化的 versions/vN 补版本表。
     vroot = project_path / "versions"
     if not vroot.is_dir():
         return out

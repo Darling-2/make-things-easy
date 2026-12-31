@@ -97,8 +97,6 @@ def _commits_since(cutoff: float) -> list[str]:
     return [ln.strip() for ln in (r.out or "").splitlines() if ln.strip()]
 
 
-#: v3（flow）日志里的词。这些不是猜的，是从 `flow/workstream.py` /
-#: `flow/runner.py` / `flow/final_review.py` 的 `log(...)` 原文抄出来的。
 _SPECS_V3 = [
     ("审查轮", ["审查："]),
     ("验证通过", ["✓", "验证："]),
@@ -126,9 +124,6 @@ def _count_specs(body: str, specs: list[tuple[str, list[str]]]) -> dict[str, int
             for label, needs in specs}
 
 
-#: 引擎名 → 该引擎日志的词表。**键必须与 `engine.ENGINE_UNITS` 对齐**：
-#: 少一个键就是 KeyError（宁可报表崩，也不要崩得看不出来）；对不齐由
-#: `tests/unit/test_engine.py` 的静态检查当场拦住。
 _SPECS = {"flow": _SPECS_V3}
 
 

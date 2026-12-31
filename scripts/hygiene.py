@@ -45,7 +45,6 @@ from datetime import datetime
 from pathlib import Path
 
 if hasattr(sys.stdout, "reconfigure"):
-    # Windows 默认控制台 cp1252 打印中文会崩（同 entrypoint-check）。
     sys.stdout.reconfigure(encoding="utf-8")
 if hasattr(sys.stderr, "reconfigure"):
     sys.stderr.reconfigure(encoding="utf-8")
@@ -56,28 +55,18 @@ sys.path.insert(0, str(STACK / "scripts"))
 
 from agent_stack.ports import state as PSTATE  # noqa: E402  唯一状态实现
 from agent_stack.runtime.paths import life_dir  # noqa: E402
-# 扫描原语与指纹口径的唯一出处（src 层；lint 闸/终审材料/本报告共用）。
 from agent_stack.ops import hygiene as OH  # noqa: E402
 
-#: 死代码扫描的定义点：模块级实体才算（函数内嵌套定义不计）。
 DEAD_SCAN_ROOTS = ("src/agent_stack", "scripts")
-#: 死代码引用计数的范围：全仓文本（含测试/配置/文档/脚本——
-#: 字符串派发的调用点也是文本）。docs 里被提到也算"有人看"。
 DEAD_REF_GLOBS = (
     "src/**/*.py", "scripts/*.py", "bin/*", "lib/*.py", "plugins/**/*.py",
     "hooks/*.sh", "tests/*.py", "tests/unit/*.py", "config/*.json",
     "config/**/*.yaml", "*.md", "*.sh", "docs/*.md", "dashboard/*.html",
 )
-#: 这些名字永不提名：入口约定 / 运行时发现的样板（清单在 OH.DEAD_EXEMPT_NAMES，
-#: 与工作区扫描共用一套）。
 
-#: 魔法数字扫描的排除集：个位数、倍率、常见容量——它们出现在任何文件
-#: 都不构成"抄来抄去"的信号。
 MAGIC_EXCLUDE = set(range(-5, 11)) | {16, 24, 32, 60, 64, 100, 128, 256,
                                       512, 1000, 1024, 3600, 86400}
 
-#: CSS 变量定义：`--xxx: 值;`（同时捕获取值——只比名字会把
-#: 各页主题里的同名不同值误报成"抄同一套配色"）。
 CSS_VAR_RE = re.compile(r"(--[a-z][a-z0-9-]*)\s*:\s*([^;}\n]+)")
 
 
@@ -215,8 +204,6 @@ def css_overlap(stack: Path) -> list[dict]:
             a, b = pages[names[i]], pages[names[j]]
             same_name = set(a) & set(b)
             same_pair = {k for k in same_name if a[k] == b[k]}
-            # 两侧都必须有变量定义：只判 len(a) 会在 b 为空时除零
-            # （console.html 引用公共样式、自身定义 0 个变量即触发过）。
             if a and b and same_pair and (
                     len(same_pair) / min(len(a), len(b)) >= 0.3):
                 out.append({
@@ -231,13 +218,8 @@ def css_overlap(stack: Path) -> list[dict]:
     return out
 
 
-#: 复杂度热点阈值：圈复杂度 ≥40 或函数体 ≥250 行（Top 10 提名，只侦察不拦门）。
 COMPLEXITY_THRESHOLD = 40
 LONG_FUNCTION_LINES = 250
-#: 文件规模硬闸阈值（2026-12-30 结构收敛：此前 3000 行闸在巨石拆完后
-#: 已无牙——14 个文件贴在外部 Archify 1500 阈值内侧、autonomy 涨到
-#: 1583 无人拦。阈值与 Archify 口径统一为 1500 并入仓为 CI 闸；
-#: 豁免只登记 ≥1500 的存量文件，上限=登记时实际行数，只许降。）
 GOD_FILE_LINES = 1500
 
 
@@ -305,10 +287,6 @@ def orphan_docs(stack: Path) -> list[dict]:
     return docscheck.orphan_docs(10, stack=stack)
 
 
-# ── 工作区扫描（scan_workspace / workspace_section）──────────
-# 2026-11-15 晋升到 src/agent_stack/ops/hygiene.py（终审材料也要用，
-# 而 src 不能反向 import scripts——扫描原语必须住 src 层）。
-# 本模块经顶部导入的 `OH` 使用同一套实现，口径不分叉。
 def collect() -> dict:
     sections = {
         "dead_code": dead_code(STACK),
@@ -340,10 +318,6 @@ def _summary(rep: dict) -> str:
 
 
 
-#: 上帝文件增长闸（批F）：存量豁免名单在 config/god-file-exemptions.json
-#: （{文件: {max_lines, reason}}）。新文件 ≥GOD_FILE_LINES、或存量文件
-#: 超过豁免上限增长，hygiene 直接红——拆分速度跑不过增长速度的根治。
-#: 豁免只能调低或删行（拆小了就收紧），调高必须在 reason 里说明并人审。
 def god_file_violations(stack: Path) -> list[dict]:
     cfg_path = stack / "config" / "god-file-exemptions.json"
     try:
@@ -373,8 +347,6 @@ def god_file_violations(stack: Path) -> list[dict]:
                             "why": "新上帝文件无豁免" if cap is None
                             else f"存量上帝文件增长超豁免上限 {cap}"})
             elif cap > lines + 30:
-                # 棘轮只许降：文件已拆小而上限还停在旧高位 = 豁免失效
-                # （此前 doctor 上限 7265/实际 1074 这类脱节无人报）。
                 bad.append({"file": rel, "lines": lines,
                             "exempt_cap": cap,
                             "why": f"豁免上限 {cap} 高出实际 {lines} 超 30 行，"
@@ -409,7 +381,6 @@ def main() -> int:
         print(json.dumps(rep, ensure_ascii=False, indent=2))
         return 1 if god_bad else 0
     if not args.summary:
-        # 报告落盘走 PSTATE（JSON 读写棘轮认它；直接 write_text 会撑红 L2）
         name = f"hygiene/report-{datetime.now().strftime('%Y%m%d')}.json"
         PSTATE.JsonState(life_dir()).write(name, rep)
         for kind, rows in (("死代码候选", rep["dead_code"]),

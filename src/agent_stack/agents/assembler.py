@@ -71,7 +71,6 @@ class Assembler(Agent):
         return ASSEMBLER_SYS
 
     def prompt_body(self, task: AgentTask) -> str:
-        # ASSEMBLER_SYS 已由 `prompt()` 作为系统提示发出，这里不再重复。
         parts = [
             f"# 项目目标\n{task.goal}",
             f"# 工作目录\n{task.cwd}",

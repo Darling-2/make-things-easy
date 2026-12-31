@@ -30,8 +30,6 @@ if hasattr(sys.stdout, "reconfigure"):
 
 STACK = Path(__file__).resolve().parents[1]
 _SRC = STACK / "src"
-# 与 lint.py 同一套置顶口径：先移除再置顶，避免 site-packages 的 .pth
-# 或 editable 安装把别的 worktree 排到前面。
 if str(_SRC) in sys.path:
     sys.path.remove(str(_SRC))
 sys.path.insert(0, str(_SRC))

@@ -41,8 +41,6 @@ def share_path(units_by_id: dict, unit_id: str) -> float:
 
 def _root_spent_snapshot(unit) -> dict:
     root_usage = (unit.usage or {}) if unit else {}
-    # 在途预留（派发前按估算占用的 tokens/wall）也算已承诺占用：
-    # 软上限判定若只看实际，并行未结算时会误判还有额度可委派。
     return {"calls": int(root_usage.get("calls") or 0),
             "tokens": int(root_usage.get("tokens_in") or 0)
             + int(root_usage.get("tokens_out") or 0)
@@ -60,8 +58,6 @@ def _descendant_spent(by_id: dict, by_parent: dict, unit_id: str) -> dict:
             continue
         seen.add(uid)
         usage = by_id[uid].usage or {}
-        # Root usage is the topic total; counting it plus descendants
-        # would double count. Non-root units carry only their own usage.
         if by_id[uid].parent_id:
             spent["calls"] += int(usage.get("calls") or 0)
             spent["tokens"] += int(usage.get("tokens_in") or 0) + int(
@@ -126,17 +122,6 @@ def children_share_problem(children: list) -> str:
     return ""
 
 
-# --- 收敛模式状态机 ---------------------------------------------------
-# 此前 soft_exceeded 是单点布尔：85% 前无预警、85% 后只有一句降级
-# 文案 + 委派拒绝 + wave=1，恢复条件不存在（预算追加后靠每拍重算
-# 自然恢复，但无迟滞会抖动）。现为五级状态机，动作逐级收紧：
-#   normal       <0.70  全放行
-#   watch        0.70+  提示收敛，第二候选停（省非必需规划成本）
-#   converge     0.85+  停新动态委派/低价值探索，wave=1 串行收敛
-#   reserve_only 0.95+  只保整合/验证/返工预留，停一切扩张动作
-#   exhausted    1.00+  硬帽已达（硬停仍由 store/runner 执行）
-# 升级立即生效；降级（恢复）须跌破阈值-0.05 迟滞带，防抖动。
-# 比率取各维度 spent/cap 最大值；无帽维度不参与（不编造压力）。
 CONVERGENCE_LEVELS = ("normal", "watch", "converge", "reserve_only",
                       "exhausted")
 _THRESHOLDS = {"watch": 0.70, "converge": SOFT_LIMIT,
@@ -178,7 +163,6 @@ def convergence_level(ratio: float | None, previous: str = "normal") -> str:
     prev = previous if previous in CONVERGENCE_LEVELS else "normal"
     if CONVERGENCE_LEVELS.index(target) >= CONVERGENCE_LEVELS.index(prev):
         return target
-    # 降级：须跌破当前级阈值-迟滞，否则保持（防预算追加/结算抖动）
     if ratio >= _THRESHOLDS[prev] - HYSTERESIS:
         return prev
     return target

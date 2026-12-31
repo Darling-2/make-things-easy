@@ -83,7 +83,6 @@ DEFAULT_MAX_BYTES = 8 * 1024 * 1024
 DEFAULT_KEEP_SEGMENTS = 3
 _OFF_WORDS = ("off", "none", "disabled", "0", "false", "no")
 _ON_WORDS = ("on", "1", "true", "yes")
-#: 归档段后缀：.<8位日期><6位时间>.<6位微秒>[-序号]
 _ARCHIVE_SUFFIX = re.compile(r"\.\d{14}\.\d{6}(-\d{4})?$")
 
 
@@ -302,8 +301,6 @@ def _rotate(target: Path, cfg: dict) -> dict:
         return info
     info["rotated"] = True
     info["archive"] = str(archive)
-    # 清理超保留段：删最旧，失败只记 error（多留段下次再清，
-    # 读面段数照常明说，不静默当已清理）。
     try:
         archives = archive_segments(target)
     except OSError as exc:  # noqa: swallow（清理失败不丢新行）
@@ -344,9 +341,6 @@ def append_ledger_line(path: Path | str, line: str, *,
         info["config_error"] = cfg["error"]
         info["rotation_enabled"] = cfg["enabled"]
     from agent_stack.ports.obslog import open_secure_append
-    # 现役段是运维符号链接（指向大盘）时跟随到目标再安全追加；
-    # 轮转本身对符号链接仍拒绝（见 _rotate）。植入链接的风险由
-    # 目录权限承担，与旧版 append 语义一致。
     _dest = target.resolve() if target.is_symlink() else target
     with open_secure_append(_dest) as f:
         f.write(line if line.endswith("\n") else line + "\n")

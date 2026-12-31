@@ -36,9 +36,6 @@ from datetime import datetime
 from functools import lru_cache
 from pathlib import Path
 
-# 执行走端口（tests/test-layering.py 锁着"subprocess.run 上限 0 处"）。
-# v2 原来写"不 import agent_stack"，本意是**不要把生产初始化带进来**；
-# ports.exec 是叶子模块、无副作用，import 它正好同时满足两边。
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
 from agent_stack.ports import exec as PEXEC      # noqa: E402  唯一执行实现
 from agent_stack.ops import engine as EN      # noqa: E402  该显示哪个推进器在开车
@@ -103,7 +100,6 @@ def query_states(names: list[str], user_scope: bool) -> dict[str, str]:
     for n in names:
         try:
             if not user_scope:
-                # S3a 待补 system scope：显式 unknown，不冒充 inactive。
                 out[n] = "unknown"
                 continue
             txt = service_state_text(services.status(n))
@@ -129,12 +125,6 @@ def cached(key: str, ttl: float, fn):
     return val
 
 
-# 设计约束（对应规格 §4）：
-#   1. 每次调用都从环境变量解析路径，测试可用 AGENT_STACK_TEAM /
-#      AGENT_STACK_DATA / AGENT_STACK_LIFE_DIR 完整隔离；
-#   2. 不写任何文件、不 import agent_stack，避免把生产初始化带进来；
-#   3. job id 只认白名单，job/topic 目录与数据文件遇到符号链接一律拒绝；
-#   4. 坏线程行只跳过计数，不让一条坏数据拖垮整页。
 OBS_JOB_LIMIT = 20
 OBS_NODE_LIMIT = 300
 OBS_EVIDENCE_LIMIT = 8
@@ -143,8 +133,6 @@ OBS_SUMMARY_LIMIT = 400
 OBS_TEXT_LIMIT = 200
 OBS_V1_MSG_LIMIT = 60
 OBS_EVENT_LIMIT = 200
-# 事件按时间倒序截断时，每个来源至少留几条：否则一个大 job 的 300 条
-# 线程节点会把 life/queue/bridge 全挤出前 200，看板只剩一种来源。
 OBS_EVENT_SOURCE_MIN = 4
 OBS_BUDGET_BYTES = 560_000
 OBS_JOB_RE = re.compile(r"^[A-Za-z0-9_.-]{1,80}$")
@@ -152,13 +140,7 @@ OBS_COLORS = (
     "#2789c3", "#8a7dff", "#e0a458", "#5fbf8f",
     "#d96c8a", "#58b7c9", "#b58bd6", "#9aa65a",
 )
-# v2 那版写的是 agent-arch / agent-selfdev——那两个一次性任务服务
-# 2026-11-01 已退役并卸载，再列它们只会在顶栏挂两个"inactive"的红点，
-# 让人以为系统坏了。这里换成当前真正常驻的单元。
-# **推进器不在这里**：它由 `ops.engine` 现算（两个引擎二选一，见 `_services`）。
 OBS_SERVICES = [
-    # 推进器不在这里：它由 `engine.LOOP_UNITS` 单独列（两个都列、标出该谁开），
-    # 写死在这张表里就等于"v2 永远在名单上"，切了引擎也看不出来。
     "agent-supervisor",
     "hermes-gateway", "hermes-dashboard", "agent-bridge.path", "agent-dashboard",
 ]
@@ -258,8 +240,6 @@ def _obs_read_json(path: Path) -> dict:
     try:
         if path.is_symlink() or not path.is_file():
             return {}
-        # 走 StatePort：和全仓其它地方同一套"容错读"语义，
-        # 不再各自写一份 try/except + json.loads。
         obj = PSTATE.JsonState(path.parent).read(path.name, None)
         return obj if isinstance(obj, dict) else {}
     except Exception:  # noqa: BLE001  # noqa: swallow（观测快照状态文件读坏返回空对象，该数据源本轮缺席）
@@ -275,10 +255,7 @@ def _obs_read_thread(team: Path, jid: str) -> tuple[list[dict], int, Path]:
     job_dir = team / "jobs" / jid
     path = _obs_thread_path(team, jid)
     if job_dir.is_symlink() or path.is_symlink() or not path.is_file():
-        # 没有 v2 的线程文件 → 用活动流里属于这个 job 的事件（见 _obs_local_thread）。
         return _obs_local_thread(jid), 0, path
-    # 解析走 StatePort.read_lines（已实现"坏行跳过、不丢整份历史"）；
-    # 坏行数 = 非空行数 − 成功解析数，和"实际丢了多少行"永远一致。
     try:
         raw = path.read_text(encoding="utf-8", errors="replace")
     except Exception:  # noqa: BLE001  # noqa: swallow（文件刚被删/权限变）
@@ -336,8 +313,6 @@ def _obs_local_job_entry(topic_dir: Path, tid: str, task: dict,
     jid = f"{topic_dir.name}.{tid}"
     if not OBS_JOB_RE.fullmatch(jid):
         return None
-    # 账本里没有开始时间，用 created_at/updated_at 兜底；
-    # 都没有就用 ledger 的 mtime——**不编时间**。
     start = task.get("created_at") or task.get("started_at")
     finish = task.get("updated_at") or task.get("finished_at")
     job = {
@@ -353,10 +328,6 @@ def _obs_local_job_entry(topic_dir: Path, tid: str, task: dict,
         "finished_at": finish or "",
         "attempts": task.get("attempts") or 0,
     }
-    # **用任务自己的时间，不用 ledger.json 的 mtime。**
-    # 任何一次 ledger 写入（比如 `topic pause`）都会把 mtime 刷成"现在"，
-    # 于是三天前的任务看起来像刚刚跑过——实测 02:28 所有 ledger 被
-    # 统一 touch，20 个旧任务全被判定为"6 小时内"。
     mt = _obs_entry_mtime(topic_dir, finish, start)
     return {"job": job, "jid": jid, "path": topic_dir / "ledger.json",
             "mtime": mt}
@@ -371,7 +342,6 @@ def _obs_live_window_hours() -> float:
 
 def _obs_job_is_live(item: dict, cutoff: float) -> bool:
     state = str(item["job"].get("state") or "")
-    # 非终态的一律保留（正在跑的不能因为时间被藏掉）
     if state not in OBS_DONE_STATES:
         return True
     return item["mtime"] >= cutoff
@@ -413,11 +383,6 @@ def _obs_local_jobs() -> list[dict]:
             entry = _obs_local_job_entry(d, tid, t, meta)
             if entry is not None:
                 out.append(entry)
-    # **只显示最近有动静的，或者还没结束的。**
-    # 之前把 topics 里所有历史任务都列出来：实测 20 张卡里 18 张是几天前的
-    # 测试产物（alpha.md / beta.md），看板上看起来"系统做了很多事"，
-    # 实际上全是空的。看板的第一职责是回答"现在在干什么"，
-    # 历史归档不该占满首屏。窗口可用 AGENT_STACK_OBS_WINDOW_H 调。
     cutoff = time.time() - _obs_live_window_hours() * 3600
     live = [item for item in out if _obs_job_is_live(item, cutoff)]
     live.sort(key=_obs_job_sort_key)
@@ -463,10 +428,6 @@ def _obs_load_jobs(team: Path) -> list[dict]:
     """列 job 记录，不读线程。文件名与 id 必须一致，否则视为伪造/残留。"""
     jd = team / "jobs"
     if jd.is_symlink() or not jd.is_dir():
-        # 本系统没有 ~/team/jobs（那是 v2 team-build 的目录），
-        # 直接退回 pipeline 账本——**不要在这里 return []**，
-        # 否则后面 `out or _obs_local_jobs()` 那行永远执行不到，
-        # 三栏永远是"等待 v2 任务"。
         return _obs_local_jobs()
     out: list[dict] = []
     try:
@@ -490,8 +451,6 @@ def _obs_load_jobs(team: Path) -> list[dict]:
             continue
         out.append({"job": job, "jid": jid, "path": p, "mtime": st.st_mtime})
     out.sort(key=_obs_job_sort_key)
-    # `~/team` 不存在时（本系统的实际情况）退回 pipeline 账本。
-    # 这样 v2 的 team-build 和本系统的 topic/pipeline 共用同一套渲染。
     return out or _obs_local_jobs()
 
 
@@ -515,7 +474,6 @@ def _obs_norm_msg(raw: dict, jid: str, idx: int) -> dict:
         "blockers": _obs_list(raw.get("blockers")),
         "artifacts": _obs_list(raw.get("artifacts")),
         "next": _obs_text(raw.get("next"), 300),
-        # session_id 是续接凭据，只在输出边界脱敏（磁盘不动）。
         "session_id": "",
         "has_session": bool(str(raw.get("session_id") or "")),
         "model": _obs_text(raw.get("model"), 160),
@@ -564,8 +522,6 @@ def _obs_node_parent(node: dict, nodes: list[dict], last_pm: str | None,
 
 
 def _obs_mark_running(nodes: list[dict], job_state: str) -> None:
-    # running 只属于"当前正在推进的那一条"：最后一条派发，或最后一条报告
-    #（job 仍未终态）。历史节点不挂流动边框。
     if job_state != "running" or not nodes:
         return
     last = nodes[-1]
@@ -761,9 +717,6 @@ def _obs_attempts(life_root: Path, st: dict) -> list[dict]:
 
 def _obs_life_out(life_root: Path, loop_file: str = "") -> dict:
     st = _obs_read_json(life_root / "state.json")
-    # `loop_file` 由调用方按**当前该开车的引擎**给（flow.json）。
-    # 写死旧账本名的话，引擎换代之后这一栏显示的是
-    # 上一任的累计数——页面看着有数、数却是别人的，比显示空更难发现。
     loop_state = _obs_read_json(life_root / (loop_file or "flow.json"))
     integrated = _obs_integrated(st)
     state_out = _obs_life_state(st, integrated)
@@ -984,8 +937,6 @@ def _obs_cap_events(events: list[dict]) -> list[dict]:
     events.sort(key=lambda e: _obs_ts(e.get("ts")), reverse=True)
     if len(events) <= OBS_EVENT_LIMIT:
         return events
-    # 先按来源各保留最新几条，再用全局最新事件填满剩余名额，最后统一
-    # 按时间倒序输出。这样既守住 200 条上限，也不会让单一来源淹没全部。
     by_source: dict[str, list[dict]] = {}
     for e in events:
         by_source.setdefault(str(e.get("source") or ""), []).append(e)
@@ -1024,8 +975,6 @@ def _obs_collect() -> dict:
         threads[item["jid"]] = _obs_read_thread(team, item["jid"])
 
     def _services() -> list[dict]:
-        # 推进器两个都列（标出该谁开）：只列"当前该跑的那个"的话，
-        # 切换那一刻的双跑在顶栏上看不见——而双跑是这套系统里最贵的一种故障。
         loops = [u.removesuffix(".service") for u in EN.LOOP_UNITS]
         units = loops + OBS_SERVICES
         states = query_states(units, user_scope=True)

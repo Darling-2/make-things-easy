@@ -26,20 +26,10 @@ from agent_stack.contracts.values import as_float as _trend_number
 TREND_SCHEMA_VERSION = 1
 TREND_DEFAULT_LIMIT = 100
 _TREND_CODE_CAP = 50
-# doctor 趋势告警（第五十八批）：连续 worsened 默认 ≥1 步
-# （ok→warn 即触发；设 2 则须 ok→warn→error），新 error
-# code 持续默认 ≥3 份相邻存档。阈值是口径选择非实测标定，
-# 部署方按存档频率调（存档越密，持续份数应越大）。
 TREND_ALERT_DEFAULT_WORSENED_STEPS = 1
 TREND_ALERT_DEFAULT_ERROR_STREAK = 3
 
 
-# doctor 历史趋势（第五十七批）：多份存档的只读趋势摘要。
-# 坏存档逐份跳过并明说原因——一份坏档不拖垮整份趋势，也不
-# 冒充正常样本混进统计。legacy 遗留形状尽力读 level/
-# warnings；performance 缺席时慢面为 null 未知，不写 0 冒充
-# 「不慢」。耗时是各次运行的墙钟实测，受负载影响，趋势只
-# 作定位慢面/状态走向的证据，不作性能结论。
 _HISTORY_STAMP = re.compile(
     r"^snapshot-(\d{4})(\d{2})(\d{2})T(\d{2})(\d{2})(\d{2})"
     r"\.(\d{6})Z(?:-\d{4})?\.json$")
@@ -161,8 +151,6 @@ def _trend_level_summary(points: list[dict]) -> dict:
             "direction": "worsened" if rank_a > rank_b
             else "improved",
             "at": cur["name"], "timestamp": cur["timestamp"],
-            # 中间跳过的坏存档数：>0 时这步跨了未知样本，
-            # 明说不假装相邻两次运行的直接变化。
             "skipped_between": cur["index"] - prev["index"] - 1})
     streak = 1
     for prev, cur in zip(reversed(points[:-1]),
@@ -365,7 +353,6 @@ def _trend_worsened_rule(pts: list[dict], worsened_steps: int) -> dict:
         if _LEVEL_RANK[cur["level"]] <= _LEVEL_RANK[prev["level"]]:
             break
         if cur["index"] - prev["index"] != 1:
-            # 升档步跨了跳过的坏存档：中间状态未知，不算连续。
             broken_by_skipped = True
             break
         steps.append({"from_level": prev["level"],
@@ -496,7 +483,6 @@ def trend_alerts(points: list[dict], *,
             "points 含形状非法的样本点，告警不可判")
         return base
 
-    # 规则一：连续 worsened 步数（最新往回，相邻 index）。
     worsened_rule = _trend_worsened_rule(pts, worsened_steps)
     base["rules"].append(worsened_rule)
     if worsened_rule["triggered"]:
@@ -508,7 +494,6 @@ def trend_alerts(points: list[dict], *,
                          + [st["to_level"] for st in steps])
             + "）")
 
-    # 规则二：新 error code 持续份数（只看最新仍 error 在场）。
     code_rows = _trend_error_code_rows(
         pts, error_code_streak, omitted_older)
     code_rows.sort(key=lambda r: (not r["triggered"],

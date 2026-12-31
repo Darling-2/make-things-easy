@@ -35,9 +35,6 @@ def _bb_key_versions(kd_dir: Path) -> list[int]:
 
 
 def _bb_contract_keys(contract_dir: Path, idx_keys: dict, rj) -> list[dict]:
-    # key 目录 = sha256(canon)[:12]，目录内 key.txt 存 canonical JSON。
-    # 直接枚举目录读明文，再回索引查 current/rev_count——不自己算哈希，
-    # 目录名规则若在 B1 内部演化，这里只是少显示几条，不会说错。
     keys: list[dict] = []
     if contract_dir.is_dir():
         for kd_dir in sorted(contract_dir.iterdir()):
@@ -57,7 +54,6 @@ def _bb_contract_keys(contract_dir: Path, idx_keys: dict, rj) -> list[dict]:
                          "rev_count": e.get("rev_count"),
                          "versions": versions[:6]})
         if not keys and idx_keys:
-            # 有索引没目录：把索引原样列出来（B1 中间态也该看得见）
             keys = [{"label": str(c)[:120], "kd": "", "current":
                      (v.get("current") if isinstance(v, dict) else None),
                      "rev_count": (v.get("rev_count") if isinstance(v, dict) else None),
@@ -66,7 +62,6 @@ def _bb_contract_keys(contract_dir: Path, idx_keys: dict, rj) -> list[dict]:
 
 
 def _bb_intents(contract_dir: Path, rj) -> dict:
-    # intents：prepared / committed 计数（WAL 观测，不判定有效性）
     intents = {"prepared": 0, "committed": 0, "other": 0, "files": 0}
     intents_dir = contract_dir / "intents"
     paths = sorted(intents_dir.glob("*.json")) if intents_dir.is_dir() else []
@@ -95,9 +90,6 @@ def _bb_assets(root: Path, rj) -> tuple[dict, str]:
         "digests": _bb_count_dir(root / "digest", "*.md"),
         "research_units": _bb_count_dir(root / "research"),
         "progress": _bb_count_dir(root / "progress", "*.json"),
-        # B2 起容器路径接真活（D2 扳闸）：派工信封与交付包是单元 I/O 的
-        # 账面——观测存在与数量，不判定内容（fail-closed 是 blackboard
-        # 读侧自己的语义）。
         "dispatches": _bb_count_dir(root / "dispatches", "*.json"),
         "deliveries": _bb_count_dir(root / "deliveries", "*.json"),
     }
@@ -121,7 +113,6 @@ def blackboard_state(store: TopicStore, name: str) -> dict:
     fail-closed 是黑板读侧自己的语义，不该由控制台复制一份）。
     """
     root = store.dir(name) / "blackboard"
-    # 形状恒定：enabled=false 时其余键也给出（None/0），前端不用试探键。
     out: dict = {"topic": name, "enabled": root.is_dir(),
                  "contract": None, "intents": {"prepared": 0, "committed": 0,
                                                "other": 0, "files": 0},
@@ -138,8 +129,6 @@ def blackboard_state(store: TopicStore, name: str) -> dict:
     contract_dir = root / "contract"
     idx_p = contract_dir / "index.json"
     idx = rj(idx_p)
-    # 损坏≠没有：index.json 存在但读不出来，必须如实报"读不到/损坏"，
-    # 而不是让它伪装成"还没有契约 key"——那会把问题藏进一个好看的零。
     if idx_p.exists() and idx is None:
         out["contract_error"] = "contract/index.json 读不到或损坏"
     idx_keys = (idx.get("keys") or {}) if isinstance(idx, dict) else {}

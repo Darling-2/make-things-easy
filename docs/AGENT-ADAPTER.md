@@ -49,6 +49,7 @@ assembler`（`flow/roles.py::_RUNNABLE`），`checker` 由控制面调用，`man
 
 - `roles.<role>.driver` 按角色覆盖；未覆盖的角色用 `default`。
 - 角色条目里的其他键会覆盖对应驱动条目（例如单独给 checker 换 `model`）。
+- `roles.<role>.model` 也可在会话层直接固定该角色模型（如 executor 用便宜档、planner/checker/F1 用强档）；未配置时仍走模型策略（difficulty / supply pool / 模型档位）。
 - `type` 缺省时取驱动实例名；实例名 `cli / hermes / command` 都表示本机 CLI。
 - 壳规则很短：有 `agent` 用 agent（`agent: "cli"` 也合法，走本机 CLI）；
   没有 agent、只有 `api` 用默认 agent 包住 API；两者都没有或壳里再套壳

@@ -28,9 +28,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
 from agent_stack.llm import usage  # noqa: E402
 
-# 成功率低于这个值就标红：候选排序会把它往后压（见 policy._by_reliability）
 BAD = 0.8
-# 判稳定性最少样本数（和 policy.MIN_RELI_SAMPLES 保持一致）
 MIN_N = 4
 
 

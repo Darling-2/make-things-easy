@@ -43,14 +43,10 @@ HERMES = HOME / ".hermes"
 MAIN = HERMES / "config.yaml"
 PROFILE_DIR = HERMES / "profiles"
 
-# fallback_providers / auxiliary 由 programmatic_profile_compression.py 管：
-# 一次性 profile 需要"具体模型 + 辅助调用全关"，照抄主配置会互相覆盖。
 SYNC = ["providers", "web", "browser"]
 LIVENESS = {"timeout_s": 600, "poll_s": 15}
-# 缺这两个键的 provider 会在"上游不回包"时无限等。180 秒与主配置一致。
 PROVIDER_TIMEOUT_KEYS = ("request_timeout_seconds", "stale_timeout_seconds")
 
-# 上一版留下的分隔注释。每次运行先把它清掉再重写，否则跑 N 次就堆 N 行。
 SEP_RE = re.compile(r"\n*# ==== 以下由 sync-profile\.py[^\n]*\n", re.M)
 TOP_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_-]*:\s*(?:#.*)?$")
 AGENT_HEAD = re.compile(r"^agent:\s*(?:#.*)?$")
@@ -102,14 +98,12 @@ def set_agent_liveness(text: str) -> str:
     lines = text.splitlines()
     bounds = _agent_bounds(lines)
     if bounds is None:
-        # 没有 agent 段：整段追加（不猜别的段在哪）
         if lines and lines[-1].strip():
             lines.append("")
         lines += ["agent:"] + block
         return "\n".join(lines).rstrip() + "\n"
 
     start, end = bounds
-    # 找 agent 块里已有的 turn_liveness（2 空格缩进）
     hit = None
     for i in range(start + 1, end):
         if re.match(r"^  turn_liveness:\s*(?:#.*)?$", lines[i]):
@@ -119,14 +113,11 @@ def set_agent_liveness(text: str) -> str:
         sub_end = hit + 1
         while sub_end < end:
             ln = lines[sub_end]
-            # 空行也要停：否则会把 agent 段与下一段之间的分隔空行吃掉，
-            # 第二次运行写出的文件就和第一次不一样（--check 永远报漂移）。
             if not ln.strip() or not ln.startswith("    "):
                 break
             sub_end += 1
         lines[hit:sub_end] = block
     else:
-        # 插在 agent 块末尾；若末尾是空行，插在空行之前
         at = end
         while at > start + 1 and not lines[at - 1].strip():
             at -= 1
@@ -247,8 +238,6 @@ def _sync_profile_path(path: Path, main_text: str, a) -> tuple[bool, list[str]]:
     changed = want != current
     if (changed and a.check
             and same_semantics(main_text, current, is_main=(path == MAIN))):
-        # 文本不同但加载后的有效配置一致（典型：另一脚本重写过 YAML、
-        # 注释丢了）。门禁不该因此报红。
         changed = False
     if changed and not a.check and not a.dry_run:
         shutil.copy(path, path.with_suffix(".yaml.bak-sync"))
@@ -256,8 +245,6 @@ def _sync_profile_path(path: Path, main_text: str, a) -> tuple[bool, list[str]]:
         tmp.write_text(want, encoding="utf-8")
         os.replace(tmp, path)   # 原子写：写一半被 kill 会留下半截 YAML
     if a.check or a.dry_run:
-        # 检查的是"写完之后会不会通过"：用 want 的临时内容做校验，
-        # 否则 --check 永远看到旧文件、报同一个问题。
         if changed:
             import tempfile
             with tempfile.NamedTemporaryFile(

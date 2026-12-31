@@ -65,9 +65,6 @@ def _recent_deliveries(n: int = 3) -> list[str]:
             continue
         if str(d.get("kind")) == "integrated":
             tname = str(d.get("topic") or "")
-            # 幻影过滤（2026-11-15）：并行 agent 的沙盒流水线会把 integrated
-            # 行写进生产 life 账（其 tmp topics 不在生产 topics/）——账上行
-            # 在、目录不存在 = 不是真实交付，不进状态卡。
             topics_root = Path(os.environ.get("AGENT_STACK_TOPICS")
                                or (Path(os.environ.get("AGENT_STACK_HOME")
                                         or Path.home()) / "topics"))

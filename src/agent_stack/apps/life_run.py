@@ -34,7 +34,6 @@ def run(dry_run: bool = False, seed: str = "", if_idle: bool = True,
 
 
 def _seed_findings(seed: str) -> list[dict]:
-    # 人工指定问题：跳过观察，直接进流程。格式：标题|证据|验收标准
     parts = [p.strip() for p in seed.split("|")]
     while len(parts) < 3:
         parts.append("")
@@ -52,7 +51,6 @@ def _observe_system_findings() -> list[dict]:
 
 
 def _explore_findings():
-    # 探索性任务**排在系统自检前面**（项目改进收益开放，自检边际递减）。
     try:
         import idle as IDLE
         report = IDLE.explore_report()
@@ -73,7 +71,6 @@ def _explore_findings():
 
 
 def _filter_backoff(findings: list[dict], c0: dict):
-    # 刚试过的问题直接跳过（不是排后面）——重复跑只是再烧一次额度
     backoff = int(c0.get("retry_after_hours", 12))
     fresh = [f for f in findings
              if not _H().recently_attempted(f["title"], backoff)
@@ -84,7 +81,6 @@ def _filter_backoff(findings: list[dict], c0: dict):
     if fresh:
         return fresh, None
     print("没有新的、值得动手的问题。")
-    # 退避到期是一个可算的转移点：算"还剩多久"，不是窗口有多长。
     lefts = []
     for _f in findings:
         _age = _H().attempt_age(_f.get("title") or "", _f.get("id") or "")
@@ -105,7 +101,6 @@ def _filter_backoff(findings: list[dict], c0: dict):
 
 
 def _apply_system_history(system_findings: list[dict]) -> None:
-    # 系统自检的发现也吃同一份历史教训；降权量封顶 0.5。
     try:
         import idle as IDLE
         _recs = IDLE._archive_recent()
@@ -120,7 +115,6 @@ def _apply_system_history(system_findings: list[dict]) -> None:
 
 
 def _apply_diversity_penalty(findings: list[dict]) -> None:
-    # 单一 kind 垄断候选链 = 系统性重复劳动：按最近 40 次占比降权。
     try:
         _recent = [str(a.get("kind") or "") for a in
                    (_H().load_state().get("attempts") or [])[-40:] if a.get("kind")]
@@ -153,7 +147,6 @@ def _collect_findings(dry_run: bool, seed: str, c0: dict):
     findings = explore_findings + system_findings
     if not findings:
         print("没有任何可行动的问题（探索候选与系统自检都为空）。")
-        # 把「下一次状态转移还要多久」交给 conductor。
         return None, {"stage": "idle", "reason": "候选池见底，系统自检也无发现",
                       "next_eligible": report.get("next_eligible")}
     fresh, early = _H()._filter_backoff(findings, c0)
@@ -173,7 +166,6 @@ def _dispatch_candidate(cand: dict, dry_run: bool):
     if cand.get("penalty_reason"):
         print(f"          （降权 {cand.get('penalty')}：{cand['penalty_reason']}）")
     print(f"          证据：{str(cand.get('evidence') or '')[:150]}")
-    # ── 项目复盘：走 Quad intake，**不走 life 的自改路径** ──
     if kind == "project" and cand.get("topic"):
         r = _H().run_project(cand["topic"], dry_run)
     elif kind == "curiosity":
@@ -183,7 +175,6 @@ def _dispatch_candidate(cand: dict, dry_run: bool):
     else:
         r = None
     if r is not None and r.get("stage") != "idle":
-        # 记账：这一轮真的动了这一类。
         try:
             import idle as IDLE
             IDLE.record(kind)
@@ -197,7 +188,6 @@ def _propose_checked(f0: dict, aid: str):
     if prop.get("kind") in ("error", None):
         print(f"[propose] 失败：{prop.get('reason')}")
         return f0, prop, {"stage": "propose", "error": prop.get("reason")}
-    # 目标路径必须是文件路径（提案模型经常写成目录名或只写文件名）。
     fixes = _H().normalize_targets(prop)
     if fixes:
         print(f"[propose] 修正目标路径：{fixes[0]}")
@@ -224,7 +214,6 @@ def _propose_checked(f0: dict, aid: str):
 
 
 def _gate_manual_proposal(prop: dict, f0: dict, aid: str):
-    # 冻结区拦截：在 implement/audit **之前**判 manual。
     fh = _H().frozen_hit(prop.get("targets") or [])
     if fh:
         reason = (f"目标触碰冻结区：{', '.join(fh[:3])}。"
@@ -239,7 +228,6 @@ def _gate_manual_proposal(prop: dict, f0: dict, aid: str):
         print(f"[manual ] {reason}")
         return prop, {"stage": "manual", "proposal": prop, "frozen": fh}
     if prop.get("kind") == "manual":
-        # **先问一句：这个 manual 是真的吗？** 带着纠正重提一次。
         _cat, _why = _H().manual_verdict(prop, _H().skills_inventory())
         if _cat != "ok":
             print(f"[propose] 判 manual 但理由是「{_cat}」：{_why[:70]}")
@@ -266,12 +254,10 @@ def _gate_manual_proposal(prop: dict, f0: dict, aid: str):
 
 
 def _run_system_attempt(prop: dict, f0: dict, aid: str):
-    # 系统级动作：白名单 → 检查点 → 执行 → 验证 → 失败回滚（不烧模型审计）
     print(f"[system ] 白名单校验 → 检查点 → 执行 → 验证…")
     res = _H().execute_system(prop, aid)
     ok = bool(res.get("ok"))
     if not ok and res.get("rejected"):
-        # 白名单拒绝 ≠ 失败：和 manual 同义，不计失败。
         reason = str(res.get("reason") or "白名单拒绝")
         prop2 = {"kind": "manual", "problem": prop.get("problem") or "",
                  "reason": reason, "rejected": res.get("rejected")}
@@ -338,7 +324,6 @@ def _audit_code_attempt(aid: str, prop: dict, f0: dict):
     for d in (verdict.get("defects") or [])[:3]:
         print(f"        - 缺陷：{d}")
     if verdict.get("infra"):
-        # 审计没跑成 → 不进 integrate，也不写 last-failure。
         why = "审计模型两次都没返回可解析 JSON（上游/解析问题，不是驳回）"
         print(f"[infra ] {why}")
         _H().archive(aid, prop, verdict, {"applied": False, "why": why},
@@ -384,7 +369,6 @@ def _run_code_attempt(prop: dict, f0: dict, aid: str, dry_run: bool):
     impl = _H().implement(prop, aid)
     print(f"            rc={impl['rc']} 产物={impl['files']} 自测={'有' if impl['has_selftest'] else '无'}")
     if not impl["files"]:
-        # 没有产物就不用审了——审一份空气只会浪费一次模型调用。
         verdict = _zero_file_verdict(impl, aid)
         print("[audit] 跳过：没有产物可审")
     else:
@@ -404,7 +388,6 @@ def _run(dry_run: bool = False, seed: str = "", if_idle: bool = True,
     c0, early = _H()._life_setup(dry_run, seed, if_idle)
     if early is not None:
         return early
-    # ③ 锁定 topic 模式：跳过候选挑选，直接做这个项目。
     if topic:
         print(f"[project] 锁定 topic：{topic}（做完再换下一个）")
         r = _H().run_project(topic, dry_run)
@@ -413,12 +396,10 @@ def _run(dry_run: bool = False, seed: str = "", if_idle: bool = True,
     findings, early = _H()._collect_findings(dry_run, seed, c0)
     if early is not None:
         return early
-    # ── 逐条试：一件做不了就换下一件 ──
     f0 = findings[0]
     for _cand in findings:
         r = _H()._dispatch_candidate(_cand, dry_run)
         if r is None:
-            # 不是 project / curiosity —— 落到下面的自改路径，用这一条
             f0 = _cand
             break
         if r.get("stage") != "idle":

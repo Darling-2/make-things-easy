@@ -20,26 +20,12 @@ from __future__ import annotations
 
 import importlib
 
-#: 角色 → (模块, 类名)。**这张表是"能派谁"的唯一真相。**
-#:
-#: 为什么写成模块名字符串而不是直接 import 类：`agent_stack.flow` 必须能在
-#: 不拉起 `agents`（→ session → hermes / 模型网关）的前提下被导入，流程层
-#: 才能单独测。代价是名字和类可能各改各的，所以 `agent_for` 在加载失败时
-#: 抛 `UnknownRole` 而不是让它变成一次 AttributeError。
 _RUNNABLE: dict[str, tuple[str, str]] = {
     "assembler": ("agent_stack.agents.assembler", "Assembler"),
     "executor": ("agent_stack.agents.executor", "Executor"),
     "explorer": ("agent_stack.agents.explorer", "Explorer"),
     "planner": ("agent_stack.agents.planner", "Planner"),
 }
-# checker / manager / handoff / scribe **不在**这张表里：
-#   · checker 由控制面在每个工作流之后调用，不能被计划派活（否则生产者
-#     可以给自己安排审查）；
-#   · manager 是系统体检/提议角色；
-#   · handoff 是程序机制（上下文超限时派生的新会话）；
-#   · scribe 已并入 assembler 的“多来源汇编/交付报告”职责。
-# 它们不是“能力更低的 agent”，而是流程里位置不同的机制。把它们放进
-# 可派清单会让计划者以为自己能指挥审查/交接，破坏独立性。
 
 
 class UnknownRole(ValueError):

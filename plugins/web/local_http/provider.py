@@ -33,12 +33,10 @@ _UA = (
     "(KHTML, like Gecko) Chrome/145.0.0.0 Safari/537.36"
 )
 
-# 整块丢弃的标签（连同内容）
 _DROP_BLOCKS = re.compile(
     r"<(script|style|noscript|svg|canvas|iframe|template)\b[^>]*>.*?</\1\s*>",
     re.IGNORECASE | re.DOTALL,
 )
-# 语义上属于框架的区块
 _DROP_REGIONS = re.compile(
     r"<(nav|header|footer|aside)\b[^>]*>.*?</\1\s*>",
     re.IGNORECASE | re.DOTALL,
@@ -48,8 +46,6 @@ _TAG = re.compile(r"<[^>]+>")
 _WS = re.compile(r"[ \t\u00a0]+")
 _BLANKS = re.compile(r"\n{3,}")
 _MAX_BYTES = 4 * 1024 * 1024
-# 正文上限：不截断的话，一个巨型页面（文档站、论坛列表）会把几 MB 文字
-# 直接塞进模型上下文，一次抓取就把上下文窗口烧掉。
 _MAX_TEXT = 200_000
 
 
@@ -101,7 +97,6 @@ def _to_text(page: str) -> tuple[str, str]:
     body = _DROP_BLOCKS.sub(" ", page)
     body = _DROP_REGIONS.sub(" ", body)
 
-    # 块级标签转换行，避免所有文字糊成一行
     body = re.sub(r"</(p|div|li|tr|h[1-6]|section|article|br)\s*>", "\n", body, flags=re.IGNORECASE)
     body = re.sub(r"<br\s*/?>", "\n", body, flags=re.IGNORECASE)
 
@@ -147,7 +142,6 @@ class LocalHttpExtractProvider(BaseWebSearchProvider):
     KEYLESS = False
 
     def is_available(self) -> bool:
-        # 不需要任何密钥，永远可用
         return True
 
     def is_keyless_available(self) -> bool:

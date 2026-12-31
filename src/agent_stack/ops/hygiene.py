@@ -23,23 +23,15 @@ import re
 from collections import defaultdict
 from pathlib import Path
 
-#: 归一化 body 至少要有多少个 AST 节点才参与重复比对。
-#: 低于这个数的函数（三行的时间戳助手、五行的路径推导）天然长得一样，
-#: 报出来全是噪音；40 节点起步意味着"能装下一段真实逻辑"——
-#: 这种重复才会漂移（两份实现各自被改，语义悄悄分叉）。
 DUP_MIN_NODES = 40
 
-#: 重复豁免标记。写在 `def` 那一行行尾，括号里必须说清"为什么这里
 #: 允许重复"（跟吞异常的 `noqa: swallow` 同一套纪律）。
 DUP_MARK = "noqa: dup"
 
-#: 工作区扫描的排除目录：这些不是"项目代码"，扫进去全是噪音。
 WS_EXCLUDE_DIRS = {".git", "__pycache__", ".venv", "venv", "node_modules",
                    ".mypy_cache", ".pytest_cache", ".ruff_cache",
                    "dist", "build", "egg-info", ".tox", "coverage"}
 
-#: 工作区规模护栏：超过就不做深度扫描。终审材料有预算上限，
-#: 扫一个巨型工作区既慢又把材料撑爆——超规如实在档案里注明。
 WS_MAX_FILES = 1500
 
 
@@ -75,21 +67,12 @@ def _ws_py_files(ws: Path) -> list[Path]:
     return out
 
 
-#: 零引用提名永不考虑的名字：入口约定 / 运行时发现的样板。
-#: 这些名字永不提名：入口约定 / 运行时发现的样板 / 显式保留的兼容别名
-#: （改了名字会破坏旧调用点或公开 API，零引用也豁免；移除需人工决定）。
-#:   audit_verify            flow/human_actions.py  审计校验公开入口（与 ports/audit.verify 同口径）
-#:   _reason_list            apps/swarm_views.py     旧调用理由列表口径的兼容包装
-#:   _child_env              gateways/mcp.py        旧调用点/测试引用的 MCP 环境包装
 DEAD_EXEMPT_NAMES = {"main", "run", "setup", "teardown",
                      "audit_verify", "_reason_list", "_child_env"}
 
-#: 工作区魔法数字的排除集（与 scripts/hygiene 同口径：个位数、常见容量）。
 _WS_MAGIC_EXCLUDE = set(range(-5, 11)) | {16, 24, 32, 60, 64, 100, 128,
                                           256, 512, 1000, 1024, 3600, 86400}
 
-#: 前端文件后缀与"设计令牌"文件名线索：令牌文件里的原始颜色是**定义**，
-#: 不是硬编码，不能提名。
 _FRONTEND_SUFFIXES = (".html", ".htm", ".css", ".scss", ".sass", ".less",
                       ".jsx", ".tsx", ".vue", ".svelte")
 _TOKEN_HINTS = ("token", "theme", "variable", "design-system", "design_system",
@@ -268,15 +251,12 @@ def scan_workspace(ws: Path) -> dict:
                 "hardcodes": [],
                 "skipped": f"工作区过大（{len(files)} 个 .py），深度扫描已跳过"}
 
-    # 1) 逐字重复组（与 lint 闸同一套指纹口径）
     dup_groups, texts = _scan_duplicate_groups(ws, files)
 
-    # 2) 零引用候选（测试目录整体豁免——它们是 runner 的发现入口）
     extra_texts = _read_extra_texts(ws)
     corpus = {**texts, **extra_texts}
     dead = _collect_dead_candidates(ws, files, corpus, texts)
 
-    # 3) 文档失效引用（docs/*.md，核心在 ops.docscheck）
     from agent_stack.ops import docscheck as _DC
     stale = [{"hint": d["title"]}
              for d in _DC.stale_doc_paths(5, stack=ws)]

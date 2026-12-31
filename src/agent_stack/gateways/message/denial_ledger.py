@@ -65,13 +65,10 @@ from agent_stack.ports.obslog import redact
 
 LEDGER_ENV = "AGENT_STACK_COMM_DENIAL_LEDGER"
 LEDGER_NAME = "comm-denial-events.jsonl"
-#: 拒绝分类词表（flows 单一事实源，读面补零计数）。
 CATEGORIES = DENY_CATEGORIES
 MAX_REASON_CHARS = 400
 _MAX_FIELD_CHARS = 300
 _DISABLED_WORDS = ("off", "none", "disabled")
-#: 趋势判定默认口径（第六十九批，未实测标定）：近窗 1 小时
-#: 对此前 6 小时基线均值，分类激增/绝对爆发双规则。
 TREND_WINDOW_MINUTES = 60
 TREND_BASELINE_MINUTES = 360
 TREND_MIN_RECENT = 10
@@ -334,7 +331,6 @@ def _trend_timed_rows(rows: list[dict]):
 def _trend_buckets(timed: list[tuple[datetime.datetime, str]],
                    anchor: datetime.datetime, win: datetime.timedelta,
                    n_buckets: int, fmt: str) -> list[dict]:
-    # 小时桶（基线 6 桶 + 近窗 1 桶，窗长非 60 时按窗长切）
     buckets = []
     for i in range(n_buckets):
         end = anchor - win * (n_buckets - 1 - i)

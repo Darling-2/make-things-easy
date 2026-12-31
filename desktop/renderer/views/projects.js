@@ -8,9 +8,10 @@ import {
 } from '../dom.js';
 import { UnitTreeGraph, PhasePipeline, countTreeUnits } from '../components/unit-tree.js';
 import { TopologyGraph } from '../components/topology-graph.js';
-import { messageBlock, parseSessionKey } from '../components/transcript.js';
-import { normCard, statusOf, sessionHead } from '../components/session-card.js';
+import { messageBlock } from '../components/transcript.js';
+import { normCard, statusOf, sessionHead, sessionItem, sortSessionRows } from '../components/session-card.js';
 import { isModalOpen } from '../overlay.js';
+import { LayeredWindowHost } from '../components/layered-window.js';
 
 const ROLE_TEXT = {
   checker: '检查者', explorer: '探索者', planner: '规划者', executor: '执行者', assembler: '汇总者',
@@ -75,6 +76,9 @@ export function mount(ctx, container, params) {
   let topoGraph = null;
   let drawerEl = null;
   let drawer = null; // {type,id,tab,payload,error,loading,sessionKey,sessionData,sessionLoading,sessionError,node,edge}
+  // 抽屉内的会话页与任务/交付物共用同一套层级小窗口引擎：卡片为底层，会话详情为嵌套层。
+  let drawerLwWrap = null;
+  let drawerLw = null;
   let collapsedUnits = new Set();
   let collapsedTopo = new Set();
   let folders = { units: null, topo: null };
@@ -163,10 +167,47 @@ export function mount(ctx, container, params) {
   }
 
   // ── 抽屉 ───────────────────────────────────────────────────
+  function applySavedDrawerWidth() {
+    try {
+      const saved = Number(ctx.state.info && ctx.state.info.settings && ctx.state.info.settings.drawerWidth);
+      if (saved >= 340 && saved <= 680) drawerEl.style.width = `${Math.round(saved)}px`;
+    } catch {
+      // 设置缺失/损坏：保持默认宽度
+    }
+  }
+
+  function attachDrawerResize() {
+    const handle = h('div', { class: 'drawer-resize', attrs: { role: 'separator', 'aria-label': '拖拽调整面板宽度', 'aria-orientation': 'vertical' } });
+    handle.addEventListener('pointerdown', (e) => {
+      e.preventDefault();
+      handle.setPointerCapture(e.pointerId);
+      handle.classList.add('dragging');
+      const startX = e.clientX;
+      const startW = drawerEl.getBoundingClientRect().width;
+      const maxW = Math.min(680, Math.max(340, window.innerWidth - 320));
+      const onMove = (ev) => {
+        const w = Math.max(340, Math.min(maxW, startW + (startX - ev.clientX)));
+        drawerEl.style.width = `${Math.round(w)}px`;
+      };
+      const onUp = (ev) => {
+        handle.classList.remove('dragging');
+        handle.removeEventListener('pointermove', onMove);
+        handle.removeEventListener('pointerup', onUp);
+        try { handle.releasePointerCapture(ev.pointerId); } catch { /* 指针已释放 */ }
+        const w = Math.max(340, Math.min(maxW, startW + (startX - ev.clientX)));
+        window.mte.app.setSetting('drawerWidth', Math.round(w));
+      };
+      handle.addEventListener('pointermove', onMove);
+      handle.addEventListener('pointerup', onUp);
+    });
+    drawerEl.appendChild(handle);
+  }
+
   function ensureDrawerEl() {
     if (!drawerEl) {
       drawerEl = h('aside', { class: 'drawer', attrs: { role: 'complementary', 'aria-label': '详情面板' } });
       container.appendChild(drawerEl);
+      applySavedDrawerWidth();
     }
     return drawerEl;
   }
@@ -176,6 +217,98 @@ export function mount(ctx, container, params) {
     if (drawerEl) drawerEl.classList.remove('on');
     if (unitGraph) unitGraph.select('');
     if (topoGraph) topoGraph.select(null, null);
+    if (drawerLw && !drawerLw.empty()) drawerLw.close();
+    ctx.setCrumbs([]);
+  }
+
+  function ensureDrawerLw() {
+    if (!drawerLwWrap) drawerLwWrap = h('div', { class: 'lw-host drawer-lw' });
+    if (!drawerLw) {
+      drawerLw = new LayeredWindowHost(drawerLwWrap, {
+        rootLabel: '详情会话层级',
+        notify: (msg) => ctx.toast(msg, 'warn'),
+        onChange: (stack) => ctx.setCrumbs(stack.map((f) => ({
+          label: f.title,
+          run: () => drawerLw && drawerLw.closeTo(f.id),
+        }))),
+      });
+    }
+    return drawerLwWrap;
+  }
+
+  function drawerSessionSpec(d, key) {
+    const card = cardFor(key) || normCard({ key });
+    return {
+      id: 'drawer-session',
+      kind: 'session',
+      title: card.title || card.role_label || '会话',
+      subtitle: '会话层 · 转录与详情',
+      badge: '层级 2/2',
+      render: (body) => {
+        if (d.sessionError) return body.appendChild(ctx.errorBlock(d.sessionError, () => loadSession(key)));
+        if (d.sessionLoading && !d.sessionData) return body.appendChild(loadingBlock('读取会话转录…'));
+        if (!d.sessionData) return body.appendChild(emptyState('读取会话中', ''));
+        const data = d.sessionData;
+        body.appendChild(sessionHead(data.card || card, [
+          ['会话键', key || '—'],
+          data.session_id ? ['会话 id', data.session_id] : null,
+          (data.card || card).goal ? ['目标', (data.card || card).goal] : null,
+        ]));
+        body.appendChild(h('div', { class: 'row wrap small faint', style: { marginBottom: '4px' } },
+          h('span', { text: `${data.count || (data.messages || []).length} 条消息` }),
+        ));
+        const chat = h('div', { class: 'chat' });
+        for (const m of data.messages || []) chat.appendChild(messageBlock(m));
+        body.appendChild(chat);
+        if (!(data.messages || []).length) body.appendChild(emptyState('该会话暂无消息', '记录还没写入。'));
+      },
+    };
+  }
+
+  function openDrawerSession(key, trigger) {
+    const d = drawer;
+    if (!d || !key) return;
+    d.sessionKey = key;
+    d.sessionData = null;
+    d.sessionError = null;
+    const current = drawerLw.stack()[0];
+    if (current) drawerLw.replaceCurrent(current.id, drawerSessionSpec(d, key), trigger);
+    else drawerLw.open(drawerSessionSpec(d, key), { trigger });
+    loadSession(key);
+  }
+
+  function rawRowFor(key) {
+    const lists = [detail && detail.sessions, tree && tree.sessions,
+      drawer && drawer.payload && drawer.payload.sessions];
+    for (const list of lists) {
+      if (!Array.isArray(list)) continue;
+      const row = list.find((s) => s && s.key === key);
+      if (row) return row;
+    }
+    return null;
+  }
+
+  /** 抽屉会话页：底层为本对象会话卡片，点击进入嵌套会话详情小窗口。 */
+  function drawerSessionsBody(d) {
+    const wrap = h('div', { class: 'drawer-body' }, ensureDrawerLw());
+    const keys = sessionKeysFor(d);
+    const rows = sortSessionRows(keys.map((k) => rawRowFor(k) || (cardFor(k) ? { key: k, card: cardFor(k) } : { key: k })));
+    const cards = h('div', { class: 'lw-session-cards' });
+    for (const s of rows) {
+      const btn = sessionItem(s, { active: false, on: () => openDrawerSession(s.key, btn) });
+      cards.appendChild(btn);
+    }
+    drawerLw.setBase(cards.childElementCount ? cards : emptyState('没有会话', '该对象还没有 agent 会话记录。'));
+    if (d.sessionKey) {
+      const current = drawerLw.stack()[0];
+      const spec = drawerSessionSpec(d, d.sessionKey);
+      if (current) drawerLw.replaceCurrent(current.id, spec);
+      else drawerLw.open(spec);
+    } else if (!drawerLw.empty()) {
+      drawerLw.close();
+    }
+    if (!drawerLw.empty()) drawerLw.refresh();
+    return wrap;
   }
 
   // 整壳重建（切 tab/筛选/切换任务/强制刷新）前必须显式销毁旧图：
@@ -315,62 +448,6 @@ export function mount(ctx, container, params) {
       }
     }
     return best;
-  }
-
-  function sessionPicker(drawerState) {
-    const keys = sessionKeysFor(drawerState);
-    if (!keys.length) return null;
-    return h('div', { class: 'drawer-sessions' }, keys.slice(0, 12).map((key) => {
-      const info = parseSessionKey(key);
-      const card = cardFor(key);
-      const st = card ? statusOf(card) : null;
-      // 会话名称用卡片短名（如「实现 alpha 模块」），不再显示「执行者 · t1」。
-      const roleText = ROLE_TEXT[info.role] || info.role || '会话';
-      const label = card && card.title
-        ? card.title
-        : (info.task ? `${roleText} · ${info.task}` : roleText);
-      return h('button', {
-        class: `chip-btn ${drawerState.sessionKey === key ? 'on' : ''}`.trim(),
-        title: card ? `${card.title} · ${st.label}` : key,
-        on: { click: () => loadSession(key) },
-      },
-        st ? h('i', { class: `as-dot ${st.status === 'started' ? 'pulse' : ''}`.trim() }) : null,
-        h('span', { text: label }),
-      );
-    }));
-  }
-
-  function transcriptSection(drawerState) {
-    const host = h('div', {});
-    const picker = sessionPicker(drawerState);
-    if (picker) host.appendChild(picker);
-    if (!drawerState.sessionKey) {
-      host.appendChild(emptyState('选择一个会话', '查看完整对话记录。'));
-      return host;
-    }
-    if (drawerState.sessionLoading) return h('div', {}, host, loadingBlock('读取会话转录…'));
-    if (drawerState.sessionError) return h('div', {}, host, ctx.errorBlock(drawerState.sessionError, () => loadSession(drawerState.sessionKey)));
-    const data = drawerState.sessionData;
-    if (!data) return h('div', {}, host, emptyState('尚未选择会话', ''));
-    const card = data.card || cardFor(drawerState.sessionKey);
-    if (card) {
-      host.appendChild(sessionHead(card, [
-        ['会话键', drawerState.sessionKey || '—'],
-        data.session_id ? ['会话 id', data.session_id] : null,
-        card.goal ? ['目标', card.goal] : null,
-      ]));
-    }
-    host.appendChild(h('div', { class: 'row wrap small faint', style: { marginBottom: '6px' } },
-      h('span', { text: `${data.count || (data.messages || []).length} 条消息` }),
-    ));
-    if (!(data.messages || []).length) {
-      host.appendChild(emptyState('该会话暂无消息', '转录可能尚未刷盘。'));
-      return host;
-    }
-    const chat = h('div', { class: 'chat' });
-    for (const m of data.messages) chat.appendChild(messageBlock(m));
-    host.appendChild(chat);
-    return host;
   }
 
   function kvRow(label, value) {
@@ -609,6 +686,8 @@ export function mount(ctx, container, params) {
     if (!drawerEl || !drawer) return;
     clear(drawerEl);
     const d = drawer;
+    // 离开会话页时收起嵌套会话窗口，避免上一对象的转录残留在新抽屉里。
+    if (d.tab !== 'sessions' && drawerLw && !drawerLw.empty()) drawerLw.close();
     // 抽屉顶部用中文短标签；id 只在右上角小字展示，不在副标题重复。
     let kindLabel = '单元';
     let title = d.id;
@@ -668,16 +747,16 @@ export function mount(ctx, container, params) {
     if (d.type === 'unit') {
       if (d.loading) body = loadingBlock('读取单元详情…');
       else if (d.error) body = ctx.errorBlock(d.error, () => openUnitDrawer(d.id));
-      else if (d.tab === 'sessions') body = h('div', { class: 'drawer-body' }, transcriptSection(d));
+      else if (d.tab === 'sessions') body = drawerSessionsBody(d);
       else if (d.tab === 'events') body = unitEventsTab(d.payload);
       else body = unitOverviewTab(d.payload);
     } else if (d.type === 'node') {
       body = d.tab === 'sessions'
-        ? h('div', { class: 'drawer-body' }, transcriptSection(d))
+        ? drawerSessionsBody(d)
         : nodeOverview(d.node);
     } else {
       body = d.tab === 'sessions'
-        ? h('div', { class: 'drawer-body' }, transcriptSection(d))
+        ? drawerSessionsBody(d)
         : edgeInfo(d.edge);
     }
 
@@ -686,6 +765,8 @@ export function mount(ctx, container, params) {
       drawerEl.appendChild(unitActions(d.payload));
     }
     drawerEl.appendChild(h('div', { class: 'drawer-scroll' }, body));
+    // clear(drawerEl) 会连带清掉手柄：每次重绘后补挂，保证拖宽手柄常在。
+    attachDrawerResize();
   }
 
   function findUnit(root, id) {
@@ -1207,6 +1288,7 @@ export function mount(ctx, container, params) {
   return {
     refresh,
     destroy() {
+      if (drawerLw) drawerLw.destroy();
       // scope.dispose 会移除 keydown、断开 observer 并执行 disposeGraphs。
       scope.dispose();
     },

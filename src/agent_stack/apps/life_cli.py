@@ -27,7 +27,6 @@ def revert(attempt_id: str) -> int:
     if not rec:
         print(f"没有 attempt {attempt_id} 的落地记录")
         return 1
-    # revert 要落新提交：身份显式给（硬化关全局配置，不靠用户 gitconfig）
     r = _H()._gitrun(
         ["-c", "user.name=life", "-c", "user.email=life@local",
          "revert", "--no-edit", rec["commit"]], cwd=_H().STACK)

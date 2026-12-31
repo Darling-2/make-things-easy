@@ -31,7 +31,6 @@ ENV = "AGENT_STACK_PROMPT_FILES"
 _CONTROL_PLANE_ROLES = {"planner", "checker"}
 _TRUE = {"1", "true", "on", "yes", "file", "files"}
 _FALSE = {"0", "false", "off", "no", "inline"}
-## 继承上下文的字段优先级：先保住能改变行为的字段，超预算时丢低优先级。
 _CONTEXT_PRIORITY = (
     "root_goal",
     "parent_goal",
@@ -160,8 +159,6 @@ def can_read_files(role: str, *, agent: str = "") -> bool:
     if isinstance(entry.get("prompt_files"), bool):
         return bool(entry["prompt_files"])
     if str(role) in _CONTROL_PLANE_ROLES:
-        # planner / checker 走 shell_backend 的单次 JSON 通道：空 cwd、无工具。
-        # 即使驱动清单声明 tools，roles 模板也会把工具裁掉（见 config 示例）。
         return False
     try:
         from agent_stack.agents import shell as SHELL
@@ -178,7 +175,6 @@ def can_read_files(role: str, *, agent: str = "") -> bool:
     return bool(caps & {"tools", "search"})
 
 
-# ---------------------------------------------------------------- 上下文紧凑化
 
 
 def _prune(value):
@@ -212,9 +208,6 @@ def _clean_unit_spec(u, goal: str):
     return clean if clean else None
 
 
-#: 结构字段子键优先级：身份/决策/风险/未决/假设/证据不可先丢，
-#: summary/files/artifacts 等大块后装。parent_brief/handoff/child_deliverables
-#: 的保真靠这个顺序，避免整包 JSON 截断成半截字符串。
 _SUBFIELD_PRIORITY = (
     "unit_id", "task_id", "id", "name", "kind", "role", "phase", "status",
     "title", "purpose", "subdivide", "reason",
@@ -282,9 +275,6 @@ def _shrink_value(value, limit: int):
             out["_omitted_keys"] = omitted
         return out
     if isinstance(value, list):
-        # 公平份额：每项先按剩余预算/剩余项数收缩，首项不能吃光
-        # 预算把后续子 Unit 整个挤掉（child_deliverables 第二个
-        # 子级在 Windows 长路径下被整项省略的根因）。
         out_list: list = []
         budget = limit - 40
         omitted_count = 0
@@ -304,8 +294,6 @@ def _shrink_value(value, limit: int):
     return cap_text(str(value), limit)
 
 
-#: 兼容别名：早期本地开发线用 `_shrink_json_value` 这个名字，统一到
-#: 同一实现（契约：输出合法 JSON、不超预算、优先保身份与摘要）。
 def _shrink_json_value(value, limit: int):
     return _shrink_value(value, limit)
 
@@ -386,14 +374,12 @@ def compact_document(text: str, limit: int, *,
             if not any(key in title for key in priority)]
     alloc: dict[int, int] = {}
     remaining = room
-    # 第一轮：优先章节公平分配，保证短小的「限制/风险」不会被长「结论」吃光。
     if prio:
         share = max(60, remaining // len(prio) - 2)
         for idx, body in prio:
             keep = min(len(body), share, max(0, remaining))
             alloc[idx] = keep
             remaining -= keep + 2
-        # 第二轮：剩余预算按优先级再补齐优先章节。
         for idx, body in prio:
             if remaining <= 0:
                 break
@@ -421,7 +407,6 @@ def compact_document(text: str, limit: int, *,
     return cap_text("\n\n".join(chunks), limit)
 
 
-#: checker C1 材料里每个 task 的必保字段（其余描述字段只给短摘要）。
 _PLAN_TASK_KEEP = (
     "id", "name", "kind", "title", "purpose", "goal", "deliverable",
     "write_set", "read_set", "depends_on", "parallel", "verify_commands",
@@ -434,8 +419,6 @@ _PLAN_TASK_BRIEF = (
 )
 
 
-#: plan 紧凑视图的逐级收缩档位：(goal, deliverable, 单条命令, 单条 rubric,
-#: 最多 rubric 条数, 次要字段摘要长度)。所有档位都保留全部 task 与验收命令。
 _PLAN_CAP_TIERS = (
     (520, 300, 800, 200, 8, 140),
     (360, 220, 600, 150, 6, 90),
@@ -558,7 +541,6 @@ def compact_plan_json(plan: dict, limit: int = 9800) -> str:
         last = json.dumps(view, ensure_ascii=False, sort_keys=True, default=str)
         if len(last) <= limit:
             return last
-    # 极端超长（几十个 task/巨型命令）：最后用合法 JSON 结构化收缩兜底。
     return compact_json(_plan_view(plan, _PLAN_CAP_TIERS[-1]), limit)
 
 
@@ -624,12 +606,9 @@ def compact_context(u, *, field_limit: int = 0, total_limit: int = 0,
     out = {k: out[k] for k in _ordered_keys(list(out))}
     if field_limit > 0 or total_limit > 0:
         out = _apply_context_limits(out, field_limit, total_limit)
-    # 保持优先级顺序输出（不 sort_keys）：优先级要转化为注意力位置，
-    # 不是只决定丢弃顺序。
     return json.dumps(out, ensure_ascii=False, default=str)
 
 
-# ------------------------------------------------------------ 证据紧凑视图
 
 
 def _compact_manifest(out: dict, manifest) -> None:
@@ -809,7 +788,6 @@ def _compact_shrink(out: dict, s: str, limit: int) -> str:
     s = _shrink_manifest_stage(out, s, limit)
     s = _shrink_phase2_stage(out, s, limit)
     s = _shrink_rows_stage(out, s, limit)
-    # 4) 仍超限：结构化收缩到合法 JSON（不腰斩 JSON 文本）。
     if len(s) > limit:
         shrunk = _shrink_value(out, limit)
         s = json.dumps(shrunk, ensure_ascii=False, sort_keys=True)
@@ -889,9 +867,7 @@ def compact_tree_text(units, *, limit: int = 2500) -> str:
     return cap_text("\n".join(lines), limit)
 
 
-# ------------------------------------------------------------ 兄弟契约装配
 
-#: sibling contract 字段优先级：身份/接口先保，描述类后保。
 _SIBLING_KEY_PRIORITY = (
     "provider_id", "consumer_id", "interface_name", "name", "version",
     "base_version", "interface", "deliverable", "acceptance",
@@ -931,7 +907,6 @@ def sibling_contracts_json(sibling_contracts, *, limit: int = 1800) -> str:
         return full
     kept: list = []
     truncated_fields: list[str] = []
-    # 预留包装与留痕空间，保证最终 dumps 不超 limit。
     budget = max(200, limit - 160)
     used = 2
     for contract in contracts:
@@ -974,10 +949,8 @@ def sibling_contracts_json(sibling_contracts, *, limit: int = 1800) -> str:
                           default=str)
     return text
 
-# ---------------------------------------------------------------- 文件包写入
 
 
-#: 文件包回执文件名（write_text_pack 生成，返回路径表必含）。
 PACK_MANIFEST = "pack_manifest.json"
 
 
@@ -993,8 +966,6 @@ def write_text_pack(node_dir, pack_name: str, files: dict[str, str], *,
     base = Path(node_dir) / "prompts" / safe_name(pack_name)
     base.mkdir(parents=True, exist_ok=True)
     if prune:
-        # manifest 本轮会重写，prune 不删它（删了又写只是多一次
-        # 消失窗口；且旧 manifest 是上一轮材料的回执证据）。
         keep = set(files) | {PACK_MANIFEST}
         for child in base.iterdir():
             if child.is_file() and child.name not in keep:
@@ -1015,8 +986,6 @@ def write_text_pack(node_dir, pack_name: str, files: dict[str, str], *,
         manifest_files.append({
             "name": name, "sha256": hashlib.sha256(data).hexdigest(),
             "bytes": len(data)})
-    # 回执 manifest：agent 读没读、读的哪一版可核对——回复可回显
-    # pack_sha（全部文件指纹的指纹），控制面据此判 stale-context。
     pack_sha = hashlib.sha256(json.dumps(
         manifest_files, ensure_ascii=False, sort_keys=True).encode(
             "utf-8")).hexdigest()
@@ -1269,7 +1238,6 @@ def recalled_markdown(recalled) -> str:
     brief = AB.recalled_brief(recalled)
     raw = json.dumps(recalled, ensure_ascii=False, sort_keys=True)
     if len(raw) > 1400:
-        # 人话摘要已在前；原始 JSON 只留紧凑结构，防止重复大段刷屏挤占任务包。
         raw = compact_json(recalled, 1400)
     return (
         "# 本 Topic 的已完成子 Unit 工件检索\n\n"
@@ -1306,7 +1274,6 @@ def write_task_pack(node_dir, *, pack_name: str, role: str, unit_id: str,
         brief_path=brief_path, sibling_contracts=sibling_contracts,
         sibling_cr_note=sibling_cr_note, upstream=upstream,
         time_budget_s=time_budget_s)
-    # 同目录材料清单要在写完之前知道文件名：先按草稿键补一行再落盘。
     task_md += ("\n## 本包同目录材料\n"
                 + "\n".join(f"- {name}" for name in [*draft, PACK_MANIFEST])
                 + "\n- 回复时回显 pack_manifest.json 的 pack_sha，"

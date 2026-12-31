@@ -23,8 +23,6 @@ import json
 
 SCHEMA = "evidence_ledger_v1"
 MAX_ENTRIES = 64
-# 来源置信初值（未校准）：直接读到的文件/工件最可信，
-# 搜索命中次之，图推断最弱，explorer 自述居中。
 SOURCE_CONFIDENCE = {
     "investigation_excerpt": 0.95,
     "explorer_artifact": 0.9,
@@ -190,7 +188,6 @@ def _annotate_summary(children: list, by_id: dict[str, dict],
         "backed": backed,
         "inferred": inferred,
         "unbacked": unbacked,
-        # 覆盖率：显式引用全权重，推断半权重（程序映射弱于主动引用）
         "coverage": round((backed + 0.5 * inferred) / total, 4)
         if total else 0.0,
         "mean_confidence": round(

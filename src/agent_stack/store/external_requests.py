@@ -31,7 +31,6 @@ MAX_REPLY_TO = 400
 MAX_SUBMITTED_BY = 200
 _LOCK = threading.RLock()
 
-#: 记录类型标记（第九批 serde 逐面迁移）：索引文件与每行请求都带
 #: ``_record_type``；旧格式无标记兼容读但同样过校验，坏行/坏形状
 #: SerdeError fail-closed，拒绝覆盖（与原 RuntimeError 同口径，
 #: 只是换成统一的记录校验错误类型）。
@@ -225,8 +224,7 @@ def for_topic(store, topic: str) -> list[dict]:
     out = []
     seen: set[str] = set()
     for rid in ids:
-        # topics[] 既可能存内部 key，也可能存旧版完整短 ID；优先按 key 查，
-        # 再走兼容 get，避免长 ID 哈希化后查不到。
+        # 优先按 key 查，再走兼容 get，避免长 ID 哈希化后查不到。
         row = (data.get("requests") or {}).get(str(rid))
         if not isinstance(row, dict):
             row = get(data, str(rid))

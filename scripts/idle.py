@@ -95,8 +95,7 @@ def _cfg() -> dict:
         out = dict(d.get("idle") or {})
     except Exception:  # noqa: BLE001  # noqa: swallow（配置读不到就用默认）
         out = {}
-    # 冷却值来自统一的限额面板（config/limits.json）。原来它们散在 life.json 的
-    # idle 段里，和 attempt 额度、循环节律各调各的，没人知道合起来是什么节奏。
+    # 冷却值来自统一的限额面板（config/limits.json）。
     try:
         from agent_stack import limits as _LIMITS
         out.update(_LIMITS.overlay_idle())
@@ -255,7 +254,6 @@ def _cool_age(kind: str) -> float:
     return a if e == float("inf") else min(a, e)
 
 
-# ── 项目：选出"该复盘哪个" ─────────────────────────────────────
 def _project_workspace_files(d: Path) -> list[Path]:
     """收集 workspace 下的实体文件（排除 .git 目录）；无 workspace 则空列表。"""
     ws = d / "workspace"
@@ -304,8 +302,6 @@ def _active_project_entry(d: Path) -> dict | None:
     if not files:
         return None          # 空项目没什么可复盘
     # 既没有声明目标、又没有完成过任务 → 没什么可复盘的。
-    # 实测：不过滤会把 forkdemo（0 任务、1 个文件、无目标）这种
-    # 测试残留当成"用户开启闲置优化的项目"选中，白烧一次复盘调用。
     done_probe = _count_succeeded_tasks(d)
     if not (str(meta.get("goal") or "").strip() or done_probe > 0):
         return None
@@ -495,7 +491,6 @@ def project_review(topic: str, chat) -> dict | None:
             "review": f"review-{stamp}.md", "failed": failed}
 
 
-# ── 架构自省：用硬数据回答"几个 profile 才合理" ─────────────────
 def profile_stats() -> list[dict]:
     """每个 profile 的真实使用数据。
 
@@ -562,7 +557,6 @@ def meta_finding() -> dict | None:
     }
 
 
-# ── 能力扩展：把"该沉淀成 skill 的东西"变成提案 ─────────────────
 def _manual_themes(days: int = 7, min_count: int = 2) -> list[dict]:
     """最近 N 天里**反复出现**的"需要人做 / 没通过"的问题主题。
 
@@ -622,7 +616,6 @@ def capability_finding() -> dict | None:
     }
 
 
-# ── 枯竭自证：把"没事可做"变成一个带原因的结论 ───────────────────
 def _archive_recent(days: int = 14) -> list[dict]:
     """最近 N 天真正跑过的尝试（archive 摘要）。
 
@@ -831,11 +824,7 @@ def _next_eligible(c: dict, blocked: dict) -> float | None:
     """
     waits: list[float] = []
 
-    # **只算被挡住的那一类**。
-    # 原来无条件遍历 active_projects()：只要有一个项目已经过冷却（可以做了），
-    # 它的 wait 就是 0，`min(waits)` 于是恒为 0 → conductor 把睡眠钳到
-    # MIN_WAIT=60s → 变成每分钟醒一次问「有活吗」。这是"按状态睡"的反面：
-    # 状态里明明写着"现在就能做"，却被当成"60 秒后可能有事"。
+    # **只算被挡住的那一类**。这是"按状态睡"的反面：状态里明明写着"现在就能做"，却被当成"60 秒后可能有事"。
     if blocked.get("project", {}).get("state") == "cooldown":
         cool_h = float(c.get("project_cooldown_hours", 24))
         for p in active_projects():
@@ -867,7 +856,6 @@ def _next_eligible(c: dict, blocked: dict) -> float | None:
     return min(waits) if waits else None
 
 
-# ── 汇总：这一轮该做什么 ───────────────────────────────────────
 def _note_blocked(blocked: dict[str, dict], kind: str, state: str, why: str) -> None:
     blocked[kind] = {"state": state, "why": why}
 
@@ -901,10 +889,8 @@ def _explore_projects(c: dict, out: list[dict], blocked: dict[str, dict]) -> Non
         else:
             # 报"最早到期"的那个，不是"最近复盘"的那个。
             #
-            # 读者（人 / conductor / `_next_eligible`）要回答的是"下一次什么
-            # 时候可能有事可做"，而那个时刻由**年龄最大**的项目决定
-            # （年龄最接近冷却上限 = 最先放行）。原来用 min() 取的是年龄最小的，
-            # 即"最近刚复盘过"的那个——它恰恰是**最晚**才会放行的。
+            # 读者（人 / conductor / `_next_eligible`）要回答的是"下一次什么时候可能有事可做"，
+            # 而那个时刻由**年龄最大**的项目决定（年龄最接近冷却上限 = 最先放行）。
             soon = max(projs, key=lambda p: _cool_age(f"project:{p['topic']}"))
             a = _cool_age(f"project:{soon['topic']}")
             _note_blocked(blocked, "project", "cooldown",
@@ -933,8 +919,6 @@ def _explore_curiosity(c: dict, out: list[dict], blocked: dict[str, dict]) -> No
             if rep["free"]:
                 seed = CUR.pick_seed()
             else:
-                # 这一句是本次改动的重点：以前这里什么都不说，
-                # 外面只能看到「好奇没产出」。实测 6/6 种子全被永久闸门挡住。
                 _note_blocked(blocked, "curiosity", "exhausted",
                      f"{rep['total']} 颗种子全部被新颖性闸门挡住"
                      f"（{', '.join(rep['blocked_ids'][:3])}…）")
@@ -1024,39 +1008,25 @@ def _explore_meta(c: dict, out: list[dict], blocked: dict[str, dict]) -> None:
 def _explore_system(out: list[dict], blocked: dict[str, dict]) -> None:
     # 4) 代码体检（explorer 的 6 条规则）：**只在别的都没得做时**才跑。
     #
-    # 为什么要接这一路：`explorer.py` 的规则从 2026-10-30 写好后一直**没有消费者**
-    # ——没有任何 service/timer 跑它，`explore()` 也不 import 它，
-    # `~/life/backlog.jsonl` 里 5 条候选躺了 48 小时零推进。
-    # 这就是"想了一堆然后堆积不动"的字面形态。
-    # 现在改成**当轮消费**：规则结果直接进候选（内存），不再落盘排队。
+    # 为什么要接这一路：`explorer.py` 的规则从，写好后一直**没有消费者**——没有任何 service/timer 跑它，
+    # `explore()` 也不 import 它，`~/life/backlog.jsonl` 里 5 条候选躺了 48 小时零推进。
+    # 这就是"想了一堆然后堆积不动"的字面形态。现在改成**当轮消费**：规则结果直接进候选（内存），不再落盘排队。
     #
     # 为什么放在最后而不是最前：跑一遍是 ~1.5s（AST 扫全仓），是其它类合计
     # （~52ms）的近 30 倍。所以它排在 `RANK["system"]=5` 的最后，不是主线。
     #
-    # **但不能再"只在 out 为空时才跑"。** 原来这里是 `if not out:`，而
-    # 好奇 / 能力 / 自省 几乎每轮都会产出 1-2 条——它们一旦全在 2 小时退避里，
-    # `out` 就只剩这 1-2 条，非空，于是**代码体检这一路永远轮不到**。
-    # 实测 2026-11-02 06:23：日志写「2 个候选都在 2h 退避内（最早 30 分钟后
-    # 解封）」，而 `rule_untested` 手里有 **115 条**从没被看过的候选。
-    # 一轮 6-30 分钟，为这 1.5s 省下来的代价是整条链路空转。
+    # **但不能再"只在 out 为空时才跑"。一轮 6-30 分钟，为这 1.5s 省下来的代价是整条链路空转。
     #
     # 只收 `actionable`（有可执行 verify）的条目：没有判据的发现进了落地路径
     # 就是一次无法判定的改动，那比不接更糟。
     if True:
         try:
             import explorer as EX
-            # `limit` 是**取数窗口**，不是"这轮要做几条"。6 → 40 的理由：
-            # 6 的时候，前 6 条（永远来自 action-exec.py / agent-bridge.py
-            # 的开头几个函数，因为规则是按文件名顺序扫的）试过一轮之后，
-            # 2 小时退避把它们全挡住，日志就开始报「候选池见底」——
-            # 而 `rule_untested` 单独跑有 115 条。退避过滤在 `life.run()` 里，
-            # 这里窗口太小的话，它根本没有"下一条"可挑。
-            # 代价实测：40 条约 470ms（全量 AST 扫一遍），而且只在
-            # 「别的候选都没得做」时才会跑到这里。
-            # 40 → 150（2026-11-02 06:22）：40 条被 2 小时退避吃完之后，
-            # 日志变成「2 个候选都在 2h 退避内（最早 32 分钟后解封）」——
-            # 而 `rule_untested` 实际有 115 条没被看过。窗口还是太小。
-            # 代价：全量 AST 扫一遍约 0.8s，且只在「别的候选都没得做」时跑。
+            # `limit` 是**取数窗口**，不是"这轮要做几条"。6 → 40 的理由：6 的时候，前 6 条（永远来自 action-exec.py /
+            # agent-bridge.py 的开头几个函数，因为规则是按文件名顺序扫的）试过一轮之后，2 小时退避把它们全挡住，日志就开始报「候选池见底」——而
+            # `rule_untested` 单独跑有 115 条。退避过滤在 `life.run()` 里，这里窗口太小的话，它根本没有"下一条"可挑。40 →
+            # 150：40 条被 2 小时退避吃完之后，日志变成「2 个候选都在 2h 退避内（最早 32 分钟后解封）」——而 `rule_untested`
+            # 实际有 115 条没被看过。窗口还是太小。代价：全量 AST 扫一遍约 0.8s，且只在「别的候选都没得做」时跑。
             hits = [it for it in EX.collect(limit=150, with_reuse=False)
                     if it.get("actionable")]
             for it in hits:
@@ -1086,8 +1056,6 @@ def _score_and_sort_candidates(out: list[dict], w: dict) -> None:
             "capability": 3, "meta": 4, "system": 5, "starvation": 9}
     # 按"配额缺口"排，而不是只看 RANK。
     #
-    # 原来这里是一句 `_ = w  # 权重留给后续按比例摊平`——weights 算出来直接
-    # 丢掉，config 里的 6/4/3/1/1 从来没生效过，实际只由冷却窗口决定。
     # 现在：缺口 = 目标占比 − 最近 12 次的实际占比。欠得最多的先做。
     #
     # 缺口值同时写进每条候选的 `priority`：`run()` 的 ⑥ 原来会按 severity
@@ -1107,7 +1075,6 @@ def _score_and_sort_candidates(out: list[dict], w: dict) -> None:
 
 
 def _append_starvation_candidate(out: list[dict], blocked: dict[str, dict]) -> tuple[float, float]:
-    # ── 枯竭自证 ──────────────────────────────────────────────
     # "没有候选"本身是一条**信息**，不是"无事发生"。持续见底（按轮数或按时长）
     # 就把它升级成一条候选，让系统去查"为什么产不出来"，而不是继续打印同一句话。
     streak, elapsed = _starvation_note(not out)

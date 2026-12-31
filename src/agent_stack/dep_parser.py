@@ -47,7 +47,6 @@ class DependencyResult(NamedTuple):
     parse_errors: tuple[str, ...]
 
 
-# Patterns for detecting subprocess calls
 SUBPROCESS_PATTERNS = {
     "subprocess.run",
     "subprocess.Popen",
@@ -58,7 +57,6 @@ SUBPROCESS_PATTERNS = {
     "subprocess.getoutput",
 }
 
-# Additional patterns for os.system, os.popen, etc.
 OS_PATTERNS = {
     "os.system",
     "os.popen",
@@ -73,7 +71,6 @@ def _get_call_name(node: ast.expr) -> str | None:
     if isinstance(node, ast.Name):
         return node.id
     elif isinstance(node, ast.Attribute):
-        # Build the full chain: module.submodule.function
         parts = []
         current = node
         while isinstance(current, ast.Attribute):
@@ -92,7 +89,6 @@ def _extract_call_args(node: ast.Call) -> list[str]:
         if isinstance(arg, ast.Constant) and isinstance(arg.value, str):
             args.append(arg.value)
         elif isinstance(arg, ast.List):
-            # Handle list literals like ["python", "-c", "..."]
             list_items: list[str] = []
             for elt in arg.elts:
                 if isinstance(elt, ast.Constant) and isinstance(elt.value, str):
@@ -100,7 +96,6 @@ def _extract_call_args(node: ast.Call) -> list[str]:
             if list_items:
                 args.append(" ".join(list_items))
         elif isinstance(arg, ast.JoinedStr):  # f-string
-            # Try to extract the constant parts
             parts: list[str] = []
             for value in arg.values:
                 if isinstance(value, ast.Constant) and isinstance(value.value, str):
@@ -148,12 +143,10 @@ def _extract_subprocess_calls(tree: ast.AST) -> list[SubprocessCall]:
         if not isinstance(node, ast.Call):
             continue
 
-        # Get the function being called as a dotted name
         func_name = _get_call_name(node.func)
         if not func_name:
             continue
 
-        # Check subprocess patterns
         if func_name in SUBPROCESS_PATTERNS:
             args = _extract_call_args(node)
             command = args[0] if args else ""
@@ -165,7 +158,6 @@ def _extract_subprocess_calls(tree: ast.AST) -> list[SubprocessCall]:
                     call_type=func_name.split(".")[-1],
                 )
             )
-        # Check os patterns
         elif func_name in OS_PATTERNS:
             args = _extract_call_args(node)
             command = args[0] if args else ""
@@ -199,7 +191,6 @@ def _detect_implicit_couplings(tree: ast.AST, file_path: Path) -> list[ImplicitC
         if not func_name:
             continue
 
-        # Only check subprocess and os patterns that have arguments
         if func_name not in SUBPROCESS_PATTERNS | OS_PATTERNS:
             continue
 
@@ -209,7 +200,6 @@ def _detect_implicit_couplings(tree: ast.AST, file_path: Path) -> list[ImplicitC
 
         cmd_str = args[0]
 
-        # Check for python -m module pattern
         m_match = re.search(r"\bpython\d*\s+-m\s+(\S+)", cmd_str)
         if m_match:
             module = m_match.group(1)
@@ -221,11 +211,8 @@ def _detect_implicit_couplings(tree: ast.AST, file_path: Path) -> list[ImplicitC
                     coupling_type="implicit_module",
                 )
             )
-            # Still check for python script.py pattern below too if applicable
-            # but avoid double-counting if it's the same invocation
             continue
 
-        # Check for python script.py pattern
         py_match = re.search(r"\bpython\d*\s+\S+\.py\b", cmd_str)
         if py_match:
             couplings.append(
@@ -314,7 +301,6 @@ def filter_agent_stack_imports(
     """
     edges: dict[str, set[str]] = {}
 
-    # Infer base_dir if not provided: find common prefix containing "agent_stack"
     if base_dir is None:
         for result in results:
             parts = result.file_path.parts
@@ -326,14 +312,12 @@ def filter_agent_stack_imports(
                 break
 
     for result in results:
-        # Determine the source module name from file path
         if base_dir:
             try:
                 rel_path = result.file_path.relative_to(base_dir)
             except ValueError:  # noqa: swallow（relative_to 不出 base_dir 前缀=非本仓文件，跳过继续扫其余）
                 continue
         else:
-            # Fallback: try to find agent_stack in path
             try:
                 idx = result.file_path.parts.index("agent_stack")
                 if idx > 0 and result.file_path.parts[idx - 1] == "src":
@@ -344,7 +328,6 @@ def filter_agent_stack_imports(
             except ValueError:  # noqa: swallow（找不到 src/agent_stack 前缀=仓外文件，跳过继续扫其余）
                 continue
 
-        # Convert path to module name: agents/foo.py -> agents.foo
         if rel_path.name == "__init__.py":
             src_module = ".".join(rel_path.parent.parts)
         else:
@@ -414,13 +397,11 @@ def detect_cycles(edges: dict[str, set[str]]) -> list[list[str]]:
 
         for neighbor in edges.get(node, set()):
             if neighbor not in edges:
-                # Dependency not in graph, skip
                 continue
             if neighbor not in visited:
                 parent[neighbor] = node
                 dfs(neighbor)
             elif neighbor in rec_stack:
-                # Found a cycle, reconstruct it
                 cycle = [neighbor]
                 cur = node
                 while cur != neighbor:

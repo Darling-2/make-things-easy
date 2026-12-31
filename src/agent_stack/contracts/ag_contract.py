@@ -78,7 +78,6 @@ SKELETON_ART_KEYS = frozenset(("id", "producer", "kind", "depends_on",
                                "write_set", "satisfies", "scope"))
 
 
-# ── canonical 序列化与 key（B5）─────────────────────────────────────────
 
 def _nfc(obj):
     """递归 NFC 归一所有 str（键与值）。哈希之前先归一：等价形式必须等价，
@@ -134,7 +133,6 @@ def key_dir_name(key: dict) -> str:
     return sha256_hex(canonical_json(triple))[:24]
 
 
-# ── 类型词汇（B6 封闭集）───────────────────────────────────────────────
 
 def _split_top(s: str) -> list[str]:
     """按顶层逗号切分（忽略 <>[]{} 嵌套内的逗号：array<int,int> 不被切开）。"""
@@ -241,7 +239,6 @@ def _show(t) -> str:
     return "ref:" + val
 
 
-# ── 五个 frozen dataclass（字段 = 修订版 §3.1 + B5/B6 修订）─────────────
 
 @dataclass(frozen=True)
 class InterfaceSpec(Contract):
@@ -321,7 +318,6 @@ _SPEC_CLASS_SHAPES = {
 }
 
 
-# ── 证据哈希（B5）──────────────────────────────────────────────────────
 
 def evidence_payload(x) -> dict:
     """参与证据哈希的载荷：整个 payload 去掉 evidence_sha256 自身。"""
@@ -338,7 +334,6 @@ def compute_evidence_sha256(x) -> str:
     return sha256_hex(canonical_json(evidence_payload(x)))
 
 
-# ── 违规串工具 ─────────────────────────────────────────────────────────
 
 def _safe(v) -> str:
     """违规串里的值：一行、可读、截断——violations 会被逐行分类与断言，
@@ -398,7 +393,6 @@ def validate_spec(spec) -> list[str]:
     return ["spec.unknown_shape"]
 
 
-# ── validate_spec 分形状校验 ───────────────────────────────────────────
 
 def _validate_interface(d: dict) -> list[str]:
     out = _unknown_keys(d, INTERFACE_KEYS, "interface.unknown_field")
@@ -755,7 +749,6 @@ def _validate_skeleton(d: dict) -> list[str]:
     return out
 
 
-# ── compat（B6 结构相容，纯函数零 IO）──────────────────────────────────
 
 def _is_contract_payload(d) -> bool:
     return isinstance(d, dict) and (
@@ -1202,7 +1195,6 @@ def _compat_artifact(a: dict, g: dict) -> list[str]:
     return out
 
 
-# ── 兄弟接口契约变更请求（ContractCR）────────────────────────────────
 CR_DIFF_KEYS = frozenset(("set", "remove", "contract", "note"))
 
 

@@ -32,13 +32,8 @@ from __future__ import annotations
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 
-#: 首次运行（无 last_run 记录）时的补派窗口：最近时隙在此窗口内
-#: 才补派，防新部署/状态丢失时把陈年时隙（如去年 2 月 29 日）
-#: 当成到期任务派出去。有 last_run 时不设窗口：只派最近一个
-#: 错过的时隙，不逐个补历史。
 DEFAULT_CATCHUP = timedelta(hours=2)
 
-#: next/prev 搜索上限（年）：覆盖闰年世纪间隔（2096→2104 共 8 年）。
 _SEARCH_YEARS = 10
 
 _MONTH_NAMES = {name: i + 1 for i, name in enumerate(
@@ -47,7 +42,6 @@ _MONTH_NAMES = {name: i + 1 for i, name in enumerate(
 _DOW_NAMES = {name: i for i, name in enumerate(
     ("SUN", "MON", "TUE", "WED", "THU", "FRI", "SAT"))}
 
-# (字段名, 最小值, 最大值, 名称表)
 _FIELDS = (
     ("分", 0, 59, None),
     ("时", 0, 23, None),
@@ -124,7 +118,6 @@ def _parse_field(text: str, lo: int, hi: int, names: dict | None,
                     f"{item!r}（不支持跨界回绕）")
         else:
             start = _value(base, lo, hi, names, field_name, expr)
-            # a/n = a 到上限每 n；裸 a = 单值。
             end = hi if slash else start
         values.update(range(start, end + 1, step))
     return frozenset(values)
@@ -155,7 +148,6 @@ def _day_matches(cron: CronExpr, day) -> bool:
     if day.month not in cron.months:
         return False
     dom_hit = day.day in cron.days_of_month
-    # Python weekday(): 周一=0…周日=6；cron: 周日=0…周六=6。
     dow_hit = (day.weekday() + 1) % 7 in cron.days_of_week
     if cron.dom_restricted and cron.dow_restricted:
         return dom_hit or dow_hit

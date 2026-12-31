@@ -37,6 +37,7 @@ PROJECT_FILE = PL.PROJECT_FILE
 LINK_FILE = PL.LINK_FILE
 TAGS_ENABLE = {"rsi", "improve", "continuous", "持续优化", "持续提升"}
 DEFAULT_MAX_ITERATIONS = 5
+DEFAULT_VERIFICATION_PLATEAU = 2
 #: 迭代工作区基线复制时跳过的依赖/缓存目录（代码与产物保留）
 _COPY_SKIP = {".git", "__pycache__", ".pytest_cache", ".mypy_cache",
               ".ruff_cache", "node_modules", "vendor", ".venv", "venv",
@@ -356,6 +357,53 @@ def _verification_regression_guard(store: TopicStore, project: str,
     return data, cur_cov, None
 
 
+def _verification_plateau_stop(store: TopicStore, project: str,
+                               its: list, prev_topic: str,
+                               data: dict) -> dict | None:
+    """连续 N 版验证覆盖不升 → 停止自动派下一版（可配 verification_plateau_limit=0 关闭）。"""
+    raw = data.get("verification_plateau_limit")
+    if raw is None:
+        raw = DEFAULT_VERIFICATION_PLATEAU
+    try:
+        limit = int(raw)
+    except (TypeError, ValueError):  # noqa: swallow（脏配置按默认阈值，不静默关闭）
+        limit = DEFAULT_VERIFICATION_PLATEAU
+    if limit <= 0:
+        return None
+    rows = sorted((r for r in its if isinstance(r, dict)),
+                  key=lambda r: int(r.get("index") or 0))
+    upto = []
+    for r in rows:
+        upto.append(r)
+        if str(r.get("topic") or "") == prev_topic:
+            break
+    covs = []
+    for r in upto:
+        try:
+            covs.append(int(r.get("verification_coverage") or 0))
+        except (TypeError, ValueError):  # noqa: swallow（旧版脏值按 0 覆盖，保守判平台期）
+            covs.append(0)
+    if len(covs) < limit + 1:
+        return None
+    if any(covs[i] > covs[i - 1] for i in range(len(covs) - limit, len(covs))):
+        return None
+    store.append_event(project, {
+        "event": "project.improvement.verification_plateau",
+        "versions": len(covs), "coverage": covs, "limit": limit,
+        "note": "连续验证覆盖未提升，停止自动派新版（补 Feature Map/验证证据后再开）"})
+    _save(store, project, data)
+    return {"complete": True, "stopped": True, "why": "verification_plateau",
+            "coverage": covs, "limit": limit}
+
+
+def _verification_mutation_pass(store: TopicStore, topic: str) -> int:
+    try:
+        from agent_stack.flow import verify_skill as VS
+        return int(VS.proof_counts(Path(store.dir(topic)) / "workspace").get("mutation_pass") or 0)
+    except Exception:  # noqa: BLE001  # noqa: swallow（回执读不到按 0，不阻断收口/调度）
+        return 0
+
+
 def schedule_next(store: TopicStore, project: str, prev_topic: str, *,
                   log=None) -> dict:
     """为项目创建下一个迭代 Topic（幂等）。"""
@@ -373,6 +421,10 @@ def schedule_next(store: TopicStore, project: str, prev_topic: str, *,
         store, project, its, prev_topic, data)
     if guard_skip:
         return {"skipped": guard_skip}
+    plateau = _verification_plateau_stop(store, project, its, prev_topic, data)
+    if plateau:
+        return plateau
+    cur_mut = _verification_mutation_pass(store, prev_topic)
     next_idx = latest_idx + 1
     version = f"v{next_idx}"
     base = project
@@ -405,7 +457,7 @@ def schedule_next(store: TopicStore, project: str, prev_topic: str, *,
         "status": "pending", "previous_topic": prev_topic,
         "delivery_dir": str(delivery_dir(new_topic)),
         "baseline_files": stats["files"], "created_at": now(),
-        "verification_coverage": cur_cov})
+        "verification_coverage": cur_cov, "mutation_pass": cur_mut})
     data["iterations"] = its
     data["active_topic"] = new_topic
     data = _save(store, base, data)
@@ -460,6 +512,7 @@ def on_topic_finalized(store: TopicStore, topic: str, *, log=None) -> dict:
     if row is None:
         row = _ensure_iteration(store, data, topic)
     row["verification_coverage"] = _verification_coverage(store, topic)
+    row["mutation_pass"] = _verification_mutation_pass(store, topic)
     info = _topic_brief(store, topic)
     row["status"] = info["phase"] or row.get("status") or ""
     row["delivery_dir"] = str(delivery_dir(topic))

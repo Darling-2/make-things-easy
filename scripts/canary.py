@@ -56,18 +56,11 @@ def _dash_token() -> str:
         return ""
 
 
-#: 依赖 Linux 专属隔离（bwrap/tmpfs）的金丝雀项：非 Linux 上无法用同一套
-#: 断言复现（与 tests/run-local.py 的 PLATFORM_SKIP 同口径）。跳过行带
-#: skipped=True、按“不通过也不失败”记账——不把平台缺口伪装成绿的通过数，
-#: 也不把它当退化。
 PLATFORM_SKIP = {
     "invariants": "依赖 Linux 沙箱隔离（bwrap/tmpfs）与 POSIX 命令",
 }
 
 
-#: 与 tests/run-local.py::EXTERNAL_DEPS 同口径：依赖仓库外 Hermes 运行时
-#: 文件的金丝雀项，文件不在时按“跳过（缺什么写清楚）”记账而不是判红——
-#: 这台机器没有那份运行时，把它记成失败只会掩盖真正的回归。
 EXTERNAL_DEPS = {
     "core": ("~/.hermes/autonomous/agent_communication.py",
              "外部 Hermes 运行时的消息库"),
@@ -87,7 +80,6 @@ def _external_dep_missing(tid: str) -> str:
     return "" if path.exists() else f"{rel}（{what}）"
 
 
-# (id, 说明, 命令, 超时秒)
 def tasks() -> list[tuple[str, str, str, int]]:
     tok = _dash_token()
     return [
@@ -164,23 +156,9 @@ def main() -> int:
     import argparse
     ap = argparse.ArgumentParser(prog="canary")
     ap.add_argument("cmd", choices=["run", "baseline", "check", "snapshot"])
-    # `snapshot` 给**回归门控**用：它要的是"改动前"和"改动后"两次快照的
-    # 对比，而不是"改动后 vs 三天前存的基线"。后者会把一个早就存在的抖动
-    # 算到这次改动头上（实测 2026-11-02 06:17：一次 pass 0.95 的改动被
-    # 一条本来就时好时坏的 invariants 挡住，而同一个文件放回去 8/8 全过）。
     ap.add_argument("--out", default="")
     a = ap.parse_args()
     rows = run()
-    # **失败项重跑一次再判退化。**
-    #
-    # 为什么需要：实测 2026-11-02 04:08，一次 `verdict=pass conf=0.95` 的改动
-    # 被门控判成"金丝雀退化：invariants（rc=1）"并回滚，而把同一个文件放回去
-    # 单独跑 15 次全过、`canary check` 也 8/8 过。也就是说那次 rc=1 是**抖动**
-    # （那一轮 canary 用了 19s，平时 5.5s，明显被别的进程挤着）。
-    #
-    # 门控要回答的问题是"这个改动有没有弄坏东西"，不是"子进程这次有没有抖"。
-    # 一次抖动就丢掉一个好改动，代价是把整条自改链路的成功率按抖动率打折——
-    # 而这条链路本来就窄。重跑一次仍失败，才判退化（真坏的东西两次都坏）。
     if a.cmd in ("check", "snapshot"):
         bad = {r["id"] for r in rows if not r["ok"]}
         if bad:
@@ -215,7 +193,6 @@ def main() -> int:
     if a.cmd == "run":
         print(_tally()); return 0
     if a.cmd == "snapshot":
-        # 永远 0：快照本身不是判断，判断在调用方（对比前后两次）。
         print(f"快照 {_tally()} → {_out}")
         return 0
     ok, why = check(rows)

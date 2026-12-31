@@ -30,9 +30,6 @@ from agent_stack.store.topic import TopicStore
 from agent_stack.apps.needs_human import needs_human as _needs_human
 
 
-#: 事件人话标题（2026-11-22 网页端适配）：容器链新增机制的账本事件在
-#: 时间线上出中文，不再让人读原始事件名。不在表里的事件按原名透出
-#: （新机制上线即自动可见，映射是锦上添花不是门槛）。
 EVENT_TITLES = {
     "unit.deliverable.collected": "交付包已收集",
     "unit.deliverable.collect_failed": "交付包收集失败",
@@ -63,7 +60,6 @@ EVENT_TITLES = {
     "unit.intervention.resumed": "Quad Unit 已恢复",
     "unit.intervention.retired": "Quad 旧子树已退休",
     "unit.intervention.error": "Quad 人工干预失败",
-    # Quad 主循环里每一轮都会写的事件（此前在追踪页只能看到原始事件名）。
     "unit.phase": "Unit 相位切换",
     "unit.step": "Unit 推进一轮",
     "unit.task.completed": "task 完成",
@@ -363,13 +359,7 @@ def topic_topology(store: TopicStore, name: str) -> dict:
     edges = [{"src": str(d), "dst": w["id"]}
              for w in tasks for d in (w.get("depends_on") or [])]
     epic = None  # epic 已退役（2026-11-19）：键位保留，恒空。
-    # 统一任务图的根节点与祖先链（v6.2 口径：分解前后同图）。回放区与
-    # 拓扑 tab 共用这一份形状——两处各算一遍迟早给出不一致的说法。
     anc: list[dict] = []
-    # epic 已退役（2026-11-19）：祖先链恒空（anc 由容器链自己填）。
-    # 每个工作流的检查者小循环（execute.review target=<id>）：判过几次、
-    # 最近结局。节点上的徽标数据——"检查者通过后才交给下一棒"是引擎的
-    # 依赖闸语义（passed，不是 done），图上把这个循环画出来。
     rev_of: dict[str, dict] = {}
     for e in events(store, name, limit=800):
         ev = str(e.get("event") or "")
@@ -453,7 +443,6 @@ def tasks_topology(store: TopicStore | None = None, *, limit: int = 40) -> dict:
     store = store or TopicStore()
     tasks: list[dict] = []
 
-    # ② Topic 层：活着的在前，closed 收尾，legacy 不进
     def _rank(ph: str | None) -> int:
         if ph in ("running", "assembling", "merging", "final_review",
                   "dispatched", "planning", "discovering"):
@@ -482,7 +471,6 @@ def tasks_topology(store: TopicStore | None = None, *, limit: int = 40) -> dict:
     return {"at": time.strftime("%Y-%m-%dT%H:%M:%S"), "tasks": tasks}
 
 
-# ── 全系统诊断（只读）───────────────────────────────────────
 def diagnostics(store: TopicStore | None = None) -> dict:
     """体检快照：检查项 + 证据 + 每主题审计行。
 
@@ -493,9 +481,6 @@ def diagnostics(store: TopicStore | None = None) -> dict:
     return DIAG.snapshot(store)
 
 
-# ── 指标导出 ────────────────────────────────────────────────
-#: `_VERSION` 直接取自 `agent_stack.__version__`（与 pyproject.toml 单一事实源
-#: 一致）；test_metrics 仍钉住它与 pyproject 不漂移。
 
 
 def _metrics_device(out: list[str], emit) -> None:
@@ -577,8 +562,6 @@ def metrics() -> str:
             lab = "".join(f',{k}="{v}"' for k, v in labels.items())
             out.append(f"{name}{{{lab[1:]}}} {val}" if lab else f"{name} {val}")
 
-    # ① 服务存活（来源：统一服务层 services，同 units()）。
-    # unknown（后端/总线问不到）跳过该序列——不把"没查到"当成 0（掉线）。
     try:
         rows = []
         for u in (units().get("items") or []):
@@ -596,7 +579,6 @@ def metrics() -> str:
     except Exception as exc:  # noqa: swallow（服务层问不到就少一节，不编 0）
         out.append(f"# service_up unreadable: {type(exc).__name__}")
 
-    # ② topic 阶段分布（来源：topics 账本，同控制台列表页）
     counts: dict[str, int] = {}
     try:
         for t in topics():
@@ -607,20 +589,16 @@ def metrics() -> str:
     except Exception as exc:  # noqa: swallow（账本读不到就少一节）
         out.append(f"# topics unreadable: {type(exc).__name__}")
 
-    # ③ 待人工（来源：~/life/needs-human.jsonl，同控制台第一屏）
     try:
         emit("agent_stack_needs_human", "entries waiting for a human",
              [({}, _needs_human(limit=1).get("count"))])
     except Exception as exc:  # noqa: swallow（待人工计数读不到时指标行写unreadable，不报假的0）
         out.append(f"# needs_human unreadable: {type(exc).__name__}")
 
-    # ④ 设备（来源：平台资源遥测、shutil.disk_usage）
     _metrics_device(out, emit)
 
-    # ⑤ 备份新鲜度（来源：~/backups/auto/ 最新一份的目录时间戳，同 backup.py）
     _metrics_backup(out, emit)
 
-    # ⑥ 体检与准入（来源：apps/diagnostics，只读；30s 缓存避免采集器每次全盘扫）
     _metrics_diagnostics(out, emit)
 
     out.append("# TYPE agent_stack_build_info gauge")

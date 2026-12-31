@@ -46,13 +46,10 @@ EXECUTING = "executing"
 DEFAULT_EXECUTION_TTL_S = 7200.0
 EXECUTION_TTL_ENV = "AGENT_STACK_OUTBOX_EXECUTION_TTL_S"
 
-# 记录类型标记（第十批 serde 逐面迁移）：审批包是安全面——旧口径坏
-# JSON 静默当空账，decide 能把一份损坏的包批成 approved，mark_executed
-# 会覆盖损坏证据。迁移后：新写带 ``_record_type``，旧格式无标记兼容
-# 读但同样过校验；坏账明确 SerdeError 且拒绝覆盖写；list 坏项隔离
-# 进 ``corrupt_items`` 清单（同 quad list 口径），不静默丢、不砖全表。
-# 只校验**信封**字段：``action`` 是任意外部动作 payload，内容不做
-# 形状假设，由 ``action_sha256`` 规范哈希绑定（改一字旧批准失效）；
+# 记录类型标记：审批包是安全面——旧口径坏JSON 静默当空账，decide 能把一份损坏的包批成 approved，mark_executed
+# 会覆盖损坏证据。迁移后：新写带 ``_record_type``，旧格式无标记兼容读但同样过校验；坏账明确 SerdeError 且拒绝覆盖写；
+# list 坏项隔离进 ``corrupt_items`` 清单（同 quad list 口径），不静默丢、不砖全表。只校验**信封**字段：
+# ``action`` 是任意外部动作 payload，内容不做形状假设，由 ``action_sha256`` 规范哈希绑定（改一字旧批准失效）；
 # ``manifest`` 条目钉死 path/sha256 两键（decide 复验靠它们）。
 OUTBOX_RECORD = "outbox_item.v1"
 

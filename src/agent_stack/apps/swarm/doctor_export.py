@@ -18,10 +18,6 @@ from agent_stack.apps.swarm.doctor_history import _keep_value
 
 TREND_EXPORT_SCHEMA_VERSION = 1
 TREND_EXPORT_FORMATS = ("csv", "jsonl")
-# doctor 趋势导出周期轮转（第六十二批）：目录显式 opt-in
-# （flag 或 env）才创建/写盘；保留份数默认 20 同历史存档，
-# 须 ≥1（至少留最新一份导出）。轮转按格式分开计：csv 与
-# jsonl 各留 keep 份，互不挤占。
 EXPORT_DIR_ENV = "AGENT_STACK_DOCTOR_EXPORT_DIR"
 EXPORT_KEEP_ENV = "AGENT_STACK_DOCTOR_EXPORT_KEEP"
 EXPORT_KEEP_DEFAULT = 20
@@ -76,8 +72,6 @@ def _export_row(kind: str, **fields) -> dict:
 
 def _trend_export_alert_fields(alerts):
     if alerts is None or alerts.get("errors"):
-        # 无 alerts 面（旧形状）或告警不可判：触发写未知，
-        # 不写 False 冒充未触发。
         return None, None
     return (alerts.get("triggered") is True,
             _export_join(alerts.get("reasons") or []))
@@ -306,8 +300,6 @@ def write_trend_export_file(trend: dict, fmt: str,
     try:
         fd, tmp = _open_export_tmp(parent, target)
         with os.fdopen(fd, "wb") as fh:
-            # umask 可能再削权限位，显式钉回 0600。Windows 无
-            # fchmod 也无 POSIX 权限位（ACL 口径），跳过不崩。
             if os.name == "posix":
                 os.fchmod(fh.fileno(), 0o600)
             fh.write(payload)
@@ -321,8 +313,6 @@ def write_trend_export_file(trend: dict, fmt: str,
             return result
         result["written"] = True
         result["bytes"] = len(payload)
-        # 终名目录项耐久：文件 fsync 只保内容，link 的
-        # 目录项要靠父目录 fsync（Windows 无此口径）。
         _fsync_export_dir(parent)
     except OSError as exc:
         if result["written"]:

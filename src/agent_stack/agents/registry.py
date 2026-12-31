@@ -29,8 +29,6 @@ from agent_stack.agents import manifests as MANIFESTS
 
 DESCRIPTOR_SCHEMA = "agent_descriptor_v2"
 
-# 兼容旧引用：已知 CLI 清单的事实源已迁到 manifests.BUILTIN，
-# 这里只做投影，避免两份清单分叉。
 KNOWN_CLI_AGENTS: dict[str, dict] = {
     name: {"commands": list(m.get("commands") or [name]),
            "capabilities": list(m.get("capabilities") or [])}
@@ -74,10 +72,6 @@ def probe_cli(command: str, *, version_cmd=None, timeout: float = 2.0,
                 "proves": "binary+version only"}
 
 
-# Alma 式发现：GUI/服务进程的 PATH 常缺用户 shell 的安装目录
-# （nvm/asdf/mise/volta/homebrew/npm-global），只查进程 PATH 会把
-# 已装 agent 误判未装。补查常见安装目录；不跑 login shell
-# （执行 rc 文件的副作用与秘密面不值得），找不到仍如实 not_installed。
 _AUGMENT_DIRS = (
     "~/.local/bin", "~/.npm-global/bin", "~/.volta/bin",
     "~/.local/share/mise/shims", "~/.asdf/shims",
@@ -100,9 +94,6 @@ def augmented_which(cmd: str, *, home: str | None = None,
                  .split(";") if e]
     for raw in _AUGMENT_DIRS:
         if home and raw.startswith("~"):
-            # Path 拼接会按当前平台归一化分隔符；不能只做字符串 replace，
-            # 否则 Windows 下注入的 HOME 与后续 "/" 会混成
-            # C:\...\.local/bin 形式（os.path.join 也不会规范化它）。
             base = Path(home) / raw[1:].lstrip("/\\")
         else:
             base = Path(raw).expanduser()
@@ -307,9 +298,6 @@ def route(*, unit_agent: str = "", role_agent: str = "",
     tried: list[str] = []
     for name, source in chain:
         tried.append(name)
-        # 注册表为空（调用方没做发现）时不阻断：默认 cli 路径保持
-        # 历史行为。注册表非空但无一可用 ≠ 未发现：照常走链，
-        # 否则未知 agent 会被当成可用直接放行（Ubuntu CI 实测）。
         if not registry or name in available or source == "default":
             return {"agent": name, "source": source,
                     "degraded": bool(unit_agent) and name != str(unit_agent),

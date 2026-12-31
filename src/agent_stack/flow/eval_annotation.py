@@ -13,7 +13,6 @@ from typing import Any
 
 from agent_stack.flow.eval_paper_metrics import MAST_PATTERNS
 
-#: 关键词仅用于生成候选；顺序按具体程度排列。命中不等于自动定级。
 MAST_SUGGESTION_RULES: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("1.1", ("ambiguous", "unclear", "不清楚", "歧义", "含义不明", "spec 模糊")),
     ("1.2", ("incomplete", "missing requirement", "缺需求", "不完整", "未说明", "缺少")),

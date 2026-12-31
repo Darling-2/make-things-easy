@@ -358,7 +358,6 @@ def _switch_panels(e: dict, out: list) -> None:
 
 
 def _switch_truthy_flags(e: dict, out: list) -> None:
-    # decision_gate 默认开（显式 off 关），单独报有效值。
     _dg_raw = _raw(e, "AGENT_STACK_DECISION_GATE")
     out.append(_switch(
         "decision_gate", "AGENT_STACK_DECISION_GATE", _dg_raw,
@@ -566,11 +565,6 @@ def _agents_sdk_version(spec) -> tuple[str | None, str]:
     return _distribution_version(spec, "openai-agents")
 
 
-# OTel 真管线要三个发行包齐备（pyproject extras otel 只声明
-# sdk+exporter，api 是 sdk 的传递依赖）：只装 api 时
-# find_spec("opentelemetry") 在场，但 otel_pipeline/otel_metrics
-# 惰性 import sdk/exporter 会失败降级——doctor 须报 partial，
-# 不能拿命名空间在场冒充管线可用（第四十八批）。
 _OTEL_DISTRIBUTIONS = (
     ("api", "opentelemetry-api"),
     ("sdk", "opentelemetry-sdk"),
@@ -943,10 +937,6 @@ def ledger_isolation(store: TopicStore | None = None) -> dict:
             "partial": len(topics) > len(scanned),
             "note": "隔离=坏账留清单不砖全表；>0 需人工看清单处置"}
 
-# ── 拆分后的显式 re-export（保持原 doctor 模块公共/测试引用面）────
-# 兼容锚点：_warnings_denial_trend 的告警 code 前缀
-# "denial_category_surge" 现住在 doctor_snapshot.py；测试读取本文件
-# 文本校验接线，故保留该标识串。
 from agent_stack.apps.swarm.doctor_shared import (  # noqa: F401
     _TRUTHY, _PANEL_MODES, _MAX_TOPICS_SCAN,
     LEDGER_SCAN_WINDOW, LEDGER_WARN_BYTES, LEDGER_WARN_LINES,

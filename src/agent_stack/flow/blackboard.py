@@ -55,8 +55,6 @@ import unicodedata
 from pathlib import Path
 from typing import Any
 
-# B2/U3：交付包/派工信封的 fail-closed 校验（contracts 层纯函数，零 IO；
-# contracts 交付.py 是同批新模块，无循环依赖——flow→contracts 合法分层）。
 from agent_stack.contracts.delivery import validate_dispatch, validate_envelope
 from agent_stack.ports import filelock as FILELOCK
 from agent_stack.ports.state import fsync_dir
@@ -72,7 +70,6 @@ __all__ = [
 ]
 
 
-# ── 异常（任务书签名逐字）────────────────────────────────────
 class BlackboardScopeError(RuntimeError):
     """越权读写（scope 检查在 API 层；OS 级沙箱是 B5 的另一层）。"""
 
@@ -85,7 +82,6 @@ class BlackboardConflictError(RuntimeError):
     """rev_count 超过 revision_cap 等并发修订冲突。"""
 
 
-# ── canonical JSON / 哈希 / key 规则（B5，本模块自带实现）────
 def _nfc(obj: Any) -> Any:
     """递归 NFC 归一所有字符串（键与值），再交给 json.dumps。"""
     if isinstance(obj, str):
@@ -121,20 +117,12 @@ def key_dir_name(key: dict) -> str:
     return sha256_hex(canonical_json(key))[:24]
 
 
-# ── 常量 ─────────────────────────────────────────────────────
 _KEY_FIELDS = ("provider_id", "consumer_id", "interface_name")
-#: 单段安全名（unit_id / child_id / research 文件名）：字母数字开头，
-#: 只许 [A-Za-z0-9._-]，不许 `/`、不许以 `.` 开头（掐掉 `..` 与隐藏文件）。
 _SAFE_SEG = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 _KEYDIR_RE = re.compile(r"^[0-9a-f]{24}$")
 _VERSION_RE = re.compile(r"^v(\d+)\.json$")
-#: 崩溃注入点（B7 表四点）；生产环境没有 AGENT_STACK_TEST，永不生效。
 _FAILPOINTS = ("after_intent", "after_version", "after_index", "before_mark")
 _TMP_PREFIX = ".bbtmp-"
-#: B2/D6+D8 新布局（黑板根下）：派工信封与交付包目录。写入纪律（D6）：
-#: dispatches 由控制面写（任何单元不得改自己的派工信封）；deliveries 由
-#: 单元本人（经校验+程序重算 sha）或控制面写。目录**按需创建**，不动
-#: _ensure_layout 的 B1 布局。
 DISPATCHES_DIR = "dispatches"
 DELIVERIES_DIR = "deliveries"
 
@@ -184,7 +172,6 @@ class Blackboard:
         self.lock_path = self.root / ".lock"
         self._ensure_layout()
 
-    # ── 布局 ─────────────────────────────────────────────
     def _ensure_layout(self) -> None:
         """§2.4 布局一次性建齐（幂等）。.lock 是专用稳定锁文件：
         open("a+") 持有、永不 rename（store/topic.py:121-141 的教训）。"""
@@ -199,7 +186,6 @@ class Blackboard:
                 pass
             self._fsync_dir(self.root)
 
-    # ── scope（B5/B8）────────────────────────────────────
     def _require_controller(self, action: str) -> None:
         if self.unit_id != "controller":
             raise BlackboardScopeError(
@@ -218,7 +204,6 @@ class Blackboard:
                 f"{what} 含非法路径分量：{name!r}（fail-closed）")
         return name
 
-    # ── 锁（唯一锁：blackboard/.lock，永不 rename）───────
     @contextlib.contextmanager
     def _locked(self, exclusive: bool = True):
         """黑板的唯一锁。**锁文件与数据文件分开**：锁目标若被 os.replace
@@ -234,7 +219,6 @@ class Blackboard:
             finally:
                 FILELOCK.unlock(fh)
 
-    # ── durability 原语（实现收口在 ports/state，本类不维护第二份）────
     @staticmethod
     def _fsync_dir(path: Path) -> None:
         """父目录 fsync（B0a U2 缺口清单的标准补法）。失败即抛（fail-closed）。"""
@@ -305,7 +289,6 @@ class Blackboard:
             raise BlackboardStateError(
                 f"{path.name} 不是合法 JSON（fail-closed）：{e}") from e
 
-    # ── key 目录与碰撞守卫（B5）──────────────────────────
     def _key_parts(self, key: Any) -> tuple[dict, str, str, Path]:
         k = _validate_key(key)
         canon = canonical_json(k)
@@ -340,7 +323,6 @@ class Blackboard:
     def _v_path(self, kd: str, version: int) -> Path:
         return self.contract_dir / kd / f"v{version}.json"
 
-    # ── index / intent 读侧 ──────────────────────────────
     def _read_index(self) -> dict:
         idx = self._read_json(self.index_path)
         if idx is None:
@@ -377,7 +359,6 @@ class Blackboard:
         if intent.get("status") == "committed":
             self._check_intent_shape(intent, kd, cur, entry.get("rev_count"))
             return cur
-        # pending → 回退上一 committed（B7：未决版本对读者不存在）
         for v in range(cur - 1, 0, -1):
             prev = self._read_json(self._intent_path(kd, v))
             if prev is not None and prev.get("status") == "committed":
@@ -412,7 +393,6 @@ class Blackboard:
                 out.append(p.name)
         return out
 
-    # ── 读 API（公共 contract/index，任何 unit 可读）──────
     def read_current(self, key: dict) -> dict | None:
         """读 key 的有效版本（B7 语义，见类 docstring）。从未上过黑板 → None。"""
         k, canon, kd, kd_path = self._key_parts(key)
@@ -492,7 +472,6 @@ class Blackboard:
                     stale.append(canon)
         return stale
 
-    # ── 写 API：skeleton ─────────────────────────────────
     def write_skeleton(self, spec: dict) -> dict:
         """skeleton 乐观写入（仅 controller）。
 
@@ -531,7 +510,6 @@ class Blackboard:
             self._write_atomic(self.skeleton_path, canonical_json(rec) + "\n")
         return rec
 
-    # ── 写 API：research / digest / proposal ─────────────
     def write_research(self, name: str, text: str) -> Path:
         """研究笔记写入 research/<自己>/（仅本人 unit）。
 
@@ -595,7 +573,6 @@ class Blackboard:
         self._write_atomic(p, canonical_json(rec) + "\n")
         return p
 
-    # ── 写 API：progress / usage / manifest ──────────────
     def record_progress(self, unit_id: str, row: dict) -> None:
         """progress/<unit>.json 追加一行（仅本人或 controller）。
         读-改-写整文件走锁内短临界区 + 原子替换（单文件状态不是 jsonl）。"""
@@ -643,7 +620,6 @@ class Blackboard:
             data["entries"].append(entry)
             self._write_atomic(self.manifest_path, canonical_json(data) + "\n")
 
-    # ── commit_contract：B7 十步本地事务 ─────────────────
     @staticmethod
     def _failpoint(name: str) -> None:
         """崩溃注入：AGENT_STACK_TEST=1 且 AGENT_STACK_BB_FAILPOINT=<name>
@@ -690,7 +666,6 @@ class Blackboard:
         payload_sha = sha256_hex(canonical_json(payload))
 
         with self._locked(exclusive=True):
-            # ── 短临界区开始（B7 第 4-8 步；持锁禁投递/等待/信号）──
             self._ensure_key_dir(kd_path, canon)
             idx = self._read_index()
             entry = idx["keys"].get(canon)
@@ -702,7 +677,6 @@ class Blackboard:
                 raise BlackboardStateError(
                     f"key {kd} 存在未决 intent {pending}，先 reconcile 再提交")
 
-            # 第 2 步：同 sha 幂等（含"回到旧版本内容"的去重，版本不增）
             if current:
                 same = self._find_committed_sha(kd, current, payload_sha)
                 if same is not None:
@@ -711,13 +685,11 @@ class Blackboard:
                             "epoch": int(idx.get("epoch", 0)),
                             "payload_sha256": payload_sha, "events": []}
 
-            # 第 3 步：cap 闸
             if rev_count >= self.revision_cap:
                 raise BlackboardConflictError(
                     f"key {kd} rev_count={rev_count} 已达 "
                     f"revision_cap={self.revision_cap}，拒绝修订")
 
-            # 第 4 步：intent prepared（事件全量随 intent 持久）
             new_version = current + 1
             new_rev = rev_count + 1
             epoch = int(idx.get("epoch", 0)) + 1
@@ -728,7 +700,6 @@ class Blackboard:
                 "key": k,
                 "version": new_version,
                 "action": "invalidate_stale",
-                # B1 无 roster：广播；消费方以 check_pins 判定自己是否受影响
                 "target_unit": "*",
                 "created_seq": epoch,
             }
@@ -742,34 +713,25 @@ class Blackboard:
             self._write_atomic(intent_path, canonical_json(intent) + "\n")
             self._failpoint("after_intent")
 
-            # 第 5 步：v<n>.json（fsync+父目录）
             self._write_atomic(self._v_path(kd, new_version),
                                canonical_json(payload) + "\n")
             self._failpoint("after_version")
 
-            # 第 6 步：index 原子替换（epoch 单调 +1，防 ABA）
             new_idx = {"keys": dict(idx["keys"]), "epoch": epoch}
             new_idx["keys"][canon] = {"current": new_version,
                                       "rev_count": new_rev}
             self._write_atomic(self.index_path, canonical_json(new_idx) + "\n")
             self._failpoint("after_index")
 
-            # 第 7 步：intent→committed——唯一线性化点，此后读者与
-            # 崩溃恢复一律看到"已提交"。
             committed = dict(intent, status="committed")
             self._failpoint("before_mark")
             self._write_atomic(intent_path, canonical_json(committed) + "\n")
-            # ── 短临界区结束（第 8 步解锁由 with 收尾）──
 
-        # 第 9 步：outbox 事件持久（**锁外**：投递永不进临界区）。
-        # 事件已随 intent 持久（第 4 步），此处追加失败/崩溃 → reconcile
-        # 或 deliver_outbox 从 committed intent 补齐（按 event_id 幂等）。
         self._append_line(self.events_path, event)
         return {"key": k, "key_dir": kd, "version": new_version,
                 "idempotent": False, "rev_count": new_rev, "epoch": epoch,
                 "payload_sha256": payload_sha, "events": [event["event_id"]]}
 
-    # ── deliver_outbox：event_id 幂等投递 ────────────────
     def _backfill_events(self) -> int:
         """把 committed intent 里尚未入队的事件补进 events.jsonl。
         覆盖两个崩溃窗口：提交后、追加前死掉；以及运维直接绕过 commit。"""
@@ -843,18 +805,13 @@ class Blackboard:
         v_path = self._v_path(kd, ver)
 
         if it.get("status") == "committed":
-            # 已提交：index 必须已指向它或更晚版本（线性化次序：
-            # mark 晚于 index 写）。index 落后 = 不可恢复损坏。
             if entry is None or cur < ver:
                 raise BlackboardStateError(
                     f"intent {ip.name} 已 committed 但 index.current="
                     f"{cur} 不一致（fail-closed）")
             return idx
 
-        # ── prepared intent：按崩溃矩阵处置 ──
         if cur > ver:
-            # 防御分支（正常流程不可达：pending intent 期间新提交
-            # 被拒）：事务已被超越 → 全量 abort，不留不可引用版本。
             with contextlib.suppress(OSError):
                 ip.unlink()
             with contextlib.suppress(OSError):
@@ -867,13 +824,11 @@ class Blackboard:
                   and sha256_hex(canonical_json(payload))
                   == it.get("payload_sha256"))
         if sha_ok and cur == ver:
-            # after_index / before_mark：index 已指新版本，只补 mark
             self._write_atomic(
                 ip, canonical_json(dict(it, status="committed")) + "\n")
             report["rolled_forward"].append(
                 {"key_dir": kd, "version": ver, "index_updated": False})
         elif sha_ok:
-            # after_version：v 文件完好，rollforward 补 index + 补 mark
             new_epoch = max(int(idx.get("epoch", 0)) + 1,
                             int(it.get("epoch", 0)))
             new_idx = {"keys": dict(idx["keys"]), "epoch": new_epoch}
@@ -888,8 +843,6 @@ class Blackboard:
             report["rolled_forward"].append(
                 {"key_dir": kd, "version": ver, "index_updated": True})
         else:
-            # after_intent：v 文件缺失/损坏。index 未指向它 → abort；
-            # index 已指向它 → v 丢了还声称已提交，不可恢复。
             if entry is not None and cur == ver:
                 raise BlackboardStateError(
                     f"index.current=v{ver} 但 v 文件损坏且 intent "
@@ -931,7 +884,6 @@ class Blackboard:
                     report["orphan_versions_removed"].append(
                         f"{kd_dir.name}/v{v}")
 
-    # ── reconcile：崩溃矩阵逐点收敛（幂等可重入）─────────
     def reconcile(self) -> dict:
         """规格修订版 §B7 崩溃矩阵。逐点处置（fp=AGENT_STACK_BB_FAILPOINT）：
 
@@ -952,7 +904,6 @@ class Blackboard:
                         "events_backfilled": 0, "tmp_cleaned": 0,
                         "orphan_versions_removed": [], "scanned_intents": 0}
         with self._locked(exclusive=True):  # ── 短临界区：逐 intent 处置 ──
-            # 崩溃残留临时文件：持锁期间不存在并发写者，凡 .bbtmp-* 皆残骸
             for tmp in sorted(self.root.rglob(f"{_TMP_PREFIX}*")):
                 with contextlib.suppress(OSError):
                     tmp.unlink()
@@ -964,16 +915,11 @@ class Blackboard:
                 it = self._read_json(ip)
                 idx = self._reconcile_intent(ip, it, idx, report)
 
-            # 不可引用版本清扫：无 intent 引用且高于 current 的 v 文件。
             self._sweep_orphan_versions(idx, report)
 
-            # 补投：mark 之后、events.jsonl 追加之前崩溃的窗口
             report["events_backfilled"] = self._backfill_events()
         return report
 
-    # ── B2/U3：派工信封 / 交付包 / 单元检查面（D4/D6/D8）──────────────
-    # 只追加不改 B1：新布局 dispatches/ deliveries/ 挂黑板根下、按需创建
-    # （不动 _ensure_layout）；异常复用 ScopeError/StateError，不新增。
 
     @staticmethod
     def _ledger_segment(name: Any, what: str) -> str:

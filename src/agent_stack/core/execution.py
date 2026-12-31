@@ -64,8 +64,6 @@ def engine_bin() -> str:
     cfg_bin = str(config().get("bin") or "").strip()
     if cfg_bin:
         return cfg_bin
-    # 保留裸 Path.home()：~/.local/bin 是宿主安装位置，隔离家下没有
-    # 这份二进制；跟随 AGENT_STACK_HOME 只会指向不存在的路径。
     return str(Path.home() / ".local" / "bin" / "hermes")
 
 
@@ -110,9 +108,6 @@ def render_template(tmpl: list, *, profile: str = "", tools: str = "",
     vals = {"profile": profile, "tools": tools, "prompt": prompt,
             "model": model, "provider": provider, "resume": resume,
             "prompt_file": ""}
-    # {prompt_file}：长提示词写进内容寻址文件（部分 harness 惯例从文件读，
-    # 且 argv 有长度上限）。文件幂等：同内容同名，跨会话可复用；清理归
-    # tidy（builder/prompt-files 超过 24h 的回收）。
     if any("{prompt_file}" in str(e) for e in tmpl):
         import hashlib
         from agent_stack.runtime.paths import home as _home
@@ -240,7 +235,6 @@ def _cli_pick_candidate(raw: str, text_path: str, event_type_path: str,
         data = obj
         candidates.append(obj)
     elif isinstance(obj, list):
-        # 数组：优先取最后一个带非空正文的对象（result 通常在末尾）。
         dicts = [x for x in obj if isinstance(x, dict)]
         candidates.extend(reversed(dicts))
         for cand in candidates:
@@ -260,9 +254,6 @@ def _cli_pick_candidate(raw: str, text_path: str, event_type_path: str,
             if not isinstance(cand, dict):
                 continue
             candidates.append(cand)
-            # 只认非空正文，且（声明了事件类型过滤时）只认目标事件类型：
-            # copilot 的 assistant.reasoning 也有 data.content——空串会挡住
-            # 正文，非空时又会把思考文本当正文，二者都要排除。
             if data is None and _cli_event_ok(
                     cand, event_type_path, allowed_events) \
                     and _cli_has_text(cand, text_path):
@@ -346,7 +337,6 @@ def unwrap_cli_output(out: str, spec) -> tuple[str, dict]:
     if isinstance(obj, dict) and not _cli_event_ok(
             data, event_type_path, allowed_events):
         return out, {}
-    # 元数据回退列表：正文对象优先，其余候选按发现顺序（数组/JSONL 倒序）。
     meta_objs = [data] + [x for x in candidates if x is not data]
     text = _dig(data, text_path)
     if not isinstance(text, str) or not text.strip():

@@ -838,9 +838,8 @@ def _maybe_second_candidate(ctx: QuadContext, u: QuadUnit,
 
 def _macro_recover_children(ctx: QuadContext, u: QuadUnit) -> tuple[str, str]:
     """create_children 已提交但 wait_for_children 没跑：直接恢复等待。"""
-    # create_children 已提交、wait_for_children 还没跑（进程被杀/掉电）。
-    # 不能重新规划：那会生成一份与已存在子树不一致的新决策。直接把
-    # 已提交的子节点纳入等待，恢复事故前的状态。
+    # create_children 已提交、wait_for_children 还没跑（进程被杀/掉电）。不能重新规划：
+    # 那会生成一份与已存在子树不一致的新决策。
     u = _ensure_running(ctx, u)
     u = ctx.store.wait_for_children(u.unit_id, expected_rev=u.rev)
     ctx.store.append_event(u.unit_id, {

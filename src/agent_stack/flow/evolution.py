@@ -65,17 +65,11 @@ STATES = ("proposed", "selected", "landed", "failed",
 TERMINAL_STATES = frozenset(
     {"landed", "failed", "evaluation_failed", "rejected_knowledge",
      "expired"})
-#: 合法转移表。终局不可再转移——重提同类问题走新提案（新 id 或
-#: 冷却后同 id 重新 proposed，见 record_proposals 的冷却规则）。
 _TRANSITIONS = {
     "proposed": {"selected", "evaluation_failed", "expired"},
     "selected": {"landed", "failed"},
 }
-#: 负知识/失败提案的冷却：期内同类问题不再入队（防打转），
-#: 期满允许重访（外部世界会变，永久封禁同样是失忆）。
 REVISIT_COOLDOWN_S = 30 * 86400
-#: 待选提案过期：90 天没人选说明价值判断已过时，过期留痕而不是
-#: 永远占着队列头部。
 PENDING_TTL_S = 90 * 86400
 
 
@@ -162,11 +156,6 @@ def _fold(events: list[dict]) -> dict[str, dict]:
         if cur is None:
             continue
         if kind == "verified":
-            # 兑现验证不是状态转移：landed 之后观察窗满才判
-            # confirmed/regressed/inconclusive，结论挂在行上供
-            # fitness/战绩消费。重复验证只认第一次终判
-            # （confirmed/regressed），inconclusive 可被后续
-            # 样本补齐后的终判覆盖。
             if cur["state"] != "landed":
                 continue
             prev = (cur.get("verification") or {}).get("verdict")
@@ -233,7 +222,6 @@ def track_record(rows: list[dict] | None = None, *,
     for dim in out.values():
         for g in dim.values():
             n = g["landed"] + g["failed"]
-            # 拉普拉斯平滑：小样本不极端
             g["rate"] = round((g["landed"] + 1) / (n + 2), 3)
             g["n"] = n
             fits = g.pop("_fitness")
@@ -260,9 +248,6 @@ def _frozen_touch(prop: dict, frozen: list[str] | None) -> list[str]:
     text = " ".join(str(prop.get(k) or "") for k in
                     ("problem", "proposal", "diff_vs_self", "root_cause"))
     tokens = set(re.findall(r"[A-Za-z0-9_./*-]+/[A-Za-z0-9_./*-]+", text))
-    # touched_paths 是结构化影响面：正文不写路径、只在字段里声明的
-    # 冻结触碰同样必须命中（以前字段在入账时被丢、这里又不看，
-    # 双重失效下触冻结区提案可自动入选）。
     for p in prop.get("touched_paths") or []:
         tok = str(p or "").strip().strip(".,;:()[]{}'\"`")
         if tok:
@@ -339,7 +324,6 @@ def _score_origin(prop: dict) -> float:
     analyzer = str(prop.get("analyzer") or "")
     if prop.get("origin_kind") == "internal" and analyzer == "deterministic":
         return 0.65         # 指标阈值规则：数字真，但判断粗，
-                            # 不压过管理者模型体检的综合判断
     if prop.get("origin_kind") == "internal":
         return 1.0          # 管理者模型体检 + 内部证据
     if analyzer == "model":
@@ -357,8 +341,6 @@ def _score_static_parts(prop: dict, grade: str,
     parts["risk_grade"] = 0.1 if grade == "auto" else -0.1
     parts["origin"] = _score_origin(prop)
     evidence = prop.get("evidence") or []
-    # 防刷分：evidence 条数本身可文本膨胀。只给含可核验标记
-    # （数字/链接/路径/等式）的条目计分，纯形容词不算证据。
     verifiable = sum(
         1 for e in evidence
         if re.search(r"\d|https?://|[/=]", str(e or "")))
@@ -374,13 +356,9 @@ def _score_static_parts(prop: dict, grade: str,
     if prop.get("reuse_mode") == "adopt":
         parts["reuse"] = 0.1
     if str(prop.get("expected_benefit") or "").strip():
-        # 有预期收益的提案可复盘（结局能对照兑现），优先于只有问题描述的
         parts["benefit"] = 0.15
     if re.search(r"\d", str(prop.get("expected_benefit") or "")):
         parts["quantified_benefit"] = 0.1
-    # 实验契约：带可证伪假设+可复测指标的提案优先于只有
-    # 自由文本收益的——前者落地后能被判兑现，后者永远无法
-    # 证明自己有用，学习信号也无从产生。
     from agent_stack.flow.evolution_experiment import experiment_quality
     eq = experiment_quality(prop)
     if eq:
@@ -392,9 +370,6 @@ def _score_static_parts(prop: dict, grade: str,
 
 def _score_history_parts(prop: dict, record: dict,
                          parts: dict[str, float], now: float | None) -> None:
-    # 探索奖励（DGM 父代选择/HGM 谱系潜力的确定性版）：同主题
-    # 尝试越少奖励越高，防止队列被单一主题占满、只沿当前最优
-    # 单线爬山。奖励有界且随尝试衰减，不压过证据与战绩。
     theme_rec = (record.get("theme") or {}).get(str(prop.get("theme") or ""))
     theme_n = int((theme_rec or {}).get("n") or 0)
     parts["exploration"] = round(0.3 / (1 + theme_n) ** 0.5, 3)
@@ -436,9 +411,6 @@ def score_proposal(prop: dict, *, record: dict | None = None,
     parts = _score_static_parts(prop, grade, weak_themes)
     _score_history_parts(prop, record or {}, parts, now)
     if parent_fitness is not None and prop.get("parent_id"):
-        # 谱系潜力（DGM/HGM 父代选择的确定性版）：confirmed
-        # 谱系的后代优先探索；失败谱系的变体小额加分（已带
-        # 反思修正，不与全新提案同等看待），有界不压证据。
         parts["lineage"] = round(
             0.15 if parent_fitness > 0.6 else
             0.05 if parent_fitness < 0 else 0.0, 3)
@@ -494,8 +466,6 @@ def _history_problem_index(existing: dict, ts: float) -> list[tuple[str, str, st
     return history_problems
 
 
-#: 每条父提案最多变体数：反思变异是进步通道，不是无限重试
-#: 通道——三代还不行说明方向本身有问题，等冷却/新证据。
 MAX_VARIANTS_PER_PARENT = 3
 
 
@@ -544,9 +514,6 @@ def _evaluate_new_proposal(raw, existing: dict,
             return "suppress", {"id": pid, "reason":
                                 f"终局 {cur['state']} 冷却期内，"
                                 "不重复提案"}
-    # 合法变体豁免与父提案的相似抑制（变体本来就与父相似，
-    # 此前反思改进版与原样重提同罪、被新颖度检查一并杀掉，
-    # 失败只能进冷却、不能进化）；与其它历史仍须新颖。
     parent_id = str(raw.get("parent_id") or "").strip()
     legit = bool(parent_id) and _is_legit_variant(raw, existing)
     pool = [prob for hid, hparent, prob in history_problems
@@ -583,8 +550,6 @@ def record_proposals(new: list[dict], *, now: float | None = None,
             suppressed.append(payload)
             continue
         pid, problem = payload
-        # 字段表与 normalize/autonomy 投影共用单一事实源
-        # （autonomy_roles.PROPOSAL_FIELDS），不在这里再写一份白名单。
         from agent_stack.flow.autonomy_roles import PROPOSAL_FIELDS
         prop = {k: raw.get(k) for k in PROPOSAL_FIELDS
                 if raw.get(k) not in (None, "")}
@@ -637,8 +602,6 @@ def mark_selected(pid: str, topic: str, *,
 def mark_evaluation_failed(pid: str, *, note: str = "",
                            now: float | None = None,
                            path: Path | None = None) -> bool:
-    # note 是检查者否决理由的唯一回流通道（digest/seed_feedback 都读它），
-    # 300 字截断会把缺陷清单腰斩；放宽到 1000 并保留结构。
     return _transition(pid, "evaluation_failed",
                        outcome={"note": str(note or "")[:1000]},
                        now=now, path=path)
@@ -792,8 +755,6 @@ def verify_landed(metrics: dict, *, now: float | None = None,
                        elapsed_days=elapsed)
         if ver["verdict"] == "pending":
             continue
-        # inconclusive 且此前已 inconclusive：不重复落账刷账本，
-        # 等样本/指标变化后 verdict 变化才记。
         prev = (p.get("verification") or {}).get("verdict")
         if ver["verdict"] == "inconclusive" and prev == "inconclusive":
             continue
@@ -923,17 +884,12 @@ def summary(*, now: float | None = None,
     record = track_record(rows)
     pend = _pending_top(rows, record, now)
     recent = _recent_terminal(rows)
-    # 枯竭自证：没有合格提案时说清为什么、下次何时可能有，
-    # 而不是只报一个空队列（查过真没有 vs 结构性枯竭要分开）。
     ts = _now_ts(now)
     eligible_n = sum(1 for x in pend if x["eligible"])
     human_n = sum(1 for x in pend if x["needs_human"])
     revisit = _revisit_times(recent, ts)
     starvation = _starvation_reason(
         eligible_n, human_n, pend, counts)
-    # 在飞停滞（Progress Ledger 语义）：selected 超过 14 天无
-    # 结局的提案单独点名——立项了不等于在推进，manager 应复盘
-    # 是 topic 卡住还是对账漏了，而不是只看 in_flight 计数。
     stalled = _stalled_in_flight(rows, ts)
     ver_counts: dict[str, int] = {}
     for p in rows:
@@ -947,8 +903,6 @@ def summary(*, now: float | None = None,
         "stalled_in_flight": stalled,
         "starvation": starvation,
         "next_revisit_ts": min(revisit) if revisit else None,
-        # 兑现验证面：landed 里多少已判、多少窗满待判——
-        # "交付了"与"证明变好了"在诊断里分开数。
         "verification": ver_counts,
         "verification_due": len(verification_due(now=ts, path=path)),
         "pareto_front": pareto_front(pend, rows),

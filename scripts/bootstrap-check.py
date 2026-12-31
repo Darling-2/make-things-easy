@@ -62,7 +62,6 @@ class _CheckReporter:
 
 
 def _check_python_version(rep: _CheckReporter) -> None:
-    # ── 1. Python 版本 ──────────────────────────────────────
     if sys.version_info >= (3, 10):
         rep.ok(f"Python {sys.version_info.major}.{sys.version_info.minor}（需 ≥3.10）")
     else:
@@ -71,7 +70,6 @@ def _check_python_version(rep: _CheckReporter) -> None:
 
 
 def _check_layout(root: Path, rep: _CheckReporter) -> None:
-    # ── 2. 布局 ─────────────────────────────────────────────
     missing = [rel for rel in _LAYOUT if not (root / rel).exists()]
     if missing:
         rep.bad("布局缺件：" + "、".join(missing) +
@@ -81,7 +79,6 @@ def _check_layout(root: Path, rep: _CheckReporter) -> None:
 
 
 def _check_json_files(root: Path, rep: _CheckReporter) -> None:
-    # ── 3. 必备配置解析 ─────────────────────────────────────
     for rel in ("config/limits.json", "config/providers.json"):
         p = root / rel
         if not p.exists():
@@ -104,7 +101,6 @@ def _check_json_files(root: Path, rep: _CheckReporter) -> None:
 
 
 def _check_secrets(root: Path, rep: _CheckReporter) -> None:
-    # ── 4. 密钥模板（敏感文件分区：config/private/，0700/0600） ──
     priv_dir = root / "config" / "private"
     priv_env = priv_dir / "secrets.env"
     legacy_env = root / "config" / "stack.env"
@@ -134,7 +130,6 @@ def _check_secrets(root: Path, rep: _CheckReporter) -> None:
 
 
 def _check_engine(root: Path, rep: _CheckReporter) -> None:
-    # ── 5. 执行引擎 ─────────────────────────────────────────
     rt_cfg: dict = {}
     rt = root / "config" / "runtime.json"
     if rt.exists():
@@ -171,7 +166,6 @@ def _check_engine(root: Path, rep: _CheckReporter) -> None:
 
 
 def _check_systemd(root: Path, rep: _CheckReporter) -> None:
-    # ── 6. systemd 单元（信息性） ───────────────────────────
     sdir = root / "systemd"
     units = list(sdir.glob("*.service")) if sdir.exists() else []
     if units:

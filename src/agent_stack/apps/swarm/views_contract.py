@@ -21,12 +21,6 @@ _LEGACY_CORE_FACES = ("gates", "panel", "triggers", "orca",
 
 
 
-# overview 契约的顶层形状（第五十四批，第五十七批加法扩面）：
-# 十五面分开钉类型（topology 未选主题为 None，其余恒 dict，
-# 单面隔离降级也是 dict）；未知新键/新面允许（同版本加法
-# 演进，消费方忽略不认识的键），已有键缺失/改类型是契约
-# 破坏，校验当场报。_OPTIONAL_FACES 是同版本后来加的面：
-# 旧 overview 缺席仍过校验，在场则查类型/meta 行。
 _META_MODES = ("serial", "parallel")
 
 
@@ -95,8 +89,6 @@ def _validate_meta_lists(meta: dict, faces: dict, errors: list) -> None:
 
 
 def _validate_meta_counts(meta: dict, faces: dict, errors: list) -> None:
-    # 计数自洽（生产方不变量，同版本加面仍成立）：截断/篡改
-    # 的 meta 在这里现形，不让消费方拿错计数当真。
     face_count = meta.get("face_count")
     if isinstance(face_count, int) \
             and not isinstance(face_count, bool) \
@@ -221,11 +213,6 @@ def overview_schema_compatibility(ov) -> dict:
             "note": "当前契约；同版本只做加法，未知键忽略"}
 
 
-# overview diff（第五十六批，口径同 swarm_doctor snapshot diff
-# 第五十四批）：diff 自身形状带版本，同版本只做加法。深 diff/
-# 脱敏/封顶复用 swarm_doctor 的 diff 助手（单一事实源，脱敏
-# 口径不许两处漂移），本模块只定 overview 的面清单、耗时噪声
-# 排除与失败面 verdict。
 OVERVIEW_DIFF_SCHEMA_VERSION = 1
 _DIFF_FACE_LABELS = {
     "gates": "decision gate", "tool_approvals": "工具审批",
@@ -238,9 +225,6 @@ _DIFF_FACE_LABELS = {
     "handoff": "handoff/通信账本", "orca": "Orca",
     "topology": "unit 拓扑", "meta": "投影自述",
 }
-# meta 耗时噪声键：单次投影墙钟实测，进 diff 只会每次全红；
-# slowest_face 随抖动漂移同样排除（mode/workers/timeout/
-# ok/skipped/timed_out/error 是状态，照报）。
 _META_VOLATILE_KEYS = ("total_elapsed_ms", "wall_elapsed_ms",
                        "slowest_face", "source")
 

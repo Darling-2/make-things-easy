@@ -31,8 +31,8 @@ _ID = re.compile(r"^[A-Za-z0-9_-]+$")
 GOVERNANCE_ACTIONS = frozenset({
     "inject_directive", "prune_and_replan", "force_split", "force_merge",
     "arbitrate_contract",
-    # 树手术一等化（第三批）：真 rebalance / 真 prune，语义见
-    # tree_surgery 纯函数；旧 force_*/prune_and_replan 保持兼容不改义。
+    # 树手术一等化：真 rebalance / 真 prune，语义见tree_surgery 纯函数；旧 force_*/prune_and_replan
+    # 保持兼容不改义。
     "rebalance_shares", "prune_subtree", "reparent_subtree", "merge_siblings",
 })
 

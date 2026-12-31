@@ -22,7 +22,6 @@ if hasattr(sys.stderr, "reconfigure"):
 
 _HERE = Path(__file__).resolve().parent
 _SRC = _HERE.parent / "src"
-# ⚠ 先移除再置顶：editable/.pth 可能把主仓 src 排在 worktree 前面。
 if str(_SRC) in sys.path:
     sys.path.remove(str(_SRC))
 sys.path.insert(0, str(_SRC))

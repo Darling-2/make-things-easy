@@ -80,7 +80,6 @@ def _diff(before: dict[str, str], after: dict[str, str]) -> dict:
             "count": len(added) + len(modified) + len(deleted)}
 
 
-# ── macOS 后端（AX + CGEvent，纯 ctypes 标准库）────────────────
 def _load_macos_frameworks():
     cf = ctypes.CDLL("/System/Library/Frameworks/CoreFoundation.framework/"
                      "CoreFoundation")

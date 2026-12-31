@@ -138,7 +138,6 @@ def key_of(model: str, provider: str) -> str:
     return f"{provider}::{model}"
 
 
-# ── 真不可用 vs 只是忙 ───────────────────────────────────────
 # 排序表里的 `alive` 是**布尔**，但探测结果有四档（见 model-rank.json 的
 # `_state_legend`）：ok / busy / no_key / gone。压成布尔会丢掉最要紧的区分：
 #
@@ -148,29 +147,20 @@ def key_of(model: str, provider: str) -> str:
 #   gone    = 平台真下线 / 404 Function Not Found。同上。
 #
 # 所以"不可用"必须分两档：`busy` 只是排序靠后，`no_key`/`gone` 在**选人时
-# 直接跳过**。只压成 alive 布尔的后果实测（2026-11-01，main @ 3f6750c）：
-#   · `acquire()` 连发 12 次，7 次租出去的是 no_key 条目；
-#   · `_candidates()` 取前 4 条候选，3 条是 no_key/busy。
-# 也就是每轮补全有 3/4 的调用注定失败——正是注释里说"一晚烧掉额度"的那件事。
-# 之前的修法只修了**排序**（组级 alive），没修**选人**（条目级过滤）：
-# 排序只决定顺序，不排除；可用条目被占满时照样一路滑到 no_key 上。
+# 直接跳过**。排序只决定顺序，不排除；可用条目被占满时照样会一路滑到 no_key 上。
 DEAD_STATES = ("no_key", "gone")
 
 
-# ── free 字段：厂商挂牌价，**不是我们的账单** ─────────────────
 # 网关的 `paid_input_per_m` / `paid_output_per_m` 在 freellmapi 源码里
 # 只被 `routes/analytics.ts` 用到，算 `est_savings`——"这些调用如果按挂牌价
 # 买要花多少钱"。它不是计费依据，也拦不住任何请求。
 #
-# 实测（2026-11-01）：11 个密钥全是免费档（`groq-free` / `nvidia-nim` /
-# `g4f-keyless`，`monthly_request_cap` 与 `monthly_token_cap` 都是 0），
-# `openai/gpt-oss-120b` 实际能调通。所以**走网关不会产生费用**。
+# 所以**走网关不会产生费用**。
 #
-# 因此 `free_only` 默认 **关**：按 free 过滤会把 34 条能用的模型白白踢掉。
+# 因此 `free_only` 默认 **关**：按 free 过滤会把能用的免费路线白白踢掉。
 # 它只在"真的配了付费密钥"时才有意义，是个留给将来的开关，不是当前的守卫。
 #
-# 真正防付费的是 `providers.json` 的**声明范围**：nous 有 380 个模型，
-# 那里只声明了 6 个带 `:free` 后缀的——范围之外的名字根本不会被路由。
+# 真正防付费的是 `providers.json` 的**声明范围**：范围之外的名字根本不会被路由。
 _policy_cache: tuple[float, dict] | None = None
 
 
@@ -213,7 +203,6 @@ def paid_allow() -> set[str]:
     return {str(x) for x in v} if isinstance(v, list) else set()
 
 
-# ── 免费额度上限 ─────────────────────────────────────────────
 # 免费模型有硬上限：最紧的是 rpd=20（一天 20 次）、rpm=1（一分钟 1 次）。
 # 不看这两个的后果是**一头撞 429**——白烧一次调用，还占着并发额度。
 # 更糟的是它看起来像"上游抖动"，于是被冷却，其实是自己打太狠。
@@ -323,14 +312,9 @@ def _paid(e: dict) -> bool:
     if e.get("free") is True:
         return False
     m = model
-    # 2026-11-13 免费误伤修复：同一权重在**任何**上游路线已知免费
-    # （兄弟条目 free:true），本条目就不再按付费挡——兄弟路线才是真正
-    # 在被用的那条，把这条路挡掉只是白白损失一个候选。
-    # 实测误伤：openai/gpt-oss-120b（groq 直连挂牌价>0，但 llmhub 的
-    # ddgw/tinfoil 免费上游全史 254 次成功调用）；曾有人为此开 paid_allow
-    # 旁路，恰好踩中「paid_allow 出厂为空」的政策红线。
-    # 出口闸（gateway.paid_block_reason）仍按**原名** fail-closed，真实
-    # 按量计费路线不会因这里的放宽产生账单。
+    # 免费误伤修复：同一权重在**任何**上游路线已知免费（兄弟条目 free:true），本条目就不再按付费挡——兄弟路线才是真正在被用的那条，
+    # 把这条路挡掉只是白白损失一个候选。出口闸（gateway.paid_block_reason）仍按**原名** fail-closed，
+    # 真实按量计费路线不会因这里的放宽产生账单。
     if _base_name(m) in _free_base_names():
         return False
     if m.endswith(":free"):
@@ -409,16 +393,12 @@ def _dead(e: dict, *, external_supply: bool = False) -> bool:
     只保留排序表自己的 alive/state 快照。
     """
     if not external_supply:
-        # **先判凭据，再判探活**：探活快照说"上游模型可用"只代表模型存在，
-        # 不代表我们有 key。2026-11-02 实测：排名表链头是 nvidia 的 47 分
-        # 模型，但 NVAPI_KEY 未配置；直连补全会先撞 401，而 401 不在
-        # DOWN_CODES 里，complete() 会 break——一次都不换模型就整轮失败。
-        # 这个判断必须排在 probe 之前，否则 probe 里一条 state=ok 就会让
-        # 无凭据的条目重新进入候选。
+        # **先判凭据，再判探活**：探活快照说"上游模型可用"只代表模型存在，不代表我们有 key。直连补全会先撞 401，而 401
+        # 不在DOWN_CODES 里，complete() 会 break——一次都不换模型就整轮失败。这个判断必须排在 probe 之前，否则 probe
+        # 里一条 state=ok 就会让无凭据的条目重新进入候选。
         #
-        # 判的是 `endpoint` 而不是 provider 本身：2026-11-02 起注册表声明
-        # `egress: gateway`，nvidia/nous/amd 的请求都改发本地网关，网关有
-        # GATEWAY_KEY，这些模型仍然可用。只有**整条链路都没凭据**才算死。
+        # 判的是 `endpoint` 而不是 provider 本身：注册表声明`egress: gateway`，nvidia/nous/amd
+        # 的请求都改发本地网关，网关有GATEWAY_KEY，这些模型仍然可用。只有**整条链路都没凭据**才算死。
         import agent_stack.gateways.model.providers as _prov
         p = _prov.resolve(str(e.get("model") or ""),
                           str(e.get("provider") or ""))
@@ -497,7 +477,6 @@ def _dead_view():
     return is_dead
 
 
-# ── 难度 → 能力上限 ─────────────────────────────────────────
 # 任务拆得够细、够简单时，**不该用最强的模型**。持续运行要省额度：
 # 写一个文件、跑一条命令、格式转换，用 40 分档的模型足够，用 51 分档是浪费。
 #
@@ -530,14 +509,12 @@ def ceiling_for(difficulty: str) -> float | None:
     return float(v) if v is not None else None
 
 
-# ── 排序表 ───────────────────────────────────────────────────
 
 
 
 
 
 
-# ── 可用性判定 ───────────────────────────────────────────────
 def _alive(pid: int) -> bool:
     if not pid:
         return False
@@ -742,25 +719,19 @@ def _order(rows: list[dict], max_p95_ms: int = 0,
     rows = _by_reliability(rows)
     if max_p95_ms > 0:
         rows = _by_latency(rows, max_p95_ms)
-    # per-kind 排行主序（2026-11-12）：健康/延迟筛过之后，按该任务类型的
-    # 榜单顺序排——code 看硬编码、review 看判断力、research 看长上下文。
+    # per-kind 排行主序：健康/延迟筛过之后，按该任务类型的榜单顺序排——code 看硬编码、review 看判断力、research 看长上下文。
     rows = _by_kind_rank(rows, kind)
-    # 中档优先（2026-11-13；2026-11-15 扩到 plan/review，只有终审不压）：
-    # 先上够用的中档，高档留作"中档不行"时的升级；带闸门的审查调用
-    # （choose_auditor）在带内是稳定重排，裁判顺序不受影响。
+    # 中档优先：先上够用的中档，高档留作"中档不行"时的升级；带闸门的审查调用（choose_auditor）在带内是稳定重排，裁判顺序不受影响。
     rows = _by_tier_preference(rows, kind, difficulty)
-    # 平台偏好（2026-11-12）：同模型组内，限速型平台（NIM/AMD 式按模型
-    # 独立计数）前置，共享池平台沉底——共享池 429 后同平台轮转是无效
-    # 动作，限速型平台轮转等于新额度。
+    # 平台偏好：同模型组内，限速型平台（NIM/AMD 式按模型独立计数）前置，共享池平台沉底——共享池 429 后同平台轮转是无效动作，
+    # 限速型平台轮转等于新额度。
     if rows:
         try:
             rows = _platform_scope_penalty(rows)
         except Exception:  # noqa: BLE001  # noqa: swallow（平台偏好失败不拦路：硬闸还在）
             pass
-    # 供给经验压位（2026-11-05）：从 calls.jsonl 学来的三股软力——模型间距
-    #（免费上游的限速节奏，别刚调完就再调）、供应商分散（同一家上游别短时间
-    # 连打）、按任务类型的质量（同一模型做 review 常败做 code 很稳是常态）。
-    # 只压位不剔除，放在最后：硬闸（冷却/过热/租约/配额）都已在前面生效。
+    # 供给经验压位：从 calls.jsonl 学来的三股软力——模型间距（免费上游的限速节奏，别刚调完就再调）、供应商分散（同一家上游别短时间连打）、
+    # 按任务类型的质量（同一模型做 review 常败做 code 很稳是常态）。只压位不剔除，放在最后：硬闸（冷却/过热/租约/配额）都已在前面生效。
     if rows:
         try:
             import agent_stack.gateways.model.supply as supply
@@ -778,7 +749,7 @@ def _order(rows: list[dict], max_p95_ms: int = 0,
                 rows = _sustain_penalty(rows, rounds)
             except Exception:  # noqa: BLE001  # noqa: swallow（持续性只压位，不拦路）
                 pass
-    # 经济路由（2026-11-07）：默认不上高 rank，只有必要才用。
+    # 经济路由：默认不上高 rank，只有必要才用。
     rows = _by_economy(rows, kind, difficulty)
     return rows
 
@@ -895,9 +866,8 @@ def _eligible(e: dict, cap: float | None, exclude_family: str,
              .get("free_only")) and _paid(e)
             and not _provider_allows_paid(e)):
         return False                      # 付费模型不进候选（见 free_only 的说明）
-    # 2026-12-26：跨模型路由伪模型（`role_routed`）不再进候选。用户口径是
-    # "上层模型选取和调整归我方"，把选模交给外部网关的 auto:* 会绕过难度
-    # 上限、跨家族盲审和预算控制。默认路径不选中，出口也拒绝（gateway）。
+    # 跨模型路由伪模型（`role_routed`）不再进候选。用户口径是"上层模型选取和调整归我方"，把选模交给外部网关的 auto:* 会绕过难度上限、
+    # 跨家族盲审和预算控制。默认路径不选中，出口也拒绝（gateway）。
     if e.get("role_routed"):
         return False
     if cap is not None and float(e.get("score") or 0) > cap:
@@ -954,10 +924,8 @@ def _should_set_affinity(st: dict, affinity: str, e: dict) -> bool:
     _old_rec = (st.get("entries") or {}).get(key_of(m0, p0)) or {}
     if int(_old_rec.get("fails") or 0) >= 3:
         return True
-    # 判"还在不在"必须和 `_eligible` 同一个口径：用 `_dead`，不是 `alive`
-    # 布尔。`alive=false` 里有一档是 `busy`（只是现在忙，过一会回来），
-    # 它不是"死了"。原来这里按布尔判，于是首选恰好 busy 时，别的 agent
-    # 借一次次优就把整个角色的偏好改掉——"恢复后能回去"永远失效。
+    # 判"还在不在"必须和 `_eligible` 同一个口径：用 `_dead`，不是 `alive`布尔。`alive=false` 里有一档是
+    # `busy`（只是现在忙，过一会回来），它不是"死了"。
     if old is not None and not _dead(old):
         return False                     # 原来那个还在（含暂时 busy），保留偏好
     return True                          # 真的消失了 / no_key / gone，改
@@ -1094,9 +1062,7 @@ def acquire(agent: str = "", exclude_family: str = "",
     with _Locked():
         st = _prune(_read())
         now = time.time()
-        # **和 `available()` 用同一套排序**。原来这里直接 `for e in entries()`
-        # 遍历原始能力表，稳定性/延迟压位对这条路径完全没生效——而这条才是
-        # 真正分配模型的路径（`LLM.acquire` → 这里）。策略写两份就一定会分叉。
+        # **和 `available()` 用同一套排序**。策略写两份就一定会分叉。
         #
         # cap 必须**逐轮**传进去：第一轮在上限内搜，第二轮放宽到全表。
         # 排序口径要用"这一轮会搜到的池子"重算可用性，所以两轮的有序表不同——
@@ -1105,10 +1071,6 @@ def acquire(agent: str = "", exclude_family: str = "",
         for capped in ((True, False) if cap is not None else (False,)):
             _cap = cap if capped else None
             # **先过滤再排序**，与 `available()` 完全同一个池子。
-            # 原来先 `_order(entries())` 再在循环里 `_eligible`：排序层的
-            # 惩罚是"位次"（i + penalty），死条目留在池子里会改变活条目的
-            # 下标，于是同一个模型在 available 与 acquire 里可能差出好几位
-            # ——实测 acquire 没拿到 available 的表头（test-policy C4）。
             #
             # 过滤分三类，顺序与 `available()` 一致：
             #   · 静态不合格（死/付费/家族/供应商/难度上限）→ 不进池；
@@ -1200,10 +1162,8 @@ def _cooldown_keys(model: str, provider: str, reason: str) -> tuple[str, list[st
     """冷却作用的所有条目键：本键 + 同模型兄弟标签 + 共享池同厂活模型。"""
     k = key_of(model, provider or "gateway")
     keys = [k] + [x for x in _sibling_keys(model) if x != k]
-    # 共享池语义（2026-11-12）：Mistral 组织级这类全厂商共用限额的家，
-    # 429 意味着**池**被打满——只冷当前模型，下一个候选还在同一池里，
-    # 立刻又撞。同平台的全部活模型一起进冷却（NIM/AMD 这类按模型独立
-    # 计数的平台不受影响：换同平台模型就是新额度，轮转照常）。
+    # 共享池语义：Mistral 组织级这类全厂商共用限额的家，429 意味着**池**被打满——只冷当前模型，下一个候选还在同一池里，立刻又撞。
+    # 同平台的全部活模型一起进冷却（NIM/AMD 这类按模型独立计数的平台不受影响：换同平台模型就是新额度，轮转照常）。
     try:
         import agent_stack.gateways.model.rateplan as _RP
         if ("429" in str(reason or "")
@@ -1299,29 +1259,19 @@ def _failure_cooldown(n: int, step: int, steps: list, cool: int,
         # cool 不抖——那是上游的明确指示，不是我们猜的）。
         w = int(w * (0.8 + random.random() * 0.4))
     if not cool and "http 404" in str(reason or "").lower():
-        # 404 = 模型 id 在这家不存在（id 漂移/下架），是**配置错误**
-        # 不是抖动：首败即长冻 4h（不抖），等探测重建 rank 表自然
-        # 复活。45-420s 阶梯会让死 id 每天回炉 200+ 次——2026-11-15
-        # 实测 48h 37 次 404 全是固定浪费（openai/gpt-5.6-luna 一家
-        # 9 次）。宽度盖过通用 12 连败隔离的启动成本。
+        # 404 = 模型 id 在这家不存在（id 漂移/下架），是**配置错误**不是抖动：首败即长冻 4h（不抖），等探测重建 rank 表自然复活。
+        # 宽度盖过通用 12 连败隔离的启动成本。
         w = max(w, 14400)
-    # **真无响应的升级**（2026-12-26）：连续 3 次失败且最近一次是
-    # 超时/无首 token，从 5 分钟起翻倍，封顶 1 小时。之前超时混在
-    # 通用阶梯里要等到第 12 次（约 7 分钟一轮）才长隔离——"真没
-    # 响应也不会关"由此而来。一次超时仍只按普通短冷却，不误杀偶发慢。
+    # **真无响应的升级**：连续 3 次失败且最近一次是超时/无首 token，从 5 分钟起翻倍，封顶 1 小时。之前超时混在通用阶梯里要等到第 12
+    # 次（约 7 分钟一轮）才长隔离——"真没响应也不会关"由此而来。一次超时仍只按普通短冷却，不误杀偶发慢。
     if ev.kind == _FAILURE.UNRESPONSIVE and n >= 3:
         w = max(w, min(3600, 300 * (n - 2)))
-    # **坏回答的持久隔离**：429 是"忙"，等几十秒就好；但一个模型
-    # 连续 6 次返回音频标签 / 空正文 / 无法解析的 JSON，就不是抖动，
-    # 而是这条上游路径真的给不出东西。7 分钟阶梯会让它每 7 分钟
-    # 回来一次、把整个候选环拖慢（实测 o3-mini 单日失败 54 次）。
-    # 从第 6 次起逐步拉长到 6 小时；成功一次 n 清零，自动回归。
+    # **坏回答的持久隔离**：429 是"忙"，等几十秒就好；但一个模型连续 6 次返回音频标签 / 空正文 / 无法解析的 JSON，就不是抖动，
+    # 而是这条上游路径真的给不出东西。从第 6 次起逐步拉长到 6 小时；成功一次 n 清零，自动回归。
     if n >= 6 and _bad_model_reason(reason):
         w = max(w, min(6 * 3600, 900 * (n - 5)))
     elif n >= 12:
-        # 通用长隔离：连续 12 次非 429 失败且中间没有一次成功，
-        # 不管是 502/超时/连接错误，这条候选都已经不值得每 7 分钟
-        # 再试一次。成功一次 n 清零，自动回归。
+        # 成功一次 n 清零，自动回归。
         w = max(w, min(6 * 3600, 600 * (n - 11)))
     return w
 
@@ -1381,10 +1331,7 @@ def fail(model: str, provider: str = "", reason: str = "") -> int:
             # 一刀切"至少 180 秒"——那会把只限 1 次/秒的家冻住 3 分钟，
             # 利用率白白掉一半。有 `cool=N` 就用精确值（Retry-After/计划窗）。
             #
-            # 2026-12-26：限流**不再累加 `fails`**（连续失败计数只留给真
-            # 故障）。此前 3 次 429 就把亲和标记成"连续失败≥3"、下一次直接
-            # 换模型——这正是"一个临时 429 就把整家关掉"的来源。限流次数
-            # 单独记在 `rate_fails` 里，只用于 RPD 耗尽升级判断。
+            # 限流**不再累加 `fails`**（连续失败计数只留给真故障）。限流次数单独记在 `rate_fails` 里，只用于 RPD 耗尽升级判断。
             if is_rate:
                 rn = int(rec.get("rate_fails") or 0) + 1
                 w = _rate_limit_cooldown(rec, model, cool, fast)

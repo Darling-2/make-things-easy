@@ -144,7 +144,6 @@ def load_bindings(path: str | Path | None = None) -> dict[str, dict]:
     return {str(k): _validate_binding(str(k), v) for k, v in raw.items()}
 
 
-# ── 探活缓存与冷却（动态稳定：失败不摆动）─────────────────────
 _CACHE: dict[str, tuple[float, dict]] = {}
 _PROBE_COOLDOWN: dict[str, dict] = {}
 
@@ -166,9 +165,7 @@ def health_state() -> dict:
 
 
 def _cache_key(domain: str, binding: dict, *, resolved_cmd: str = "") -> str:
-    # 探活密钥只进「变量名 + 是否已配置」：health_state() 会把缓存键
-    # 原样暴露给 doctor，密钥值/哈希不能进键。配上密钥后 kset 翻转
-    # → 缓存键变化 → 不被此前 401 的缓存/冷却继续误杀。
+    # 探活密钥只进「变量名 + 是否已配置」：health_state() 会把缓存键原样暴露给 doctor，密钥值/哈希不能进键。
     key_env, key = _probe_key(binding)
     probe = binding.get("probe")
     if isinstance(probe, dict) and ("key_env" in probe
@@ -386,8 +383,7 @@ def _cooldown_suppressed(key: str, kind: str, now: float):
     cool = _PROBE_COOLDOWN.get(key)
     if not (cool and now < cool["open_until"]):
         return None
-    # 冷却期内不做真实探针：复用上一次真实失败证据并标明 suppressed，
-    # 不把"没探"伪装成"探过且健康"。到期后的下一次真实探针=半开探测。
+    # 到期后的下一次真实探针=半开探测。
     last = _CACHE.get(key)
     res = dict(last[1]) if last else {
         "ok": False, "kind": kind, "state": "cooldown",

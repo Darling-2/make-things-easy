@@ -41,8 +41,6 @@ _FIELDS = (
     "tool_calls", "verify_ok", "verdict", "confidence",
     "evidence_coverage", "defect_fingerprint", "adopted", "rework",
     "budget_share", "degradation", "outcome",
-    # 预测 vs 实际对账行（record_kind=reconciliation）：与普通
-    # attempt 行同账本、字段有界标量，汇总时排除防双计。
     "record_kind", "epoch", "candidate_hash", "children_count",
     "predicted_net", "predicted_score", "predicted_tokens",
     "predicted_calls", "actual_tokens", "rework_rounds",
@@ -58,8 +56,6 @@ def _bounded(value):
     if isinstance(value, str):
         return value[:500]
     if isinstance(value, float):
-        # NaN/Infinity 不是合法 JSON 数：写进去账本就成了只有
-        # Python 能读的方言，校准统计也会被 NaN 污染。未知写 None。
         return value if math.isfinite(value) else None
     if isinstance(value, (int, bool)) or value is None:
         return value
@@ -87,15 +83,9 @@ def _ledger_lines(path: Path) -> list[str]:
     return lines
 
 
-# 进程内缓存：append 是高频路径，每次全量重读账本（幂等键）与
-# fence 注册表在 Windows 文件系统上累积成超时。缓存按文件 stat
-# 签名（路径+mtime_ns+size）失效——外部进程改文件签名必变，下次
-# 读自动重载；本进程 append 写完后增量更新缓存，不重读。
 _CACHE_LOCK = threading.Lock()
 _KEYS_CACHE: dict[str, tuple[tuple, dict[str, dict]]] = {}
 _FENCE_CACHE: dict[str, tuple[tuple | None, dict[str, int]]] = {}
-# 账内每 Unit 已见最高 epoch（注册表丢失时的兜底判定），与幂等键
-# 缓存同签名失效，避免每次 append 线性扫全部历史行。
 _EPOCH_CACHE: dict[str, tuple[tuple, dict[str, int]]] = {}
 
 
@@ -234,9 +224,6 @@ def current_fence(topic_dir: Path | str, unit_id: str) -> int:
 def _build_attempt_clean(row: dict) -> dict:
     """按白名单+未知标量有界保留构造落账行，并补时间戳/ID/spec 哈希。"""
     clean = {k: _bounded(row.get(k)) for k in _FIELDS if k in row}
-    # 未知标量字段有界保留：新校准维度先落账、后接消费者，
-    # 不能因为白名单没更新就静默丢数据。spec 只存哈希（见下），
-    # schema/spec_sha256 是账本自己的键，不许调用方冒充。
     extra = 0
     for key, value in row.items():
         if extra >= 16:
@@ -249,8 +236,6 @@ def _build_attempt_clean(row: dict) -> dict:
             continue
         clean[key] = _bounded(value)
         extra += 1
-    # 时间戳是校准做"调阈前/后"窗口对比的前提；旧行没有 ts
-    # 按基线处理，不伪造。
     clean.setdefault("ts", int(time.time()))
     clean["schema"] = SCHEMA
     attempt_id = str(row.get("attempt_id") or uuid.uuid4())
@@ -278,8 +263,6 @@ def _attempt_fence_decision(topic: Path, path: Path, epoch,
     if epoch is None or not unit_id:
         return None
     fences = _read_fences(topic)
-    # 注册表之外再看账内已见最高 epoch：注册表丢了
-    # （删文件/旧部署）时账本身仍能 fence 旧写入。
     seen = max(fences.get(unit_id, -1),
                _seen_epoch(path, unit_id))
     if epoch < seen:
@@ -336,8 +319,6 @@ def append_attempt_record(topic_dir: Path | str,
         with open(lock, "a+") as lock_fh:
             FILELOCK.lock(lock_fh)
             try:
-                # 轮转与 append 同临界区：超过上限先 rename 旧代，
-                # 新行写进新文件，正在写的行不丢（见 ops.ledger_rotate）。
                 from agent_stack.ops import ledger_rotate as ROT
                 ROT.rotate_if_big(path, already_locked=True)
                 existing = _existing_keys(path)
@@ -352,8 +333,6 @@ def append_attempt_record(topic_dir: Path | str,
                 if rejection is not None:
                     return rejection
                 _write_attempt_line(path, clean)
-                # 增量更新进程内缓存：下次 append 不重读全账。
-                # 签名取写后 stat，外部进程再改文件签名必变自动失效。
                 _cache_attempt(path, clean, unit_id)
             finally:
                 FILELOCK.unlock(lock_fh)
@@ -382,8 +361,6 @@ def append_reconciliation(topic_dir: Path | str, row: dict) -> bool:
         with open(lock, "a+") as lock_fh:
             FILELOCK.lock(lock_fh)
             try:
-                # 跨代查对账行：轮转后旧代里的对账行仍算已记，
-                # 否则轮转一次同 unit+epoch 就双记（与 attempt 幂等同口径）。
                 lines = _ledger_lines(path)
                 for line in lines:
                     try:
@@ -402,15 +379,11 @@ def append_reconciliation(topic_dir: Path | str, row: dict) -> bool:
                 clean.setdefault("ts", int(time.time()))
                 clean["schema"] = SCHEMA
                 clean["record_kind"] = "reconciliation"
-                # 身份/时间与 attempt 行同口径：确定性幂等键 =
-                # unit+epoch（对账的天然唯一键），读取去重与
-                # _legacy_missing 判定不再把新对账行误标旧行。
                 key = (f"reconciliation:{row.get('unit_id') or ''}"
                        f":{int(row.get('epoch') or 0)}")
                 clean["attempt_id"] = key[:200]
                 clean["idempotency_key"] = key[:200]
                 clean["ts_utc"] = str(row.get("ts_utc") or _now_utc())[:64]
-                # 轮转与 append 同临界区（与 append_attempt_record 同口径）。
                 from agent_stack.ops import ledger_rotate as ROT
                 ROT.rotate_if_big(path, already_locked=True)
                 with open(path, "a", encoding="utf-8") as fh:
@@ -437,8 +410,6 @@ def read_attempts(topic_dir: Path | str) -> list[dict]:
             continue
         if not isinstance(row, dict):
             continue
-        # 历史重复行（幂等键上线前重试双写）读取时去重，保留首行，
-        # 校准样本不因旧账重复而灌水。无键旧行无法判定重复，原样保留。
         keys = {str(row[k]) for k in ("idempotency_key", "attempt_id")
                 if row.get(k)}
         if keys & seen:
@@ -446,7 +417,6 @@ def read_attempts(topic_dir: Path | str) -> list[dict]:
         seen |= keys
         missing = [k for k in ("ts_utc", "attempt_id") if not row.get(k)]
         if missing:
-            # 旧行缺时间/身份：标注缺失，不伪造（OTel 导出据此写 null）。
             row = {**row, "_legacy_missing": missing}
         rows.append(row)
     return rows

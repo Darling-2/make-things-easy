@@ -142,7 +142,6 @@ class ExecResult(NamedTuple):
     #: 事件级空闲看门狗提前中止的原因（空串 = 不是早停）
     stall_reason: str = ""
 
-    # ── 兼容 subprocess.CompletedProcess ──
     @property
     def stdout(self) -> str:
         return self.out

@@ -125,9 +125,7 @@ REQUIRE_OVERLAY_DISCARD_ENV = "AGENT_STACK_REQUIRE_OVERLAY_DISCARD"
 _PROBE_CACHE: tuple[bool, str] | None = None
 
 
-# ---------------------------------------------------------------------------
 # 后端探测
-# ---------------------------------------------------------------------------
 
 def probe(force: bool = False) -> tuple[bool, str]:
     """返回 ``(可用?, 原因)``。原因在不可用时非空、含平台与缺失项。"""
@@ -173,9 +171,7 @@ def available() -> bool:
     return probe()[0]
 
 
-# ---------------------------------------------------------------------------
 # profile 构造
-# ---------------------------------------------------------------------------
 
 def _sb_quote(path: str) -> str:
     """SBPL 字符串转义（反斜杠/双引号）。"""
@@ -276,7 +272,6 @@ class _ProfileBuilder:
             "r2": set(), "w2": set(), "dr3": set(), "dw3": set(),
         }
 
-    # -- 路径展开 ---------------------------------------------------------
     def _spellings(self, p: Path) -> list[str]:
         return [str(x) for x in _spellings(p)]
 
@@ -292,7 +287,6 @@ class _ProfileBuilder:
                 seen.add(v)
                 bucket.append(v)
 
-    # -- 阶段 API ---------------------------------------------------------
     def add_base_read(self, p: Path) -> None:
         """阶段 0：地基只读（系统根、工具链闭包、临时目录读）。"""
         self._ancestors(p)
@@ -348,7 +342,6 @@ class _ProfileBuilder:
         # 单独的写 deny（如 .git）放在阶段 1；hide 才用阶段 3 双 deny。
         self.add_readonly(p)
 
-    # -- 生成 -------------------------------------------------------------
     def build(self, *, allow_network: bool) -> str:
         lines = [
             "(version 1)",
@@ -613,9 +606,7 @@ def _add_wd_and_git(b: _ProfileBuilder, wd: Path, writable_wd: bool) -> None:
         b.add_readonly(wd)
 
 
-# ---------------------------------------------------------------------------
 # 公共后端函数（签名对齐 contracts.md A 节）
-# ---------------------------------------------------------------------------
 
 def _prepare_interp_shims(SB, cmd: str) -> tuple[str, Path | None]:
     """在宿主上准备 python/pytest 解释器名 shim，并返回 (cmd, shim_dir)。
@@ -937,7 +928,6 @@ def wrap_overlay(argv: list[str], *, wd: Path,
         p = _expand(Path(raw), wd)
         b.add_hide(p)
 
-    # 隔离 pydeps。
     pydeps_env: dict[str, str] = {}
     if pydeps:
         prepared = SB._prepare_overlay_pydeps(

@@ -168,17 +168,11 @@ def cmd_collect(a) -> int:
     return 0
 
 
-# ── Pilot 落地包（preflight / 一键 pilot / 判读报告）──────────────
-# 目标：用户在自己机器上一条命令跑 equal-budget pilot 并得到可判读
-# 报告。缺供给/任务集坏/预算未确认时 preflight 明确报错，不假跑；
-# 断点续跑复用 run_matrix 的 done_keys；判读按预注册标准机械判定，
-# capability_claim 门槛不满足时只报数字不许宣称能力结论。
 
 PILOT_GO_DIFF = 0.10        # go：配对差点估计 ≥ +10pp
 PILOT_GO_CI_LO = -0.05      # go：bootstrap CI 下界 > −5pp
 PILOT_MAX_COST_RATIO = 1.5  # go：每成功成本 ≤ S1 的 1.5 倍
 PILOT_MIN_TASKS = 10        # capability_claim 最小配对题数
-#: 难度分层预算帽（与 quad_bench.DIFFICULTY_BUDGETS 同口径）
 DIFFICULTY_BUDGETS = {"easy": 200000, "medium": 300000, "hard": 500000}
 
 
@@ -563,7 +557,6 @@ def pilot_verdict(rows: list[dict], *, base: str = "S1",
                         "go_ci_lo": PILOT_GO_CI_LO,
                         "max_cost_ratio": PILOT_MAX_COST_RATIO,
                         "min_tasks": PILOT_MIN_TASKS}}
-    # 严格优越性门槛独立于 go 扩样门槛；直接传已算好的 v，避免递归。
     gate = _PS.superiority_gate(rows, base=base, arm=arm, verdict=v,
                                 max_cost_ratio=PILOT_MAX_COST_RATIO)
     v.update(_PS.superiority_fields(gate))
@@ -718,7 +711,6 @@ def cmd_pilot(a) -> int:
     rows = []
     if Path(a.out).expanduser().is_file():
         rows = _load_rows(a.out)
-    # 行内补 family（判读分 family 用；账本本身不改写）
     fam_by_task = {str(t.get("id") or ""): str(t.get("family") or "")
                    for t in tasks}
     for r in rows:

@@ -26,7 +26,6 @@ def _log(msg: str) -> None:
     print(f"[{datetime.now().strftime('%H:%M:%S')}] {msg}", flush=True)
 
 
-# ── 常驻模式 ────────────────────────────────────────────────
 LIFE = Path(os.environ.get("AGENT_STACK_HOME") or Path.home()) / "life"
 NEEDS_HUMAN = LIFE / "needs-human.jsonl"
 
@@ -64,8 +63,6 @@ def _escalate_failed(st, log=_log) -> int:
         removed = len(rows) - len(kept)
         return kept if removed else None
 
-    # update_lines：巡检的授权 escalate 与这里共享一把 flock——
-    # 两进程各自"读改写"整表，后写者会把先写者的行覆盖掉。
     state.update_lines(NEEDS_HUMAN.name, _clean)
     if removed:
         log(f"  ↓ {removed} 条已闭环的旧账从待人工清单摘除"
@@ -111,9 +108,6 @@ def _loop_preflight(st):
     from agent_stack.ops import loopd as LOOPD
     from agent_stack.flow import quad_intervention as _QI
 
-    # 启动时先等时钟同步。树莓派 RTC 可能是旧的：2026-11-11 实测启动时
-    # 系统时间是 2026-07-28，70 秒后 chronyd 才拨正 106 天。在这段窗口里
-    # 写下的 updated_at/lease 会永久落在过去，把队列排序和冷却算乱。
     if not _clock_ready():
         _log("! 时钟在 180s 内仍未同步，继续启动；时间戳已由 store 夹到 created_at")
 
@@ -125,12 +119,6 @@ def _loop_preflight(st):
         if _topic.engine_version == "quad_step_v1":
             _QI.recover_stale_attempts(st, _topic.name)
 
-    # 重启 triage（checkpoint 最小版，2026-11-14）：推进器刚拿到租约 =
-    # 本机没有任何在跑的会话。账本里 state=running 的工作流全是上一次
-    # 进程被杀时留下的孤儿——不打理的话，patrol 要等 stale_running 阈值
-    # 才介入，期间这些部分卡在"看起来在跑"（实测重启后恢复长尾）。
-    # 拨回 pending（轮数账不动——中断的那轮已经花了，诚实），恢复交给
-    # 正常管线。AGENT_STACK_NO_TRIAGE=1 关。
     if os.environ.get("AGENT_STACK_NO_TRIAGE", "0") != "1":
         try:
             from agent_stack.flow import runner as _R
@@ -140,8 +128,6 @@ def _loop_preflight(st):
         except Exception as exc:  # noqa: BLE001  # noqa: swallow（triage 失败不挡启动，patrol 兜底）
             _log(f"! 重启 triage 异常：{type(exc).__name__}: {exc}")
 
-    # 考卷换届（freeze_benchmark.refresh_if_stale）：HEAD 变了就重冻基准
-    # 快照——考卷随当前代码走；"防改考卷"防的是沙盒评分场景的偷改。
     try:
         import freeze_benchmark as _FB
         if _FB.refresh_if_stale(log=_log):
@@ -149,8 +135,6 @@ def _loop_preflight(st):
     except Exception as exc:  # noqa: BLE001  # noqa: swallow（换届失败不挡启动，下次启动再试）
         _log(f"! 考卷换届异常：{type(exc).__name__}: {exc}")
 
-    # 系统状态卡（2026-11-14）：让自主探索/外部 agent 读到「现在」——
-    # 版本/指标/最近交付随启动刷新（due 每日再刷一道）。
     try:
         import system_status as _SS
         _SS.main()
@@ -166,9 +150,6 @@ def _make_busy_maintenance(beat, maint_last, stop, LOOPD, DUE):
     import time
 
     def _busy_maintenance():
-        # 忙时维护钩子：随 run_topic 的步骤边界每 5 分钟被戳一次
-        # （见 runner.Context.maintenance）。忙时只放行超期较深的那件（≥4h 或 2×节律，取小者），派发走 systemd-run 异步，不占推进器时间片。空闲路径在下面 run_once 返回之后，那边不设门槛、每轮派一件。
-        # 步骤边界显式推进 progress：长 run_once（多步、每步真会话）期间靠这里证明主循环在干活，防 supervisor 45 分钟停滞判据误杀合法长轮。
         beat.beat()
         now_ts = time.monotonic()
         if now_ts - maint_last[0] < 300.0:
@@ -188,8 +169,6 @@ def _idle_maintenance(out, *, stop, LOOPD, DUE):
         due=DUE, log=_log,
         stopped=lambda: stop.is_set() or LOOPD.halted())
     if not did and out:
-        # 饥饿保护：重试/自愈链能让推进器一天不歇（实测 2026-11-09
-        # 07:47 机器重启后 17h 一件维护都没派），"只有没活才派维护"在忙系统上等于"永远不派"。忙时只放行超期超过 24h 的那件：真饿的才插队，systemd-run 异步跑，不占推进器时间片。
         did = LOOPD.idle_maintenance(
             due=DUE, log=_log,
             stopped=lambda: stop.is_set() or LOOPD.halted(),
@@ -227,28 +206,18 @@ def _loop(st) -> int:
     sig_at: list[float] = []      # 收到停止信号的那一刻，用来量"优雅"到底优不优雅
 
     def _term(signum, frame):  # noqa: ARG001
-        # 只置标志：信号处理器里做真事情（写盘/起会话）不安全，而且
-        # "做完当前这一轮再退"才是 systemd 要的语义。
         _log(f"收到信号 {signum}，做完当前这一轮就退")
         sig_at.append(time.time())
         stop.set()
-        # **同时告诉全进程"别再起会话了"**。只置本函数的 `stop` 是不够的：
-        # 环（验证返工、审查返工、交接）不看这个局部变量，实测 2026-11-04
-        # 08:57:59 就在收到 SIGTERM 的同一秒里又起了一条会话，主进程因此
-        # 越过 TimeoutStopUSec 被 SIGKILL。见 `runtime/shutdown.py`。
         SHUTDOWN.request(f"收到信号 {signum}")
 
     signal.signal(signal.SIGTERM, _term)
     signal.signal(signal.SIGINT, _term)
-    # 急停文件和 SIGTERM 在"别起下一个会话"这件事上是同一件事，所以把它们
-    # 合成一个判定挂给全进程；下面 `run_once(should_stop=…)` 用的仍是同一个
-    # lambda，两处不会各说各话。
     SHUTDOWN.install_check(lambda: stop.is_set() or LOOPD.halted())
 
     beat = LOOPD.Beat(loop="flow").start()
     _log(f"v3 常驻循环启动（pid={os.getpid()}，租约已认领）")
     ticks = steps = errors = 0
-    # 忙时维护节流（单调钟秒，定义在 while 外：闭包每轮重建，状态不能跟着重置）。
     maint_last = [0.0]
     busy_maintenance = _make_busy_maintenance(
         beat, maint_last, stop, LOOPD, DUE)
@@ -256,8 +225,6 @@ def _loop(st) -> int:
         while not stop.is_set():
             nap = LOOPD.tick_interval()
             if LOOPD.halted():
-                # 急停是"别开新活"，不是"立刻死"：正在跑的那一轮让它跑完，
-                # 否则半成品会被另一个引擎当成已完成捡走。
                 beat.set("halted", "急停旗在，不接活")
                 _log(f"系统处于急停状态（~/life/HALTED）→ {nap}s 后再看")
                 LOOPD.write_state({"stage": "halted", "topic": "",
@@ -269,12 +236,6 @@ def _loop(st) -> int:
             try:
                 beat.set("tick", f"第 {ticks} 轮")
                 beat.beat()  # 显式进度：主循环走到新一轮报告点
-                # 停止探针要**一路传到编排层的边界**（见 `Context.stop`）。
-                # 只在这里 `while not stop` 是不够的：一次 `run_once` 会把整条
-                # topic 流程（最长 `max_steps`=80 步，每步都可能起真会话）跑完，
-                # systemd 只给 120 秒——于是"优雅停止"实际总在 SIGKILL 收场。
-                # 两个来源合成一个判断：SIGTERM 说"做完手上这件就退"，HALTED 说
-                # "别开新活"；在步骤/波/会话边界上它们是同一件事——别起下一个会话。
                 out = R.run_once(store=st, log=_log,
                                  should_stop=lambda: stop.is_set()
                                  or LOOPD.halted(),
@@ -286,28 +247,12 @@ def _loop(st) -> int:
                                    "topic": now_topic, "ticks": ticks,
                                    "steps": steps, "errors": errors,
                                    **_topic_tally(st)})
-                # 判死是"这一步之后账本里的状态"，不是这一步的返回值——
-                # 所以在这里问账本，而不是散着往 9 个判死点插播报。
                 _escalate_failed(st, _log)
-                # 只有**确实没活**这一支才轮到维护。理由和 v2 一样，写在这里
-                # 而不是只写在 conductor 里，是因为切到 v3 之后没人抄这一行，
-                # 备份/日审/队列 GC 就再也没有调用点（实测超期 63h/49h/63h）。
-                # 不传 `due` 会怎样？传，且传模块本身：到期表是 scripts 里的
-                # 运维账本，不该被 src 反向 import（见 ops/loopd 的说明）。
                 did = _idle_maintenance(out, stop=stop, LOOPD=LOOPD, DUE=DUE)
-                # 有产出立刻再来一轮（不等节律）；刚派出一件维护也立刻再看一眼
-                # ——可能同时有几件到期，而一次只派一件。空转才睡。
                 stop.wait(1 if (out or did) else nap)
             except Exception as exc:  # noqa: BLE001
-                # 循环不能因为一轮出错就死掉——那会让整个系统停摆，
-                # 而"某一轮失败"是可以重试的。
                 errors += 1
                 _log(f"! 本轮异常（{type(exc).__name__}: {exc}），5s 后继续")
-                # **栈也要写出来**。只写类型和信息，遇到 `raise NotImplementedError`
-                # 这种空消息的裸抛就只剩一行没用的字：实测 2026-11-04 06:30:59
-                # journal 里是 `本轮异常（NotImplementedError: ）`——哪个角色、
-                # 哪一步、谁调的都看不见，只能靠猜。截断在 1800 字：一轮里
-                # 最贵的仍然是"查不出原因"。
                 _log("  " + "│".join(
                     traceback.format_exc().strip().splitlines()[-14:]))
                 beat.set("error", f"{type(exc).__name__}"[:120])
@@ -319,11 +264,7 @@ def _loop(st) -> int:
     finally:
         beat.set("stopping", "收尾")
         beat.stop()
-        # 放租约放在最后：先放锁、后退出，中间那段"我还活着但锁没了"会让
-        # 另一个引擎合法上位，变成最坏的一种双跑。
         lease.close()
-    # **把停止耗时写在日志里**：systemd 只给 TimeoutStopUSec，"优雅停止"是不是
-    # 真的优雅，得有一条可查的数字，而不是靠 unit 状态没有 `result 'timeout'` 反推。
     if sig_at:
         _log(f"已退出常驻循环（租约已释放，距停止信号 "
              f"{round(time.time() - sig_at[0], 1)}s）")
@@ -332,4 +273,3 @@ def _loop(st) -> int:
     return 0
 
 
-# ── 子命令 ──────────────────────────────────────────────────

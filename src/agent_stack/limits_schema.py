@@ -2,9 +2,6 @@
 from __future__ import annotations
 
 
-# 硬地板：防止有人把间隔设成 0 之后闸门退化成忙等。
-# 这些不是「额度」，是「别把自己的日志刷爆」的下界。**单位与字段本身一致**
-# （*_h 用小时、*_s 用秒），别在这里做换算，做换算就会算错。
 FLOORS = {
     "cooldowns.project_h": 1 / 60,
     "cooldowns.capability_h": 1 / 60,
@@ -17,13 +14,9 @@ FLOORS = {
     "timeout_budget.audit_s": 60,
     "timeout_budget.explore_note_s": 60,
     "concurrency.cooldown_s": 0,
-    # v3 常驻循环的空转间隔。同一条理由：
-    # 设成 0 不是"更卖力"，是每 tick 重新扫一遍 topic 的忙等——4GB 的板子
-    # 会一直醒着，还会把日志刷满。地板 10 秒。见 ops/loopd.tick_interval()。
     "flow.tick_s": 10,
 }
 
-# 取值范围：网页端据此渲染滑块，写入前据此拒绝越界。
 RANGE = {
     "attempt_budget.per_day": (0, 10000),
     "attempt_budget.min_burst": (0, 1000),
@@ -56,9 +49,6 @@ RANGE = {
     "turns.manager_profile_max_turns": (10, 500),
     "turns.delegation_max_iterations": (10, 5000),
     "turns.max_concurrent_children": (1, 32),
-    # 委派环路的两道闸：深度与"机器级同时在跑几个会话"。
-    # 之前它们是四处硬编码的常数（插件 2 / tell 6 / 桥 3 / 面板 8），
-    # 面板上那一行只管 hermes 的 delegation.*，够不到 agent 自己派同伴这条路。
     "turns.recursion_max_depth": (1, 10),
     "turns.session_max_children": (1, 32),
     "turns.code_execution_max_tool_calls": (5, 1000),
@@ -69,31 +59,14 @@ RANGE = {
     "gating.muted_ttl_hours": (1, 720),
     "gating.starvation_after_rounds": (1, 999),
     "gating.starvation_after_hours": (1, 168),
-    # 迭代深度：一个任务允许返工几轮、重规划几次、交接几次。
-    # （stall/plan_cap/max_questions 的消费者经典 pipeline 已删除，
-    # 旋钮随之删除——面板上留着调不动的旋钮就是假旋钮。）
-    # 这些不是次数额度，是**思考深度**的上限——原来全是模块级常量，
-    # 面板改不动，也就等于「系统有多努力」是写死的。
     "pipeline.max_rework": (1, 20),
     "pipeline.max_replan": (0, 10),
     "pipeline.max_handoffs": (1, 50),
     "models.affinity_max_wait_s": (0, 600),
-    # 限速计划闸的"最多等几秒"：窗口满了时，剩余等待 ≤ 该值就等一下再发
-    # （几十秒级的 rpm 窗口等 2~5 秒常常就能发，省一次候选轮换）；超过就
-    # 立刻拦下换候选。计划本体在 config/rateplan.json，每家单独写。
     "models.rateplan_max_wait_s": (0, 60),
     "due.scale": (0.05, 10.0),
     "restarts.per_hour": (1, 200),
-    # 外部 Hermes 的提交配额。0 = 不限量。**这是唯一一个"外人能写"的入口**，
-    # 所以它必须像其它额度一样可在面板上关，而不是只有一枚环境变量。
     "external.submit_per_day": (0, 10000),
-    # v3 流程预算。`flow.runner` 的 DEFAULTS 原来读不到面板——于是"一个
-    # topic 最多烧多少轮"只能改代码，而面板上那一栏写着"系统有多努力"。
-    # 这一组是**整套 DEFAULTS**，不是挑几条：只接一半就等于剩下那半仍是死配置，
-    # 而"改不动的默认值"和"没有默认值"在事故报告里长得一模一样。
-    # 这一组**没有一行允许取 0**（下限 1，`flow.max_steps` 下限 5）：不存在
-    # "0 = 不限量"的读法，所以不用登记进 tests/test-zero-means-unlimited.py
-    # （那一条只盯"0 被当成限量"的键）。
     "flow.discovery_rounds": (1, 12),
     "flow.plan_rounds": (1, 12),
     "flow.review_rounds": (1, 8),
@@ -106,20 +79,10 @@ RANGE = {
     "flow.infra_rounds": (1, 10),
     "flow.resume_cooldown_s": (30, 86400),
     "flow.tick_s": (10, 3600),
-    # 波内并行度（runner._h_running）。1 = 串行（旧行为）；实际并行数还要
-    # 过 capacity.plan_parallelism 的内存闸——面板这只是"愿意开几个"，
-    # 设备装不下时自动降到串行，不会因为拖了滑块就把 4GB 打爆。
     "flow.wave_concurrency": (1, 64),
-    # 上下文交接（agents/base.act ⇄ agents/context.py）。
-    # max_handoffs：同一个会话槽最多交接几次，到顶按"预算问题"报 BLOCKED
-    # 转人工，而不是让交接-超限-再交接无限滚下去。
     "flow.max_handoffs": (1, 20),
-    # 交接不再有"占比早触发"（用户口径 2026-11-07：交接应发生在窗口满→
-    # 压缩反复多次之后，不是还没满就交）。判据只剩两个：压缩次数与硬超窗。
     "flow.handoff_window": (16384, 2000000),
     "flow.handoff_compress_limit": (1, 10),
-    # 自主探索驱动器（flow/autonomy.py）。这几条以前不存在：v3 的自主线
-    # 只有"有人 submit 一条 origin=autonomous 的 topic"才会动，等于没有自主。
     "autonomy.interval_s": (300, 86400),
     "autonomy.explorer_every_s": (300, 86400),
     "autonomy.manager_every_s": (1800, 604800),
@@ -129,17 +92,11 @@ RANGE = {
     "autonomy.max_per_day": (0, 200),
     "autonomy.idle_grace_s": (0, 86400),
     "autonomy.discovery_rounds": (1, 6),
-    # 高自主：failed 的 topic 自主线自己带教训重试，超限才转人工。
-    # cooldown 是同一个 topic 两次自动重试之间的最短间隔（防对死上游连撞）。
     "autonomy.auto_retry_max": (1, 5),
     "autonomy.auto_retry_cooldown_s": (300, 604800),
 }
 
-#: 阶梯型旋钮：一列数，不是单值。面板按逗号分隔读写，存成整数列表。
-#: 这两条以前只存在于 conductor 的常量里——面板上看不见，也就永远调不动，
-#: 而 conductor 的注释一直声称"冷却最长到 6 小时"。
 LISTS = {
-    # 上游失败后的冷却阶梯（模型策略层）。0 级会让每次失败都立刻重试同一个坏模型。
     "models.cooldown_steps_s": {"min": 1, "max": 86400, "max_items": 8},
 }
 
@@ -148,9 +105,6 @@ BOOLS = {
     "defer_when_user_busy",
     "models.respect_provider_quota",
     "models.free_only",
-    # 按每家限速计划（config/rateplan.json）在发请求前拦截：窗口满了不发，
-    # 一次上游调用都不烧。与 respect_provider_quota 的区别：那是对 rank 表
-    # 里手填的 per-model 额度做事后挪位，这是对**声明式**的每家计划做事前硬闸。
     "models.rateplan",
     "external.submit_enabled",
     "autonomy.enabled",
@@ -158,7 +112,6 @@ BOOLS = {
     "autonomy.lessons",
 }
 
-# 人类可读的面板元数据（网页端直接渲染这份，不再自己抄一遍）。
 LABELS: dict[str, dict] = {
     "autonomy.enabled": {"label": "启用自主探索", "group": "自主探索",
                          "help": "开=空闲时由管理者体检 + 探索者调研，"
@@ -332,7 +285,6 @@ LABELS: dict[str, dict] = {
                                         "直接从 topic 账本派生，不另记一份流水——所以重启、改配置都"
                                         "不会把已经用掉的额度清零。同一目标重复提交落在同一个 topic，"
                                         "不重复占额。"},
-    # ── v3 流程预算（`flow/runner.py` 的 DEFAULTS 现在能被面板调）──────────
     "flow.discovery_rounds": {"label": "探索阶段最多几轮", "unit": "轮", "group": "并发与深度",
                               "help": "自主来源先探索、再立项。**环外**班数：一轮 = 探索者出一版"
                                       "发现 + 检查者审一次（审完没过时意见留在账本里，下一班接着改）。"
@@ -411,78 +363,46 @@ PRESETS: dict[str, dict] = {
         "values": {
             "attempt_budget.per_day": 0, "attempt_budget.pacing": False,
             "integrations_per_day": 0, "explorer_backlog_per_day": 0,
-            # 让路不属于"自设额度"：它限的不是系统能干多少活，而是**用户在用这台
-            # 机器时后台不抢网关**（用户明确要保留这一条）。所以三个预设都是 True。
             "defer_when_user_busy": True, "self_review_every": 0,
             "cooldowns.project_h": 0.5, "cooldowns.capability_h": 0.5,
             "cooldowns.meta_h": 6, "cooldowns.curiosity_h": 0.5,
-            # 1 而不是 0.5：life.py 用 `int(retry_after_hours)` 取小时数，
-            # 0.5 会被截成 0 —— 那不是"退避很短"，是"完全不退避"，
-            # 同一个失败候选每轮被重复挑中，额度烧在同一个坑里。
             "cooldowns.retry_after_h": 1,
 
             "concurrency.admit_backoff_h": 2, "concurrency.cooldown_s": 15,
             "turns.agent_max_turns": 150, "turns.life_profile_max_turns": 80,
             "turns.worker_profile_max_turns": 80, "turns.max_concurrent_children": 8,
-            # turns.* 必须**整组**出现在每个预设里：原来三档都漏了下面三行，
-            # 点「不限量」后它们保持旧值不动，而"不限量"是个全称承诺。
-            # 补齐的值按规则推，不是拍脑袋：manager 与 life/worker 同档；
-            # 全局深度类按本预设 agent_max_turns 的比例缩放（基准 500 / 100）。
             "turns.manager_profile_max_turns": 80,
             "turns.delegation_max_iterations": 500,
             "turns.code_execution_max_tool_calls": 100,
-            # 委派闸门也归面板管：以前插件层写死 2、tell.py 写死 6，
-            # 面板拖到 8 也够不到这条路（delegation.* 只影响 hermes 内部）。
             "turns.recursion_max_depth": 5, "turns.session_max_children": 8,
-            # 深度/持久度：不限量不只是"多跑几轮"，更是"每轮啃得更狠"。
             "pipeline.max_rework": 8,
             "pipeline.max_replan": 6, "pipeline.max_handoffs": 20,
             "models.affinity_max_wait_s": 90,
             "models.cooldown_steps_s": [45, 120, 240, 420],
             "due.scale": 0.75, "restarts.per_hour": 12,
-            # 下面这批是 2026-11-02 补齐的：预设原本只覆盖 61 行里的 35 行，
-            # 点「不限量」后 bridge.max_runs_per_hour（每小时会话数）、
-            # gating.*（静音/枯竭）、explorer.promote_per_round（每轮只转正 1 条）
-            # 等 26 行保持旧值不动——"不限量"是个全称承诺，漏一行就是假承诺。
-            # 唯一的例外见 PRESET_EXEMPT：那两行不是自设额度，是花钱开关与上游现实。
             "bridge.max_runs_per_hour": 0,
             "attempt_budget.min_burst": 0, "user_busy_grace_s": 120,
-            # 设计内存上限：不限量档给 16GB（设备真不够时硬件额度会自动收紧），
-            # 单会话核算保持 320MB；per_model 保持 1：同一个免费模型并发
-            # 必互撞 429，那是上游现实不是自设额度。
             "concurrency.system_budget_mb": 16384, "concurrency.session_mb": 0,
             "concurrency.ceiling": 24, "concurrency.per_model_concurrent": 1,
             "cooldowns.curiosity_revisit_h": 1,
             "explorer.collect_per_round": 24, "explorer.promote_per_round": 4,
-            # 静音是"同一个已判交人工的问题别反复提"，不是永久藏起来：
-            # 放宽触发次数 + 缩短有效期 = 同一问题更早回来被重看一次。
             "gating.mute_after_manual": 4, "gating.muted_ttl_hours": 1,
             "gating.starvation_after_hours": 3, "gating.starvation_after_rounds": 4,
             "models.hot_calls_per_window": 0, "models.window_s": 3600,
-            # 不限量 = 计划闸也不等：窗口满了立刻换候选，不钉在网关上。
             "models.rateplan": False, "models.rateplan_max_wait_s": 0,
-            # 时间预算是"给任务多少时间"，不是判活秒表：不限量就该给足。
             "timeout_budget.implement_s": 7200, "timeout_budget.propose_s": 1800,
             "timeout_budget.audit_s": 1800, "timeout_budget.explore_note_s": 1800,
             "timeout_budget.explore_note_min_interval_s": 300,
-            # v3 流程预算：轮次类一律给到宽（RANGE 的上界是"夹手"的护栏，
-            # 不是推荐值，所以这里取"够跑完一件真事"的那一侧），冷却取下界 30 秒：
-            # 这一档要的是"上游一恢复就立刻接着跑"，不是"省额度"。
             "flow.discovery_rounds": 6, "flow.plan_rounds": 6,
             "flow.review_rounds": 6, "flow.running_rounds": 20,
             "flow.assembly_rounds": 6, "flow.final_rounds": 4,
             "flow.assembly_rework": 4, "flow.max_steps": 200,
             "flow.max_topic_slice_s": 1800,
             "flow.infra_rounds": 10, "flow.resume_cooldown_s": 30, "flow.tick_s": 10,
-            # 不限量档：波内并行开到 4（内存闸仍是真上限），交接放宽到 8 次。
             "flow.wave_concurrency": 4, "flow.max_handoffs": 8,
             "flow.handoff_window": 131072,
             "flow.handoff_compress_limit": 4,
-            # 外部入口在"不限量"档当然不限量。它不是花钱开关，所以跟着走；
-            # 真正不该跟着预设动的是付费与上游 429 那两行（见 PRESET_EXEMPT）。
             "external.submit_enabled": True, "external.submit_per_day": 0,
-            # 自主探索：不限量档 = 10 分钟一轮、体检每小时一次、每天不封顶。
-            # 仍然受"主线空闲"约束——那不是额度，是优先级。
             "autonomy.enabled": True, "autonomy.interval_s": 600,
             "autonomy.explorer_every_s": 600, "autonomy.manager_every_s": 3600,
             "autonomy.explorer_max_per_day": 0, "autonomy.manager_max_per_day": 0,
@@ -505,8 +425,6 @@ PRESETS: dict[str, dict] = {
             "concurrency.admit_backoff_h": 3, "concurrency.cooldown_s": 30,
             "turns.agent_max_turns": 120, "turns.life_profile_max_turns": 60,
             "turns.worker_profile_max_turns": 60, "turns.max_concurrent_children": 6,
-            # 补齐规则见 unrestricted 里的说明（manager 与 life 同档，
-            # 全局深度类按 agent_max_turns 比例缩放）
             "turns.manager_profile_max_turns": 60,
             "turns.delegation_max_iterations": 400,
             "turns.code_execution_max_tool_calls": 80,
@@ -516,8 +434,6 @@ PRESETS: dict[str, dict] = {
             "models.affinity_max_wait_s": 60,
             "models.cooldown_steps_s": [45, 120, 240, 420],
             "due.scale": 1.0, "restarts.per_hour": 6,
-            # 均衡 = 次数放开、节律保留：额度类仍是 0/不限量，
-            # 补的是"别把一早上烧完"的那部分——冷却、退避、静音有效期。
             "bridge.max_runs_per_hour": 0, "attempt_budget.min_burst": 0,
             "user_busy_grace_s": 180,
             "concurrency.system_budget_mb": 4096, "concurrency.session_mb": 0,
@@ -527,23 +443,16 @@ PRESETS: dict[str, dict] = {
             "gating.mute_after_manual": 3, "gating.muted_ttl_hours": 6,
             "gating.starvation_after_hours": 6, "gating.starvation_after_rounds": 6,
             "models.hot_calls_per_window": 80, "models.window_s": 3600,
-            # 均衡档开计划闸：满了等一小会儿（rpm 窗口常是几十秒级），
-            # 等不到就换候选。
             "models.rateplan": True, "models.rateplan_max_wait_s": 5,
             "timeout_budget.implement_s": 3600, "timeout_budget.propose_s": 900,
             "timeout_budget.audit_s": 900, "timeout_budget.explore_note_s": 1200,
             "timeout_budget.explore_note_min_interval_s": 600,
-            # v3 流程预算（均衡档）：一个 topic 正常该在 2~3 轮内收敛，5 轮是
-            # "再给它一次机会"的余量；上游连续 3 次不可用就停手，15 分钟再看。
-            # 这一组就是 DEFAULTS 的出厂值，改这里等于改默认行为。
             "flow.discovery_rounds": 3, "flow.plan_rounds": 3,
             "flow.review_rounds": 3, "flow.running_rounds": 5,
             "flow.assembly_rounds": 3, "flow.final_rounds": 2,
             "flow.assembly_rework": 2, "flow.max_steps": 80,
             "flow.max_topic_slice_s": 1800,
             "flow.infra_rounds": 3, "flow.resume_cooldown_s": 900, "flow.tick_s": 60,
-            # 均衡档 = DEFAULTS 的出厂值：并行 64（真实上限由运行期 CPU/内存
-            # 动态闸和会话槽守）、交接 3 次。
             "flow.wave_concurrency": 64, "flow.max_handoffs": 3,
             "flow.handoff_window": 131072,
             "flow.handoff_compress_limit": 2,
@@ -574,14 +483,11 @@ PRESETS: dict[str, dict] = {
             "turns.delegation_max_iterations": 130,
             "turns.code_execution_max_tool_calls": 30,
             "turns.recursion_max_depth": 3, "turns.session_max_children": 3,
-            # 安静 = 少动手也少费劲：返工/重规划/拆分一起收窄，省的是模型调用。
             "pipeline.max_rework": 2,
             "pipeline.max_replan": 2, "pipeline.max_handoffs": 5,
             "models.affinity_max_wait_s": 30,
             "models.cooldown_steps_s": [60, 180, 360, 720],
             "due.scale": 1.5, "restarts.per_hour": 3,
-            # 安静档是真的会设上限——这一档的存在意义就是"这段时间少花额度"，
-            # 所以它必须能盖住 bridge 每小时会话数和 explorer 吞吐。
             "bridge.max_runs_per_hour": 4, "attempt_budget.min_burst": 0,
             "user_busy_grace_s": 300,
             "concurrency.system_budget_mb": 2048, "concurrency.session_mb": 0,
@@ -591,30 +497,20 @@ PRESETS: dict[str, dict] = {
             "gating.mute_after_manual": 2, "gating.muted_ttl_hours": 24,
             "gating.starvation_after_hours": 12, "gating.starvation_after_rounds": 12,
             "models.hot_calls_per_window": 30, "models.window_s": 3600,
-            # 安静档更惜额度：闸开着，愿意多等几秒再发，减少白换一轮。
             "models.rateplan": True, "models.rateplan_max_wait_s": 8,
             "timeout_budget.implement_s": 1800, "timeout_budget.propose_s": 600,
             "timeout_budget.audit_s": 300, "timeout_budget.explore_note_s": 900,
             "timeout_budget.explore_note_min_interval_s": 1800,
-            # 流程侧给"少绕几圈"而不是"停掉流程"：安静档压的是自主循环的花费，
-            # 不是把状态机的轮次上限改成 0（0 会让每个工作流一次都跑不完）。
-            # 每一行都至少留 1 轮：一次都不许跑 = 自主循环停摆，那不是"省额度"。
             "flow.discovery_rounds": 1, "flow.plan_rounds": 2,
             "flow.review_rounds": 2, "flow.running_rounds": 3,
             "flow.assembly_rounds": 2, "flow.final_rounds": 1,
             "flow.assembly_rework": 1, "flow.max_steps": 30,
             "flow.max_topic_slice_s": 1800,
             "flow.infra_rounds": 2, "flow.resume_cooldown_s": 3600, "flow.tick_s": 600,
-            # 安静档串行执行（并行只是省钱的对立面），交接压缩 1 次就换人。
             "flow.wave_concurrency": 1, "flow.max_handoffs": 2,
             "flow.handoff_window": 131072,
             "flow.handoff_compress_limit": 1,
-            # 安静档给外部入口一条**小上限**而不是关掉：入口本身是用户设计的
-            # 两条正式通道之一，关掉等于把门焊死；限速才是"这段时间少接活"。
             "external.submit_enabled": True, "external.submit_per_day": 5,
-            # 安静档把自主探索**关掉**：它是这套系统里唯一"没人要求也会花额度"
-            # 的路径。关掉是明确的省额度动作，不是把间隔调长——调长仍然会在
-            # 你专心用机器的时候突然起三个会话。
             "autonomy.enabled": False, "autonomy.interval_s": 7200,
             "autonomy.explorer_every_s": 86400, "autonomy.manager_every_s": 86400,
             "autonomy.explorer_max_per_day": 1, "autonomy.manager_max_per_day": 1,
@@ -626,24 +522,12 @@ PRESETS: dict[str, dict] = {
     },
 }
 
-#: 唯一不跟着任何预设走的行，以及为什么。
-#:
-#: 「一键不限量」是个全称承诺，所以预设必须覆盖面板每一行——只有这两行例外，
-#: 而且例外理由是"它们不是自设额度"：
-#:   · models.free_only 是花不花钱的决定。跟着预设打开它，等于你点一下"不限量"
-#:     就开始产生真实账单。这个开关只该由它自己的手柄 + 二次确认来动。
-#:   · models.respect_provider_quota 避开的是上游已经打满的额度——429 是现实，
-#:     关掉只会换来更多失败重试，不会多出任何一次可用调用。
-#: tests/test-limits-knobs-real.py 逐项断言这里只能是布尔开关、且总数 ≤3，
-#: 想往这里塞一个"次数"旋钮躲覆盖，测试会当场拦住。
 PRESET_EXEMPT: dict[str, str] = {
     "models.free_only": "花钱开关，只由它自己的手柄与二次确认控制",
     "models.respect_provider_quota": "上游 429 是现实，不是自设限制",
 }
 
 
-#: 配置文件整体不可用时（半截写入、手工改坏、磁盘问题）的出厂兜底。
-#: 这里只放**真正会挡住循环**的键，取不限量一侧的值：面板坏了不该让自主循环停摆。
 SAFE_FALLBACK: dict[str, object] = {
     "mode": "unrestricted",
     "attempt_budget": {"per_day": 0, "pacing": False, "min_burst": 0},
@@ -664,10 +548,6 @@ SAFE_FALLBACK: dict[str, object] = {
     "models": {"respect_provider_quota": True, "hot_calls_per_window": 0,
                "window_s": 3600, "free_only": True,
                "rateplan": True, "rateplan_max_wait_s": 5,
-               # paid_allow 出厂为空（2026-11-06 用户口径："完全杜绝使用付费
-               # 模型的可能，默认不用，除非特别开启对应供应商的"）。真免费的
-               # 模型（如 llmhub 的 gpt-oss-120b 副本）在 rank 表里已有
-               # free:true，不需要这条旁路；要给个别模型开洞就显式写这里。
                "paid_allow": []},
     "concurrency": {"max_concurrent": "auto", "ceiling": 24,
                     "system_budget_mb": 4096, "session_mb": 320,
@@ -682,10 +562,6 @@ SAFE_FALLBACK: dict[str, object] = {
               "max_concurrent_children": 8, "code_execution_max_tool_calls": 100,
               "recursion_max_depth": 3, "session_max_children": 8},
     "bridge": {"max_runs_per_hour": 0},
-    # 自主探索的出厂值：开着、一小时一轮、六小时体检一次、每天 12 次。
-    # 放在 SAFE_FALLBACK 里不只是"兜底"——它同时是 `apply_preset` 的合法
-    # 顶层段清单（`test-limits.py` 断言预设不许新增未知段）。缺了它，
-    # 三档预设写 `autonomy.*` 就会被判成"往面板里塞野键"。
     "autonomy": {"enabled": True, "interval_s": 3600, "explorer_every_s": 3600,
                  "manager_every_s": 21600, "explorer_max_per_day": 12,
                  "manager_max_per_day": 4, "explorer_fetch_budget": 6,
@@ -697,12 +573,6 @@ SAFE_FALLBACK: dict[str, object] = {
     "gating": {"mute_after_manual": 2, "muted_ttl_hours": 24,
                "starvation_after_rounds": 6, "starvation_after_hours": 6},
     "pipeline": {"max_rework": 5, "max_replan": 4, "max_handoffs": 12},
-    # v3 流程预算的兜底是这一份里**唯一不取"不限量一侧"**的组，理由和其他组相反：
-    # 其余键挡住的是"今天还能不能再干一件"，这里的键乘的是"一件干多深"。
-    # 面板读不到时给 20 轮 × 400 步，不是"循环不会停摆"，是"对着一个坏上游
-    # 把 4GB 的板子跑到 OOM"。所以取**正常努力**那一档：与 `runner.DEFAULTS`
-    # 和 balanced 预设逐行相等（tests/unit/test_flow_budget.py 锁住这个相等关系，
-    # 三个地方各写一份数字就是下一次漂移的开始）。
     "flow": {"discovery_rounds": 3, "plan_rounds": 3, "review_rounds": 3,
              "running_rounds": 5, "assembly_rounds": 3, "final_rounds": 2,
              "assembly_rework": 2, "max_steps": 80,
@@ -711,28 +581,12 @@ SAFE_FALLBACK: dict[str, object] = {
              "wave_concurrency": 64, "max_handoffs": 3,
              "handoff_window": 131072,
              "handoff_compress_limit": 2},
-    # 外部提交：默认开、不限量。这一条与其余兜底同侧——面板读不到时，
-    # 用户设计的正式入口不能因为"面板坏了"就自己变成关闭。
     "external": {"submit_enabled": True, "submit_per_day": 0},
-    # ── unit.*（递归三角单元系统，B0b）─────────────────────────────────
-    # B0b 仅落位（config/limits.json 同步同值），RANGE/BOOLS/LABELS/PRESETS
-    # 注册随消费者落地（B1/B2）——tests/test-limits-knobs-real.py 要求面板
-    # 每行都有动态探针、tests/test-limits.py [A] 要求 LABELS 与可校验表闭合，
-    # 而本批 unit.* 没有面板写入口，先注册就是「会撒谎的滑块」。
-    # 默认全关/全零 ⇒ 闸（unit_gate_problems）零违规零抛，golden 逐项不变。
     "unit": {"max_depth": 1, "turnaround": False, "contracts": False,
              "b3_gate_passed": False,
-             # 动态预算：max_total_units=0 时由 Topic 的真实 calls/tokens/时长推导。
              "dynamic_budget": False,
-             # 暂不强制检查者换模型家族；置 true 才恢复跨家族盲审。
              "require_independent_checker": False,
-             # ADaPT 提升触发（默认开、有界）：父级等待收口时「修复耗尽
-             # 的失败叶子」提升为新子 Unit 再拆（每父级终身 ≤2 次，
-             # promotion.promote_failed_children）；超限回部分交付决策。
              "adapt_promotion": True,
-             # 波次并行（B5 三级并行第一级，默认 1=串行行为不变）：
-             # execution_dispatching 一波同时跑几个就绪叶子；
-             # 双闸 capacity.wave_target（CPU/内存）+ role_caps 槽位。
              "wave_size": 1,
              "max_total_units": 40, "max_repair": 3, "max_supplement": 2,
              "contract_revision_cap": 3,
@@ -741,12 +595,5 @@ SAFE_FALLBACK: dict[str, object] = {
              "session_timeout_s": 900, "infra_pause_streak": 3,
              "budget_soft_ratio": 0.8, "budget_suspend_max_h": 72,
              "depth_override": [],
-             # 新任务切换闸：通过 unit_gate_problems 且 max_depth>=1 后，
-             # intake.submit 创建 Quad-Step 根 Unit；历史 engine_version 为空的
-             # topic 仍由兼容路由排空，不再回退到经典 Pipeline/Epic。
-             # 扳闸=用户拍板项，本批只装电线不扳闸。不进 BOOLS/LABELS/RANGE
-             # ——与 W3 先例同口径：test-limits-knobs-real.py 要求面板每行
-             # 都有手工探针行，而本键没有面板写入口，先注册就是「会撒谎的
-             # 滑块」；LABELS/RANGE 注册随面板消费者落地。
              "intake_cutover": False},
 }

@@ -28,12 +28,7 @@ from pathlib import Path
 from agent_stack.core.capabilities import REVIEW_DEPTH
 
 FILE = "workflow.json"
-#: 终审轮数合法区间（全局默认 2，RANGE 1-6；画像收紧到 1..4）
 FINAL_ROUNDS_RANGE = (1, 4)
-#: 验证超时可声明区间（秒）。全局默认 120s/条；全量回归这类重验证 12-18
-#: 分钟，120s 必死（切片被逼成碎片或验证永远 stalled）。声明方向与深度/
-#: 轮数相反——**只能放宽到上限**（可行性，不是质量），低于 60 的声明没有
-#: 意义（默认已经够紧），一律抬回 60；上限 1200s（20min）封顶。
 VERIFY_TIMEOUT_RANGE = (60, 1200)
 _DEPTH_KEYS = ("min_tool_calls", "min_exec", "min_output_tokens")
 

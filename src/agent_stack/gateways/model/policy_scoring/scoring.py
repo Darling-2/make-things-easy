@@ -62,20 +62,14 @@ RELI_PENALTY_PER_01 = 2.5
 
 # 一次多回合 agentic 任务大约要连续调多少次模型。
 #
-# 实测（2026-11-02）：一次成功的实现用了 450s 墙钟，其中模型调用约 90s、
-# 按 3s/次算是 **30 次左右**，剩下 360s 是工具执行。所以"单次调用允许多慢"
-# 要按这个回合数来摊，不能拍一个百分比。
+# 所以"单次调用允许多慢"要按这个回合数来摊，不能拍一个百分比。
 #
 # 反过来推：预算 1800s ÷ 30 回合 = 单次 60s。一个 p95 81s 的模型
-# （`nvidia/nemotron-3-ultra-550b-a55b:free`）× 30 回合 = 40 分钟，
-# 从一开始就不可能在这个预算内做完——这正是要拦的形状。
+# × 30 回合 = 40 分钟，从一开始就不可能在这个预算内做完——这正是要拦的形状。
 EXPECTED_ROUNDS = 30
 
-# 任务持续性（2026-11-06，用户口径："外部长任务不该给总额度不足的模型——
-# 跑到一半停机；也不能 rank 过低能力不足"）。按难度档预估"这个任务大概率
-# 要连续调多少次模型"，额度撑不完的候选在排序里整体压到能撑的之后
-# （**不剔除**：池子里全都不够时，跑一半仍好于不跑）。normal 直接用
-# EXPECTED_ROUNDS（实测口径），light 是小修小改，heavy 留足审查循环余量。
+# 任务持续性。按难度档预估"这个任务大概率要连续调多少次模型"，额度撑不完的候选在排序里整体压到能撑的之后（**不剔除**：池子里全都不够时，
+# 跑一半仍好于不跑）。normal 直接用EXPECTED_ROUNDS（实测口径），light 是小修小改，heavy 留足审查循环余量。
 # 预测的额度侧输入在 rateplan.headroom；这里只做策略合成。
 ROUNDS_BY_DIFFICULTY = {"light": 8, "normal": EXPECTED_ROUNDS, "heavy": 50}
 SUSTAIN_PEN = 50.0             # 撑不完的条目压到所有能撑的之后（低于 OVER=100）
@@ -104,8 +98,7 @@ def _by_pool_group(rows: list[dict], cap: float | None) -> list[dict]:
     """
     if cap is None or not rows:
         return rows
-    # 2026-12-26：`role_routed` 伪模型不再豁免难度上限——选模权在我方，
-    # 它们根本不该进入候选（`_eligible` 直接排除）。这里只按真实能力分档。
+    # `role_routed` 伪模型不再豁免难度上限——选模权在我方，它们根本不该进入候选（`_eligible` 直接排除）。这里只按真实能力分档。
     inpool = [r for r in rows if float(r.get("score") or 0) <= cap]
     rest = [r for r in rows if float(r.get("score") or 0) > cap]
     if not inpool:
@@ -211,7 +204,7 @@ def _by_economy(rows: list[dict], kind: str, difficulty: str) -> list[dict]:
     整体后移 5 个位次——低/中档先上，失败沿列表自然升级到高档（只压位
     不剔除，与其余软力同一纪律）。env AGENT_STACK_ECONOMY_ROUTING=0 关闭。
     """
-    # 默认**关闭**经济路由：池子里现在有 500+ 个可用模型 + 逐模型限额，
+    # 默认**关闭**经济路由：池子里候选模型很多（上千条）+ 逐模型限额，
     # 再用"高 rank 后移 5 位"省额度，只会让主力任务用中档模型交差。
     # 需要省额度的环境显式设 AGENT_STACK_ECONOMY_ROUTING=1。
     if os.environ.get("AGENT_STACK_ECONOMY_ROUTING", "0") != "1":
@@ -236,8 +229,8 @@ def _by_economy(rows: list[dict], kind: str, difficulty: str) -> list[dict]:
 
 
 #: per-kind 排行表（config/model-rank-kind.json，多榜合成见该文件 _synthesis）
-# 不在 import 时冻结 config.CONFIG：__getattr__ 调用时求值，
-# 显式赋值优先。内部引用经 _kind_rank_file()。
+#不在 import 时冻结 config.CONFIG：__getattr__ 调用时求值，
+#显式赋值优先。内部引用经 _kind_rank_file()。
 def _kind_rank_file():
     # 显式赋值优先：测试/运行时给 policy.KIND_RANK_FILE 赋值时，
     # 仍以 policy 模块字典里的覆盖为准（搬迁前 globals() 同口径）。

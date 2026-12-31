@@ -55,7 +55,6 @@ STACK = Path(os.environ.get("AGENT_STACK_ROOT") or Path(__file__).resolve().pare
 UNITS = HOME / ".config" / "systemd" / "user"
 ROOT = HOME / "life" / "checkpoints"
 
-# 要备份的绝对路径（文件或目录）
 TARGETS = [
     HERMES / "config.yaml",
     HERMES / "SOUL.md",
@@ -66,9 +65,6 @@ TARGETS = [
     STACK / "config",
 ]
 
-# 目录型目标里排除的东西。
-# 注意 "*.pyc" 是 glob，用 `part in EXCLUDE` 永远匹配不到——原来那行是死代码，
-# 结果 .pyc 每次都被打进包里（几十 MB 的无用字节）。
 EXCLUDE = {"__pycache__", ".git", "node_modules"}
 EXCLUDE_GLOB = ("*.pyc", "*.pyo")
 
@@ -100,7 +96,6 @@ def _collect() -> list[tuple[Path, Path]]:
                 if _excluded(p):
                     continue
                 items.append((p, Path(str(p).lstrip("/"))))
-    # 各 profile 的配置和 SOUL
     for prof in (HERMES / "profiles").glob("*/"):
         for name in ("config.yaml", "SOUL.md"):
             f = prof / name
@@ -110,8 +105,6 @@ def _collect() -> list[tuple[Path, Path]]:
 
 
 def _git(*args: str) -> str:
-    # 只读查询走 gitcmd 硬化（status/diff 能触发 fsmonitor/textconv）；
-    # 危险配置被拒/任何失败返回空串，保持历史容错口径并留痕。
     try:
         r = GITCMD.run(list(args), cwd=STACK, timeout=30)
         return (r.stdout or "").strip()
@@ -146,7 +139,6 @@ def create(label: str = "") -> str:
             tar.add(src, arcname=str(rel))
             manifest["files"].append({"path": str(src), "sha256": _sha(src), "size": src.stat().st_size})
 
-    # 仓库：HEAD + 未提交改动（代码本体交给 git，不重复打包）
     manifest["git"] = {
         "head": _git("rev-parse", "HEAD"),
         "branch": _git("rev-parse", "--abbrev-ref", "HEAD"),
@@ -157,9 +149,6 @@ def create(label: str = "") -> str:
         (d / "working.patch").write_text(patch, encoding="utf-8")
         manifest["git"]["patch_bytes"] = len(patch)
 
-    # 容器运行参数：`docker update` 改坏内存上限 / 重启策略后，光有文件备份
-    # 还原不了——这些参数不在任何文件里，只在 docker 的运行时状态里。
-    # 所以快照一份 `docker inspect`，由 recover.py 负责比对与还原。
     try:
         def _run(args: list[str], timeout: int = 20) -> str:
             """checkpoint.py 里没有通用的 _sh，这里自带一个。
@@ -168,9 +157,6 @@ def create(label: str = "") -> str:
             r = PEXEC.run(args, capture_output=True, text=True, timeout=timeout)
             return (r.stdout or "") if r.returncode == 0 else ""
 
-        # priv-exec docker-ps 输出 "名字\t状态"，取第一列。
-        # 只快照白名单内的容器——priv-exec 对白名单外的 inspect 会拒绝，
-        # 与其让每个容器都失败一次，不如在生成快照时就过滤干净。
         rows = _run(PRIV.docker(["docker", "ps"])).splitlines()
         names = [r.split("\t")[0].strip() for r in rows if r.strip()]
         names = [n for n in names if PRIV.is_allowed_container(n)]
@@ -235,9 +221,6 @@ def verify(cid: str) -> bool:
             for mem in tar:
                 rel = mem.name.lstrip("./").lstrip("/")
                 names.add(rel)
-                # 符号链接（systemd 的 *.wants/ 里全是）在 tar 里不是普通文件，
-                # 没有内容可比。只确认它存在，不参与 sha256 比对——
-                # 否则每个正常的检查点都会被判成"12 个文件缺失"。
                 if not mem.isfile():
                     links += 1
                     continue
@@ -255,8 +238,6 @@ def verify(cid: str) -> bool:
                 if expect and h.hexdigest() != expect:
                     bad.append(f"{rel}（内容与记录不符，可能被截断）")
     except (tarfile.TarError, OSError, EOFError) as exc:
-        # 包本身坏了（截断/gzip 校验失败）。必须当成"不可用"，
-        # 而不是抛 traceback 让调用方当成脚本崩了。
         print(f"✗ 检查点 {cid} 的包无法读取：{type(exc).__name__}: {exc}")
         print("   这个检查点不能用来恢复。用 checkpoint.py list 找更早的一个。")
         return False
@@ -289,7 +270,6 @@ def diff(cid: str) -> None:
     dirty = _git("status", "--porcelain")
     print(f"相对检查点 {cid}：")
     print(f"  受管文件改动 {len(changed)}，缺失 {len(missing)}")
-    # 仓库代码由 git 保存，单独报（否则"改动 0"会误导）
     print(f"  仓库未提交改动 {len(dirty.splitlines()) if dirty else 0} 个文件")
     for x in changed[:8]:
         print(f"    ~ {x}")
@@ -334,8 +314,6 @@ def restore(cid: str, dry_run: bool = False) -> int:
             print("  未提交改动已重新应用")
 
     if not dry_run:
-        # S3b：daemon-reload 走统一服务层；非 systemd 后端无此概念。
-        # 旧实现不看返回码就打印"已 reload"，失败也会谎报成功，这里如实输出。
         try:
             from agent_stack.ops import services
             backend = services.backend_name()
@@ -373,7 +351,6 @@ def prune(keep: int = 20) -> None:
     for old in dirs[keep:]:
         shutil.rmtree(old, ignore_errors=True)
         print(f"  删除旧检查点 {old.name}")
-    # 重新指向现存最新的一个，避免 latest 悬空
     if dirs:
         latest = ROOT / "latest"
         try:

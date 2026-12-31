@@ -168,7 +168,6 @@ class SessionItems:
         except OSError:  # noqa: swallow（权限收紧失败不阻断存储，目录权限仍是主防线）
             pass
 
-    # -- 内部 ------------------------------------------------------------
     def _migrate_meta(self) -> None:
         """淘汰/裁剪计数 meta 表迁移：旧库无表时建表并种子
         计数 0 + counters_since=迁移时点；已有表不动（缺键
@@ -272,7 +271,6 @@ class SessionItems:
         except sqlite3.Error:  # noqa: swallow（页回收失败不拖垮已落账的追加，下次再回收）
             pass
 
-    # -- 四方法协议 --------------------------------------------------------
     def get_items(self, limit: int | None = None) -> list[dict]:
         """按时间顺序返回条目；给 limit 时只返回最近 limit 条。
 
@@ -403,7 +401,6 @@ class SessionItems:
             self._db.commit()
             return int(cur.rowcount or 0)
 
-    # -- 辅助 --------------------------------------------------------------
     def stats(self) -> dict:
         """上限面真数：本 session 与全库的条数/字节/session 数、
         db 文件字节（主文件+WAL/SHM），及 meta 表累计淘汰/裁剪

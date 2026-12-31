@@ -12,6 +12,9 @@ import {
   normCard, statusOf, statusChip, sessionItem, sessionHead, liveItem,
   sortSessionRows, sessionCounts, defaultSessionKey,
 } from '../components/session-card.js';
+import { LayeredWindowHost, createChain } from '../components/layered-window.js';
+import { checksChips } from '../components/unit-tree.js';
+import { metricStrip, progressRail, gateRail, visualGoal, specGrid, eventRail, messageDistribution, digestBanner } from '../components/visual-blocks.js';
 
 const CATEGORY_LABEL = {
   all: '全部',
@@ -263,7 +266,7 @@ function gatesRow(gates) {
   }));
 }
 
-function mountDetail(ctx, container, name) {
+function mountDetail(ctx, container, name, params = {}) {
   const scope = createScope('topics-detail');
   let detail = null;
   let graph = null;
@@ -292,6 +295,22 @@ function mountDetail(ctx, container, name) {
   let fileToken = 0;
   let lastHash = '';
   let scrollKeep = true;
+  // 深链进入（通知/托盘直达失败单元或会话）：detail 就绪后消费一次。
+  let deepHandled = false;
+  // treeTab 的图挂载延后到画布真正入 DOM 后执行（见 treeTab / render）。
+  let pendingGraphMount = null;
+
+  // 层级小窗口宿主：挂载一次，跨轮询重绘保留嵌套栈与焦点。
+  const hostWrap = h('div', { class: 'lw-host' });
+  const lwHost = new LayeredWindowHost(hostWrap, {
+    rootLabel: '任务层级窗口',
+    notify: (msg) => ctx.toast(msg, 'warn'),
+    onChange: (stack) => ctx.setCrumbs(stack.map((f) => ({
+      label: f.title,
+      run: () => chain && chain.closeTo(f.id),
+    }))),
+  });
+  let chain = null;
 
   const enc = encodeURIComponent;
 
@@ -307,6 +326,7 @@ function mountDetail(ctx, container, name) {
     try {
       const data = await ctx.api.get(`/api/console/quad_unit?name=${enc(name)}&unit_id=${enc(id)}`);
       unitCache.set(id, data);
+      if (!lwHost.empty()) lwHost.refresh();
     } catch (err) {
       unitCache.set(id, { __error: err.message || '读取失败' });
     } finally {
@@ -325,147 +345,141 @@ function mountDetail(ctx, container, name) {
     if (inspectorEl) renderInspector(inspectorEl);
   }
 
-  function renderInspector(el) {
-    clear(el);
-    if (!selectedUnit) {
-      el.appendChild(h('div', { class: 'small faint', text: '点击任一单元查看它的工作契约、检查结论与交接摘要。' }));
-      return;
+  function unitTitleOf(cached, unitId) {
+    const unit = (cached && cached.unit) || {};
+    const spec = unit.spec || {};
+    const rootId = detail && detail.unit_id;
+    return rootId && (unit.unit_id === rootId || unitId === rootId)
+      ? '根单元'
+      : (humanUnitName(spec.name) || '单元');
+  }
+
+  /** 构建单元详情内容（树侧检查器与层级小窗口共用，视觉优先） */
+  function buildUnitDetail(unitId, { onSession = null } = {}) {
+    const box = h('div', {});
+    if (!unitId) {
+      box.appendChild(h('div', { class: 'small faint', text: '点击任一单元查看它的工作契约、检查结论与交接摘要。' }));
+      return box;
     }
-    const cached = unitCache.get(selectedUnit);
+    const cached = unitCache.get(unitId);
     if (!cached) {
-      el.appendChild(loadingBlock('读取单元…'));
-      ensureUnit(selectedUnit);
-      return;
+      box.appendChild(loadingBlock('读取单元…'));
+      ensureUnit(unitId);
+      return box;
     }
     if (cached.__error) {
-      el.appendChild(h('div', { class: 'small bad', text: `单元详情读取失败：${cached.__error}` }));
-      return;
+      box.appendChild(h('div', { class: 'small bad', text: `单元详情读取失败：${cached.__error}` }));
+      return box;
     }
     const unit = cached.unit || {};
     const st = unitState(unit);
     const spec = unit.spec || {};
-    const rootId = detail && detail.unit_id;
-    const unitTitle = rootId && (unit.unit_id === rootId || selectedUnit === rootId)
-      ? '根单元'
-      : (humanUnitName(spec.name) || '单元');
-    el.appendChild(h('div', { class: 'inspector-title', title: unit.unit_id || selectedUnit || '' },
+    const unitTitle = unitTitleOf(cached, unitId);
+    const checks = unit.checks || {};
+    const checkKeys = Object.keys(checks);
+    const passCount = checkKeys.filter((k) => ['accept', 'approve', 'pass', 'ok'].includes(String((checks[k] || {}).verdict || '').toLowerCase())).length;
+    const defectCount = checkKeys.reduce((n, k) => n + ((checks[k] || {}).defects || []).length, 0);
+    const sessions = Array.isArray(cached.sessions) ? cached.sessions : [];
+    const runs = cached.task_runs || {};
+
+    box.appendChild(h('div', { class: 'inspector-title', title: unit.unit_id || unitId || '' },
       h('span', { text: unitTitle }),
       pill(st.label, st.tone),
     ));
-    el.appendChild(h('div', {
-      class: 'small muted',
-      style: { lineHeight: '1.6', whiteSpace: 'pre-wrap', maxHeight: '170px', overflow: 'auto', userSelect: 'text' },
-      text: unit.goal || '',
-    }));
+    box.appendChild(metricStrip([
+      { icon: 'message', label: '会话', value: sessions.length },
+      { icon: 'shield', label: '门禁通过', value: `${passCount}/${checkKeys.length}`, tone: passCount === checkKeys.length && checkKeys.length ? 'ok' : '' },
+      { icon: 'alert', label: '缺陷', value: defectCount, tone: defectCount ? 'bad' : '' },
+      { icon: 'branch', label: '运行', value: Object.keys(runs).length },
+    ]));
+    const goal = visualGoal(unit.goal, { title: '单元目标' });
+    if (goal) box.appendChild(goal);
+    const gates = gateRail(checks);
+    if (gates) {
+      box.appendChild(h('div', { class: 'kv-label', style: { marginTop: '10px' }, text: '门禁结论' }));
+      box.appendChild(gates);
+    }
 
-    const section = (title) => h('div', { class: 'kv-label', style: { marginTop: '14px' }, text: title });
-    const list = () => h('div', { class: 'detail-list' });
-    const addRow = (dl, key, value) => {
-      if (value === undefined || value === null || value === '') return;
-      if (Array.isArray(value) && !value.length) return;
-      dl.appendChild(h('div', { class: 'detail-list-row' },
-        h('span', { class: 'k', text: key }),
-        h('span', { class: 'grow', style: { wordBreak: 'break-word' }, text: typeof value === 'string' ? value : JSON.stringify(value) }),
-      ));
-    };
-
-    if (spec && Object.keys(spec).length) {
-      el.appendChild(section('工作契约'));
-      const dl = list();
-      const kindRaw = spec.kind || spec.shape || '';
-      addRow(dl, '类型', humanSpecKind(kindRaw));
-      addRow(dl, '交付', spec.deliverable);
-      addRow(dl, '验收', spec.acceptance);
-      addRow(dl, '写集', Array.isArray(spec.write_set) ? spec.write_set.join(', ') : spec.write_set);
-      addRow(dl, '接口', spec.interface);
-      el.appendChild(dl);
+    const sec = (label) => h('div', { class: 'kv-label', style: { marginTop: '12px' }, text: label });
+    const specCards = specGrid([
+      spec.kind || spec.shape ? { label: '类型', icon: 'branch', value: humanSpecKind(spec.kind || spec.shape) } : null,
+      spec.deliverable ? { label: '交付', icon: 'deliveries', value: spec.deliverable } : null,
+      spec.acceptance ? { label: '验收', icon: 'check', value: spec.acceptance, span: 'span-2' } : null,
+      spec.write_set ? { label: '写集', icon: 'folder', value: Array.isArray(spec.write_set) ? spec.write_set.join(', ') : spec.write_set } : null,
+      spec.interface ? { label: '接口', icon: 'topology', value: spec.interface } : null,
+    ]);
+    if (specCards) {
+      box.appendChild(sec('工作契约'));
+      box.appendChild(specCards);
     }
 
     const hand = unit.handoff || {};
-    if (hand && Object.keys(hand).length) {
-      const dl = list();
-      for (const [label, value] of [['决策', hand.decisions], ['假设', hand.assumptions], ['风险', hand.risks], ['待决', hand.open_questions]]) {
-        if (Array.isArray(value) && value.length) {
-          const text = value.map((x) => (typeof x === 'string' ? x : JSON.stringify(x))).join('；');
-          if (text.length > 160) {
-            dl.appendChild(h('div', { class: 'detail-list-row' },
-              h('span', { class: 'k', text: label }),
-              h('span', { class: 'grow' }, expandableText(text, { className: 'handoff-val', limit: 160 })),
-            ));
-          } else {
-            addRow(dl, label, text);
-          }
-        }
-      }
-      if (dl.childElementCount) {
-        el.appendChild(section('交接摘要'));
-        el.appendChild(dl);
-      }
+    const handCards = specGrid([
+      Array.isArray(hand.decisions) && hand.decisions.length ? { label: '决策', icon: 'check', value: hand.decisions.join('；') } : null,
+      Array.isArray(hand.assumptions) && hand.assumptions.length ? { label: '假设', icon: 'info', value: hand.assumptions.join('；') } : null,
+      Array.isArray(hand.risks) && hand.risks.length ? { label: '风险', icon: 'alert', value: hand.risks.join('；') } : null,
+      Array.isArray(hand.open_questions) && hand.open_questions.length ? { label: '待决', icon: 'cockpit', value: hand.open_questions.join('；') } : null,
+    ]);
+    if (handCards) {
+      box.appendChild(sec('交接摘要'));
+      box.appendChild(handCards);
     }
 
-    const checks = unit.checks || {};
-    const checkKeys = Object.keys(checks);
-    if (checkKeys.length) {
-      el.appendChild(section('检查结论'));
-      const dl = list();
-      for (const key of checkKeys) {
-        const c = checks[key] || {};
-        const verdict = String(c.verdict || '');
-        const pass = ['accept', 'approve', 'pass', 'ok'].includes(verdict.toLowerCase());
-        const defects = Array.isArray(c.defects) ? c.defects.length : 0;
-        dl.appendChild(h('div', { class: 'detail-list-row' },
-          h('span', { class: 'k mono', text: key }),
-          h('span', { class: 'grow' },
-            h('span', { class: pass ? 'ok' : verdict ? 'bad' : 'faint', text: humanVerdict(verdict) || '无结论' }),
-            defects ? h('span', { class: 'faint', text: ` · 缺陷 ${defects}` }) : null,
-          ),
-        ));
-      }
-      el.appendChild(dl);
-    }
-
-    const runs = cached.task_runs || {};
     const runKeys = Object.keys(runs);
     if (runKeys.length) {
-      el.appendChild(section('任务运行'));
-      const dl = list();
-      for (const key of runKeys) {
+      box.appendChild(sec('任务运行'));
+      box.appendChild(specGrid(runKeys.map((key) => {
         const r = runs[key] || {};
-        const bits = [
-          r.committed ? '已提交' : '未提交',
+        const val = [
+          r.committed ? '✓ 已提交' : '· 未提交',
           Array.isArray(r.changed_files) ? `${r.changed_files.length} 改动` : '',
           r.commit ? shortId(r.commit, 8) : '',
-        ].filter(Boolean);
-        addRow(dl, key, bits.join(' · '));
-      }
-      el.appendChild(dl);
+        ].filter(Boolean).join('  ');
+        return { label: key, icon: 'terminal', value: val };
+      })));
     }
 
-    const sessions = Array.isArray(cached.sessions) ? cached.sessions : [];
     if (sessions.length) {
-      el.appendChild(section('会话'));
-      const box = h('div', { class: 'as-mini-list' });
+      box.appendChild(sec(onSession ? '本单元会话 · 点击进入' : '会话'));
+      const miniList = h('div', { class: 'as-mini-list' });
       for (const s of sortSessionRows(sessions).slice(0, 8)) {
         const c = normCard(s);
-        box.appendChild(h('div', { class: 'as-mini', title: c.goal || s.key },
-          h('span', { class: 'as-mini-title', text: c.title || c.role_label || '会话' }),
-          statusChip(c),
-        ));
+        const row = onSession
+          ? h('button', {
+            class: 'as-mini as-mini-btn',
+            title: c.goal || s.key,
+            on: { click: (e) => onSession(unitId, s.key, e.currentTarget) },
+          },
+            h('span', { class: 'as-mini-title', text: c.title || c.role_label || '会话' }),
+            statusChip(c),
+            icon('chevronRight', 12, 'faint'))
+          : h('div', { class: 'as-mini', title: c.goal || s.key },
+            h('span', { class: 'as-mini-title', text: c.title || c.role_label || '会话' }),
+            statusChip(c));
+        miniList.appendChild(row);
       }
-      el.appendChild(box);
+      box.appendChild(miniList);
     }
 
-    const events = Array.isArray(cached.events) ? cached.events.slice(-6).reverse() : [];
-    if (events.length) {
-      el.appendChild(section('最近事件'));
-      const dl = list();
-      for (const ev of events) {
-        dl.appendChild(h('div', { class: 'detail-list-row' },
-          h('span', { class: 'k mono', text: (ev.ts || '').slice(11, 19) || '—' }),
-          h('span', { class: 'grow mono small', text: ev.event || '' }),
-        ));
-      }
-      el.appendChild(dl);
+    const events = eventRail(cached.events, { limit: 6 });
+    if (events) {
+      box.appendChild(sec('最近事件'));
+      box.appendChild(events);
+    }
+    return box;
+  }
+
+  function renderInspector(el) {
+    clear(el);
+    el.appendChild(buildUnitDetail(selectedUnit, {
+      onSession: (unitId, key, trigger) => openDrill(unitId, key, trigger),
+    }));
+    if (selectedUnit && unitCache.get(selectedUnit)) {
+      el.appendChild(h('div', { class: 'lw-entry-row' },
+        h('button', {
+          class: 'btn sm lw-open-trigger',
+          on: { click: (e) => openDrill(selectedUnit, '', e.currentTarget) },
+        }, icon('topology', 13), '进入单元小窗口')));
     }
   }
 
@@ -502,40 +516,110 @@ function mountDetail(ctx, container, name) {
     } finally {
       if (sessionPendingKey === key) sessionPendingKey = '';
       sessionLoading = false;
-      if (scope.alive && activeTab === 'sessions' && sessionKey === key) rerender(true);
+      if (scope.alive && sessionKey === key && !lwHost.empty()) lwHost.refresh();
+      else if (scope.alive && sessionKey === key) rerender(true);
     }
   }
 
-  function sessionsTab() {
-    const allSessions = Array.isArray(detail.sessions) ? detail.sessions : [];
-    const live = Array.isArray(detail.live_agents) ? detail.live_agents : [];
-    if (!allSessions.length && !live.length) {
-      return emptyState('还没有会话记录', '任务还没有调用 agent。');
-    }
-    if (allSessions.length && (!sessionKey || !allSessions.some((s) => s.key === sessionKey))) {
-      sessionKey = defaultSessionKey(allSessions);
-      sessionData = null;
-      sessionTrimmed = false;
-      sessionError = null;
-      if (sessionKey) loadSession(sessionKey);
-    }
-    const counts = sessionCounts(allSessions);
-    const sorted = sortSessionRows(allSessions);
-    const shown = sessionFilter === 'all'
-      ? sorted
-      : sorted.filter((s) => statusOf(normCard(s)).status === sessionFilter);
-    if (!shown.length) sessionFilter = 'all';
+  // ── 层级小窗口链：主题 → 单元 → 具体会话 ────────────────────
+  // 与业务数据解耦的导航/焦点/回退由 layered-window.js 提供；这里只声明三层内容与入口。
+  function collectUnits(root, out = []) {
+    if (!root) return out;
+    out.push(root);
+    for (const c of root.children || []) collectUnits(c, out);
+    return out;
+  }
 
-    const side = h('div', { class: 'session-list' });
-    if (live.length) {
-      side.appendChild(h('div', { class: 'as-live-title' },
-        h('span', { class: 'as-dot pulse' }),
-        h('span', { text: `正在运行 ${live.length}` }),
-      ));
-      for (const c of live) side.appendChild(liveItem(c));
+  function unitNodeOf(unitId) {
+    return collectUnits(detail && detail.quad_tree).find((u) => (u.unit_id || u.id) === unitId) || null;
+  }
+
+  function unitTitleOfId(unitId) {
+    const cached = unitCache.get(unitId);
+    if (cached && !cached.__error) return unitTitleOf(cached, unitId);
+    const node = unitNodeOf(unitId);
+    return node ? (humanUnitName(node.spec && node.spec.name) || '子单元') : '单元';
+  }
+
+  function sessionRowsForUnit(unitId) {
+    const cached = unitCache.get(unitId);
+    if (cached && Array.isArray(cached.sessions) && cached.sessions.length) return cached.sessions;
+    const all = Array.isArray(detail && detail.sessions) ? detail.sessions : [];
+    const label = unitTitleOfId(unitId);
+    return all.filter((s) => {
+      const c = normCard(s);
+      return c.unit && (c.unit === label || c.unit === unitId);
+    });
+  }
+
+  function sessionRowOf(unitId, key) {
+    return sessionRowsForUnit(unitId).find((s) => s.key === key)
+      || (Array.isArray(detail && detail.sessions) ? detail.sessions.find((s) => s.key === key) : null)
+      || null;
+  }
+
+  function openDrill(unitId, key, trigger) {
+    if (!unitId) return;
+    chain.open({ unitId }, { initialLevel: 1, trigger });
+    if (key) chain.drill('session', { unitId, key }, trigger);
+  }
+
+  function renderTopicWindow(body, api) {
+    const st = topicState(detail);
+    const counts = countTreeUnits(detail.quad_tree);
+    body.appendChild(metricStrip([
+      { icon: 'cockpit', label: '状态', value: st.label },
+      { icon: 'topology', label: '单元', value: counts.total },
+      { icon: 'check', label: '完成', value: counts.done, tone: 'ok' },
+      { icon: 'alert', label: '失败', value: counts.failed, tone: counts.failed ? 'bad' : '' },
+      { icon: 'message', label: '会话', value: (detail.sessions || []).length },
+    ]));
+    if (counts.total) body.appendChild(progressRail({ ...counts, label: '单元进度' }));
+    const goal = visualGoal(shortGoal(detail.goal || '', 280), { title: '主题目标' });
+    if (goal) body.appendChild(goal);
+    const units = collectUnits(detail.quad_tree);
+    if (!units.length) {
+      body.appendChild(emptyState('没有单元树', '只有 Quad 引擎的任务会产生单元树。'));
+      return;
     }
-    if (allSessions.length) {
-      side.appendChild(h('div', { class: 'as-filters' },
+    const list = h('div', { class: 'lw-unit-list' });
+    for (const u of units) {
+      const uid = u.unit_id || u.id;
+      const stU = unitState(u);
+      const sessions = sessionRowsForUnit(uid);
+      const failed = sessions.filter((s) => statusOf(normCard(s)).status === 'failed').length;
+      const btn = h('button', {
+        class: 'lw-unit-row',
+        on: { click: (e) => api.drill('unit', { unitId: uid }, e.currentTarget) },
+      },
+        h('span', { class: 'lw-unit-name', text: unitTitleOfId(uid) }),
+        pill(stU.label, stU.tone),
+        h('span', { class: 'vb-chip', text: `${sessions.length} 会话` }),
+        failed ? h('span', { class: 'vb-chip bad', text: `✗ ${failed}` }) : null,
+        h('span', { class: 'grow' }),
+        icon('chevronRight', 13, 'faint'),
+      );
+      list.appendChild(btn);
+    }
+    body.appendChild(list);
+    body.appendChild(h('div', { class: 'lw-hint small faint', text: '会话归属唯一单元：先选单元，再进入具体会话。' }));
+  }
+
+  function renderUnitWindow(body, props, api) {
+    const uid = props.unitId;
+    ensureUnit(uid);
+    body.appendChild(buildUnitDetail(uid, {
+      onSession: (unitId, key, trigger) => api.drill('session', { unitId, key }, trigger),
+    }));
+    const rows = sortSessionRows(sessionRowsForUnit(uid));
+    const counts = sessionCounts(rows);
+    body.appendChild(h('div', { class: 'lw-subhead' },
+      h('span', { class: 'section-title', text: '本单元会话' }),
+      h('span', { class: 'section-count', text: String(rows.length) }),
+      h('span', { class: 'section-line' }),
+    ));
+    if (rows.length) {
+      body.appendChild(h('div', { class: 'as-filters' },
         [['all', `全部 ${counts.all}`], ['started', `已开始 ${counts.started}`],
           ['failed', `失败 ${counts.failed}`], ['done', `已完成 ${counts.done}`]]
           .filter(([id]) => id === 'all' || counts[id] > 0)
@@ -545,67 +629,133 @@ function mountDetail(ctx, container, name) {
             on: {
               click: () => {
                 sessionFilter = id;
-                rerender(true);
+                lwHost.refresh();
               },
             },
           })),
       ));
-      for (const s of (shown.length ? shown : sorted)) {
-        side.appendChild(sessionItem(s, {
-          active: sessionKey === s.key,
-          on: () => {
-            if (sessionKey === s.key && sessionData) return;
-            sessionKey = s.key;
-            sessionData = null;
-            sessionTrimmed = false;
-            sessionError = null;
-            rerender(true);
-            loadSession(s.key);
-          },
-        }));
-      }
     }
+    const shown = sessionFilter === 'all'
+      ? rows
+      : rows.filter((s) => statusOf(normCard(s)).status === sessionFilter);
+    const cards = h('div', { class: 'lw-session-cards' });
+    for (const s of (shown.length ? shown : rows)) {
+      const btn = sessionItem(s, {
+        active: false,
+        on: () => api.drill('session', { unitId: uid, key: s.key }, btn),
+      });
+      cards.appendChild(btn);
+    }
+    body.appendChild(cards.childElementCount ? cards : emptyState('本单元暂无会话', '等待 agent 开始执行。'));
+  }
 
-    const activeRow = allSessions.find((s) => s.key === sessionKey) || null;
-    const activeCard = activeRow ? normCard(activeRow)
-      : (sessionData && sessionData.card) || null;
-    const chat = h('div', { class: 'chat' });
-    if (activeCard) {
-      chat.appendChild(sessionHead(activeCard, [
-        ['会话键', sessionKey || '—'],
-        sessionData && sessionData.session_id ? ['会话 id', sessionData.session_id] : null,
-        activeCard.goal ? ['目标', activeCard.goal] : null,
-      ]));
+  function renderSessionWindow(body, props, api) {
+    const { unitId, key } = props;
+    const rows = sortSessionRows(sessionRowsForUnit(unitId));
+    const row = sessionRowOf(unitId, key);
+    const card = row ? normCard(row) : (sessionData && sessionData.key === key && sessionData.card) || normCard({ key });
+    const unitTitle = unitTitleOfId(unitId);
+    if (sessionKey !== key || (!sessionData && !sessionError && !sessionLoading)) {
+      sessionKey = key;
+      sessionData = null;
+      sessionTrimmed = false;
+      sessionError = null;
+      loadSession(key);
     }
-    if (!allSessions.length) {
-      chat.appendChild(emptyState('还没有已结束的会话', '正在运行的会话已列在左侧；结束后可在这里查看记录。'));
-      return h('div', { class: 'session-layout' }, side, chat);
+    body.appendChild(sessionHead(card, [
+      ['所属单元', unitTitle],
+      ['会话键', key || '—'],
+      sessionData && sessionData.session_id ? ['会话 id', sessionData.session_id] : null,
+      card.goal ? ['目标', card.goal] : null,
+    ]));
+    const cached = unitCache.get(unitId);
+    if (cached && cached.unit) {
+      const u = cached.unit;
+      const spec = u.spec || {};
+      body.appendChild(h('div', { class: 'lw-unit-context' },
+        h('div', { class: 'row wrap small' },
+          icon('shield', 13),
+          h('b', { text: `单元契约 · ${unitTitle}` }),
+          h('span', { class: 'grow' }),
+          h('button', { class: 'btn sm ghost', on: { click: () => api.closeTo('unit') } }, '返回单元'),
+        ),
+        gateRail(u.checks, { compact: true }),
+        spec.acceptance ? specGrid([{ label: '验收标准', icon: 'check', value: spec.acceptance, span: 'span-2' }]) : null,
+      ));
+    }
+    body.appendChild(metricStrip([
+      { icon: 'message', label: '消息', value: sessionData ? (sessionData.count || (sessionData.messages || []).length) : '—' },
+      { icon: 'clock', label: '用时', value: card.elapsed !== null && card.elapsed !== undefined ? fmtDuration(card.elapsed) : '—' },
+      { icon: 'topology', label: '轮次', value: card.turns || '—' },
+      { icon: 'agents', label: 'Token', value: card.tokens_in || card.tokens_out ? fmtTokens(card.tokens_in + card.tokens_out) : '—' },
+    ]));
+    if (rows.length > 1) {
+      const idx = rows.findIndex((s) => s.key === key);
+      const prev = idx > 0 ? rows[idx - 1] : null;
+      const next = idx >= 0 && idx < rows.length - 1 ? rows[idx + 1] : null;
+      body.appendChild(h('div', { class: 'row wrap lw-session-nav' },
+        h('span', { class: 'small faint', text: `同单元会话 ${idx + 1}/${rows.length}` }),
+        h('span', { class: 'grow' }),
+        prev ? h('button', { class: 'btn sm', text: '上一个', on: { click: (e) => api.drill('session', { unitId, key: prev.key }, e.currentTarget) } }) : null,
+        next ? h('button', { class: 'btn sm', text: '下一个', on: { click: (e) => api.drill('session', { unitId, key: next.key }, e.currentTarget) } }) : null,
+      ));
     }
     if (sessionError) {
-      chat.appendChild(ctx.errorBlock(sessionError, () => loadSession(sessionKey)));
+      body.appendChild(ctx.errorBlock(sessionError, () => loadSession(key)));
     } else if (sessionLoading && !sessionData) {
-      chat.appendChild(loadingBlock('读取会话转录…'));
+      body.appendChild(loadingBlock('读取会话转录…'));
     } else if (!sessionData) {
-      chat.appendChild(emptyState('选择左侧一个会话', '查看完整对话记录。'));
+      body.appendChild(emptyState('读取会话中', '即将显示完整对话记录。'));
     } else {
-      const meta = h('div', { class: 'row wrap small faint', style: { marginBottom: '2px' } },
-        h('span', { text: `${sessionData.count || (sessionData.messages || []).length} 条消息` }),
-        sessionTrimmed ? h('span', { text: '· 更早的消息已超出渲染层保留上限，可重新加载或查看原始会话库' }) : null,
-        sessionLoading ? h('span', { class: 'spinner', style: { width: '11px', height: '11px' } }) : null,
-      );
-      chat.appendChild(meta);
-      for (const m of sessionData.messages || []) chat.appendChild(messageBlock(m));
+      const dist = messageDistribution(sessionData.messages || []);
+      if (dist) body.appendChild(dist);
+      if (sessionTrimmed || sessionLoading) {
+        body.appendChild(h('div', { class: 'row wrap small faint', style: { marginBottom: '2px' } },
+          sessionTrimmed ? h('span', { text: '更早的消息已超出渲染层保留上限' }) : null,
+          sessionLoading ? h('span', { class: 'spinner', style: { width: '11px', height: '11px' } }) : null,
+        ));
+      }
+      for (const m of sessionData.messages || []) body.appendChild(messageBlock(m));
       if (sessionData.has_more) {
-        const more = h('button', { class: 'btn sm', on: { click: () => loadSession(sessionKey, { append: true }) } },
-          icon('chevronDown', 13), '加载更多消息');
-        chat.appendChild(h('div', { class: 'row', style: { justifyContent: 'center', padding: '8px 0' } }, more));
+        body.appendChild(h('div', { class: 'row', style: { justifyContent: 'center', padding: '8px 0' } },
+          h('button', { class: 'btn sm', on: { click: () => loadSession(key, { append: true }) } },
+            icon('chevronDown', 13), '加载更多消息')));
       }
-      if (!(sessionData.messages || []).length) {
-        chat.appendChild(emptyState('该会话暂无消息', '记录还没写入。'));
-      }
+      if (!(sessionData.messages || []).length) body.appendChild(emptyState('该会话暂无消息', '记录还没写入。'));
     }
-    return h('div', { class: 'session-layout' }, side, chat);
   }
+
+  chain = createChain(lwHost, {
+    levels: [
+      {
+        kind: 'topic',
+        title: () => (detail && detail.name) || '主题',
+        subtitle: () => '主题层 · 选择单元继续展开',
+        badge: () => '层级 1/3',
+        render: (body, props, api) => renderTopicWindow(body, api),
+      },
+      {
+        kind: 'unit',
+        title: (props) => unitTitleOfId(props.unitId),
+        subtitle: () => '单元层 · 契约、门禁与本单元会话',
+        badge: () => '层级 2/3',
+        render: (body, props, api) => renderUnitWindow(body, props, api),
+      },
+      {
+        kind: 'session',
+        title: (props) => {
+          const c = normCard(sessionRowOf(props.unitId, props.key) || { key: props.key });
+          return c.title || c.role_label || '会话';
+        },
+        subtitle: (props) => {
+          const c = normCard(sessionRowOf(props.unitId, props.key) || {});
+          return `会话层 · ${c.role_label || 'agent'} · ${c.status_label || '—'}`;
+        },
+        badge: () => '层级 3/3',
+        render: (body, props, api) => renderSessionWindow(body, props, api),
+      },
+    ],
+  });
 
   // ── 交付与文件 ──
   async function ensureDelivery() {
@@ -868,12 +1018,14 @@ function mountDetail(ctx, container, name) {
     );
     const rounds = detail.rounds && typeof detail.rounds === 'object' ? Object.entries(detail.rounds).map(([k, v]) => `${k}=${v}`).join(' · ') : '';
     const budget = detail.budget || {};
-    card.appendChild(h('div', { class: 'kv-grid' },
-      kv('状态', st.label),
-      kv('阶段', humanPhase(detail.phase)),
-      kv('总单元', detail.total_units ? String(detail.total_units) : '—'),
-      kv('预算', detail.budget_state ? humanBudget(detail.budget_state) : '—'),
-    ));
+    card.appendChild(metricStrip([
+      { icon: 'cockpit', label: '状态', value: st.label },
+      { icon: 'branch', label: '阶段', value: humanPhase(detail.phase) },
+      { icon: 'topology', label: '总单元', value: detail.total_units ? String(detail.total_units) : '—' },
+      { icon: 'clock', label: '预算', value: detail.budget_state ? humanBudget(detail.budget_state) : '—' },
+    ]));
+    const units = countTreeUnits(detail.quad_tree);
+    if (units.total) card.appendChild(progressRail({ ...units, label: '单元进度' }));
     const moreMeta = [
       kv('引擎', detail.engine_version || '—'),
       kv('来源', detail.origin || '—'),
@@ -1068,6 +1220,11 @@ function mountDetail(ctx, container, name) {
       }));
     }
     actions.appendChild(h('button', {
+      class: 'btn sm',
+      title: '按主题 → 单元 → 会话逐层展开小窗口',
+      on: { click: (e) => chain.open({ unitId: '' }, { trigger: e.currentTarget }) },
+    }, icon('topology', 13), '层级展开'));
+    actions.appendChild(h('button', {
       class: 'btn sm ghost',
       title: '在项目页查看单元树与拓扑图',
       on: { click: () => ctx.navigate({ view: 'projects', topic: name }) },
@@ -1081,12 +1238,10 @@ function mountDetail(ctx, container, name) {
   }
 
   function tabsBar() {
-    const sessionCount = Array.isArray(detail.sessions) ? detail.sessions.length : 0;
     const eventCount = Array.isArray(detail.events) ? detail.events.length : 0;
     const defs = [
       ['overview', '概览'],
       ['tree', '单元树'],
-      ['sessions', `会话 ${sessionCount}`],
       ['timeline', '时间线'],
       ['files', '交付'],
       ['events', `事件 ${eventCount}`],
@@ -1097,12 +1252,8 @@ function mountDetail(ctx, container, name) {
       ...tabAttrs(activeTab === id),
       on: {
         click: () => {
-          if (activeTab === id) return;
+          // 重复点击同一页签也重绘一次：画布 rAF 被后台节流或竞态清空后可自愈。
           activeTab = id;
-          if (id === 'sessions' && !sessionKey && Array.isArray(detail.sessions) && detail.sessions.length) {
-            sessionKey = defaultSessionKey(detail.sessions);
-          }
-          if (id === 'sessions' && sessionKey && !sessionData) loadSession(sessionKey);
           if (id === 'tree' && detail.quad_tree) {
             if (!selectedUnit) selectedUnit = detail.quad_tree.unit_id || '';
             if (selectedUnit) ensureUnit(selectedUnit);
@@ -1141,8 +1292,10 @@ function mountDetail(ctx, container, name) {
     const canvas = h('div', { class: 'graph-shell' });
     const inspector = h('div', { class: 'inspector', attrs: { id: 'unit-inspector' } });
     const wrap = h('div', { class: 'tree-graph-layout' }, h('div', { class: 'graph-col' }, toolbar, canvas), inspector);
-    requestAnimationFrame(() => {
+    // 立即挂载，再在下一帧补一次适应：窗口被遮挡时 rAF 可能被节流，纯 rAF 会让画布长时间空白。
+    const mountGraph = () => {
       if (!scope.alive || !document.body.contains(canvas)) return;
+      if (canvas.childElementCount) return; // 已挂载（含 rAF 重入）：只等 fit
       unitGraphInstance = new UnitTreeGraph(canvas, {
         collapsed: folded,
         selectedId: selectedUnit,
@@ -1158,13 +1311,15 @@ function mountDetail(ctx, container, name) {
       });
       unitGraphInstance.setData(root, { selectedId: selectedUnit });
       unitGraphInstance.select(selectedUnit);
-    });
+    };
+    // 先记录挂载函数，render() 把画布真正接上 DOM 后立即执行；
+    // 纯 rAF 在窗口被遮挡时会被节流，画布会长时间空白。
+    pendingGraphMount = mountGraph;
     return wrap;
   }
 
   function tabContent() {
     if (activeTab === 'tree') return treeTab();
-    if (activeTab === 'sessions') return sessionsTab();
     if (activeTab === 'timeline') return timelineTab();
     if (activeTab === 'files') return filesTab();
     if (activeTab === 'events') return eventsTab();
@@ -1215,9 +1370,18 @@ function mountDetail(ctx, container, name) {
       headerActions(),
     ));
 
-    container.appendChild(expandableText(detail.goal || '', { className: 'detail-goal', limit: 120 }));
+    const goalCard = visualGoal(detail.goal, { title: '任务目标' });
+    if (goalCard) container.appendChild(goalCard);
     container.appendChild(tabsBar());
-    container.appendChild(tabContent());
+    container.appendChild(hostWrap);
+    lwHost.setBase(tabContent());
+    if (!lwHost.empty()) lwHost.refresh();
+    if (pendingGraphMount) {
+      const fn = pendingGraphMount;
+      pendingGraphMount = null;
+      fn();
+      requestAnimationFrame(fn); // 布局稳定后再补一次适应，重复进入有 childElementCount 守卫
+    }
 
     inspectorEl = container.querySelector('#unit-inspector');
     if (inspectorEl) renderInspector(inspectorEl);
@@ -1243,12 +1407,11 @@ function mountDetail(ctx, container, name) {
       detailError = null;
       timelineError = tl ? null : timelineError;
 
-      if (activeTab === 'sessions') {
-        if (!sessionKey && Array.isArray(detail.sessions) && detail.sessions.length) {
-          sessionKey = defaultSessionKey(detail.sessions);
-        }
-        if (sessionKey && (!sessionData || sessionData.key !== sessionKey)) loadSession(sessionKey);
+      if (!deepHandled && params.unit && detail) {
+        deepHandled = true;
+        openDrill(params.unit, params.session || '', null);
       }
+
       if (activeTab === 'files' && !deliveryDetail) ensureDelivery();
 
       const stateSig = [
@@ -1278,6 +1441,7 @@ function mountDetail(ctx, container, name) {
   return {
     refresh,
     destroy() {
+      lwHost.destroy();
       if (unitGraphInstance) {
         try {
           unitGraphInstance.destroy();
@@ -1296,6 +1460,6 @@ function mountDetail(ctx, container, name) {
 }
 
 export function mount(ctx, container, params) {
-  if (params && params.topic) return mountDetail(ctx, container, params.topic);
+  if (params && params.topic) return mountDetail(ctx, container, params.topic, params);
   return mountList(ctx, container);
 }

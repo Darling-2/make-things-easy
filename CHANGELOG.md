@@ -7,6 +7,26 @@
 格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)。
 
 
+## [Unreleased] — 桌面端（desktop/）
+
+### 层级小窗口（通用交互模式）
+
+- 新增 `desktop/renderer/components/layered-window.js`：与业务无关的嵌套局部窗口引擎——DOM 嵌套即层级、单焦点（祖先层 inert）、逐层面包屑、返回/关闭/Esc/⌘[ 语义、就地替换、保栈刷新、焦点归还；深度上限、重复打开、未知层级类型经 `notify` 提示，渲染失败给可重试错误块，`refresh` 保留各层滚动位置。
+- 三条层级链落地：任务「主题 → 单元 → 具体会话」（移除顶层平铺会话页签，支持 `{topic, unit, session}` 深链）、交付物「交付包 → 文件清单 → 文件内容」（按所属交付包读文件）、项目抽屉「详情对象 → 会话列表 → 会话详情」；层级路径同步标题栏面包屑并可点击回退。
+
+### 视觉优先信息组织
+
+- 新增 `desktop/renderer/components/visual-blocks.js`：`metricStrip / progressRail / gateRail / visualGoal / specGrid / eventRail / digestBanner / messageDistribution`；任务目标、单元契约、门禁结论、会话转录、交付文件预览、驾驶舱待决卡、诊断页资源与建议接入；长原文默认折进按需展开的 `details`。
+- `smoke.mjs` 新增 `assertVisualDensity`（可见最长文字 ≤240 字 + 视觉块密度阈值），覆盖驾驶舱、任务概览、单元/会话小窗口、交付层级链、诊断与项目抽屉。
+
+### 可用性补全
+
+- ⌘K 命令面板：子序列模糊匹配打分、最近使用置顶、`?` 直接进入快捷键速查。
+- 项目抽屉：左缘拖拽调宽（340–680px）并持久化到 `settings.drawerWidth`。
+- 诊断页：资源指标卡化、修复建议 chip 化、领域分组渐进披露（错误/警告默认展开、通过/未知默认折叠且按组记忆）。
+- 事件文案：`dom.js` 补 `intervention.*` 中文映射；`eventRail` 对未登记事件名做通用词素降级翻译。
+
+
 ## [6.88.0] — 2026-12-31（整合发布：多智能体研究落地 / 真实试跑修复 / 交付与平台收口）
 
 自 6.87.0 起的累积改动；原 26 个 `[Unreleased]` 分批次条目合并为本条目。完整过程与证据见 `docs/STATUS_ZH.md`、`docs/REAL_RUN_INTRO_VIDEO_2026-12-31.md` 与 `docs/research/multi-agent-practices-20261231/`。

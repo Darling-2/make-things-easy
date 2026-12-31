@@ -335,7 +335,6 @@ class AcpDriver:
         self.sandbox_opt = opts.get("sandbox")
         self._permission_log: list[dict] = []
 
-    # ── 权限 ──────────────────────────────────────────────────────
     def _permission_outcome(self, req: RunRequest, params: dict) -> dict:
         tool_call = params.get("toolCall") or {}
         options = [o for o in (params.get("options") or [])
@@ -376,7 +375,6 @@ class AcpDriver:
             return pick("allow_once") or {"outcome": "cancelled"}
         return pick("reject_once") or {"outcome": "cancelled"}
 
-    # ── 进程与沙箱 ────────────────────────────────────────────────
     def _spawn(self, req: RunRequest, deadline: float):
         exe = self.argv[0]
         found = shutil.which(exe) if "/" not in exe else (
@@ -439,7 +437,6 @@ class AcpDriver:
                 proc.kill()
             proc.wait(timeout=5)
 
-    # ── 会话生命周期分步（run 的组成部分） ────────────────────────
     def _authenticate(self, conn, auth_methods) -> None:
         if auth_methods and self.auth_method:
             conn.request("authenticate",
@@ -514,7 +511,6 @@ class AcpDriver:
             except AcpError:  # noqa: swallow（cancel 通知发不出去也继续收尸，进程终止才是超时收口）
                 pass
 
-    # ── 主入口 ────────────────────────────────────────────────────
     def run(self, req: RunRequest) -> RunResult:
         started = time.time()
         budget = int(req.timeout or self.timeout_s)

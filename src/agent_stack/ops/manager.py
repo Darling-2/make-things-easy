@@ -22,8 +22,6 @@ import json
 import re
 from pathlib import Path
 
-# 与"全局"直接相关的路径。判据是**结构**（谁在启动路径、谁被多处 import），
-# 不是"标题里有没有全局两个字"——关键词门禁误判率高，而且很容易被绕。
 SHARED_PREFIXES = (
     "bin/",
     "config/",
@@ -39,7 +37,6 @@ SHARED_SCRIPTS = {
     "manager.py", "priv.py", "recover.py", "sandbox.py",
     "scheduler.py", "supervisor.py", "sync-profile.py", "topic.py",
 }
-# 这些目录只影响单个交付物，不触发全局审查。
 LOCAL_PREFIXES = ("docs/", "tests/", "dashboard/", "skills/")
 
 
@@ -48,9 +45,6 @@ def norm_path(p: str) -> str:
     s = str(p or "").strip().replace("\\", "/")
     s = re.sub(r"^~?/?agent-stack/", "", s)
     s = re.sub(r"^\./", "", s)
-    # 保留裸 Path.home()：归一化对象是报告里出现的真实宿主绝对路径
-    # （<真家>/agent-stack/...），与 AGENT_STACK_HOME 隔离家无关；
-    # 用 paths.home() 在隔离下剥不掉真家前缀、归一化失效。
     home = str(Path.home()).replace("\\", "/")
     if s.startswith(home + "/agent-stack/"):
         s = s[len(home) + len("/agent-stack/"):]
@@ -83,9 +77,6 @@ def _paths_from_payload(scope: str, payload: dict) -> list[str]:
         return [str(x) for x in (payload.get("write_set") or [])] + \
                [str(x) for x in (payload.get("changed") or [])]
     if scope == "proposal":
-        # 真实提案是 [{"artifact":..., "dest":...}]；也接受直接写路径字符串，
-        # 免得调用方格式差一点就把审核流程打成 AttributeError（那不是 fail-closed，
-        # 是崩溃，会掩盖真正的判断）。
         out: list[str] = []
         for t in payload.get("targets") or []:
             out.append(str(t.get("dest") or "") if isinstance(t, dict)
@@ -167,7 +158,6 @@ def triggers(scope: str, payload: dict, snap: dict, topic: str = "") -> list[str
     if scope == "proposal" and str(payload.get("risk") or "") == "guarded":
         why.append("提案自评 guarded（改动需要检查点/回滚）")
 
-    # 目标里点名了多个产物且跨目录：往往是"顺手重构"，影响面不止一个文件。
     if scope == "plan":
         _tasks = payload.get("tasks") or []
         _dirs = {str(Path(norm_path(p)).parent) for p in _paths_from_plan(_tasks)}
@@ -247,7 +237,6 @@ def parse_verdict(text: str) -> dict:
     except Exception:  # noqa: BLE001  # noqa: swallow（巡检回复JSON提取失败先记空对象，随后还有花括号块兜底解析）
         obj = {}
     if not obj:
-        # 模型常在 JSON 前后带说明；退一步找最后一个花括号块。
         m = re.findall(r"\{.*\}", text or "", re.S)
         if m:
             try:

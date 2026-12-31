@@ -49,7 +49,6 @@ from agent_stack.flow.holdout_arbitration import _degrade_holdout  # noqa: F401 
 from agent_stack.flow.quad_flow_bridge import QR as _QR
 
 
-# ── 生成式 holdout（C1 时独立 verify 角色，判据隔离） ──────────────
 # 阈值写死标注：生成命令上限与 panel 触发规模都不是校准值，
 # 对账数据足够前不冒充最优（见 docs/CAPABILITY_CEILING_ZH.md）。
 _HOLDOUT_MAX_COMMANDS = 5

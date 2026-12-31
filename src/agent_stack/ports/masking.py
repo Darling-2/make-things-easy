@@ -48,7 +48,6 @@ def default_key() -> bytes:
     return raw.encode("utf-8") if raw else _DEFAULT_KEY
 
 
-# ── 高置信模式 ────────────────────────────────────────────────
 # 键名/厂商前缀形状与 obslog.redact 单一来源（曾各维护一份、env 名形
 # 两边同漏 OPENAI_API_KEY/DASH_TOKEN/GATEWAY_KEY）。
 from agent_stack.ports.obslog import SECRET_KEY_PATTERN, VENDOR_TOKEN_PATTERN

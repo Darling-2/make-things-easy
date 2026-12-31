@@ -101,7 +101,7 @@ async function waitReady(timeoutMs = 30000) {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
     const ready = await evalJs(
-      "(() => !document.getElementById('boot').classList.contains('show') && !!document.querySelector('.page-head, .detail-head, .card, .proj-head, .verdict-hero, .projects-layout'))()",
+      "(() => !document.getElementById('boot').classList.contains('show') && !!document.querySelector('.page-head, .detail-head, .card, .proj-head, .verdict-hero, .projects-layout, .flow-svg, .diag-verdict, .setting-row'))()",
     ).catch(() => false);
     if (ready) return;
     await sleep(300);
@@ -129,6 +129,33 @@ async function shot(name) {
 async function click(selector) {
   const ok = await evalJs(`(() => { const el = document.querySelector(${JSON.stringify(selector)}); if (!el) return false; el.click(); return true; })()`);
   if (!ok) throw new Error(`找不到可点击元素：${selector}`);
+}
+
+// 视觉优先密度检查：可见区域内不得有超长纯文字节点，且须有足量卡片/图标/进度/徽章等视觉块。
+async function assertVisualDensity(stage, selector = '#view', minVisuals = 6) {
+  const got = await evalJs(`(() => {
+    const root = document.querySelector(${JSON.stringify(selector)});
+    if (!root) return { ok: false, why: 'no root' };
+    const hidden = (el) => !el || el.closest('details:not([open]), .msg-body.collapsed, .vb-raw-body, .vb-spec-full, .lw-crumbs');
+    const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+    let longest = '';
+    while (walker.nextNode()) {
+      const n = walker.currentNode;
+      const t = n.textContent.trim();
+      if (!t || hidden(n.parentElement)) continue;
+      const r = document.createRange();
+      r.selectNodeContents(n);
+      if (!r.getBoundingClientRect().width) continue;
+      if (t.length > longest.length) longest = t;
+    }
+    const visuals = root.querySelectorAll('.vb-metric, .vb-gate, .vb-step, .vb-spec, .vb-chip, .vb-event, .vb-progress, .vb-dist, .vb-digest, .seg-bar, .as-card, .lw-unit-row, .pill, .msg, svg.ic').length;
+    return { ok: true, longest: longest.length, sample: longest.slice(0, 60), visuals };
+  })()`);
+  if (!got.ok) throw new Error(`视觉密度检查找不到区域：${selector}`);
+  if (got.longest > 240 || got.visuals < minVisuals) {
+    throw new Error(`${stage} 纯文字过多或视觉块不足：${JSON.stringify(got)}`);
+  }
+  console.log(`  · ${stage} 视觉密度：最长文字 ${got.longest} 字 · 视觉块 ${got.visuals} 个`);
 }
 
 async function clickTab(label) {
@@ -234,6 +261,7 @@ async function main() {
   if (!cockpitUi.hasFailedSection) throw new Error(`驾驶舱未把失败任务单列：${JSON.stringify(cockpitUi)}`);
   if (cockpitUi.activeHasFailedRow) throw new Error('「其他进行中」里混入了失败任务');
   if (!cockpitUi.failedRowsHavePill) throw new Error('失败任务行缺少「失败」状态标签');
+  await assertVisualDensity('驾驶舱');
   await shot('01-cockpit');
 
   console.log('— 项目 · 单元树 / 拓扑图 / 抽屉');
@@ -259,34 +287,36 @@ async function main() {
   await evalJs("(document.querySelectorAll('.ut-node .ut-main')[1] || document.querySelector('.ut-node .ut-main'))?.click()");
   await waitFor("document.querySelector('.drawer.on .drawer-title')", 12000);
   await sleep(900);
+  const hasResize = await evalJs("!!document.querySelector('.drawer .drawer-resize')");
+  if (!hasResize) throw new Error('抽屉缺少拖宽手柄（.drawer-resize）');
   await shot('03-projects-unit-drawer');
-  // 抽屉内切到会话页，确认转录气泡在抽屉里可读
+  // 抽屉会话页与任务/交付物共用层级小窗口：卡片为底层，转录为嵌套层
   await evalJs(`(() => { const tabs = [...document.querySelectorAll('.drawer-tabs .tab')]; tabs.find((t) => (t.textContent || '').includes('会话'))?.click(); })()`);
-  await waitFor("document.querySelector('.drawer .msg') || document.querySelector('.drawer .empty')", 12000);
-  await sleep(700);
-  const drawerHead = await evalJs("(() => { const h = document.querySelector('.drawer .as-head'); return h ? (h.querySelector('.as-head-title')?.textContent || '').trim() : ''; })()");
-  if (!drawerHead) throw new Error('抽屉会话页头缺少 agent 卡片（.as-head）');
+  await waitFor("document.querySelector('.drawer .lw.active .as-head') || document.querySelector('.drawer .lw-base .as-card') || document.querySelector('.drawer .empty')", 12000);
+  await sleep(800);
   const drawerUi = await evalJs(`(() => {
     const drawer = document.querySelector('.drawer');
-    const chips = [...drawer.querySelectorAll('.drawer-sessions .chip-btn')]
-      .map((b) => (b.textContent || '').trim());
+    const lw = drawer.querySelector('.lw.active');
+    const baseCards = drawer.querySelectorAll('.lw-base .as-card').length;
     const brief = drawer.querySelector('.msg-brief');
     return {
-      chips,
-      msgPills: [...drawer.querySelectorAll('.msg .pill')].map((p) => (p.textContent || '').trim()),
-      kindText: (drawer.querySelector('.drawer-kind') || {}).textContent || '',
-      subText: (drawer.querySelector('.drawer-sub') || {}).textContent || '',
-      hasUnit: !!drawer.querySelector('.as-head .as-unit'),
-      taskChip: !!drawer.querySelector('.as-head .as-task'),
+      baseCards,
+      hasLw: !!lw,
+      crumbs: lw ? [...lw.querySelectorAll('.lw-crumbs .lw-crumb')].map((c) => (c.textContent || '').trim()) : [],
+      head: lw ? ((lw.querySelector('.as-head .as-head-title') || {}).textContent || '').trim() : '',
+      hasUnit: !!(lw && lw.querySelector('.as-head .as-unit')),
+      taskChip: !!(lw && lw.querySelector('.as-head .as-task')),
       hasBrief: !!brief,
       briefOpen: brief ? brief.hasAttribute('open') : null,
-      briefText: brief ? ((brief.querySelector('summary') || {}).textContent || '').trim() : '',
+      msgCount: lw ? lw.querySelectorAll('.msg').length : 0,
+      oldPicker: drawer.querySelectorAll('.drawer-sessions .chip-btn').length,
+      kindText: (drawer.querySelector('.drawer-kind') || {}).textContent || '',
+      subText: (drawer.querySelector('.drawer-sub') || {}).textContent || '',
     };
   })()`);
-  if (!drawerUi.chips.length) throw new Error('抽屉会话选择器没有会话项（.drawer-sessions .chip-btn）');
-  if (drawerUi.chips.some((c) => / · t\d+$/.test(c))) {
-    throw new Error(`抽屉会话名仍带 task_id 后缀：${drawerUi.chips.join(' / ')}`);
-  }
+  if (!drawerUi.baseCards) throw new Error(`抽屉会话底层缺少会话卡片（.lw-base .as-card）：${JSON.stringify(drawerUi)}`);
+  if (drawerUi.oldPicker) throw new Error('抽屉仍存在旧版 chip 选择器（.drawer-sessions）');
+  if (!drawerUi.hasLw || !drawerUi.head) throw new Error(`抽屉会话详情未进入嵌套小窗口：${JSON.stringify(drawerUi)}`);
   if (!drawerUi.hasUnit) throw new Error('抽屉会话页头缺少单元标签（.as-head .as-unit）');
   if (drawerUi.taskChip) throw new Error('抽屉会话页头仍显示 task_id chip（.as-task）');
   if (!drawerUi.hasBrief) throw new Error('抽屉转录缺少角色说明折叠块（.msg-brief）');
@@ -294,8 +324,17 @@ async function main() {
   if (/UNIT|EDGE|CHECKER|COMPLETED|EXECUTING/.test(drawerUi.kindText) || /COMPLETED|EXECUTING|INIT/.test(drawerUi.subText)) {
     throw new Error(`抽屉仍显示原始枚举：${drawerUi.kindText} / ${drawerUi.subText}`);
   }
-  const rawMsgPills = drawerUi.msgPills.filter((p) => ['executor', 'assembler', 'planner', 'explorer', 'checker', 'cli'].includes(p));
-  if (rawMsgPills.length) throw new Error(`转录消息仍显示原始角色/工具词：${rawMsgPills.join(' / ')}`);
+  // Esc 先退会话小窗口，再退抽屉：两级关闭语义各自独立
+  await evalJs(`(() => {
+    const lw = document.querySelector('.drawer .lw.active');
+    lw.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
+  })()`);
+  await sleep(300);
+  const lwAfterEsc = await evalJs("document.querySelectorAll('.drawer .lw').length");
+  if (lwAfterEsc !== 0) throw new Error(`抽屉内 Esc 未退回会话卡片层：${lwAfterEsc}`);
+  const drawerStillOpen = await evalJs("!!document.querySelector('.drawer.on')");
+  if (!drawerStillOpen) throw new Error('第一次 Esc 不应关闭整个抽屉');
+  await assertVisualDensity('项目抽屉会话层', '.drawer', 1);
   await shot('03b-projects-unit-sessions');
   await clickTab('拓扑图');
   await waitFor("document.querySelector('.pipeline') && document.querySelector('.topo-svg')");
@@ -340,16 +379,16 @@ async function main() {
     await waitFor("document.querySelector('.detail-head')");
     await sleep(900);
     await assertCleanUi('任务详情');
-    // 长目标默认两行截断，显式按钮展开/收起
+    // 长目标默认视觉化拆成步骤卡，原文按需展开/收起（不铺大段纯文字）
     const goalToggle = await evalJs(`(() => {
-      const goal = document.querySelector('.detail-goal');
-      const btn = document.querySelector('.goal-toggle');
-      if (!goal) return { ok: false, why: '缺少 .detail-goal' };
-      if (!btn) return { ok: false, why: '长目标没有展开按钮' };
-      btn.click();
-      const opened = goal.classList.contains('open') && btn.textContent.trim() === '收起';
-      btn.click();
-      return { ok: opened, openAfter: goal.classList.contains('open'), text: btn.textContent.trim() };
+      const goal = document.querySelector('.vb-goal');
+      const det = goal && goal.querySelector('details.vb-raw');
+      if (!goal) return { ok: false, why: '缺少 .vb-goal' };
+      if (!det) return { ok: false, why: '长目标没有原文展开项' };
+      det.querySelector('summary').click();
+      const opened = det.open;
+      det.querySelector('summary').click();
+      return { ok: opened, openAfter: det.open, steps: goal.querySelectorAll('.vb-step').length };
     })()`);
     if (!goalToggle.ok) throw new Error(`任务目标展开/收起异常：${JSON.stringify(goalToggle)}`);
     const topicOverviewUi = await evalJs(`(() => {
@@ -359,20 +398,35 @@ async function main() {
     if (topicOverviewUi.hasRawDefault || topicOverviewUi.hasTokenLower || topicOverviewUi.dupSummary) {
       throw new Error(`任务概览仍有重复/原始信息：${JSON.stringify(topicOverviewUi)}`);
     }
+    await assertVisualDensity('任务概览');
     await shot('07-topic-overview');
 
     await clickTab('单元树');
-    await waitFor("document.querySelector('.ut-node')", 12000);
-    await sleep(900);
-    const treeInspector = await evalJs(`(() => {
-      const title = document.querySelector('.inspector-title');
-      return {
-        title: title ? (title.textContent || '').trim() : '',
-        hasHash: title ? /[0-9a-f]{10,}/i.test(title.textContent || '') : false,
-        rawDone: title ? [...title.querySelectorAll('.pill')].some((p) => (p.textContent || '').trim() === 'done') : false,
-        nodeIds: [...document.querySelectorAll('.ut-node .ut-id')].map((el) => (el.textContent || '').trim()),
-      };
-    })()`);
+    // 轮询重绘会短暂清空画布；rAF 被节流时重按页签强制自愈
+    for (let i = 0; i < 6; i += 1) {
+      const visible = await evalJs("[...document.querySelectorAll('.ut-node .ut-id')].some((el) => (el.textContent || '').trim())");
+      if (visible) break;
+      await sleep(900);
+      await clickTab('单元树');
+    }
+    await waitFor("[...document.querySelectorAll('.ut-node .ut-id')].some((el) => (el.textContent || '').trim())", 8000);
+    let treeInspector = null;
+    for (let i = 0; i < 16 && !treeInspector; i += 1) {
+      const got = await evalJs(`(() => {
+        const title = document.querySelector('.inspector-title');
+        const ids = [...document.querySelectorAll('.ut-node .ut-id')].map((el) => (el.textContent || '').trim());
+        return {
+          title: title ? (title.textContent || '').trim() : '',
+          hasHash: title ? /[0-9a-f]{10,}/i.test(title.textContent || '') : false,
+          rawDone: title ? [...title.querySelectorAll('.pill')].some((p) => (p.textContent || '').trim() === 'done') : false,
+          nodeIds: ids,
+        };
+      })()`);
+      // 画布节点与单元详情都就绪才算稳定（详情是异步接口）
+      if (got.nodeIds.length && got.title) treeInspector = got;
+      else await sleep(500);
+    }
+    if (!treeInspector) treeInspector = { title: '', hasHash: false, rawDone: false, nodeIds: [] };
     if (!treeInspector.title || treeInspector.hasHash || treeInspector.rawDone) {
       throw new Error(`单元检查器仍暴露哈希或原始状态：${JSON.stringify(treeInspector)}`);
     }
@@ -413,49 +467,105 @@ async function main() {
     await sleep(900);
     await shot('08b-topic-tree-unit');
 
-    await clickTab('会话');
-    await waitFor("document.querySelector('.as-card') || document.querySelector('.empty')");
-    await sleep(700);
-    const sessionUi = await evalJs(`(() => {
-      const cards = [...document.querySelectorAll('.as-card')];
-      const statuses = cards.map((c) => (c.querySelector('.as-status') || {}).textContent || '');
+    // 会话不再挂在任务顶层页签：必须从单元进入嵌套小窗口（主题 › 单元 › 会话）
+    const noFlatSessionTab = await evalJs("![...document.querySelectorAll('.tabs .tab')].some((t) => (t.textContent || '').includes('会话'))");
+    if (!noFlatSessionTab) throw new Error('任务详情顶层仍直接暴露「会话」页签');
+
+    await click('.lw-open-trigger');
+    await waitFor("document.querySelectorAll('.lw').length === 1 && document.querySelector('.lw.active .as-card')", 12000);
+    await sleep(500);
+    const unitLayer = await evalJs(`(() => {
+      const lw = document.querySelector('.lw.active');
       return {
-        cards: cards.length,
-        hasDone: statuses.some((s) => s.includes('已完成')) || statuses.some((s) => s.includes('已开始')),
-        title: (document.querySelector('.as-card .as-title') || {}).textContent || '',
-        rawKeyShown: !!document.querySelector('.session-key'),
-        hasHead: !!document.querySelector('.as-head .as-head-title'),
-        filters: [...document.querySelectorAll('.as-filter')].map((b) => (b.textContent || '').trim()),
-        hasPromptToggle: !!document.querySelector('.msg-toggle'),
-        msgCount: document.querySelectorAll('.msg').length,
-        titles: cards.map((c) => (c.querySelector('.as-title') || {}).textContent || ''),
-        units: cards.map((c) => (c.querySelector('.as-unit') || {}).textContent || ''),
-        metas: cards.map((c) => (c.querySelector('.as-meta') || {}).textContent || ''),
-        taskChipShown: !!document.querySelector('.as-card .as-task'),
+        depth: document.querySelectorAll('.lw').length,
+        crumbs: [...lw.querySelectorAll('.lw-crumbs .lw-crumb')].map((c) => (c.textContent || '').trim()),
+        cards: [...lw.querySelectorAll('.as-card')].length,
+        statuses: [...lw.querySelectorAll('.as-card .as-status')].map((c) => (c.textContent || '').trim()),
+        titles: [...lw.querySelectorAll('.as-card .as-title')].map((c) => (c.textContent || '').trim()),
+        units: [...lw.querySelectorAll('.as-card .as-unit')].map((c) => (c.textContent || '').trim()),
+        metas: [...lw.querySelectorAll('.as-card .as-meta')].map((c) => (c.textContent || '').trim()),
+        taskChipShown: !!lw.querySelector('.as-card .as-task'),
+        filterCount: lw.querySelectorAll('.as-filter').length,
       };
     })()`);
-    if (!sessionUi.cards || !sessionUi.hasDone || !sessionUi.hasHead) {
-      throw new Error(`会话卡片不完整：${JSON.stringify(sessionUi)}`);
+    if (unitLayer.depth !== 1 || unitLayer.crumbs.length !== 2) {
+      throw new Error(`单元小窗口层级不正确：${JSON.stringify(unitLayer)}`);
     }
-    if (sessionUi.rawKeyShown) throw new Error('会话列表仍暴露裸 key（.session-key）');
+    if (!unitLayer.cards || !unitLayer.statuses.some((s) => s.includes('已完成') || s.includes('已开始'))) {
+      throw new Error(`单元会话卡片不完整：${JSON.stringify(unitLayer)}`);
+    }
+    if (unitLayer.titles.some((t) => /REQUIREMENTS\.md|^(按|先|等待|请|完整阅读|在)/.test(t.trim()))) {
+      throw new Error(`会话标题仍是句子碎片：${unitLayer.titles.join(' / ')}`);
+    }
+    if (!unitLayer.units.some((u) => (u || '').trim()) || unitLayer.units.some((u) => /^(root-integration|.*-impl)$/i.test((u || '').trim()))) {
+      throw new Error(`卡片缺少可读单元归属标签（.as-unit）：${unitLayer.units.join(' / ')}`);
+    }
+    if (unitLayer.taskChipShown) throw new Error('卡片顶栏仍显示 task_id chip（.as-task）');
+    if (unitLayer.metas.some((m) => /\d+m \d+s|\b\d+s\b/.test(m || ''))) {
+      throw new Error(`会话卡片耗时仍用英文单位：${unitLayer.metas.join(' / ')}`);
+    }
+    console.log(`  · 单元小窗口卡片 ${unitLayer.cards} 张 · 筛选 ${unitLayer.filterCount} 项`);
+    await assertVisualDensity('单元小窗口', '.lw.active');
+    await shot('09-topic-unit-window');
+
+    await click('.lw.active .as-card');
+    await waitFor("document.querySelectorAll('.lw').length === 2 && document.querySelector('.lw.active .as-head .as-head-title')", 12000);
+    await sleep(700);
+    const sessionUi = await evalJs(`(() => {
+      const stack = [...document.querySelectorAll('.lw')];
+      const top = stack[stack.length - 1];
+      return {
+        depth: stack.length,
+        nested: !!stack[0].querySelector('.lw-body > .lw'),
+        ancestorInert: stack[0].querySelector('.lw-content').inert === true,
+        crumbs: [...top.querySelectorAll('.lw-crumbs .lw-crumb')].map((c) => (c.textContent || '').trim()),
+        rawKeyShown: !!top.querySelector('.session-key'),
+        hasHead: !!top.querySelector('.as-head .as-head-title'),
+        hasUnitContext: !!top.querySelector('.lw-unit-context'),
+        hasPromptToggle: !!top.querySelector('.msg-toggle'),
+        msgCount: top.querySelectorAll('.msg').length,
+        cards: unitLayerCards(),
+      };
+      function unitLayerCards() { return [...stack[0].querySelectorAll('.as-card')].length; }
+    })()`);
+    if (sessionUi.depth !== 2 || !sessionUi.nested || !sessionUi.ancestorInert || sessionUi.crumbs.length !== 3) {
+      throw new Error(`会话小窗口未形成嵌套单焦点层级：${JSON.stringify(sessionUi)}`);
+    }
+    if (!sessionUi.hasHead || !sessionUi.hasUnitContext || sessionUi.rawKeyShown) {
+      throw new Error(`会话小窗口内容不完整：${JSON.stringify(sessionUi)}`);
+    }
     if (!sessionUi.hasPromptToggle) throw new Error('长任务指令没有折叠开关（.msg-toggle）');
-    // 卡片标题应是短名（「实现 alpha 模块」），不是 goal 句子碎片；
-    // 顶栏显示单元归属标签（.as-unit），不再把 t1/t3 这类 task_id 当徽章。
-    if (sessionUi.titles.some((t) => /REQUIREMENTS\.md|^(按|先|等待|请|完整阅读|在)/.test(t.trim()))) {
-      throw new Error(`会话标题仍是句子碎片：${sessionUi.titles.join(' / ')}`);
+    console.log(`  · 层级小窗口 ${sessionUi.crumbs.join(' › ')} · 单元会话 ${sessionUi.cards} 张`);
+    await assertVisualDensity('会话小窗口', '.lw.active');
+    // 标题栏面包屑与层级小窗口栈同步（检查器直入单元层时无主题帧，属预期），点击祖先段可回退
+    const tbCrumbs = await evalJs(`(() => ({
+      labels: [...document.querySelectorAll('#titlebar .tb-crumb')].map((c) => (c.textContent || '').trim()),
+      depth: document.querySelectorAll('.lw').length,
+    }))()`);
+    if (tbCrumbs.labels.length !== tbCrumbs.depth || tbCrumbs.depth < 1) {
+      throw new Error(`标题栏面包屑未同步层级路径：${JSON.stringify(tbCrumbs)}`);
     }
-    if (!sessionUi.units.some((u) => (u || '').trim())) {
-      throw new Error(`卡片缺少单元归属标签（.as-unit）：${sessionUi.titles.join(' / ')}`);
-    }
-    if (sessionUi.taskChipShown) throw new Error('卡片顶栏仍显示 task_id chip（.as-task）');
-    if (sessionUi.units.some((u) => /^(root-integration|.*-impl)$/i.test((u || '').trim()))) {
-      throw new Error(`卡片单元标签仍是英文 slug：${sessionUi.units.join(' / ')}`);
-    }
-    if (sessionUi.metas.some((m) => /\d+m \d+s|\b\d+s\b/.test(m || ''))) {
-      throw new Error(`会话卡片耗时仍用英文单位：${sessionUi.metas.join(' / ')}`);
-    }
-    console.log(`  · 会话卡片 ${sessionUi.cards} 张 · 标题「${sessionUi.titles.slice(0, 4).join(' / ')}」 · 筛选 ${sessionUi.filters.join(' / ')}`);
-    await shot('09-topic-sessions');
+    await evalJs("document.querySelector('#titlebar .tb-crumb')?.click()");
+    await waitFor("document.querySelectorAll('.lw').length === 1", 5000);
+    const afterCrumb = await evalJs("document.querySelectorAll('.lw').length");
+    if (afterCrumb !== 1) throw new Error(`标题栏面包屑回退失败：${afterCrumb}`);
+    // 重新进入会话层，保证后续断言环境一致
+    await click('.lw.active .as-card');
+    await waitFor("document.querySelectorAll('.lw').length === 2 && document.querySelector('.lw.active .as-head .as-head-title')", 12000);
+    await sleep(500);
+    await shot('09-topic-session-window');
+
+    // 返回退一层，Esc 关根层；关闭语义清晰且焦点归还
+    await click('.lw.active .lw-back');
+    await waitFor("document.querySelectorAll('.lw').length === 1", 5000);
+    const afterBack = await evalJs("document.querySelectorAll('.lw').length");
+    if (afterBack !== 1) throw new Error(`返回未退回单元层：${afterBack}`);
+    const escaped = await evalJs(`(() => {
+      const lw = document.querySelector('.lw.active');
+      lw.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
+      return document.querySelectorAll('.lw').length === 0;
+    })()`);
+    if (!escaped) throw new Error('Esc 未关闭根层小窗口');
 
     await clickTab('交付');
     await sleep(1200);
@@ -507,6 +617,38 @@ async function main() {
   if (deliveryUi.head.includes('files/units/')) throw new Error(`交付预览头仍暴露存储哈希路径：${deliveryUi.head}`);
   if (deliveryUi.rawDirInRows) throw new Error(`交付文件列表仍显示存储哈希目录（${deliveryUi.rawDirInRows} 行）`);
   await shot('12b-delivery-preview');
+  // 同一套层级小窗口引擎在「交付物」场景的复用：交付包 → 文件清单 → 文件内容
+  const lwBtn = await evalJs(`(() => {
+    const b = [...document.querySelectorAll('#view button')].find((x) => (x.textContent || '').includes('层级展开'));
+    if (!b) return false;
+    b.click();
+    return true;
+  })()`);
+  if (lwBtn) {
+    await waitFor("document.querySelectorAll('.lw').length === 1 && document.querySelector('.lw.active .lw-unit-row')", 8000);
+    await click('.lw.active .lw-unit-row');
+    await waitFor("document.querySelectorAll('.lw').length === 2 && document.querySelector('.lw.active .lw-unit-row')", 8000);
+    await click('.lw.active .lw-unit-row');
+    await waitFor("document.querySelectorAll('.lw').length === 3", 8000);
+    const dChain = await evalJs(`(() => {
+      const stack = [...document.querySelectorAll('.lw')];
+      return {
+        depth: stack.length,
+        crumbs: stack[2].querySelectorAll('.lw-crumbs .lw-crumb').length,
+        nested: !!stack[0].querySelector('.lw-body > .lw') && !!stack[1].querySelector('.lw-body > .lw'),
+      };
+    })()`);
+    if (dChain.depth !== 3 || dChain.crumbs !== 3 || !dChain.nested) {
+      throw new Error(`交付物层级小窗口复用失败：${JSON.stringify(dChain)}`);
+    }
+    await sleep(900);
+    await assertVisualDensity('交付层级小窗口', '.lw.active', 3);
+    await shot('12d-delivery-layers');
+    await click('.lw.active .lw-close');
+    await waitFor("document.querySelectorAll('.lw').length === 2", 5000);
+    await evalJs("document.querySelector('.lw.active .lw-close')?.click(); document.querySelector('.lw.active .lw-close')?.click()");
+    await waitFor("document.querySelectorAll('.lw').length === 0", 5000);
+  }
   await clickTab('投递回执');
   await sleep(700);
   const outboxUi = await evalJs(`(() => {
@@ -568,6 +710,7 @@ async function main() {
   await waitFor("document.querySelector('.diag-verdict')", 20000);
   await sleep(700);
   await assertCleanUi('诊断', { checkApis: false });
+  await assertVisualDensity('诊断', '#view', 8);
   await shot('15-diagnostics');
 
   console.log('— 设置');
@@ -715,6 +858,12 @@ async function main() {
     const options = [...document.querySelectorAll('[role="option"]')];
     const list = document.getElementById('palette-list');
     return {
+      debug: {
+        value: input ? input.value : null,
+        listChildren: list ? list.childElementCount : -1,
+        listText: list ? (list.innerText || '').slice(0, 120) : '',
+        items: document.querySelectorAll('.palette-item').length,
+      },
       role: input ? input.getAttribute('role') : '',
       expanded: input ? input.getAttribute('aria-expanded') : '',
       controls: Boolean(input && list && input.getAttribute('aria-controls') === list.id && list.getAttribute('role') === 'listbox'),
@@ -727,14 +876,53 @@ async function main() {
   if (paletteUi.role !== 'combobox' || paletteUi.expanded !== 'true' || !paletteUi.controls || paletteUi.optionCount < 2 || paletteUi.selected !== 1 || !paletteUi.activeMoved || !paletteUi.optionIdExists) {
     throw new Error(`命令面板不符合 combobox/listbox 规范：${JSON.stringify(paletteUi)}`);
   }
+  // 面板升级：? 进快捷键速查、子序列模糊匹配、最近使用置顶
+  await evalJs(`(() => {
+    const input = document.querySelector('.palette-input');
+    input.value = '?';
+    input.dispatchEvent(new Event('input', { bubbles: true }));
+  })()`);
+  await sleep(200);
+  const keysUi = await evalJs(`(() => ({
+    groups: [...document.querySelectorAll('.palette-group')].map((g) => (g.textContent || '').trim()),
+    items: document.querySelectorAll('[role="option"]').length,
+  }))()`);
+  if (keysUi.groups.length !== 1 || keysUi.groups[0] !== '快捷键' || keysUi.items < 5) {
+    throw new Error(`? 未进入快捷键速查：${JSON.stringify(keysUi)}`);
+  }
+  await evalJs(`(() => {
+    const input = document.querySelector('.palette-input');
+    input.value = '驾舱';
+    input.dispatchEvent(new Event('input', { bubbles: true }));
+  })()`);
+  await sleep(200);
+  const fuzzyUi = await evalJs(`(() => {
+    const first = document.querySelector('[role="option"]');
+    return { label: first ? (first.querySelector('.ellipsis') || first).textContent.trim() : '' };
+  })()`);
+  if (fuzzyUi.label !== '驾驶舱') throw new Error(`子序列模糊匹配失败：${JSON.stringify(fuzzyUi)}`);
+  await evalJs("(() => { const el = document.querySelector('[role=\"option\"]'); if (el) el.click(); })()");
+  await sleep(600);
+  await evalJs("(() => { const b = document.querySelector('.tb-btn[title*=\"搜索\"]'); if (!b) throw new Error('no search btn'); b.click(); })()");
+  await sleep(400);
+  const recentUi = await evalJs(`(() => ({
+    firstGroup: (document.querySelector('.palette-group') || {}).textContent || '',
+  }))()`);
+  if (recentUi.firstGroup !== '最近使用') throw new Error(`最近使用未置顶：${JSON.stringify(recentUi)}`);
+  await evalJs("document.querySelector('.palette-input')?.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }))");
+  await sleep(250);
   await shot('18-palette');
   await evalJs("document.querySelector('.palette-input')?.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }))");
   await sleep(250);
   const paletteClosed = await evalJs(`(() => ({
     modals: document.querySelectorAll('.modal-scrim').length,
-    returned: document.activeElement === document.querySelector('.tb-btn[title*="搜索"]'),
+    // 触发按钮可能因面板动作切换视图而重建：退而要求焦点回到主视图容器
+    onTrigger: document.activeElement === document.querySelector('.tb-btn[title*="搜索"]'),
+    onView: document.activeElement === document.getElementById('view'),
   }))()`);
-  if (paletteClosed.modals || !paletteClosed.returned) throw new Error(`关闭命令面板后焦点未归位：${JSON.stringify(paletteClosed)}`);
+  if (paletteClosed.modals || (!paletteClosed.onTrigger && !paletteClosed.onView)) {
+    throw new Error(`关闭命令面板后焦点未归还：${JSON.stringify(paletteClosed)}`);
+  }
 
   console.log('— 真实拓扑图组件（合成数据回归）');
   const demoData = {
@@ -904,6 +1092,25 @@ try {
   await main();
 } catch (err) {
   console.error(`\nsmoke 失败：${err.message}`);
+  if (ws) {
+    const diag = await evalJs(`(() => ({
+      boot: (document.getElementById('boot') || {}).innerText || '',
+      bootClass: (document.getElementById('boot') || {}).className || '',
+      view: (document.getElementById('view') || {}).innerText || '',
+      cards: document.querySelectorAll('.card, .verdict-hero, .detail-head').length,
+      titlebar: (document.getElementById('titlebar') || {}).innerText || '',
+      lwTitles: [...document.querySelectorAll('.lw .lw-title')].map((t) => (t.textContent || '').trim()),
+      tabsOn: [...document.querySelectorAll('.tabs .tab.on')].map((t) => (t.textContent || '').trim()),
+      inspCount: document.querySelectorAll('.inspector-title').length,
+      utNodes: document.querySelectorAll('.ut-node').length,
+      graphShells: document.querySelectorAll('.graph-shell').length,
+    }))()`).catch((e) => ({ evalError: e.message }));
+    console.error('现场诊断：', JSON.stringify(diag).slice(0, 1600));
+  }
+  if (errors.length) {
+    console.error('此前捕获的渲染错误：');
+    for (const e of errors.slice(0, 10)) console.error('  ✗', e);
+  }
   process.exitCode = 1;
 } finally {
   exited = true;

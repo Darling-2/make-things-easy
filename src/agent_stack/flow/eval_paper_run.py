@@ -86,9 +86,6 @@ def _quad_fake_context(store, topic_name: str, root_id: str, task: dict,
     verifies = [str(v) for v in
                 ((task.get("acceptance") or {}).get("verify_commands") or [])]
     if not verifies:
-        # 无验收命令的题：兜底必须是**能失败**的产物存在检查——恒真
-        # "true" 会被 C1 判无效命令打回，fake 全链假失败（minimal 题实测）。
-        # 命令必须三平台可执行：Windows 没有 POSIX test(1)，用当前解释器。
         verifies = [_artifact_nonempty_verify(p) for p in paths]
     goal = str(task.get("goal") or "")
 
@@ -191,15 +188,9 @@ def _run_quad_loop(store, topic_name: str, root_id: str, ctx, *,
     why = ""
     last_action, last_why = "", ""
     stall_steps = 0
-    # fake 推进期钉死 API 压力：真实供给饱和是宿主状态，不该让确定性
-    # harness 停 INIT/EXECUTING（session_budget 直读 api_pressure，
-    # ambient 夹具覆盖不到）；live 保持真实准入。退出自动还原 reader。
     from contextlib import ExitStack
     with ExitStack() as _stack:
         if executor == "fake":
-            # 先触发 gateways.model 的 reader 安装（import 副作用），
-            # 否则推进中首次 import 会覆盖 fixture 钉死的 clear reader，
-            # 还原的也会是错的 reader（顺序依赖实测）。
             import agent_stack.gateways.model  # noqa: F401
             from agent_stack.runtime.capacity import api_pressure_fixture
             _stack.enter_context(api_pressure_fixture())
@@ -212,9 +203,6 @@ def _run_quad_loop(store, topic_name: str, root_id: str, ctx, *,
             last_action, last_why = quad_runner.step(
                 topic_name, topics=store, ctx=ctx)
             steps += 1
-            # 停滞必须可见：step 返回 STAY 且根相位没动 = 资源闸/暂停/
-            # 无就绪 Unit。此前返回值被丢弃，宿主高压时 fake 根停 INIT
-            # 静默烧满 80 步，账本只剩 failure_reason=phase=running。
             if (str(last_action) == "stay"
                     and str(ctx.store.load(root_id).phase or "")
                     == phase_before):
@@ -224,8 +212,6 @@ def _run_quad_loop(store, topic_name: str, root_id: str, ctx, *,
                            f"step stay×{stall_steps}：{last_why}）")
                     break
                 if executor != "fake":
-                    # live 的 STAY 是合法等待（容量/暂停）：退避等下一拍，
-                    # 不瞬间烧满步数；wall 帽在下方每轮照常执法。
                     time.sleep(2.0)
             else:
                 stall_steps = 0
@@ -310,8 +296,6 @@ def _q1_build_row(*, task_id: str, k: int, run_id: str, run_ts: str,
         "fake": executor == "fake",
         "capability_claim": False,
         "preflight": _q1_preflight_evidence(preflight),
-        # live 有调用却零 token = usage 没回账，实测成本未知，
-        # 报告层据此 withheld；fake 是确定性注入计量，恒已知。
         "token_usage_known": _token_usage_known(
             executor, in_tok, out_tok, usage),
         "topic": topic.name, "phase": str(topic.phase or ""),
@@ -329,8 +313,6 @@ def _q1_build_row(*, task_id: str, k: int, run_id: str, run_ts: str,
         "wall_s": round(time.time() - t0, 3),
         "active_s": round(float(usage.get("active_s") or 0), 3),
         "budget": _budget_fields(cap, budget_wall, budget_tools),
-        # 解析后的实际帽（live 经 preflight 必为正数；fake 缺省时
-        # 回落 staged limits 帽）——报告审计读这个，不读原始入参。
         "budget_tokens": cap,
         "censored": censored, "censor_why": why,
         "infra_events": 0, "steps": steps, "defects": [],
@@ -510,8 +492,6 @@ def _single_live_turn(spec: dict, task_id: str, k: int, home: Path,
         model=str(spec.get("model") or ""))
     cum = (int(getattr(result, "input_tokens", 0) or 0),
            int(getattr(result, "output_tokens", 0) or 0))
-    # Hermes 用量是会话累计、外部驱动是单轮 delta：取
-    # max(累计增量, 本轮值) 的保守口径并标注来源。
     in_delta = (max(cum[0] - prev_cum[0], 0)
                 if cum[0] >= prev_cum[0] else cum[0])
     out_delta = (max(cum[1] - prev_cum[1], 0)
@@ -619,9 +599,6 @@ def _run_one_single(spec: dict, task: dict, *, executor: str,
     超帽 censored 且按失败计。fake 只验 harness，capability_claim=false。
     """
     tmp = Path(tempfile.mkdtemp(prefix=f"paper-eval-{task_id}-S1-k{k}-"))
-    # 与 Q1 同一预算解析（逐题优先、CLI 兜底）：此前 spec 里恒有
-    # budget_wall_s=None 键，dict.get 缺省永远取不到 task 自带值，
-    # S1 的 wall/tool 帽被静默丢弃——两臂执法不对称。
     resolved = resolve_task_budgets(
         task, budget_tokens=budget_tokens,
         budget_wall_s=spec.get("budget_wall_s"),
@@ -696,7 +673,6 @@ def _run_one_single(spec: dict, task: dict, *, executor: str,
     return row
 
 
-# ── 单 run 全链 ───────────────────────────────────────────────
 
 def _validate_run_spec(arm: str, executor: str) -> None:
     """进入隔离前校验臂/执行器；R0 与已退役经典臂显式拒绝（不烧资源）。"""
@@ -728,8 +704,6 @@ def run_one(spec: dict) -> dict:
     k = int(spec.get("k") or 0)
     log = lambda m: print(m, file=sys.stderr)  # noqa: E731（收割日志走 stderr，stdout 只留 JSON 行）
     if arm in ("Q1", "S1"):
-        # 两臂同过 live preflight 闸（同预算纪律不因臂而异）：真额度
-        # 启动前强制就绪检查，缺项逐条点名 fail-closed，不烧额度。
         preflight = None
         if executor == "live":
             preflight = _gate_live_spec(spec, task, arm=arm,
@@ -764,9 +738,6 @@ def run_one(spec: dict) -> dict:
             if not ir.ok:
                 raise RuntimeError(f"提交失败：{topic_name}")
             prefixes = _cwd_prefixes(topics_root, wt_root, topic_name)
-            # fake 计量的 cwd 归因锚：指挥进程内直发的模型调用（planner/
-            # 闸裁判）在真系统里记在会话库时挂的是调用方 cwd——剧本侧用题
-            # 工作区充当，使收割的前缀归因覆盖全部 fake 行。
             counters["cwd_attribution"] = str(topics_root / topic_name
                                               / "workspace")
             if str(task.get("finding_id") or ""):
@@ -778,7 +749,6 @@ def run_one(spec: dict) -> dict:
             drive = _drive(store, topic_name, ctx, home, prefixes, cap, mark,
                            max_steps=int(spec.get("max_steps") or 80), log=log)
             if drive["censored"]:
-                # R6：触帽即终止（不再推进）；相位停在触发步，如实入账。
                 pass
         finally:
             if restore is not None:
@@ -786,7 +756,6 @@ def run_one(spec: dict) -> dict:
                 gwm.complete_json = saved_gw
                 sess.set_runner(None)
                 sess.set_llm(None)
-        # config_sha_post：run 结束后重读 staged 供给表（R8.3 前后对照）。
         sha_post = _sha256_file(cfg_dir / RANK_FILE)
         row = harvest(store, topic_name, home, prefixes, mark, t0,
                       censored=drive["censored"], executor=executor, arm=arm,
@@ -805,7 +774,6 @@ def _new_store(topics_root: Path):
     return TopicStore(topics_root)
 
 
-# ── 全矩阵驱动（E2 扩展：断点续跑 + 失败隔离）─────────────────
 
 def _run_one_subprocess(spec: dict) -> tuple[bool, dict | None, int]:
     """子进程跑一个 run（cmd_run / run_matrix 共用）。
@@ -819,7 +787,6 @@ def _run_one_subprocess(spec: dict) -> tuple[bool, dict | None, int]:
         sp = Path(sd) / "spec.json"
         sp.write_text(json.dumps(spec, ensure_ascii=False),
                       encoding="utf-8")
-        # 层规 L1：执行走唯一端口（ExecPort）；run 的真额度时长可达小时级（预算帽内），timeout 显式放大。
         from agent_stack.ports import exec as PEXEC
         proc = PEXEC.run(
             [sys.executable, str(_SELF), "--_run-one", str(sp)],
@@ -897,11 +864,6 @@ def run_matrix(tasks: list[dict], arms: list[str], k: int, *,
         arm_intake_cutover(arm)
     preflights: dict[str, dict] = {}
     if executor == "live":
-        # live 只跑现役两臂 Q1/S1（单臂或双臂）：此前硬性要求恰好
-        # ["Q1"]，与 pilot 恰好 Q1,S1 的要求互斥，一键 live pilot
-        # 永远在第一格前被自己拒绝。S1 live 单格实现与单臂 live
-        # 路径（run --arm S1）本就存在且同过 preflight 闸；usage
-        # 未知由行标注 + 报告审计 withheld，不靠禁跑 S1 掩盖。
         if not arms or len(set(arms)) != len(arms) or \
                 not set(arms) <= {"Q1", "S1"}:
             raise LivePreflightError(
@@ -919,8 +881,6 @@ def run_matrix(tasks: list[dict], arms: list[str], k: int, *,
     if log is None:
         log = lambda m: print(m, file=sys.stderr)  # noqa: E731（进度走 stderr）
     done = done_keys(out)
-    # ABBA 交错：同题两臂相邻、顺序逐题翻转，防供给漂移/时段效应
-    # 系统性偏向先跑的臂（此前 tasks×arms×k 顺序全臂跑完才换臂）。
     cells = _build_matrix_cells(tasks, arms, k, budget_tokens)
     total = len(cells)
     n_done = sum(1 for t, a, i, _c in cells
@@ -956,8 +916,6 @@ def run_matrix(tasks: list[dict], arms: list[str], k: int, *,
     summary = {"total": total, "ran": n_ran, "skipped": n_skip,
                "failed": n_fail, "out": str(Path(out).expanduser())}
     if preflights:
-        # 跑前预注册证据进汇总（判读报告 json 随带）：供给快照与
-        # plan/review 模型在烧额度前钉死，跑后审计对账行内快照。
         summary["preflight"] = {
             arm: _q1_preflight_evidence(pf)
             for arm, pf in sorted(preflights.items())}
@@ -966,9 +924,7 @@ def run_matrix(tasks: list[dict], arms: list[str], k: int, *,
     return summary
 
 
-# ── CLI ───────────────────────────────────────────────────────
 
-#: 任务集顶层 budget{} → 逐题字段的映射（逐题自带优先，顶层作缺省）。
 _TOP_BUDGET_KEYS = (("tokens", "budget_tokens"),
                     ("wall_s", "budget_wall_s"),
                     ("tool_calls", "budget_tool_calls"))
@@ -1047,7 +1003,6 @@ def cmd_preflight(a) -> int:
 
 
 def cmd_run(a) -> int:
-    # 臂先过 R2 映射：退役臂/R0 在父进程 fail-fast（不开任何子进程）。
     if a.arm not in ARMS:
         print(f"未知臂 {a.arm!r}（可选：{'/'.join(ARMS)}）", file=sys.stderr)
         return 2
@@ -1056,7 +1011,6 @@ def cmd_run(a) -> int:
     budget = a.budget_tokens
     preflight = None
     if a.executor == "live":
-        # 父进程先整批 preflight，不过一格不开子进程、不烧额度。
         preflight = require_live_preflight(
             tasks, arm=a.arm, executor="live", budget_tokens=budget,
             budget_wall_s=a.budget_wall_s,
@@ -1088,7 +1042,6 @@ def cmd_run(a) -> int:
 
 
 def cmd_run_matrix(a) -> int:
-    # 臂先过校验与 R2 映射：未知臂/R0 都在父进程 fail-fast（不开任何子进程）。
     arms = [s.strip().upper() for s in str(a.arms).split(",") if s.strip()]
     if not arms:
         print("arms 为空（如 --arms Q1）", file=sys.stderr)
@@ -1105,5 +1058,4 @@ def cmd_run_matrix(a) -> int:
                    budget_wall_s=a.budget_wall_s,
                    budget_tool_calls=a.budget_tool_calls,
                    executor=a.executor, out=a.out)
-    # 有格失败 → rc=1 让 pilot/CI 看见（驱动本身成功不代表矩阵完整）。
     return 1 if s["failed"] else 0

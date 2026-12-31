@@ -39,16 +39,12 @@ from pathlib import Path
 HOME = Path(os.environ.get("AGENT_STACK_HOME") or Path.home()).expanduser()
 LEDGER = HOME / ".hermes" / "state" / "tasks"
 
-# 本模块现在要读面板（turns.recursion_max_depth / session_max_children），
-# 而调用方各不相同：tell.py 自己加了 src、插件只加了 scripts。
-# 在这里补一次，免得"面板读不到"变成闸门静默消失。
 _SRC = Path(__file__).resolve().parent.parent / "src"
 if str(_SRC) in sys.path:
     sys.path.remove(str(_SRC))
 if _SRC.is_dir():
     sys.path.insert(0, str(_SRC))
 
-# 台账里超过这个时间的记录视为失效（bridge 崩了没来得及收尾）
 TASK_TTL = 6 * 3600
 
 
@@ -131,11 +127,8 @@ def current_depth(pid: int | None = None) -> tuple[int, str]:
                 best, who = d, f"pid {p} ({rec.get('agent')})"
 
     if who:
-        # 祖先链命中：以台账为准。env 只能把深度**调高**（更保守），
-        # 不能调低——否则伪造 env=0 就能绕过。
         d = max(best, env_d)
         return d, f"{who} depth={best}" + (f"，env={env_d}" if env_d > best else "")
-    # 没命中祖先：可能是人手动起的会话，也可能是脱离进程树的进程
     return env_d, f"env={env_d}（无台账祖先）"
 
 
@@ -143,15 +136,7 @@ def is_self_call(target: str, sender: str) -> bool:
     return bool(target) and target == sender and target != "*"
 
 
-# ── 委派闸门：深度 / 机器级并发 / 内存并发 ────────────────────
-#
-# 2026-11-03 之前这四个调用点各写各的数：插件层 MAX_CHILDREN=2、tell.py=6、
-# 面板上的「子 agent 并发」=8（而它只写进 hermes 的 delegation.*，够不到这条路），
-# 深度三处硬编码 3。结果是网页把滑块拖到 8，agent 派第三个同伴仍被插件层拒掉，
-# 拒绝理由里那句"防止把 4G 内存打满"没有任何一处是活的读数。
-# 现在闸门只有一个实现，数字来自面板，内存来自 capacity。
 
-#: 面板读不到时的出厂值（与 PRESETS.unrestricted 一致）。
 FALLBACK_DEPTH = 3
 FALLBACK_SESSIONS = 8
 
@@ -274,8 +259,6 @@ def register_task(task_id: str, pid: int, depth: int, agent: str,
             "started_at": time.time(), "state": "running",
         }, ensure_ascii=False), encoding="utf-8")
     except Exception as exc:  # noqa: BLE001
-        # 必须喊：这条记录是深度闸门的凭据（子进程沿 ppid 链找它）。
-        # 静默失败等于闸门退回 agent 自己能伪造的 AGENT_STACK_DEPTH。
         print(f"! 委派登记写不下去（{task_id} pid={pid}）："
               f"{type(exc).__name__}: {exc}", file=sys.stderr, flush=True)
 

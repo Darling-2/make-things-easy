@@ -656,10 +656,8 @@ class QuadStore(QuadChildrenMixin, QuadBudgetMixin, QuadEscalationMixin,
         return self._cas_many(expected_revs, updates, replan=True)
 
 
-    # ── 跨 Topic 全局日账（global-budget）──────────────────────────────
     # 账文件在 topics 根目录（跟随 store 根，测试临时 store 天然隔离）：
     # 每日 calls/tokens 实际 + 在途预留租约。预留先占、结算按实际调整，
     # 与 Topic 预留同一 id；过期租约回收口径与 adjust_usage 一致。
 
 
-    # ── 兄弟接口契约区 / CR 协商 / 跨深度早发布 ─────────────────────

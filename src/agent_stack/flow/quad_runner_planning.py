@@ -158,6 +158,8 @@ def _compute_economics(ctx: QuadContext, u: QuadUnit,
     except Exception:  # noqa: swallow（校准不可用回落设计门槛）
         thresholds = None
     verdict_econ = QDL.assess(blended, thresholds=thresholds)
+    net_threshold = float((thresholds or {}).get(
+        "delegation_net_threshold", 0.02))
     shape = verdict_econ.shape
     if shape in {"solo", "scout_solo"}:
         shape = QDL.structural_shape(children)
@@ -174,22 +176,29 @@ def _compute_economics(ctx: QuadContext, u: QuadUnit,
             verdict_econ.net_value, blended, len(children), False)
     except Exception:  # noqa: swallow（评分是账本增强，不挡拆分闸门）
         pass
-    return verdict_econ, shape, blended, evidence, grounded
+    return verdict_econ, shape, blended, evidence, grounded, net_threshold
 
 
 def _economics_gate_problems(verdict_econ, coupling: float,
-                             evidence: dict, child_count: int) -> list[str]:
-    """耦合过高/净值深负/超形状子数三条确定性经济学否决文案。"""
+                             child_count: int,
+                             net_threshold: float,
+                             grounded_complete: bool,
+                             has_dependency_edges: bool) -> list[str]:
+    """耦合过高/净收益未达门槛/超形状子数三条确定性经济学否决。"""
     if coupling >= 0.8:
         return [
             f"经济学闸门：接地耦合 {coupling:.2f}——拆分切断的导入边"
             "占比过高，先收敛接口/写集或改 solo，不要把强耦合切碎"]
-    if verdict_econ.net_value < -0.15 and evidence.get("import_edges"):
+    if (verdict_econ.net_value <= net_threshold
+            and (grounded_complete
+                 or (has_dependency_edges
+                     and verdict_econ.net_value < -0.15))):
         return [
-            f"经济学闸门：拆分净值 {verdict_econ.net_value:+.2f} 深负"
+            f"经济学闸门：拆分净值 {verdict_econ.net_value:+.2f} 未超过门槛 "
+            f"{net_threshold:+.2f}"
             f"（收益 {verdict_econ.split_benefit:.2f} vs 协调成本 "
             f"{verdict_econ.coordination_cost:.2f}）；改 subdivide:false "
-            "或补齐 interface/write_set 后再拆"]
+            "或提供更独立、接口更清晰的切片后再拆"]
     if (verdict_econ.max_children and child_count > verdict_econ.max_children
             and verdict_econ.shape not in {"solo", "scout_solo"}):
         return [
@@ -242,16 +251,16 @@ def _allocate_child_shares(children: list, shape: str,
 def _split_economics_problems(ctx: QuadContext, u: QuadUnit,
                               children: list, decision: dict) -> list[str]:
     """委派经济学/证据闭环/计划评分与预算份额分配；返回追加的问题列表。"""
-    # 委派经济学进主路径：此前 assess() 只管动态委派，C4 拆树
-    # 全靠 planner 自报 + checker 语义。接地信号占主导融合自报；
-    # 强负证据才否决（耦合切断过多或净值深负），证据不足时记录并交
-    # checker 看，不编造。通过时程序真分配 budget_share 并给每个子
-    # Unit 落 shape，校准账本从此有真实分组（此前 spec.shape 恒空）。
-    verdict_econ, shape, blended, evidence, grounded = \
+    # 接地信号占主导融合自报；强负证据才否决（耦合切断过多或净值深负），证据不足时记录并交checker 看，不编造。
+    verdict_econ, shape, blended, evidence, grounded, net_threshold = \
         _compute_economics(ctx, u, children, decision)
+    grounded_complete = all(key in grounded for key in (
+        "coupling", "shared_state", "independent_slices",
+        "interface_clarity"))
     problems = _economics_gate_problems(
-        verdict_econ, float(blended.get("coupling", 0.0)),
-        evidence, len(children))
+        verdict_econ, float(blended.get("coupling", 0.0)), len(children),
+        net_threshold, grounded_complete,
+        bool(evidence.get("import_edges")))
     problems.extend(
         _annotate_child_evidence(ctx, u, children, evidence, decision))
     # plan_score 必须在证据标注之后算：此前首候选只计显式引用

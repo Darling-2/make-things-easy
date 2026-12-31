@@ -28,7 +28,6 @@ from agent_stack.store import session_live as SLIVE
 from agent_stack.store import transcripts as TR
 from agent_stack.store.jsonio import read_json
 
-#: 单元名常见英文 slug 词 → 界面人话（仅呈现层，不改存储值与接口契约）。
 _UNIT_SLUG_WORDS = {
     "impl": "实现", "implementation": "实现", "integration": "整合",
     "root": "根", "fix": "修复", "review": "审查", "verify": "验证",
@@ -76,7 +75,6 @@ STATUS_TONE = {
     "started": "accent", "done": "ok", "failed": "bad", "pending": "muted",
 }
 
-#: 任务书里常见的“空工作区”开场白：不是任务本身，做标题时先剥掉。
 _BOILERPLATE_PREFIXES = (
     "工作区当前为空，直接实现即可，无需探索。",
     "工作区当前为空，直接实现即可，无需探索",
@@ -122,7 +120,6 @@ def headline(text: Any, limit: int = 28) -> str:
     pick = pick.rstrip("。！？!?；; ")
     if len(pick) <= limit:
         return pick
-    # 优先在分句符（：，；）处收口；允许略微超过上限，保住一个完整分句。
     cut = -1
     for i, ch in enumerate(pick[: limit + 12]):
         if ch in _TITLE_CLAUSE_SEPS and i >= max(8, int(limit * 0.4)):
@@ -130,7 +127,6 @@ def headline(text: Any, limit: int = 28) -> str:
     if cut > 0:
         return pick[:cut].rstrip(" ，,、；;：:") + "…"
     cut = pick[:limit]
-    # 英文/路径场景回退到最近的空白或斜杠，避免把词切断。
     for k in range(len(cut) - 1, max(0, int(limit * 0.55)), -1):
         if cut[k] in " /、·":
             cut = cut[:k]
@@ -288,8 +284,6 @@ def _card_identity(row: dict) -> tuple[list, dict, str]:
 def _card_title(task: dict, unit: dict, role: str, role_label: str) -> str:
     """卡片标题：任务短名 > 角色动作 > 单元目标短语。"""
     if task:
-        # 任务短名（planner 的 title 或按目标/写集推的人话短名）；
-        # 单元归属由卡片的 unit 字段单独展示，标题不再拼「· 根单元」。
         return AB.task_title(task, role=role) or ROLE_ACTION.get(role, role_label)
     if role in ROLE_ACTION:
         return ROLE_ACTION[role]
@@ -400,7 +394,6 @@ __all__ = ["ROLE_LABEL", "ROLE_ACTION", "STATUS_LABEL", "STATUS_TONE",
            "clip_text", "headline", "parse_key",
            "decorate_sessions", "session_card", "live_agents", "LIVE_MAX_AGE_S"]
 
-# ── 正在进行（running topic 的未结算 agent 调用）────────────────────
 
 GATE_TITLES = {
     "C1": "C1 计划检查", "C2": "C2 探索检查", "E1": "E1 执行检查",
@@ -408,7 +401,6 @@ GATE_TITLES = {
 }
 _LIVE_SKIP_ROLES = {"llm"}
 _LIVE_TOPIC_PHASES = {"running", "paused"}
-#: 超过这个时长的未结算预留/未完成任务视为残留（崩溃或中断的旧运行），不再冒充「正在运行」。
 LIVE_MAX_AGE_S = 6 * 3600
 
 
@@ -531,7 +523,6 @@ def _reservation_live_cards(unit: dict, unit_hint: str, folded: dict,
         elapsed = _since(res["ts"], now)
         if not _fresh(elapsed):
             continue
-        # 已派发任务卡已经代表这个执行者，不再重复摆一张同角色的预留卡。
         if role in ("executor", "explorer") and task_roles & {role, "executor"}:
             continue
         title = _role_live_title(role)
@@ -551,7 +542,6 @@ def _ts_epoch(ts: object) -> float | None:
         return None
 
 
-#: 检查闸门在预算预留卡上的 role 名；真正的模型会话槽 role 是 checker。
 _CHECKER_GATE_ROLES = frozenset({"C1", "C2", "E1", "C3", "C4", "F1"})
 
 def _match_live(live_map: dict, unit_id: str, role: str,
@@ -636,14 +626,12 @@ def _live_card_hit(card: dict, hit: tuple[str, dict] | None) -> dict | None:
     _key, st = hit
     start_epoch = _ts_epoch(card.get("at"))
     if st.get("terminal"):
-        # 本卡派发之后会话已经收口：不再冒充「正在运行」。
         if start_epoch is None or float(st.get("epoch") or 0) >= start_epoch:
             return None
         return card
     if st.get("alive"):
         _apply_live(card, st)
     elif start_epoch is None or float(st.get("epoch") or 0) >= start_epoch:
-        # 非终态但不活跃（心跳超时/长时间无新帧）：不能继续挂「已开始」。
         _apply_stale_live(card, st)
     return card
 

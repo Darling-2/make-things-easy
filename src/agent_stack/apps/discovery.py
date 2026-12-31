@@ -57,6 +57,7 @@ REQUIRED_RESOURCES = (
     "config/model-rank.json", "config/models.json",
     "config/providers.json", "config/rateplan.json",
     "config/runtime.json", "config/scheduler.json",
+    "config/comment-baseline.json",
     "config/selfheal.json", "config/stack.env.example",
     "config/a2a-delegates.example.json",
     "config/hermes-profiles.example.json",

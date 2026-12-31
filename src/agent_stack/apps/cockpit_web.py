@@ -66,19 +66,12 @@ def _cockpit_action_nh_do(store, payload: dict) -> dict:
     iid = str(payload.get("id") or "")
     note = str(payload.get("note") or "")
     if op == "resolve":
-        # choice=结构化业务选项 id，落 resolved.choice
-        # 供消费端读（如个人提案 approve→立项）。
         return HA.resolve(
             iid, note=note, who="web",
             choice=str(payload.get("choice") or ""))
     if op in ("allow", "deny"):
-        # gate 镜像行真裁决：option 直达 decision_gate，
-        # 只打收据不放行是此前 Web 面死路。
         return HA.resolve(iid, note=note, option=op, who="web")
     if op == "gate_option":
-        # gate 自定义裁决选项（provided 等）：option id
-        # 由 human_actions 校验（pending gate + 选项集），
-        # 非法明确拒绝，不打假收据。
         return HA.resolve(
             iid, note=note, who="web",
             option=str(payload.get("option") or ""))
@@ -94,7 +87,6 @@ def _cockpit_action_nh_recover(store, payload: dict) -> dict:
     return HA.recover(str(payload.get("id") or ""), who="web")
 
 
-#: 驾驶舱动作 → 处理器（统一签名 (store, payload) -> dict）。
 _COCKPIT_ACTION_HANDLERS = {
     "submit": _cockpit_action_submit,
     "pause": _cockpit_action_pause,

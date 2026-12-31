@@ -29,7 +29,6 @@ from agent_stack.store.jsonio import atomic_json, read_json_object
 MARKER = "agent-session-hook.py"
 COPILOT_FILE = "agent-stack.json"
 
-#: 各 CLI 真正声明支持的 hook 事件集合（与 Orca 已安装配置一致，避免塞未知键）。
 CODEBUDDY_EVENTS = (
     "SessionStart", "SessionEnd", "UserPromptSubmit", "PreToolUse",
     "PostToolUse", "PostToolUseFailure", "PermissionRequest", "Stop",
@@ -63,7 +62,6 @@ def hook_command(script_path: Path | str, python_exe: str | None = None,
         return cmd
     cmd = f"{shlex.quote(py)} {shlex.quote(script)}"
     if event:
-        # 有些 CLI（Copilot）payload 里没有事件名，靠这个环境变量兜底。
         cmd = f"AGENT_STACK_HOOK_EVENT={shlex.quote(event)} {cmd}"
     return cmd
 

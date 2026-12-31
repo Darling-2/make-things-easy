@@ -42,7 +42,6 @@ __all__ = ["McpToolSurface", "surface_from_config", "tool_prompt_block",
 #: import agents，只认环境变量名，策略判定归注入的 hook）。
 APPROVAL_ENV = "AGENT_STACK_TOOL_APPROVAL"
 
-#: 审批 hook 注入点（第十四批）：CLI 入口的组合根
 #: （scripts/mcp-tools.py）装入，签名
 #: hook(namespaced, arguments) -> dict{allowed, decision, gate_id,
 #: detail}。开关开而 hook 未装时 main() 的 call 路径 fail-closed
@@ -187,7 +186,6 @@ class McpToolSurface:
         self._tools: list[dict] | None = None
         self.errors: list[str] = []
 
-    # ── 发现 ────────────────────────────────────────────────
     def tools(self, *, refresh: bool = False) -> list[dict]:
         """全部工具（命名空间化）。单 server 失败记 errors 不拖垮其余。"""
         if self._tools is not None and not refresh:
@@ -228,7 +226,6 @@ class McpToolSurface:
     def names(self) -> set[str]:
         return {t["name"] for t in self.tools()}
 
-    # ── 调用（控制面审计）────────────────────────────────────
     def _tool_allowed(self, server: str, tool: str, namespaced: str,
                       risk: str) -> bool:
         """read 默认放行；write+ 必须在 server 配置 allowed_tools 列名。"""
@@ -557,10 +554,8 @@ def main(argv: list[str] | None = None) -> int:
             return 2
         surface.tools()  # 先发现，未声明工具在 call 里 fail-closed
         if approval_enabled():
-            # CLI/Hermes 路径工具审批（第十四批）：与 api_agent 同一
-            # 审批面（decision gate）。只读工具 hook 内直接放行；
-            # 拒绝/超时/hook 缺失或故障一律不执行，理由回给模型换路，
-            # 判定落审计账。
+            # CLI/Hermes 路径工具审批：与 api_agent 同一审批面（decision gate）。只读工具 hook 内直接放行；
+            # 拒绝/超时/hook 缺失或故障一律不执行，理由回给模型换路，判定落审计账。
             outcome = _consult_approval(args[1], arguments)
             if not outcome.get("allowed"):
                 parts = str(args[1]).split("__", 2)

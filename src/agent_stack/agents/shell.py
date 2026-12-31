@@ -36,9 +36,6 @@ from agent_stack.contracts.values import config_entry as _opts
 
 _CLI_NAMES = {"cli", "hermes", "command"}
 
-#: agents.json 当前 schema 版本（单一事实源；bootstrap 生成/迁移、
-#: config_cli 校验都引用这里）。无此字段的旧配置按 1 兼容读取；
-#: 高于此版本的配置是未来格式，旧代码拒绝猜测（fail-closed）。
 AGENTS_SCHEMA_VERSION = 1
 
 
@@ -157,7 +154,6 @@ def _resolve_supply_pool(role: str, cfg: dict):
         if name in drivers_cfg:
             _n, _opts = _ref(name, drivers_cfg, f"pool:{role}")
             return _resolve_named(_n, _opts, "pool", extra)
-        # 本机发现的 CLI agent 或 Magpie 虚拟路：走 CLI manifest
         if name == "magpie":
             from agent_stack.gateways.model import magpie as _MAGPIE
             from agent_stack.gateways.model import external_gateway as _EG
@@ -181,7 +177,6 @@ def _resolve_unit_agent(role: str, agent: str, cfg: dict) -> ShellDecision:
     by_name = {d["name"]: d for d in reg}
     want = str(agent).strip()
     if want == "magpie" and "magpie" not in drivers_cfg:
-        # 并发行池的聚合网关虚拟路：无需在 agents.json 里重复声明
         from agent_stack.gateways.model import magpie as _MAGPIE
         from agent_stack.gateways.model import external_gateway as _EG
         from agent_stack.agents.drivers.api_agent import ApiAgent
@@ -213,7 +208,6 @@ def _resolve_unit_agent(role: str, agent: str, cfg: dict) -> ShellDecision:
         extra["degraded_from"] = want
     if chosen == want and want not in drivers_cfg \
             and want.lower() not in _CLI_NAMES:
-        # 零配置发现路径：manifest 决定启动形状。
         return _cli_decision(want.lower(), {}, "unit", extra)
     name, opts = _ref(chosen, drivers_cfg, f"unit-agent:{role}")
     return _resolve_named(name, opts, "unit", extra)
@@ -225,9 +219,6 @@ def _resolve_default(role: str, cfg: dict) -> ShellDecision:
     if typ != "shell":
         driver = DRIVERS.build_named(name, opts)
         if driver is None:
-            # 默认壳：本机 CLI。条目声明了 command/argv_template 或
-            # 名字在 manifest 清单内时带 manifest；纯默认 cli/hermes
-            # 保持原路径（meta 无 manifest = Hermes 原生形状）。
             if opts.get("command") or opts.get("argv_template") \
                     or name.lower() not in _CLI_NAMES:
                 return _cli_decision(name, opts, "default")
@@ -324,7 +315,6 @@ def backend_status(role: str = "executor") -> dict:
                     "hint": ""}
         return {"ok": True, "backend": backend,
                 "why": f"{backend} 驱动已解析（未探活）", "hint": ""}
-    # CLI 后端：可执行文件必须真实存在，否则会话必死、topic 假装在跑。
     import os
     import shutil
     from pathlib import Path

@@ -15,7 +15,6 @@ import json
 import sys
 from pathlib import Path
 
-# Ensure src is on path
 _ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(_ROOT / "src"))
 
@@ -42,7 +41,6 @@ def detect_cycles(edges: dict[str, set[str]]) -> list[list[str]]:
                 parent[neighbor] = node
                 dfs(neighbor)
             elif neighbor in rec_stack:
-                # Found a cycle, reconstruct it
                 cycle = [neighbor]
                 cur = node
                 while cur != neighbor:
@@ -91,7 +89,6 @@ def print_subprocess_couplings(couplings: list[dict]) -> None:
         print("  (未检测到 subprocess 耦合)")
         return
 
-    # Group by call type
     by_type: dict[str, list[dict]] = {}
     for c in couplings:
         by_type.setdefault(c["call_type"], []).append(c)
@@ -132,7 +129,6 @@ def _resolve_target(target: str) -> Path | None:
     """
     target_path = Path(target)
     if not target_path.is_dir():
-        # Try replacing hyphen with underscore
         alt_path = Path(str(target_path).replace("agent-stack", "agent_stack"))
         if alt_path.is_dir():
             return alt_path
@@ -218,20 +214,16 @@ def main() -> int:
 
     args = parser.parse_args()
 
-    # Fallback: convert hyphen to underscore for backward compatibility
     target_dir = _resolve_target(args.target)
     if target_dir is None:
         return 1
 
-    # Parse all files
     results = parse_directory(target_dir)
 
-    # Extract data
     import_edges = filter_agent_stack_imports(results, base_dir=target_dir)
     subprocess_couplings = filter_subprocess_couplings(results)
     cycles = detect_cycles(import_edges)
 
-    # JSON output
     if args.json:
         output = {
             "import_edges": {k: sorted(v) for k, v in import_edges.items()},
@@ -247,7 +239,6 @@ def main() -> int:
         print(json.dumps(output, ensure_ascii=False, indent=2))
         return 0
 
-    # Default: show everything unless filtered
     show_imports, show_subprocess = _show_flags(args)
 
     if args.cycles:
@@ -255,7 +246,6 @@ def main() -> int:
         return 0
 
     if args.graph:
-        # Output mermaid format
         _print_mermaid(import_edges)
         return 0
 
@@ -267,7 +257,6 @@ def main() -> int:
 
     print_summary(results)
 
-    # Exit with error if cycles found and --check-imports specified
     if args.check_imports and cycles:
         return 1
 

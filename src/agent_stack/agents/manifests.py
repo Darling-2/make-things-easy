@@ -39,9 +39,6 @@ from agent_stack.runtime.paths import stack_root as _paths_stack_root
 
 MANIFEST_SCHEMA = "cli_agent_manifest_v1"
 
-# 内置清单：名字 → manifest。capabilities 是声明值（provenance 标注
-# 来源），不是探测结果；路由只用它做粗筛，探测结果在 registry 里
-# 以 probe 字段单独记录，两者不混。
 BUILTIN: dict[str, dict] = {
     "claude": {
         "commands": ["claude"],
@@ -117,11 +114,6 @@ BUILTIN: dict[str, dict] = {
         "family": "kimi", "resume": False,
         "acp_command": "kimi", "acp_args": ["acp"],
     },
-    # MiniMax Code 的官方终端 CLI（npm 包 @minimax-ai/code，二进制 mcode）。
-    # 无头形态是 `mcode exec --output-format json -- <prompt>`：stdout 是单条
-    # ExecResult JSON（output/sessionId/usage/model），由 session 层按
-    # `json_output` 拆出正文与会话 id（真机验证 2026-12-27 macOS + 桌面端同账号）。
-    # 模板不带 --model：显式 model 是厂商/模型名，传错会被 CLI 拒绝；用其默认。
     "minimax": {
         "commands": ["mcode"],
         "argv_template": ["mcode", "exec", "--output-format", "json",
@@ -139,11 +131,6 @@ BUILTIN: dict[str, dict] = {
             "model_provider": "model.providerId",
         },
     },
-    # WorkBuddy / CodeBuddy 官方 CLI（二进制 codebuddy）。无头形态
-    # `codebuddy -p <prompt> --output-format json -y` 在 stdout 输出 JSON
-    # 数组，末尾的 `type=result` 对象带 result/session_id/usage，模型名在
-    # assistant 消息的 providerData.model；`-y` 是无人值守执行工具所需
-    # （真机验证 2026-12-27 macOS，2.192.0，官方账号）。
     "codebuddy": {
         "commands": ["codebuddy"],
         "argv_template": ["codebuddy", "-p", "{prompt}",
@@ -152,8 +139,6 @@ BUILTIN: dict[str, dict] = {
                            "argv": ["--resume", "{resume}"]}],
         "capabilities": ["code", "write", "search", "tools"],
         "family": "codebuddy", "resume": True,
-        # 标准 hook 的每轮注入开关：session.py 用这个 flag 传 inline JSON
-        # （--settings 合并用户设置，实测 -p 模式会触发 SessionStart 等事件）。
         "hook_settings_flag": "--settings",
         "json_output": {
             "text": "result",
@@ -163,11 +148,6 @@ BUILTIN: dict[str, dict] = {
             "model_name": "providerData.model",
         },
     },
-    # GitHub Copilot 官方 CLI（二进制 copilot）。`--output-format json` 是
-    # JSONL 事件流（不是单条 JSON）：正文在最后一个 assistant.message 的
-    # data.content（assistant.reasoning 也带 data.content，故按事件类型过滤），
-    # sessionId 在 result 事件顶层，模型名在 data.model；`--allow-all` 让
-    # 无人值守会话可读写/访问 URL（真机验证 2026-12-27 macOS，1.0.129，官方登录）。
     "copilot": {
         "commands": ["copilot"],
         "argv_template": ["copilot", "-p", "{prompt}",
@@ -185,10 +165,6 @@ BUILTIN: dict[str, dict] = {
             "model_name": "data.model",
         },
     },
-    # 豆包官方 CLI（二进制 doubao）。`-p <prompt> --output-format json`
-    # 只输出单条 result JSON：正文在 result.content，会话 id 在 session_id；
-    # 无 token/模型字段不猜。`--permission-mode always_allow` 对应无人值守
-    # 执行；`--resume` 必须放在 -p 前（真机验证 2026-12-27 macOS，2.42.1）。
     "doubao": {
         "commands": ["doubao"],
         "argv_template": ["doubao",
@@ -203,8 +179,6 @@ BUILTIN: dict[str, dict] = {
             "session_id": "session_id",
         },
     },
-    # Antigravity CLI（agy）：ACP 入口 `agy acp`（Alma 预设表同口径）；
-    # 无头 argv 模板未真机验证，只登记 ACP 形状与身份。
     "agy": {
         "commands": ["agy"],
         "argv_template": ["agy", "-p", "{prompt}"],
@@ -212,9 +186,6 @@ BUILTIN: dict[str, dict] = {
         "family": "gemini", "resume": True,
         "acp_command": "agy", "acp_args": ["acp"],
     },
-    # hermes 是原生路径（模型层/租约/profile 语义齐全），manifest 只
-    # 登记身份与能力，不给 argv_template：会话层见 native=True 走
-    # 原有 Hermes 形状，行为逐字节不变。
     "hermes": {
         "commands": ["hermes"],
         "argv_template": [],
@@ -307,8 +278,6 @@ def manifest_for(name: str, opts: dict | None = None,
     if declared:
         merged.update(declared)
         source = "configured" if source != "user-manifest" else source
-        # 只覆盖 command 没覆盖模板时，模板头同步换成新命令——
-        # 否则可用性查的是新二进制、实际启动的还是旧名字。
         if opts.get("command") and "argv_template" not in opts:
             tmpl = list(merged.get("argv_template") or [])
             if tmpl and isinstance(tmpl[0], str):

@@ -120,8 +120,6 @@ from agent_stack.flow.autonomy_seed import (  # noqa: F401  再导出兼容旧�
 DEFAULTS = {
     "enabled": True,
     "interval_s": 3600,
-    # 双角色各自节奏与配额：探索者高强度上网（默认每小时一轮外部研究），
-    # 管理者向内体检更稀疏（6 小时）；每日配额分开，互不挤占。
     "explorer_every_s": 3600,
     "manager_every_s": 21600,
     "explorer_max_per_day": 12,
@@ -130,7 +128,6 @@ DEFAULTS = {
     "max_per_day": 12,
     "idle_grace_s": 600,
     "discovery_rounds": 2,
-    # 高自主：failed 自动复盘重试（超限才转人工）+ 教训提炼开关
     "auto_retry": True,
     "auto_retry_max": 1,
     "auto_retry_cooldown_s": 1800,
@@ -138,13 +135,10 @@ DEFAULTS = {
 }
 
 
-# 仓库根唯一推导在 runtime.paths（旧版这里复制了一份，源码树标记用
-# src/ 而 paths 用 config/frozen.json，两份判据迟早分叉）。
 _stack = stack_root
 
 
 def _research_cwd() -> Path:
-    # 探索会话可能写调研文件；cwd 必须是运行态目录，不能污染主仓。
     work = life_dir() / "research" / "workspace"
     work.mkdir(parents=True, exist_ok=True)
     return work
@@ -199,7 +193,6 @@ def _lock():
         fh.close()
 
 
-# ── 状态 ────────────────────────────────────────────────────
 
 
 def _retire(tried, name: str) -> list:
@@ -214,7 +207,6 @@ def _retire(tried, name: str) -> list:
 
 
 
-# ── 进化账本接线（提案全生命周期，flow/evolution.py）─────────
 
 
 
@@ -234,8 +226,6 @@ def status() -> dict:
         "next_earliest": _next_earliest(st, cfg),
         "pending_proposals": [p for p in (st.get("proposals") or [])
                               if not p.get("used_at")],
-        # 产出账：立项 → 走完流程 → 真交付的条数（按 origin 与种子来源分列）。
-        # 没有它，"自主跑了 79 次落地 17 次"只能靠对流水猜。
         "auto_retry": {"enabled": bool(cfg.get("auto_retry")),
                        "max": int(cfg.get("auto_retry_max") or 1),
                        "cooldown_s": int(cfg.get("auto_retry_cooldown_s") or 1800)},
@@ -246,9 +236,7 @@ def status() -> dict:
                                         / max(1, int(st.get("landed_total") or 0)), 1)
                                   if int(st.get("landed_total") or 0) else None),
                    "last": st.get("landed_last") or {}},
-        # 知识库健康：条目数 + 命中分布（长期零命中的是 lesson/清理候选）
         "knowledge": _knowledge_health(st),
-        # 进化账本一页：状态计数/待选评分/来源主题战绩/最近结局
         "evolution": _evolution().summary(),
     }
 
@@ -265,7 +253,6 @@ def _next_earliest(st: dict, cfg: dict) -> str:
     return datetime.fromtimestamp(t).strftime("%Y-%m-%d %H:%M:%S")
 
 
-# ── 知识库：探索者不该每次都从零开始 ────────────────────────
 def _idle(store: TopicStore, cfg: dict) -> tuple[bool, str]:
     """主线是不是闲到可以自主探索。返回 `(能不能, 为什么不能)`。"""
     from agent_stack.store.topic import parse_ts
@@ -280,8 +267,6 @@ def _idle(store: TopicStore, cfg: dict) -> tuple[bool, str]:
         if t.phase in (TopicPhase.LEGACY.value, TopicPhase.CLOSED.value,
                        TopicPhase.FAILED.value):
             continue
-        # 自主自己建的 topic 不算"主线在忙"：否则第一轮探索立项之后，
-        # 系统会永远因为"有一个 P3 在跑"而不再探索——自主把自己锁死。
         if t.priority > 2:
             continue
         if t.phase in busy_phases:
@@ -406,7 +391,6 @@ def _all_attempt_rows(store: TopicStore) -> list[dict]:
     return rows
 
 
-# ── 两类轮次 ────────────────────────────────────────────────
 def _manager_poll_governance(store: TopicStore, log) -> list:
     """先消费树外治理待审请求；轮询失败只记日志，不阻断常规体检。"""
     governed: list = []
@@ -487,14 +471,11 @@ def manager_tick(store: TopicStore, *, log=None) -> dict:
     from agent_stack.agents.manager import Manager, to_findings
 
     log = log or (lambda m: None)
-    # 先消费树外治理待审请求（升级/僵局/打回触顶），再跑常规流程体检。
     governed = _manager_poll_governance(store, log)
     log("  · 管理者体检…")
     rep = Manager().review_flow(material=digest(store), cwd=_stack(),
                                 store=store, log=log)
     findings = to_findings(rep, author="manager")
-    # 向内自省（确定性指标提议）：与模型体检互补——模型看摘要，
-    # 指标规则看账本数字；两路提议同标 origin_kind=internal 入同一队列。
     from agent_stack.flow import autonomy_roles as AR
     metrics = AR.collect_internal_metrics(store, stack_root=_stack())
     st = load_state()
@@ -507,7 +488,6 @@ def manager_tick(store: TopicStore, *, log=None) -> dict:
     raw_by_problem = _manager_raw_index(rep)
     raw = _manager_normalize_findings(findings, raw_by_problem, AR)
     added = _enqueue_proposals(st, raw + internal)
-    # 校准全局调阈 + 调后评估（变差自动回滚，见 flow/calibration.py）
     calibration = _manager_calibrate(store, log)
     st["last_manager_at"] = now()
     _save(st)
@@ -547,8 +527,6 @@ def explorer_tick(store: TopicStore, *, fetcher=None, analyzer=None,
     if analyzer is None and os.environ.get(
             "AGENT_STACK_EXPLORER_ANALYZER", "").strip().lower() \
             != "deterministic":
-        # 默认深度对比走执行壳模型会话（有界：每任务一次、600s 封顶）；
-        # 模型不可用自动降级确定性评估并标注。显式 env 可关回纯确定性。
         analyzer = AR.make_model_analyzer(log=log)
     EV = _evolution()
     memory = EV.research_memory()
@@ -692,13 +670,8 @@ def _recent_evaluation_feedback(*, limit: int = 3) -> str:
 
 def _discover_personal(store: TopicStore, DISC,
                        log) -> dict | None:
-    # 个人上下文探索（2026-11-14 用户口径）：≥20h 一次；种子来自主人的
-    # 身份/项目/个人信息；提案与系统自身无关时**不自主立项**，落
-    # needs-human 请示。账读 autonomy.jsonl，不新增 state 键。
     if not _personal_due():
         return None
-    # 个人探索不限频是用户口径，但不能饿死提案队列：有合格
-    # 待选提案时本轮先消费队列，personal 下轮再跑。
     try:
         backlog = int((_evolution().summary().get("diagnostics")
                        or {}).get("eligible_pending") or 0)
@@ -756,13 +729,8 @@ def _record_proposal_outcome(r, pid: str, ok: bool, topic: str,
                              store=None) -> None:
     if not pid:
         return
-    # 进化账本：discovery 审查结论落账（通过→selected，
-    # 否决→evaluation_failed 冷却）。此前只有 state.used_at
-    # 半程账且会被截尾挤掉，结局更无人回写（见 evolution.py）。
     EV = _evolution()
     if ok and topic:
-        # 立项即钉实验契约：基线以此刻内部指标实测为准，
-        # 落地后观察窗满由 verify_landed 对照判定兑现。
         experiment = None
         try:
             from agent_stack.flow import autonomy_roles as _AR
@@ -777,16 +745,11 @@ def _record_proposal_outcome(r, pid: str, ok: bool, topic: str,
             experiment = None
         EV.mark_selected(pid, topic, experiment=experiment)
         return
-    # 否决理由全文回流：r.note 常为空/一句话，检查者结构化
-    # 反馈在 loop.verdict 里——只记 note 等于把理由丢掉，
-    # 下一轮 seed_feedback 无从喂回。
     EV.mark_evaluation_failed(
         pid, note=(_proposal_feedback(r) or str(r.note or ""))[:1000])
 
 
 def _mark_lineage_selected(pid: str, topic: str, source: str, log) -> None:
-    # 血统账（lineage.jsonl）兼容保留；结局由 tick 对账回写
-    # （reconcile_evolution），不再等不存在的关闭路径通知。
     from agent_stack.flow import proposal_lineage as _PL
     try:
         _PL.mark_selected(pid, topic, source, log=log)
@@ -799,7 +762,6 @@ def discover_tick(store: TopicStore, *, log=None) -> dict:
     from agent_stack.flow import discovery as DISC
 
     log = log or (lambda m: None)
-    # 先消费已批复的个人提案（主人点「已处理」+note 的行），再谈新探索。
     try:
         _consume_personal_proposals(store, log=log)
     except Exception as exc:  # noqa: BLE001  # noqa: swallow（消费失败不挡本轮探索）
@@ -811,10 +773,6 @@ def discover_tick(store: TopicStore, *, log=None) -> dict:
     seed, source, pid, tried_topic = _pick_seed(store, st)
     cfg = _limits()
     log(f"  · 探索（来源={source}）：{seed.splitlines()[0][:90]}")
-    # 立项的 origin 跟着种子来源走：管理者提议（已由它带着证据初审过）
-    # 立项为 manager（P2），排在自主自找的（autonomous，P3）前面。
-    # 原来一律 autonomous——Origin.MANAGER 在整条链路上没有任何生产者，
-    # "管理者提议"和"随手轮换的方向"同优先级，提议的价值体现不出来。
     origin = (Origin.MANAGER.value if source == "manager"
               else Origin.AUTONOMOUS.value)
     r = DISC.run(seed=seed, context=knowledge_context(seed), store=store,
@@ -825,12 +783,7 @@ def discover_tick(store: TopicStore, *, log=None) -> dict:
     topic = r.topic.name if r.topic else ""
     ok = bool(r.ok and r.topic)
     if ok and topic:
-        # 立项时把"这条 topic 来自哪个种子来源"记进 state：
-        # 交付时 note_integrated 靠它做来源归因（哪条线真的在产出）。
         st = _remember_topic_source(topic, source)
-    # INFRA/STOPPED 不是提案被否：上游 429/重启把好提案写成
-    # evaluation_failed + 30 天冷却，等于一次故障钉死一个月
-    # 还污染战绩。提案保持 proposed，下轮重试；只记流水。
     outcome = str(getattr(getattr(r, "loop", None), "outcome", "") or "")
     if pid and not ok and outcome in ("infra", "stopped"):
         log(f"  · 探索未判（{outcome}）：提案 {pid} 保持待选，下轮重试")
@@ -842,8 +795,6 @@ def discover_tick(store: TopicStore, *, log=None) -> dict:
     if pid and ok and topic:
         _mark_lineage_selected(pid, topic, source, log)
     if tried_topic:
-        # **无论这次探索成没成都要退休它**：这条失败已经被拿来查过一次根因。
-        # 只在成功时记等于"没查明白就可以永远重查"，而那正是打转的成因。
         st["failure_seed"] = _retire(st.get("failure_seed"), tried_topic)
     st["seed_cursor"] = int(st.get("seed_cursor") or 0) + 1
     _save(st)
@@ -878,9 +829,6 @@ def retrial_tick(store: TopicStore, *, log=None) -> dict:
     max_retries = int(cfg["auto_retry_max"])
     cooldown = int(cfg["auto_retry_cooldown_s"])
     now_ts = time.time()
-    # 候选排序要**确定**：优先级高的失败先收拾（P0 的失败最疼），同档里
-    # 最新的先（它的上下文最热、重试成功率最高）。不排序的话 picked 谁
-    # 全看账本行的字典序——实测测试里先被捞走的是名字字典序最大的旧账。
     candidates = [t for t in store.list(phase=TopicPhase.FAILED.value)]
     candidates.sort(key=lambda t: (t.updated_at or "", t.name), reverse=True)
     candidates.sort(key=lambda t: t.priority)
@@ -890,10 +838,6 @@ def retrial_tick(store: TopicStore, *, log=None) -> dict:
         if str(t.closed_reason or "").startswith("人工终止"):
             continue
         infra_fail, infra_run = _infra_failure(store, t)
-        # 产品重试额度与 infra 重试额度是两本账：infra 失败不烧产品额度，
-        # 但 infra 自己也有上限（INFRA_RETRY_MAX）。到了上限必须停，
-        # 不能因为 auto_retries 还低就无限重试——上游一直 502 时那正是
-        # "永远不收敛"的来源。非 infra 失败仍按产品额度判。
         exhausted = (infra_run >= INFRA_RETRY_MAX if infra_fail
                      else int(t.auto_retries or 0) >= max_retries)
         if exhausted:
@@ -945,10 +889,6 @@ def reconcile_evolution(store: TopicStore, *, log=None) -> dict:
             origin = (Origin.MANAGER.value if src == "manager"
                       else Origin.AUTONOMOUS.value)
             note_integrated(store, row["topic"], origin=origin)
-    # 兑现验证清扫：landed 观察窗满 → 对照当前指标判
-    # confirmed/regressed/inconclusive。regressed 不只记账：
-    # 自动生成回滚/修复提案入队（带验证证据），经同一条
-    # discovery 检查链立项——自进化搞坏了自己，自己收拾。
     verified = {"judged": [], "regressed": [], "count": 0}
     try:
         if EV.verification_due():
@@ -992,7 +932,6 @@ def reconcile_evolution(store: TopicStore, *, log=None) -> dict:
     return {**out, "expired": expired, "verified": verified["judged"]}
 
 
-# ── 主入口 ──────────────────────────────────────────────────
 def _tick_retrial(store: TopicStore, log) -> dict | None:
     try:
         rt = retrial_tick(store, log=log)
@@ -1138,7 +1077,6 @@ def _tick_run_kind(kind: str, store: TopicStore, log) -> dict:
     try:
         return runner(store, log=log)
     except Exception as exc:  # noqa: BLE001
-        # 自主线自己坏了不该把进程带死：记一行、下一轮再来。
         out = {"kind": kind, "error": f"{type(exc).__name__}: {exc}"}
         log(f"  ! 自主轮次失败：{out['error']}")
         return out
@@ -1160,7 +1098,6 @@ def _tick_record_result(store: TopicStore, kind: str, out: dict) -> None:
 
 
 def _tick_emit_events(kind: str, out: dict) -> None:
-    # 结构化 tick 结果（obslog）：提议数/topic 是聚合面，提议原文不进日志。
     _proposals = out.get("proposals")
     OBS.log_event(OBS.get_logger(__name__), "autonomy.tick",
                   level=OBS.WARNING if out.get("error") else OBS.INFO,
@@ -1191,15 +1128,10 @@ def tick(*, store: TopicStore | None = None, force: bool = False,
     with _lock() as got:
         if not got:
             return {"skipped": "另一个自主进程在跑"}
-        # 急停检查（V5 审计发现：halt 不停 autonomy，HALTED 对它无效）。
-        # 跟 flow.py 的 SHUTDOWN.install_check 同一形状，但这里用轮询而非
-        # inotify——autonomy 是 60s 节奏的循环，不是秒级响应的进程。
         from agent_stack.ops import engine as _ENG
         if _ENG.halted().exists():
             return {"skipped": "HALTED（急停中）"}
         st = load_state()
-        # 进化对账先于一切节流判断：结局回写是账务不是探索，
-        # 关掉探索也不该让已立项提案的结局烂在账上。
         try:
             reconcile_evolution(store, log=log)
         except Exception as exc:  # noqa: BLE001  # noqa: swallow（对账失败下一轮再来，不挡自主线）
@@ -1212,21 +1144,12 @@ def tick(*, store: TopicStore | None = None, force: bool = False,
         if not cfg["enabled"] and not force:
             return {"skipped": "自主探索已关闭（面板 autonomy.enabled）"}
 
-        # 失败自动重试先于探索/体检：这是"收拾自己搞砸的事"，不该排在
-        # 新方向后面，也不该被 interval_s 节律绑住（它自己有 per-topic
-        # 冷却）。没东西可重试时静默继续走原流程。
         rt = _tick_retrial(store, log)
         if rt is not None:
             return rt
-        # 树外治理待审请求轮询：不依赖 2h 巡检节律，每轮自主先消费。
         governed = _tick_governance(store, log)
         if governed is not None:
             return governed
-        # 磁盘低水位旗（supervisor 写 ~/life/DISK-LOW）：暂停开新活
-        # （战略提案/探索者/管理者/discover 立项），在飞的收拾工作
-        # （自动重试、治理轮询，上面已跑）不受影响；旗撤下自动续。
-        # 真闸在 intake 磁盘水位，这里是自治侧的显式信号消费——
-        # 不读旗的话自治会每轮空转尝试立项再被 intake 拒。
         low = _tick_disk_low(force, log)
         if low is not None:
             return low
@@ -1238,9 +1161,6 @@ def tick(*, store: TopicStore | None = None, force: bool = False,
         if not ok and not force:
             return {"skipped": why}
 
-        # 战略提案：空闲时先问"下一步最值得做的大事是什么"。它有自己的
-        # 每日节律；不到期就跳过，不占用探索/体检的轮次。提案只进待批准
-        # 队列，不自动开工。
         sp = _tick_strategy(store, log)
         if sp is not None:
             return sp
@@ -1248,9 +1168,6 @@ def tick(*, store: TopicStore | None = None, force: bool = False,
         if skip is not None:
             return skip
 
-        # 双角色各自节奏与每日配额 + backlog 感知（见
-        # _tick_pick_kind：有合格提案待消费时先立项再生产，
-        # 否则默认节律下 discover 结构性饿死）。
         try:
             backlog = int((_evolution().summary().get("diagnostics")
                            or {}).get("eligible_pending") or 0)
@@ -1276,8 +1193,6 @@ def main_loop(*, interval: int = 60, log=None) -> int:
             from agent_stack.runtime import shutdown as SHUTDOWN
             SHUTDOWN.request(f"autonomy 收到信号 {signum}")
         except Exception as exc:  # noqa: BLE001
-            # 全局停止旗写失败不能静默：本地 `stop` 只让这个循环收工，
-            # 别的进程（会话、桥、网关）没人通知就会继续 fork 下去。
             log(f"  ! 全局停止旗没写上：{type(exc).__name__}: {exc}")
 
     signal.signal(signal.SIGTERM, _term)

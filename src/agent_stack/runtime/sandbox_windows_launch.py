@@ -72,9 +72,7 @@ from .sandbox_winapi import (
     rewrite_argv_for_mappings,
 )
 
-# ---------------------------------------------------------------------------
 # ctypes 类型
-# ---------------------------------------------------------------------------
 
 from .sandbox_windows_ctypes import (  # noqa: F401  再导出保面（同模块/测试按原名引用）
     DWORD,
@@ -99,9 +97,7 @@ from .sandbox_windows_ctypes import (  # noqa: F401  再导出保面（同模块
 )
 
 
-# ---------------------------------------------------------------------------
 # Win32 API 绑定（仅 Windows 启动器实际运行时加载）
-# ---------------------------------------------------------------------------
 
 _API_CACHE: dict[str, ctypes.WinDLL] = {}
 
@@ -252,9 +248,7 @@ def _raise_win32(error: int, what: str) -> None:
     raise RuntimeError(f"{what} 失败（Win32 {error}）：{message}")
 
 
-# ---------------------------------------------------------------------------
 # Profile / SID
-# ---------------------------------------------------------------------------
 
 def create_profile(profile_name: str) -> c_void_p:
     userenv, _, _ = _api()
@@ -293,9 +287,7 @@ def delete_profile(profile_name: str, *, strict: bool = False) -> None:
         print(f"[agent-stack-windows] 警告：{message}", file=sys.stderr)
 
 
-# ---------------------------------------------------------------------------
 # ACL
-# ---------------------------------------------------------------------------
 
 def _get_dacl(path: str):
     _, advapi32, kernel32 = _api()
@@ -837,9 +829,7 @@ def revoke_sid_aces(
         )
 
 
-# ---------------------------------------------------------------------------
 # 临时副本 / tmpfs 映射
-# ---------------------------------------------------------------------------
 
 def _safe_name(path: str) -> str:
     name = Path(path).name or "root"
@@ -995,9 +985,7 @@ def prepare_runtime_paths(spec: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-# ---------------------------------------------------------------------------
 # Job / 进程
-# ---------------------------------------------------------------------------
 
 def create_job(spec: dict[str, Any]) -> c_void_p:
     kernel32 = _api()[2]
@@ -1258,9 +1246,7 @@ def spawn_child(
                 _api()[1].FreeSid(capability_sid)
 
 
-# ---------------------------------------------------------------------------
 # 生命周期
-# ---------------------------------------------------------------------------
 
 def _merge_grant_denies(spec: dict[str, Any], prepared: dict,
                         original_paths: list) -> tuple[list, list]:

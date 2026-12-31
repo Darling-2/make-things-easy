@@ -376,9 +376,8 @@ def discover(*, probe: bool = False, limit: int = 0, timeout: int = 20,
     """
     known = {(_text(e.get("model")), _provider_of(e))
              for e in policy.entries()}
-    # 2026-11-02 起单一出口：只有出口的目录能收编新模型。其他来源的
-    # `/v1/models` 现在也返回出口目录（Gateway.models 已统一），再循环一遍
-    # 只会把同一批模型按 nvidia/g4f/nous 的标签重复登记。
+    # 单一出口：只有出口的目录能收编新模型。其他来源的`/v1/models` 现在也返回出口目录（Gateway.models 已统一），
+    # 再循环一遍只会把同一批模型按 nvidia/g4f/nous 的标签重复登记。
     eg = providers.egress_name()
     per: dict[str, int] = {}
     cand: list[tuple[str, str]] = []
@@ -760,7 +759,6 @@ def usage_report(window_s: float | None = None) -> dict:
             "by_agent": usage.by_agent(window_s)}
 
 
-# ── CLI ──────────────────────────────────────────────────────
 def _main(argv: list[str] | None = None) -> int:
     import argparse
     import json

@@ -7,41 +7,19 @@ import re
 
 
 
-# ── 恒真验证检测 ────────────────────────────────────────────
-# 一条"永远返回 0"的验证命令长什么样。
-# 末尾用 `||` 兜住 = 失败也走兜底分支 = 退出码恒 0 = 它证明不了任何事。
 _TOOTHLESS_TAIL = re.compile(r"\|\|\s*(true|:|exit\s+0|echo\b.*)\s*$", re.S)
-# `&& true` / `; true` 同样是恒真：前半段失败时，后半段根本不会跑，
-# 但**整条命令的退出码仍然由 true 决定**（这里只看"整体能不能失败"）。
 _TRIVIAL_TAIL = re.compile(r"(?:\|\||&&|;)\s*(true|:|exit\s+0)\s*$", re.S)
 
-# `bash -c '…'` / `sh -c '…'` 的包装。
-#
-# 原来只拦裸的 `true` / `exit 0`，于是
-#     bash -c 'exit 0'
-#     sh -c 'test -f x && true'
-# 这两类一路通过——它们的"唯一动作"就是返回 0，和裸 true 没有区别。
-# **不能误杀 `bash -c 'pytest tests/'`**：包装体里只要有一个真动作，
-# 退出码就由那个动作决定，必须放行。
 _SHELL_WRAP = re.compile(
     r"^(?:\S*/)?(?:bash|dash|zsh|sh)\s+-[A-Za-z]*c\s+(.+)$", re.S)
 _TRIVIAL_ACTIONS = {"true", ":", "exit", "exit 0", "exit 0;",
                     "/bin/true", "/usr/bin/true"}
 
-# `python3 -c "…print(…)"` 这种：python 进程退出码只取决于有没有抛异常，
-# `print` 永远是 0。所以它**无论查什么结论都是"通过"**。
 _PY_INLINE = re.compile(r"""python3?\s+-c\s+("|')""", re.S)
-# unittest 的 assertEqual/assertRaises 等断言方法同样会抛 AssertionError，
-# 也能让退出码非零；不能因为它们不是 bare `assert` 就判成永远返回 0。
 _PY_CAN_FAIL = re.compile(
     r"\b(sys\.exit|raise\b|assert\b|exit\(|SystemExit)"
     r"|\.assert[A-Z]\w*\s*\(|\bself\.fail\s*\(")
 
-# ── 占位符检测 ──────────────────────────────────────────────
-# `toothless_verify` 只回答"这条命令能不能失败"。一条能失败但指向
-# `github.com/example/repo` 的命令，仍然证明不了真实世界交付：
-# 它只会稳定地失败（把任务卡死），或者被换成 `grep` 本地占位文件后通过。
-# 这两种都不是交付。这里把"明显是占位/示例"的命令单独拦出来。
 _BRACE_PLACEHOLDER = re.compile(r"\{[A-Za-z_][A-Za-z0-9_]*\}")
 _TODO_PLACEHOLDER = re.compile(r"\b(?:TODO|FIXME|PLACEHOLDER)\b(?!\.\w)", re.I)
 _PLACEHOLDER_PATTERNS = (
@@ -51,25 +29,15 @@ _PLACEHOLDER_PATTERNS = (
      "指向 github.com/user|example|your-name 示例仓库"),
     (_TODO_PLACEHOLDER, "含 TODO/FIXME/PLACEHOLDER"),
 )
-# 整条命令就是一段 Python 代码（`python -c '…'` / `python - <<EOF`）：花括号
-# 是语言语法（dict 字面量、f-string 插值 `f"{name}"`），不是"未替换的占位符"。
-# 真机实测（2026-12-27 e2e-smoke4）：planner 写 `python3 -c 'assert f"{name}" ...'`
-# 被 `{name}` 规则误杀，白烧一轮 C1 重规划。
 _PYTHON_CMD_RX = re.compile(r"^\s*(?:env\s+)?(?:\S*/)?python[\d.]*\b")
 _BARE_CHAT_HOME = re.compile(
     r"https?://(?:www\.)?(?:discord\.com|slack\.com)/?(?:[\"'\s]|$)", re.I)
-#: 明显是"对外发送"的动作。只认发送类动词，避免把"收集联系记录/整理媒体名单"
-#: 这类纯调研误判成外部联系。
 _OUTREACH_HINT = re.compile(
     r"发送邮件|发邮件|发私信|私信联系|邮件联系|联系媒体|联系博主|"
     r"投稿|投递|约采访|采访邀请|发出邀请|发送消息", re.I)
 
-#: 对外联系任务的证据文件。提示词、确定性闸、测试都从这里取路径，
-#: 避免提示词写 outreach/evidence.jsonl、校验却认另一个文件名。
 OUTREACH_EVIDENCE_REL = "outreach/evidence.jsonl"
 
-#: external_contact 必需字段。kind 只用于生成提示词；校验保持历史兼容
-#: （非空字符串/列表、整数容忍 bool 等），不借单一事实源悄悄收紧行为。
 OUTREACH_REQUIRED_FIELDS = (
     ("recipients", "list", "收件人名单"),
     ("channel", "text", "渠道"),
@@ -102,8 +70,6 @@ def placeholder_verify(cmd: str) -> str:
     python_code = bool(_PYTHON_CMD_RX.match(s) or _PY_INLINE.search(s))
     for rx, why in _PLACEHOLDER_PATTERNS:
         if python_code and rx in (_BRACE_PLACEHOLDER, _TODO_PLACEHOLDER):
-            # Python 代码里的 {name}/{'a': 1} 是语法；TODO 也可能是被测业务数据
-            # （例如任务本身就是实现 TODO 解析器），不是未填写的占位符。
             continue
         if rx.search(s):
             return why
@@ -265,7 +231,6 @@ def toothless_verify(cmd: str) -> str:
     s = str(cmd or "").strip()
     if not s:
         return "空命令"
-    # 尾分号不改变语义（`exit 0;` 与 `exit 0` 等价）。
     if s.rstrip(";").strip() in ("true", ":", "exit 0", "/bin/true",
                                  "/usr/bin/true"):
         return "恒真命令"

@@ -26,10 +26,6 @@ STACK = Path(os.environ.get("AGENT_STACK_ROOT")
 HERMES = Path(os.environ.get("AGENT_STACK_HOME")
               or Path.home()).expanduser() / ".hermes"
 
-# 规则文件是**可插拔**的：config/soul-*.md，一个文件一条规则。
-# 原来写死一个 `soul-reuse-rule.md`，想加第二条规则就得改代码——
-# 而"改代码才能加规则"正是这个脚本想避免的事。
-# 幂等标记用规则文件里的第一个标题行，正文改了也能认出来。
 RULE_GLOB = "soul-*.md"
 
 

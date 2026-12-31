@@ -34,7 +34,6 @@ from agent_stack.flow.eval_paper_runtime import (
 
 _PREFLIGHT_CONFIG_FILES = ("limits.json", "model-rank.json",
                            "providers.json", "models.json")
-#: Quad 会话角色（flow/roles.py::_RUNNABLE）：后端逐角色验，不只验 executor。
 _PREFLIGHT_ROLES = ("explorer", "planner", "executor", "assembler")
 
 
@@ -157,7 +156,6 @@ def _preflight_basic_checks(arm: str, executor: str, tasks: list,
 
 def _preflight_budget_checks(tasks: list, check, *, budget_tokens,
                              budget_wall_s, budget_tool_calls) -> dict:
-    # CLI 预算参数本身先验：给了就必须是正数（task 覆盖也不能掩盖误填）。
     for label, value, integer in (
             ("budget_tokens", budget_tokens, True),
             ("budget_wall_s", budget_wall_s, False),
@@ -288,8 +286,6 @@ def _preflight_probe_checks(checks: list[dict], check, probes: dict, *,
                   "fake 模式未执行 live 检查（不冒充 live 就绪）")
         return
     if any(not c["ok"] for c in checks):
-        # 确定性检查已判死时不探活烧额度：三项如实标注未执行，
-        # 修完上项重跑 preflight 再验后端/供应/接缝。
         for name in ("agent_backend", "model_supply", "token_usage_seam"):
             check(name, False,
                   "前置确定性检查未通过，未执行（修完上项后重跑 preflight）")

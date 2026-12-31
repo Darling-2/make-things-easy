@@ -101,14 +101,10 @@ KEY_EVENT_PREFIXES = (
     "autonomy.tick", "sandbox.",
 )
 
-# 密钥形状模式的唯一地基（transcripts/audit/mcp_tools/masking 共用，见
-# 模块 docstring）。每条带替换串：保留键名/结构供复盘，只打码值。
-# 键名按「段」判：OPENAI_API_KEY / DASH_TOKEN / AWS_SECRET_ACCESS_KEY /
-# MY_PASSWORD 这类 env 名形的敏感段在中间或结尾，旧版只认键名恰好以
-# 敏感词开头（\b 在下划线前不成立），env dump 全线漏打码。
-# *_key 结尾默认敏感（GATEWAY_KEY），仅明确的非凭据键名豁免
-# （sort_key/cache_key/public_key…）；monkey/keyboard 这类无分隔符的
-# 普通词不命中（段必须被 [_-] 或键名边界界定）。
+# 密钥形状模式的唯一地基（transcripts/audit/mcp_tools/masking 共用，见模块 docstring）。每条带替换串：
+# 保留键名/结构供复盘，只打码值。*_key 结尾默认敏感（GATEWAY_KEY），
+# 仅明确的非凭据键名豁免（sort_key/cache_key/public_key…）；monkey/keyboard
+# 这类无分隔符的普通词不命中（段必须被 [_-] 或键名边界界定）。
 _BENIGN_KEY_PREFIX = (
     r"sort|cache|primary|foreign|public|partition|shard|row|column|"
     r"index|unique|composite|natural|surrogate|routing|lookup|dict|map|"
@@ -171,9 +167,8 @@ _SECRET_PATTERNS: list[tuple[re.Pattern, str]] = [
         r"(?i)(?<![A-Za-z0-9_-])((?:" + _SECRET_KEY + r")\s*[:=]\s*)"
         r"[^\s\"',;}\]&]+"),
      r"\1[REDACTED]"),
-    # home 路径用户名（结构保留）：C:\Users\<名>\…、/home/<名>/…、
-    # /Users/<名>/…、UNC \\host\Users\<名>\…。用户名进转录/账本/交付
-    # 即个人信息，且 doctor diff 旧版漏 Windows 形。
+    # home 路径用户名（结构保留）：C:\Users\<名>\…、/home/<名>/…、/Users/<名>/…、UNC
+    # \\host\Users\<名>\…。
     (re.compile(r"(?i)([A-Za-z]:\\Users\\)[^\\/\s\"']+"), r"\1[REDACTED]"),
     (re.compile(r"(\\\\[^\\\s\"']+\\Users\\)[^\\/\s\"']+"),
      r"\1[REDACTED]"),

@@ -61,7 +61,6 @@ def write_sets_overlap(left, right) -> bool:
     return any(paths_overlap(x, y) for x in a for y in b)
 
 
-#: 判据/测试类路径：被同一任务改动时，verify 通过的证明力下降。
 _TEST_JUDGMENT_RX = re.compile(
     r"(^|/)(tests?|__tests__|specs?)/"
     r"|(^|/)(conftest\.py|pytest\.ini|tox\.ini|jest\.config\.[^/]+|"

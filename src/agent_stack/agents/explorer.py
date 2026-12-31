@@ -84,7 +84,6 @@ def parse_finding(raw: str, *, author: str = "explorer") -> Finding | None:
         v = obj.get(k)
         return [str(x).strip() for x in v if str(x).strip()] if isinstance(v, list) else []
 
-    #: 顺带提议：只留结构完整的 dict，最多 2 条（schema 的承诺，这里兜底）。
     extras = []
     for p in (obj.get("extra_proposals") or [])[:2]:
         if not isinstance(p, dict):
@@ -115,7 +114,6 @@ def parse_finding(raw: str, *, author: str = "explorer") -> Finding | None:
 class Explorer(Agent):
     role = "explorer"
 
-    # ── 工作流里的调研 ──────────────────────────────────────
     def prompt_body(self, task: AgentTask) -> str:
         parts = [
             EXPLORER_SYS,
@@ -132,7 +130,6 @@ class Explorer(Agent):
         parts.append(common_rules(task.write_set, task.verify_commands))
         return "\n\n".join(parts)
 
-    # ── 立项前的发现 ────────────────────────────────────────
     @staticmethod
     def _resolve_explore_timeout(timeout):
         if timeout is None:
@@ -149,8 +146,6 @@ class Explorer(Agent):
         return "\n\n".join(x for x in [
             EXPLORER_SYS,
             f"# 探索方向\n{seed}",
-            # 会话有硬超时，模型不知道就会一直查。实测 2026-11-04 17:30：
-            # 420 秒被 SIGTERM，输出 19 字——连"我查到了什么"都没留下。
             (f"# 时间预算\n你有约 {int(timeout)} 秒。到点前必须输出 JSON："
              "宁可只查两个来源、给一个证据稍弱的结论，也不要拖到被中断。"
              if timeout and timeout > 0 else ""),
@@ -164,12 +159,6 @@ class Explorer(Agent):
 
     @staticmethod
     def _wrap_up_finding(session, res, work, store, timeout, log):
-        # 2026-11-13 自主停摆修复：实测四种失败里三种是「调研做了、
-        # 收尾没按 schema」——散文结论（11-12 18:30 一次真实的提议核伪：
-        # "提议不成立，该行为 v6.2 已移除"，因格式不对被整轮丢弃）、
-        # 中途叙述（13:57）、超时截断。自主立项自 11-08 起停摆，主因在此。
-        # 补救：材料足够时做**一次**收尾会话，把已有调研整理成 Finding
-        # JSON；仍失败才放弃。限一次防打转。
         raw = str(res.out or "")
         if len(raw) < 200:
             return None, res
@@ -221,7 +210,6 @@ class Explorer(Agent):
         res = S.run("explorer", body, work, session=None, store=store,
                     timeout=timeout, log_fn=log)
         if res.stopped or res.deferred:
-            # 停止/暂缓都不是"探索没产出"，本轮没有可用发现，也不记产物失败。
             log(f"  ⇢ {res.error or '会话被打断'}：探索不产出发现")
             return None
         f = parse_finding(res.out, author="explorer")
@@ -231,9 +219,6 @@ class Explorer(Agent):
         if f is None:
             log(f"  ! 探索未产出可用发现：{res.out[:160]}")
             return None
-        # 把**实际用了哪个模型**签在发现上。`res.model` 是会话回报的，
-        # 不是配置里"想用哪个"——两者在降级/换人时不一样，而立项审查要排除的
-        # 是前者。没有这一签，审查者只能对"生产者未知"降级挑选。
         from dataclasses import replace
         return replace(f, producer_model=res.model or "")
 

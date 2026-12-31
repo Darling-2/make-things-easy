@@ -50,8 +50,6 @@ def _parse_fm(text: str) -> dict:
 
 
 def _scope_of(path: Path) -> str:
-    # 用 Path.parts 而不是字符串里找 "/profiles/"：Windows 的 str(Path) 是
-    # 反斜杠，后者会把 profile 副本全判成 global（漂移永远报不出来）。
     parts = Path(path).parts
     if "profiles" in parts:
         i = parts.index("profiles")
@@ -118,9 +116,6 @@ def _knowledge_mentions() -> set[str]:
                 t = f.read_text(encoding="utf-8", errors="replace").lower()
             except OSError:  # noqa: swallow（单文件读不到就跳过）
                 continue
-            # 只认连字符/下划线连接的显式提及：skill-reuse / ghost-skill。
-            # 不认空格——"skill 的 description" 这种普通 prose 会把
-            # description/name/does 全抓进来（首次实测抓出十来个噪音词）。
             for mm in re.finditer(r"skill[-_]([a-z0-9][a-z0-9_-]{2,})", t):
                 if t[mm.end():mm.end() + 1] == ":":
                     continue   # "skill-reuse:" 是知识条目的标签前缀，不是提及

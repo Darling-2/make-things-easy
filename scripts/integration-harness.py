@@ -41,7 +41,6 @@ os.environ["AGENT_STACK_TOPICS"] = str(TMP / "topics")
 os.environ["AGENT_STACK_EXTERNAL_SUBMIT"] = "1"
 os.environ["AGENT_STACK_A2A_PUSH_LEDGER"] = str(TMP / "a2a-push.jsonl")
 os.environ["AGENT_STACK_A2A_SENT_TASKS"] = str(TMP / "a2a-sent-tasks.json")
-# 离线 harness 的回调 URL 是随机回环端口；生产默认 SSRF 拒绝由单测覆盖。
 os.environ["AGENT_STACK_A2A_ALLOW_PRIVATE_PUSH_URLS"] = "1"
 os.environ["AGENT_STACK_TRIGGER_LEDGER"] = str(TMP / "trigger-ledger.jsonl")
 os.environ["AGENT_STACK_LEDGER_ROTATION"] = "off"

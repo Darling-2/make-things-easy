@@ -159,7 +159,6 @@ def _excerpt(path: Path, limit: int) -> str:
             continue
         if stripped.startswith("```"):
             continue
-        # 文档首行 H1 通常只是标题，省略它把预算留给正文。
         if not lines and stripped.startswith("# ") and not stripped.startswith("## "):
             continue
         if len(stripped) > 220:

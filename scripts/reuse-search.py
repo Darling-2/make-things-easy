@@ -35,12 +35,6 @@ import subprocess
 import sys
 from pathlib import Path
 
-# 自己把仓库的 src/ 放进 sys.path，不依赖"agent_stack 已 editable 安装"。
-#
-# 实测 2026-11-01 23:06：执行者会话里跑 `python3 ~/agent-stack/scripts/reuse-search.py`
-# 直接 ModuleNotFoundError: No module named 'agent_stack'——因为那次用的解释器
-# 没有 editable 安装的 .pth。而本脚本是**写文件前必跑**的那个（reuse-gate hook），
-# 失败一次就白烧一轮模型时间，错误还被 hook 的 `2>/dev/null || true` 吞掉。
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
 
 from agent_stack.ports import exec as PEXEC  # noqa: E402  唯一执行实现
@@ -50,7 +44,6 @@ from agent_stack.runtime.paths import home as _paths_home
 HOME = _paths_home()
 STACK = Path(os.environ.get("AGENT_STACK_ROOT") or Path(__file__).resolve().parent.parent)
 
-# 代码/文档后缀，避免在二进制和日志里瞎搜
 INCLUDES = [
     "*.py", "*.sh", "*.md", "*.yaml", "*.yml", "*.toml",
     "*.json", "*.js", "*.ts", "*.go", "*.rs",
@@ -59,15 +52,10 @@ EXCLUDE_DIRS = [
     ".git", "__pycache__", "node_modules", ".venv", "venv",
     "tests", "test", "website", "dist", "build", ".mypy_cache",
     ".next", "vendor", "third_party", "target", "coverage", "assets", "i18n",
-    # .hub 里是 10 万条 skill 的索引缓存（几十 MB 的 json），
-    # 搜它既慢又会把结果刷满无关条目
     ".hub", "index-cache",
-    # free-llm-stack 里几个第三方克隆（1GB 级），搜它们又慢又没价值：
-    # 那是别人的项目，不是这台机器上自己的实现。
     "OmniRoute", "opencode", "magpie", "dsh-our-free-model", "gpt4free",
 ]
 
-# (标签, 目录列表, 说明) —— 顺序即优先级
 SOURCES: list[tuple[str, list[Path], str]] = [
     ("skills", [HOME / ".hermes" / "skills"], "已装 skill，装上就能用"),
     ("本项目", [STACK], "同仓库里的既有实现"),
@@ -86,18 +74,12 @@ SOURCES: list[tuple[str, list[Path], str]] = [
 
 MAX_LINE = 108
 
-# 搜索本身失败（超时 / grep 报错）和"真的没有命中"是两件事。
-# 原来两者都返回 []，上层统一渲染成"本机没有命中"——而这个脚本存在的
-# 唯一目的就是阻止 agent 重复造轮子。它失败时的表现恰好是"结论：没有
-# 现成的，自己写"，比不装它更糟：错误结论被当成证据。
 _FAILURES: list[str] = []
 
 
 def _grep_command(kws: list[str], existing: list[str],
                   includes: list[str] | None) -> list[str]:
     """组装 grep -rilE 命令（排除目录/后缀/include/关键词）。"""
-    # -E 是必须的：默认 BRE 下 "|" 是字面量，多关键词会变成
-    # 在找字符串 "pdf|merge"，永远搜不到东西（单关键词才碰巧能用）。
     cmd = ["grep", "-rilE", "--binary-files=without-match"]
     for d in EXCLUDE_DIRS:
         cmd.append(f"--exclude-dir={d}")
@@ -140,12 +122,9 @@ def _grep_files(kws: list[str], dirs: list[Path], timeout: float,
     try:
         r = PEXEC.run(cmd, timeout=timeout)
     except OSError as exc:
-        # 原实现这里有两个同类型 except（第二条不可达），统一为一条。
         _FAILURES.append(f"{where} 搜索失败：{exc}")
         return []
     if r.timed_out or r.rc == 124:
-        # 超时不再抛异常（ExecPort 的契约），必须显式判断，
-        # 否则"搜超时"会被当成"没搜到"，静默返回空。
         _FAILURES.append(
             f"{where} 搜索超时（{timeout}s）——结果不完整，别当成「没有」")
         return []
@@ -181,7 +160,6 @@ def search(kws: list[str], limit: int, per_source: int) -> dict:
     """
     from concurrent.futures import ThreadPoolExecutor
 
-    # skill 只看 SKILL.md 本体，别把整个 skills 目录（含索引缓存）翻一遍
     override = {"skills": ["SKILL.md"]}
 
     def _one(src):
@@ -200,7 +178,6 @@ def search(kws: list[str], limit: int, per_source: int) -> dict:
             break
         if not files:
             continue
-        # skill 优先按目录名（即 skill 名）排序，名字命中比正文命中更相关
         if label == "skills":
             files.sort(key=lambda p: (
                 0 if any(k.lower() in p.parent.name.lower() for k in kws) else 1, str(p)))
@@ -217,8 +194,6 @@ def render(res: dict) -> str:
     warn = res.get("warnings") or []
     head = f"复用调研  [{kws}]  —— 先看这些，再决定要不要自己写"
     if warn:
-        # 有失败就不许下"没有现成的"这个结论——把失败原因摆到最前面，
-        # 让读它的 agent 知道该重试或换关键词，而不是直接自己写。
         head += "  ⚠ 部分来源未搜成功，结论不完整"
     lines = [head]
     for w in warn:

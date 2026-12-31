@@ -151,12 +151,10 @@ from pathlib import Path
 SEED_DEFAULT = 20271117
 BUDGET_TOKENS_DEFAULT = 5_000_000
 STRATA = ("easy", "medium", "hard")
-#: 预算帽默认值写进 schema 的示例值与实现一致——测试钉住这个等式。
 SCHEMA_BUDGET_EXAMPLE = 5000000
 
 _DATASETS_ROOT_DEFAULT = "~/life/eval/paper/datasets"
 
-# ── 源版本钉死（现场探查 2026-11-18，见模块 docstring）─────────────────────────
 MBPP_COMMIT = "f46ca8374b4cddef97ca4208ad986049d74d296a"
 HUMANEVAL_COMMIT = "b9453e8f1865df0a0057a1383767caa400acfbcf"
 MARBLE_COMMIT = "eae9f15e5b9f1e808f8ff61800b129d5538c1b47"
@@ -174,11 +172,6 @@ class DatasetNotAvailable(RuntimeError):
     """数据集未下载或下载不完整——调用方必须显式处理，禁止静默空转。"""
 
 
-# ── SWE-bench Lite 的 ARM（aarch64）可行性分类 ────────────────────────────────
-#: True = 纯 Python 本体，Pi 上可试（依赖全部纯 Python 或有 PyPI 官方 aarch64 wheel）；
-#: False = 本体即 C/Cython 重依赖（Pi 构建环境不可控）。
-#: repo 名以 2026-11-18 实测 300 实例为准（如 requests 实际挂在 psf/requests）。
-#: 未知 repo 一律保守 False——宁可漏掉一道题，不可给评测留一个必炸的环境。
 ARM_REPO_CLASS: dict[str, tuple[bool, str]] = {
     "django/django": (True, "纯 Python web 框架，aarch64 pip 可装"),
     "sympy/sympy": (True, "纯 Python 符号计算（依赖 mpmath，同为纯 Python）"),
@@ -202,8 +195,6 @@ def _arm_class(repo: str) -> tuple[bool, str]:
     return False, "repo 不在已知分类表——保守按不可试处理"
 
 
-# ── MARBLE 编码场景模板（coding_main.jsonl 全 100 场景共用的固定结构）──────────
-#: goal 包装用；关系图与角色档案取自场景原文（见 docstring 发现 2）。
 MARBLE_SCENE_PREAMBLE = "Software Development Task:"
 MARBLE_SCENE_ROLES = (
     "agent1 — Senior Software Developer：从零搭建代码框架",
@@ -221,7 +212,6 @@ def _marble_goal_header(scene_no: int, commit8: str) -> str:
             f"\"{MARBLE_SCENE_RELATION}\"：{roles}）")
 
 
-# ── 数据源登记表 ──────────────────────────────────────────────────────────────
 def _mbpp_files() -> list[dict]:
     base = f"{_RAW}/google-research/google-research/{MBPP_COMMIT}/mbpp"
     return [
@@ -243,7 +233,6 @@ def _humaneval_files() -> list[dict]:
 
 
 def _swebench_files() -> list[dict]:
-    # 派生文件由分页 API 拼装而成，manifest 里同时登记三条页 URL 供审计。
     return [{"path": "swebench-lite-test.jsonl", "url": _ROWS_API.format(offset=0),
              "source_commit": SWEBENCH_DATASET_COMMIT,
              "page_urls": [_ROWS_API.format(offset=o) for o in (0, 100, 200)]}]
@@ -299,7 +288,6 @@ SOURCES: dict[str, dict] = {
 SELECTABLE = ("mbpp", "humaneval", "swebench_lite")
 
 
-# ── IO 原语 ───────────────────────────────────────────────────────────────────
 def _default_root() -> Path:
     return Path(os.environ.get("PAPER_DATASETS_ROOT", _DATASETS_ROOT_DEFAULT)).expanduser()
 
@@ -326,7 +314,6 @@ def _now_iso() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
-# ── 下载与 manifest ───────────────────────────────────────────────────────────
 def _check_files(ddir: Path, manifest: dict) -> list[str]:
     """逐文件核对磁盘 sha 与 manifest；返回问题清单（空=全部一致）。"""
     problems: list[str] = []
@@ -432,7 +419,6 @@ def download_dataset(name: str, root: Path, *, fetch=_fetch) -> dict:
     return manifest
 
 
-# ── 数据读取（含 sha 校验，防静默损坏）────────────────────────────────────────
 def _load_dir(name: str, root: Path) -> tuple[Path, dict]:
     spec = SOURCES[name]
     ddir = root / name / spec["tag"]
@@ -493,7 +479,6 @@ def load_tau2_domain(root: Path, domain: str) -> dict:
             "policy_path": str(policy), "db_path": str(db)}
 
 
-# ── PASS_TO_PASS / FAIL_TO_PASS 的字符串二次解析（已知坑）─────────────────────
 def _maybe_json_list(value) -> list[str]:
     """HF 数据里 FAIL_TO_PASS/PASS_TO_PASS 可能是 list、JSON 字符串或逗号串。
 
@@ -515,7 +500,6 @@ def _maybe_json_list(value) -> list[str]:
     return [str(parsed)]
 
 
-# ── 难度代理分层 ──────────────────────────────────────────────────────────────
 def _rank_strata(keys: list[str], scores: dict[str, int]) -> dict[str, str]:
     """按 (score, key) 排序后三等分位切 easy/medium/hard（位置法，确定性）。"""
     order = sorted(keys, key=lambda k: (scores[k], k))
@@ -527,7 +511,6 @@ def _rank_strata(keys: list[str], scores: dict[str, int]) -> dict[str, str]:
     return out
 
 
-# ── 适配器：数据集记录 → 统一 task spec ───────────────────────────────────────
 def _artifact(path: str, content: str) -> dict:
     return {"path": path, "content": content,
             "sha256": _sha256(content.encode("utf-8"))}
@@ -619,11 +602,6 @@ def adapt_humaneval(records: list[dict], version: str) -> list[dict]:
         )
         art_check = _artifact("check.py", check_code)
         art_solution = _artifact("solution.py", r["prompt"])
-        # 官方 harness 把 prompt+补全+test concat 进同一 exec 命名空间；实测 4/164 题
-        # （HumanEval/32/33/38/50）的 test 引用 prompt 里的辅助函数——`from check import
-        # check` 的 check 闭包看不到别处的 globals，-c 单行 import 也不行。
-        # run_check.py 复刻官方语义：solution.py + check.py 两个源文件 concat 后在
-        # 同一命名空间 exec（与官方 execution.py 的 exec(check_program, globals) 等价）。
         runner_code = (
             f"# HumanEval {tid} 验收入口 —— 复刻官方 concat 执行语义。\n"
             f"# 由 scripts/paper_datasets.py 生成；被测 agent 只许改 solution.py。\n"
@@ -708,7 +686,6 @@ def adapt_swebench(rows: list[dict], version: str) -> list[dict]:
     return tasks
 
 
-# ── schema 校验 ───────────────────────────────────────────────────────────────
 def _validate_id(task: dict, bad: list[str]) -> None:
     if not isinstance(task.get("id"), str) or not task["id"]:
         bad.append("id 缺失或非字符串")
@@ -776,7 +753,6 @@ def validate_task(task: dict) -> list[str]:
     return bad
 
 
-# ── 确定性子集选择 ────────────────────────────────────────────────────────────
 def _quotas(n: int, avail: dict[str, int]) -> dict[str, int]:
     """base=N//3 每 stratum，余量按 [easy, medium, hard] 优先轮转，受池量约束。"""
     quotas = {s: min(n // 3, avail[s]) for s in STRATA}
@@ -812,7 +788,6 @@ def select_tasks(tasks: list[dict], *, n: int, seed: int, dataset: str) -> list[
     return sorted(picked, key=lambda t: (STRATA.index(t["difficulty"]), t["id"]))
 
 
-# ── select 子命令 ─────────────────────────────────────────────────────────────
 def build_tasks(name: str, root: Path, *, include_noarm: bool = False) -> list[dict]:
     """读数据 → 适配 → 全量 schema 校验。校验失败直接红，不静默。"""
     if name == "mbpp":
@@ -825,8 +800,6 @@ def build_tasks(name: str, root: Path, *, include_noarm: bool = False) -> list[d
             tasks = [t for t in tasks if t["meta"]["arm_try"]]
             if not tasks:
                 raise DatasetNotAvailable("ARM 过滤后题池为空——用 --include-noarm 或补分类表")
-        # 难度分层在选择池上重算：ARM 过滤会抽走整段代理分层，在全量上定的
-        # difficulty 对过滤后的池失真。同 (dataset, seed) 的确定性不受影响。
         rescore = {t["id"]: t["meta"]["strata_score"] for t in tasks}
         strata = _rank_strata([t["id"] for t in tasks], rescore)
         for t in tasks:

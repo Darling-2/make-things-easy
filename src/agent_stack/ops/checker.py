@@ -76,13 +76,7 @@ class _ModelModule:
 _policy = _ModelModule("policy")
 _providers = _ModelModule("providers")
 
-# ── 闸门档位 ─────────────────────────────────────────────────
-# rank 分数来自 `config/model-rank.json`（717 条，实测 ok 状态 185 条：
-# min 26 / p50 38 / p75 40 / p90 42 / max 47）。
-#
-# 为什么中间闸门**不取最高分**：47 分那批（nemotron / gpt-oss 顶级）是
-# 执行者和规划者要用的。交接审查每轮都要跑，用掉最强的模型等于和干活的
-# agent 抢额度——实测里 429 正是这套系统最常见的故障。
+# 为什么中间闸门**不取最高分**：47 分那批（nemotron / gpt-oss 顶级）是执行者和规划者要用的。
 #
 #   handoff  [40, 43]  ≈ p75~p90，够判"方向对不对"，把 44+ 留给别人
 #   final    [44, ∞)   ≈ top 5%，只有"能不能合并"这一件事用它
@@ -93,12 +87,7 @@ _providers = _ModelModule("providers")
 # 预算用完仍然不合格 → `blocked`：不合并、不交给下一步，转人工。
 # 这一条是这套系统最容易写错的地方，写成"到点放行"等于闸门没设。
 GATE_POLICY: dict[str, dict] = {
-    # 2026-11-15 用户口径：**只有终审强制高 rank**。中段闸门与 life 的
-    # 档位下限 40→36——池里 36-39.9 有 19 个模型/2 个额外家族被旧下限
-    # 挡在门外，审查流量此前挤在同一撮 40+ 头部模型上：48h 267 次调用
-    # 失败里 63% 是 502/503，全集中在 review/assembly 反复命中的高档
-    # 模型，汇总者起不来 → topic 自暂停 → 抢占链上的任务跟着堆。
-    # 上限 43 不动：中段审查不吃终审的 44+ 池子。
+    # **只有终审强制高 rank**。上限 43 不动：中段审查不吃终审的 44+ 池子。
     "discovery": {"min": 36.0, "max": 43.0, "rounds": 2},
     "plan":      {"min": 36.0, "max": 43.0, "rounds": 2},
     "execute":   {"min": 36.0, "max": 43.0, "rounds": 2},
@@ -109,18 +98,11 @@ GATE_POLICY: dict[str, dict] = {
     "final":     {"min": 44.0, "max": 100.0, "rounds": 1},
     "life":      {"min": 36.0, "max": 43.0, "rounds": 1},
 }
-# 闸门名只有一份真名：`contracts.ReviewGate` 的五个值 + v2 自改线的 `life`。
-# 键集与它是否一致由 `tests/test-checker.py` 锁住。原来这里写的是 `"explore"`，
-# 而 v3 的探索闸门叫 `ReviewGate.DISCOVERY = "discovery"`——两个名字都对不上，
-# 后果是**静默落进 execute 档**（连报错都没有）：`GATE_POLICY.get(gate) or execute`，
-# 40–43 恰好相同所以连档位都看不出差别，提示词却换成了"判产物对不对"。
-# `explore` 仍在 `GATE_ALIAS` 里，因为 v2 的调用方还在用这个名字。
+# 闸门名只有一份真名：`contracts.ReviewGate` 的五个值 + v2 自改线的 `life`。键集与它是否一致由
+# `tests/test-checker.py` 锁住。`explore` 仍在 `GATE_ALIAS` 里，因为 v2 的调用方还在用这个名字。
 GATE_ALIAS: dict[str, str] = {"explore": "discovery"}
 
-# 注意：这里**没有** difficulty 字段。rank 区间本身就是"难度"的表达——
-# 判"方向对不对"不需要最强的模型，判"能不能进主线"需要。
-# 多留一个没人读的 difficulty 字段只会让人以为它生效了（原来就有这么一个，
-# 从没被读过，属于"配置说谎"）。
+# 注意：这里**没有** difficulty 字段。rank 区间本身就是"难度"的表达——判"方向对不对"不需要最强的模型，判"能不能进主线"需要。
 
 
 def canon_gate(gate: str) -> str:
@@ -149,7 +131,6 @@ _WEAK_ONLY = re.compile(r"^\s*(test\s+-[efd]|ls\b|stat\b|cat\b|head\b|wc\b)")
 _WRAPPED = re.compile(r"^\s*(?:bash|sh|zsh)\s+-[lc]\s+(['\"])(.*)\1\s*$", re.S)
 
 
-# ── 1. 家族与档位 ────────────────────────────────────────────
 def _rank_rows() -> list[dict]:
     """rank 表原始条目（含 state / score / provider / family）。
 
@@ -203,7 +184,6 @@ def model_score(model: str) -> float:
     return 0.0
 
 
-# ── 2. 选裁判 ────────────────────────────────────────────────
 def _usable(rows: list[dict], lo: float) -> list[dict]:
     """排除**确定不能用**的条目，并优先 `state == "ok"`。
 
@@ -412,7 +392,6 @@ def choose_auditor(producer_model: str = "", gate: str = "execute",
             "why": "没有任何可用候选", "candidates": []}
 
 
-# ── 3. 证据强度 ──────────────────────────────────────────────
 def _bare(cmd: str) -> str:
     """剥掉 `bash -c '...'` 这层壳。判证据强度要看真正跑了什么。"""
     m = _WRAPPED.match(str(cmd or ""))
@@ -458,7 +437,6 @@ def describe_evidence(cmds: list[str] | None, *,
     return text
 
 
-# ── 4. 裁决归类 ──────────────────────────────────────────────
 def _normalize_defect_item(item) -> dict | None:
     """单条缺陷规整：dict 补全字段与枚举；纯字符串按 blocker 兼容。"""
     if isinstance(item, dict):
@@ -492,11 +470,9 @@ def _normalize_defects(out: dict) -> None:
             if suggestion and suggestion not in out["suggestions"]:
                 out["suggestions"].append(suggestion)
     out["defects"] = defects
-    # issues 与 defects 是同一份结构化缺陷表的两个名字。LLM 按闸门 schema
-    # 往往只回 defects；下游（quad_runner._review_targets / _schedule_task_rework
-    # / quad_rework.target_from_verdict）读 issues。原来只在输入带 issues 时
-    # 才镜像 → defects-only 裁决到了下游变成"没有缺陷"，定向返工退化成
-    # 整段重跑、缺陷账本为空。无条件双写，两个名字永远一致。
+    # issues 与 defects 是同一份结构化缺陷表的两个名字。LLM 按闸门 schema 往往只回 defects；
+    # 下游（quad_runner._review_targets / _schedule_task_rework/
+    # quad_rework.target_from_verdict）读 issues。无条件双写，两个名字永远一致。
     out["issues"] = defects
 
 
@@ -644,17 +620,10 @@ def classify(v: dict) -> str:
     return "reject"
 
 
-# 2026-11-13 死字段清理：裁决 dict 经 enforce_verdict → Verdict 收缩，
-# Verdict 没有的键全部被丢——GATE_SCHEMA 此前教的 score/duplicate/
-# duplicate_of/valuable/recommend/questions/next_step/feedback 九个字段
-# 没有任何消费者（roles/checker.md 也不记载，normalize 不读，flow 不取），
-# 每次闸门评审都在为丢弃的输出付 token（全史 plan/assembly/execute/
-# discovery 评审 ≈300+ 次）。保留的六键各有真实消费：verdict（classify）、
-# route_to（workstream 换人）、reasons（GATE_SYS 判重指向 + review_loop
-# infra 日志）、defects（返工清单）、suggestions（feedback_text）、
-# complete=false（normalize 的"自称不完整却 accept"降级闸）。
-# **给 schema 加字段的唯一合法理由是同时给它接上消费者**——
-# test_explorer_recall [R4] 钉住这张白名单。
+# 保留的六键各有真实消费：verdict（classify）、route_to（workstream 换人）、reasons（GATE_SYS 判重指向
+# + review_loop infra 日志）、defects（返工清单）、suggestions（feedback_text）、
+# complete=false（normalize 的"自称不完整却 accept"降级闸）。**给 schema
+# 加字段的唯一合法理由是同时给它接上消费者**——test_explorer_recall [R4] 钉住这张白名单。
 GATE_SCHEMA = """只输出 JSON：
 {"verdict":"accept|revise|abandon",
  "route_to":"（可选）revise 时若缺陷的根因是'缺调研/缺别的工种'，指名下一棒：explorer|executor|planner|assembler，留空=原生产者返工",
@@ -948,14 +917,10 @@ def _judge_one_candidate(c: dict, pick: dict, llm, *, prompt: str,
         out["pick_why"] = pick["why"]
         return "return", out
     state["last"] = reason
-    # 把这次失败**按真实 provider 记进冷却**。
-    # 为什么必须自己记：`complete_json(model=...)` 钉死模型时用的
-    # provider 是空串，`policy.fail` 会把冷却写到 `(model, "gateway")`；
-    # 而 `available()` 查的是 `(model, "custom"/"ovh"/…)`——
-    # **两把钥匙不一样，冷却写进去也没人读**，于是同一个死模型被反复选中。
-    # 实测（22:05）：rank 说 gemini-3.6-flash 可用，网关却回
-    # `HTTP 503 No candidate model has a configured, usable provider key`，
-    # 重选还是它，一次闸门白等 180 秒。
+    # 把这次失败**按真实 provider 记进冷却**。为什么必须自己记：`complete_json(model=...)`
+    # 钉死模型时用的provider 是空串，`policy.fail` 会把冷却写到 `(model, "gateway")`；而
+    # `available()` 查的是 `(model, "custom"/"ovh"/…)`——**两把钥匙不一样，冷却写进去也没人读**，
+    # 于是同一个死模型被反复选中。
     try:
         llm.report_failure(name, str(c.get("provider") or ""),
                            state["last"])
@@ -1020,11 +985,7 @@ def judge(material: str, *, gate: str = "execute", producer_model: str = "",
     prompt = gate_prompt(material, gate=gate, goal=goal,
                          evidence=evidence, history=history, memory=memory,
                          arbitration=arbitration)
-    # 失败后**重新选一次人**，不局限于第一轮的两个候选。
-    # 为什么：`model-rank.json` 的 `state` 是探测快照，可能已经过期——
-    # 实测（22:05）rank 说 gemini-3.6-flash 可用，网关却回
-    # `HTTP 503 No candidate model has a configured, usable provider key`。
-    # 而 `complete_json` 失败时会给该模型设冷却，所以**重选**就能自动换到下一个；
+    # 失败后**重新选一次人**，不局限于第一轮的两个候选。而 `complete_json` 失败时会给该模型设冷却，所以**重选**就能自动换到下一个；
     # 死守第一轮的两个候选，会在明明还有 600 多个可用模型时判 infra。
     tried: list[str] = []
     state = {"last": "", "local_stop": ""}
@@ -1220,7 +1181,6 @@ def discuss(material: str, *, gate: str = "execute", producer_model: str = "",
     return v
 
 
-# ── 6. 双裁判复核（最终合并前）───────────────────────────────
 def judge_pair(material: str, *, gate: str = "final", producer_model: str = "",
                exclude_family_extra: str = "",
                goal: str = "", evidence: str = "") -> dict:
@@ -1239,9 +1199,6 @@ def judge_pair(material: str, *, gate: str = "final", producer_model: str = "",
     if classify(first) == "infra":
         return first
     # 第二个裁判：排除生产者家族，也排除第一个裁判的家族。
-    # **两边的排除要并起来传**：原来第二轮只把 `producer_model` 换成第一个
-    # 裁判，于是生产者的家族从排除名单里掉了出去——"双盲"的第二双眼睛
-    # 可以正好是生产者自己的家族，自审只是换了个位置。
     _second_excl = ",".join(x for x in
                             (str(first.get("auditor_family") or ""), _extra) if x)
     second = judge(material, gate=gate,
@@ -1323,7 +1280,6 @@ def reconcile(a: dict, b: dict) -> dict:
     return out
 
 
-# ── 7. 重复方向预筛（确定性，不花模型）──────────────────────
 def _grams(text: str) -> set[str]:
     t = str(text or "").lower()
     words = set(re.findall(r"[a-z][a-z0-9_-]{2,}", t))
@@ -1352,7 +1308,6 @@ def looks_duplicate(text: str, history: list[str], threshold: float = 0.5) -> st
     return best if best_ratio >= threshold else ""
 
 
-# ── 8. 缺陷引用可定位性 ─────────────────────────────────────
 _ANCHOR_PATH = re.compile(r"^(?P<path>.+?)(?::\d+(?:[-:]\d+)?|#L\d+)$")
 _FILE_REF = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_./-]*\.[A-Za-z][A-Za-z0-9]{0,9}\b")
 

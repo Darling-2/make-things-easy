@@ -26,14 +26,9 @@ from agent_stack.runtime.paths import home, life_dir, stack_root
 
 __all__ = ["validate", "warnings", "show", "explain", "profile", "main"]
 
-#: agents.json 已知顶层键（其余大概率拼错或放错层级）。
 _AGENTS_TOP_KEYS = {"schema_version", "default", "roles", "drivers",
                     "fallbacks", "mcp_servers", "supply_pool", "note",
                     "_note"}
-#: 驱动条目已知字段（drivers/__init__、shell、api_agent、http、
-#: mailbox、registry 实际读取的并集；新增读取方时同步扩这里）。
-#: 末尾 5 项是 agents/manifests.py::manifest_for 读取的 CLI manifest
-#: 覆盖字段（resume/json_output 等）——它们真的有人读，别误报“没人读”。
 _DRIVER_KEYS = {
     "type", "mode", "endpoint", "channel", "root", "poll_s",
     "timeout_s", "model", "api_key_env", "headers", "system_prompt",
@@ -120,8 +115,6 @@ def _has_env_reference(value: str) -> bool:
 def _secret_literal_problem(where: str, key: str, value) -> str:
     if not isinstance(value, str):
         return ""
-    # 先遮蔽环境引用，避免“真实密钥后拼 $VAR”在提前豁免时漏检；
-    # 纯引用模板（如 Bearer ${TOKEN}）遮蔽后也不会命中字面密钥形状。
     masked = _ENV_REF_RE.sub("", value)
     if _SECRET_LITERAL.search(masked):
         return f"{where}: {key} 含明文密钥形状（改走 secrets.env / *_env 引用）"
@@ -133,8 +126,6 @@ def _secret_literal_problem(where: str, key: str, value) -> str:
     return ""
 
 
-# limits 里非旋钮的结构键：形状在这里钉死，其余未知键一律报错——
-# 拼错的旋钮名此前被静默跳过，人以为调了、系统其实没生效。
 _LIMITS_STRUCTURAL_BOOL = {
     "unit.dynamic_budget", "unit.require_independent_checker",
     "unit.turnaround", "unit.contracts", "unit.b3_gate_passed",
@@ -529,7 +520,6 @@ def _validate_driver_options(name: str, raw, drivers: dict,
 
 
 def _validate_mcp_servers(agents: dict, problems: list[str]) -> None:
-    # MCP 明文密钥：含 disabled 条目（明文在文件里就是明文）。
     servers = agents.get("mcp_servers") or {}
     if isinstance(servers, dict):
         for name, raw in servers.items():
@@ -573,8 +563,6 @@ def _walk_config_leaves(value: object, path: tuple[str, ...] = ()):
     if isinstance(value, dict):
         for key, child in value.items():
             key_text = str(key)
-            # 下划线键是文档/注释面（_说明、_comment、_default 等），
-            # 不参与结构、密钥与引用扫描。
             if key_text.startswith("_"):
                 continue
             yield from _walk_config_leaves(child, path + (key_text,))
@@ -638,8 +626,6 @@ def _validate_json_object_shapes(parsed: dict[str, object],
 
 
 def _validate_agents_schema_version(agents, problems: list[str]) -> None:
-    # schema_version 形状/版本上限（_validate_agents 未覆盖）：
-    # 高于本版支持的版本运行时会拒绝加载，validate 先点名。
     if not isinstance(agents, dict):
         return
     from agent_stack.agents.shell import AGENTS_SCHEMA_VERSION
@@ -662,8 +648,6 @@ def _validate_agents_schema_version(agents, problems: list[str]) -> None:
 def _validate_config_schema_files(cfg_dir: Path,
                                    parsed: dict[str, object],
                                    problems: list[str]) -> None:
-    # 可选 schema 校验：config/schemas/<名>.schema.json 存在才校验，
-    # 不存在行为与此前一致。schema 文件本身坏也要报，不静默跳过。
     schema_dir = cfg_dir / "schemas"
     if not schema_dir.is_dir():
         return
@@ -691,7 +675,6 @@ def _validate_config_schema_files(cfg_dir: Path,
 
 def _validate_secret_permissions(root: Path | None,
                                  problems: list[str]) -> None:
-    # secrets 权限纳入校验（此前 secret_permission_issues 无人调用）。
     try:
         from agent_stack import config as CFG
         problems.extend(
@@ -926,7 +909,6 @@ def warnings(root: Path | None = None) -> list[str]:
         presets, aliases = {}, {}
 
     out: list[str] = []
-    # webhooks 未知字段警告独立于 agents.json 是否存在。
     wh_path = cfg_dir / "webhooks.json"
     if wh_path.is_file():
         try:
@@ -986,7 +968,6 @@ def _agents_summary_lines(agents: dict) -> list[str]:
     lines.append(f"  default 驱动: {agents.get('default') or '(未设)'}")
     for name in sorted(drivers):
         drv = drivers[name] if isinstance(drivers[name], dict) else {}
-        # model/mcp 在驱动条目顶层（整个条目即 opts），不在嵌套 opts 里
         lines.append(
             f"    driver {name}: type={drv.get('type')}"
             + (f" model={drv.get('model')}" if drv.get("model")
@@ -1045,8 +1026,6 @@ def show(root: Path | None = None) -> str:
     return "\n".join(lines)
 
 
-#: 场景预设解释器（只读，不写 config/limits.json——它在冻结区）。
-#: 每项: (中文名, 生效域, 说明, {starter, balanced, research})
 _KNOBS: dict[str, tuple[str, str, str, dict[str, object]]] = {
     "models.free_only": ("免费模型优先", "选模策略（全局）",
                          "只选免费模型；复杂任务要更强模型时关掉并配好密钥",

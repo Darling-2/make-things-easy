@@ -323,9 +323,7 @@ def _record_check_calibration(ctx: QuadContext, uid: str, label: str) -> None:
                 r.get("verdict") or "").lower() in {"pass", "accept"}
             _assess_rows.append({
                 "outcome": "pass" if _ok else "fail",
-                # 只有失败才携带缺陷指纹；以前把 gate 名当指纹且对
-                # pass 行也计数，导致同一关历史三次失败在后来通过后
-                # 仍被误报 repeated_defect>=3。
+                # 只有失败才携带缺陷指纹；
                 "defect_fingerprint": "" if _ok else str(
                     r.get("defect_fingerprint") or r.get("gate") or ""),
             })
@@ -641,8 +639,7 @@ def _check(ctx: QuadContext, u: QuadUnit, label: str, gate: str,
     _ensure_running(ctx, u)
     u = ctx.store.load(u.unit_id)
     epoch0 = int(u.epoch)
-    # 上一轮缺陷 + 待复核申辩放 evidence 头部（受保护节，不被材料
-    # 12K 章节装配省略）；此前申辩段追加在 material 队尾最先被切。
+    # 上一轮缺陷 + 待复核申辩放 evidence 头部（受保护节，不被材料12K 章节装配省略）；
     prior_section, prior_defects = _QR._prior_defects_section(u, label)
     rebuttal_section = _rebuttal_material_section(
         _pending_rebuttals(ctx, u.unit_id))
@@ -722,9 +719,7 @@ def _reject(ctx: QuadContext, u: QuadUnit, label: str, phase: str,
     reasons = "；".join(str(x) for x in (verdict.get("reasons") or [])[:6])
     fresh = ctx.store.load(u.unit_id)
     round_no = int((fresh.rounds or {}).get(label) or 0)
-    # 统一渲染（flow/feedback_render）：结构化缺陷带 defect_id 全字段
-    # 进反馈，不再只剩 reasons[:6] 让生产者猜（2026-12-27 e2e 实录：
-    # checker 明写了改法，planner 两轮都没收到）。
+    # 统一渲染（flow/feedback_render）：结构化缺陷带 defect_id 全字段进反馈，不再只剩 reasons[:6] 让生产者猜。
     defects = FR.annotate_defects(verdict, gate=label, round_no=round_no)
     feedback = FR.render_feedback(
         verdict, gate=label, round_no=round_no, defects=defects,

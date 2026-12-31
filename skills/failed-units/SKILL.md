@@ -1,6 +1,6 @@
 ---
 name: failed-units
-description: "处理系统中出现多个单元进入 failed 状态的常规步骤。提供检查、恢复和记录的可复用流程。"
+description: "处理 Quad 单元失败与升级：定位 failed topic、读 escalation 与介入流水、用受控升级决议重开或保留失败。适用于 flow status/topics 出现 failed，或 quad-escalations 里有 open 升级的时候。"
 version: "1.0.0"
 stub: true
 ---

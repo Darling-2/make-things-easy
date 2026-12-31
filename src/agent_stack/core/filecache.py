@@ -31,7 +31,6 @@ from pathlib import Path
 __all__ = ["json_view", "text_view", "signature", "forget"]
 
 _LOCK = threading.Lock()
-# path → (签名, 解析结果)
 _JSON: dict[str, tuple[tuple[int, int], object]] = {}
 _TEXT: dict[str, tuple[tuple[int, int], str]] = {}
 

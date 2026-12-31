@@ -126,7 +126,6 @@ class _ConfigError(ValueError):
     """driver 配置非法：明确失败，不静默跳过/降级。"""
 
 
-# ── 版本探测与形状兼容矩阵（第四十七批）──────────────────────
 # 面 -> (必备属性说明, 何时必备, 缺面行为)。core 缺面整轮不跑；
 # 其余面只在配置用到时必备，未用到缺面不挡裸跑（旧 SDK 也能
 # 跑基础轮次），用到却缺面明确失败不静默丢弃配置。
@@ -204,7 +203,6 @@ def _version_label(compat: dict) -> str:
     return compat["version"] or "未知（无 __version__/发行元数据）"
 
 
-# ── SDK Session 协议适配 ──────────────────────────────────────
 class SdkSessionAdapter:
     """把 SessionItems 包成 SDK Session 协议（async 四方法）。
 
@@ -232,7 +230,6 @@ class SdkSessionAdapter:
         self._items.clear_session()
 
 
-# ── handoff input_filter ──────────────────────────────────────
 def _is_tool_item(item) -> bool:
     if not isinstance(item, dict):
         return False
@@ -323,7 +320,6 @@ class OpenAIAgentsDriver:
                               "version_source": "unknown",
                               "surfaces": {}, "missing": []}
 
-    # ── 配置校验（名字/工具名唯一，非法当场失败）──────────────
     def _validate_entries(self) -> None:
         seen_names: set[str] = set()
         seen_tools: set[str] = set()
@@ -344,7 +340,6 @@ class OpenAIAgentsDriver:
                 if e.get("input_filter"):
                     make_input_filter(str(e["input_filter"]))  # 校验形状
 
-    # ── guardrails 原生形状 ───────────────────────────────────
     def _sdk_guardrails(self, sdk) -> tuple[list, list, str]:
         """返回 (input_guardrails, output_guardrails, 状态说明)。
 
@@ -403,7 +398,6 @@ class OpenAIAgentsDriver:
                 guardrail_function=_output_fn, name=check.name))
         return inputs, outputs, self.guardrails_mode
 
-    # ── handoff / tools 工具面 ────────────────────────────────
     def _sub_agent(self, sdk, entry: dict, fallback_model: str = ""):
         # 子 agent 未写 model 回落主模型：真 SDK 对 model=None 发
         # 自家默认模型名（0.30 实测 gpt-5.6-luna），漏到 magpie/
@@ -468,7 +462,6 @@ class OpenAIAgentsDriver:
                 .strip() or f"向 {agent.name} 提问并取回结果"))
         return out
 
-    # ── session 适配 ──────────────────────────────────────────
     def _sdk_session(self, sdk, req: RunRequest):
         """按 opts.session 建适配器；未配置返回 None。
 
@@ -517,7 +510,6 @@ class OpenAIAgentsDriver:
             raise
         return SdkSessionAdapter(items), items
 
-    # ── 构造 SDK Agent ────────────────────────────────────────
     def _agent(self, sdk, req: RunRequest, guardrail_state: list):
         instructions = (
             f"你是本系统的一个执行角色（role={req.role}）。"
@@ -543,7 +535,6 @@ class OpenAIAgentsDriver:
             kwargs["output_guardrails"] = outputs
         return sdk.Agent(**kwargs)
 
-    # ── base_url / endpoint 配置面（批次3）────────────────────
     def _resolve_base_url(self) -> tuple[str, str]:
         """解析兼容端点：opts base_url/endpoint > OPENAI_BASE_URL。
 

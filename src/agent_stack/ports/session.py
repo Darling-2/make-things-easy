@@ -29,7 +29,6 @@ from pathlib import Path
 from typing import Any, Callable, Protocol
 
 
-# ── 模型租约边界（协议）──────────────────────────────────────
 class LLMPort(Protocol):
     """模型策略的最小面。`gateways/model` 满足它，测试里的假实现也满足。"""
 
@@ -45,7 +44,6 @@ class ProvidersPort(Protocol):
     def hermes_env(self) -> dict: ...
 
 
-# ── 路径 ────────────────────────────────────────────────────
 # 分层约束：ports 在 arch-map 里低于 runtime，不能 import
 # runtime.paths（向上依赖会被 arch-map/A12 判红），故本地按同一
 # 契约推导；改契约时两处一起改。
@@ -65,7 +63,6 @@ def _now() -> str:
     return datetime.now().strftime("%Y-%m-%d %H:%M:%S")
 
 
-# ── 会话 id 持久化 ──────────────────────────────────────────
 SESSIONS_FILE = "sessions.json"
 
 _log: Callable[[str], None] = lambda m: None
@@ -217,7 +214,6 @@ def as_session_store(obj: Any = None) -> SessionStore:
     return SessionStore(root or topics_root())
 
 
-# ── token 计量 ──────────────────────────────────────────────
 def default_dbs() -> list[Path]:
     """主库 + 全部 profile 库。顺序固定，主库优先。"""
     base = _home() / ".hermes"

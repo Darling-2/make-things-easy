@@ -43,7 +43,6 @@ from agent_stack.core.jsonx import find_json_object
 
 #: 动态路由的语义说明（inspect 提示词内嵌）。口径三处同步：本常量、
 #: ops/checker.py GATE_SCHEMA 的 route_to 字段说明、roles/checker.md「返工时
-#: 可用 route_to 指名」。2026-11-13 深检：三处只写了两处——工作流审查用的
 #: inspect 提示词没告诉检查者这个选项是什么，全史 route_to 只触发过 1 次，
 #: 「缺调研就派探索者」的纠错回路等于没通电。改措辞必须三处一起改。
 ROUTE_TO_RULE = (
@@ -56,7 +55,6 @@ ROUTE_TO_RULE = (
 from agent_stack.agents.base import Agent, AgentTask
 
 
-# ── 结构化转换 ──────────────────────────────────────────────
 _SEVERITIES = {x.value for x in DefectSeverity}
 _CATEGORIES = {x.value for x in DefectCategory}
 
@@ -227,7 +225,6 @@ def arbitration_safe(original: Verdict, candidate: Verdict, producer_model: str,
     return not (set(defect_keys(old, cwd=cwd)) & set(defect_keys(minor, cwd=cwd)))
 
 
-# ── 可执行评审的支撑（V5-D3）────────────────────────────────
 def _snapshot_workspace(cwd, log=None) -> Path | None:
     """把被审工作区复制成**一次性副本**，评审在副本里跑。
 
@@ -384,7 +381,6 @@ def _replay_repro(cmd: str, cwd: Path | None) -> tuple[bool, str]:
         return False, f"{type(exc).__name__}: {exc}"[:80]
 
 
-# ── 检查者 ──────────────────────────────────────────────────
 def _replay_issues(v: Verdict, snap) -> dict[str, str]:
     reps: dict[str, str] = {}
     for d in v.issues:
@@ -425,7 +421,6 @@ class Checker(Agent):
         self.gate = gate
         self._log = log or (lambda m: None)
 
-    # ── 会话形态（终审 / 复核用）───────────────────────────
     def prompt_body(self, task: AgentTask) -> str:
         """`inspect()` 走 `act()`，所以需要这个。
 
@@ -481,7 +476,6 @@ class Checker(Agent):
         )
         return "\n\n".join(parts)
 
-    # ── 无工具判定（工作流内循环）──────────────────────────
     def judge(self, material: str, *, producer_model: str = "",
               goal: str = "", evidence: str = "",
               history: list[str] | None = None,
@@ -529,7 +523,6 @@ class Checker(Agent):
         chosen = candidate if safe and not candidate.infra else verdict
         return _replace(chosen, effort={**chosen.effort, "arbitration": stamp})
 
-    # ── 只读复核（终审 / 管理者）───────────────────────────
     def _inspect_act(self, task2: AgentTask, *, store, tracker, llm, _lg,
                      toolsets, model: str, fresh_reason: str):
         res = self.act(task2, store=store, tracker=tracker, llm=llm,
@@ -537,13 +530,10 @@ class Checker(Agent):
                        model=model, fresh_reason=fresh_reason, sandbox=True)
         if (getattr(res, "blocked", False)
                 and "CONTEXT_LIMIT" in str(getattr(res, "reason", "") or "")):
-            # 会话槽交接已达上限（max_handoffs 闸；交接计数是**槽位终身账**，
-            # 见 agents/handoff.py handoff_count）。续槽在预算闸处必然再封，
-            # 返回 rc=1 空输出。审查者判的是**当下的材料**，没有必须继承的
-            # 记忆——就地重开一条新会话重跑（同一裁判），不把空输出上交
-            # 流程层被当"上游抖动"pause/resume 空转（实测 2026-11-12
-            # replay-wp7e 终审槽封死后空转 5+ 个周期）。只重试一次：新会话
-            # 自身再撞闸就照常上交，由 FinalRetry 的下一轮 fresh 兜底。
+            # 会话槽交接已达上限（max_handoffs 闸；交接计数是**槽位终身账**，见 agents/handoff.py handoff_count）。
+            # 续槽在预算闸处必然再封，返回 rc=1 空输出。审查者判的是**当下的材料**，没有必须继承的记忆——就地重开一条新会话重跑（同一裁判），
+            # 不把空输出上交流程层被当"上游抖动"pause/resume 空转（实测，replay-wp7e 终审槽封死后空转 5+ 个周期）。只重试一次：
+            # 新会话自身再撞闸就照常上交，由 FinalRetry 的下一轮 fresh 兜底。
             _lg("  ↻ 复核槽交接已达上限——审查者无记忆依赖，重开新会话重跑")
             res = self.act(task2, store=store, tracker=tracker, llm=llm,
                            log=_lg, toolsets=toolsets, model=model,
@@ -568,12 +558,8 @@ class Checker(Agent):
         obj = _verdict_obj(res, _lg)
         if (not _judged(obj) and str(res.out or "").strip()
                 and str(getattr(res, "model", "") or "").strip()):
-            # 裁决**答了话但不可解析**：session 层的形状检测只认音频整段和
-            # canned 短语，Copilot 网页文本/乱码这类第三类垃圾漏到这一层
-            # （实测 8 条 rc=0 垃圾裁决进 final.infra）。给这个模型记一次软
-            # 失败：不记的话供给学习与冷却永远不知道它在裁决位产垃圾，
-            # 下一轮终审还选它，垃圾循环到下一个 topic。cool=600 同 noop
-            # 口径；fails+1 让 ok_rate 学习一并看到。
+            # 给这个模型记一次软失败：不记的话供给学习与冷却永远不知道它在裁决位产垃圾，下一轮终审还选它，垃圾循环到下一个 topic。cool=600 同
+            # noop 口径；fails+1 让 ok_rate 学习一并看到。
             try:
                 from agent_stack.gateways.model import policy as _PVG
                 _PVG.fail(str(res.model), "gateway",
@@ -718,7 +704,6 @@ class Checker(Agent):
         self._note_vague(v)
         return v, res.out
 
-    # ── 内部 ──────────────────────────────────────────────
     @staticmethod
     def _stamp_provenance(v: Verdict, *, auditor: str, producer: str) -> Verdict:
         """把"谁判的、判的是谁写的"盖进裁决。`Verdict` 是 frozen，所以 replace。

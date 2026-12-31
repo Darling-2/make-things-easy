@@ -41,9 +41,6 @@ _WINDOWS_NS = "http://schemas.microsoft.com/windows/2004/02/mit/task"
 _WINDOWS_TASK_XML_VERSION = "1.4"
 
 
-# ---------------------------------------------------------------------------
-# Windows Task Scheduler implementation
-# ---------------------------------------------------------------------------
 
 
 def _windows_sam_user() -> str:
@@ -61,7 +58,6 @@ def _windows_sam_user() -> str:
         secur32 = ctypes.WinDLL("secur32", use_last_error=True)
         size = ctypes.c_ulong(257)
         buf = ctypes.create_unicode_buffer(257)
-        # NameSamCompatible = 2 -> DOMAIN\user (or MACHINE\user locally)
         if secur32.GetUserNameExW(2, buf, ctypes.byref(size)):
             return buf.value
     except Exception:  # noqa: BLE001  # noqa: swallow（无 Win32 会话时回落环境变量）
@@ -119,8 +115,6 @@ def _windows_action_arguments(
     src = cwd / "src"
     prefixes: list[str] = []
     if (src / "agent_stack").is_dir():
-        # The task scheduler does not inherit the dev shell's PYTHONPATH.
-        # A cmd wrapper is the portable way to set it before Python starts.
         prefixes.append(
             f'set "PYTHONPATH={src};%PYTHONPATH%"'
         )
@@ -319,8 +313,6 @@ def _windows_install(
         unit, argv, workdir, effective_env, logs,
         description or f"agent-stack service {base}",
     )
-    # schtasks /Create /XML rejects UTF-8 ("unable to switch the encoding");
-    # Task Scheduler expects UTF-16 with BOM, so the declaration must match.
     xml_text = xml_text.replace(
         "encoding='utf-8'", "encoding='utf-16'", 1
     )
@@ -362,8 +354,6 @@ def _windows_action(unit: str, action: str, *, run: _S._RunFn | None = None
             ["schtasks", "/End", "/TN", task_name], timeout=20, run=run
         )
         if end_rc != 0:
-            # A task that is already stopped makes End fail; Run is still the
-            # meaningful restart path.
             text = end_out.lower()
             if "not running" not in text and "无法" not in end_out:
                 return _S._fail(_S._command_error(
@@ -433,7 +423,6 @@ def _windows_failed_units(*, run: _S._RunFn | None = None) -> list[str]:
             code = int(result)
         except ValueError:  # noqa: swallow（Last Result 非数字时不能判定为失败，跳过该行）
             continue
-        # 267011 = SCHED_S_TASK_HAS_NOT_RUN: no execution result yet.
         if code not in (0, 267011) and status.lower() != "running":
             failed.append(task.removeprefix(_S._WINDOWS_TASK_PREFIX))
     return sorted(set(failed))

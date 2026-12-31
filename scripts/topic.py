@@ -126,7 +126,6 @@ def _read_json(p: Path, default: dict) -> dict:
         return default
 
 
-# ── 建 / 列 / 状态 ────────────────────────────────────────────
 def _wake(reason: str) -> None:
     """喊一声"有活"。**任何失败都不抛**——建项目不该因为叫不醒推进器而失败。"""
     try:
@@ -168,7 +167,7 @@ def new(name: str, role: str = "worker", goal: str = "") -> tuple[int, str]:
     _wake(f"新项目 {name}")
 
     if name == IDLE:
-        # 软链接，不搬迁。这样"空闲优化"仍然操作原来的 ~/life 与 ~/agent-stack。
+        # 软链接，不搬迁。
         ws = d / "workspace"
         for src, alias in ((HOME / "life", "life"),
                            (Path(__file__).resolve().parent.parent, "agent-stack")):
@@ -471,7 +470,6 @@ def set_paused(name: str, paused: bool) -> tuple[int, str]:
     return 0, f"{name} 已{'暂停' if paused else '恢复'}"
 
 
-# ── 账本 / 事件 ──────────────────────────────────────────────
 def ledger_load(name: str) -> dict:
     return _read_json(topic_dir(name) / "ledger.json",
                       {"version": 1, "topic": name, "tasks": {}})
@@ -556,7 +554,6 @@ def rebuild(name: str) -> dict:
     return {"version": 1, "topic": name, "tasks": tasks}
 
 
-# ── 入账校验 ────────────────────────────────────────────────
 def verify_ok(cmds: list[str]) -> tuple[bool, str]:
     if not cmds:
         return False, "缺少 verify_commands：没有可执行验证的任务不许入账"
@@ -761,7 +758,6 @@ def compare(name: str) -> tuple[bool, str]:
     return False, "；".join(bits)
 
 
-# ── CLI ─────────────────────────────────────────────────────
 def drift(name: str, against: str = "") -> int:
     """对比 topic 工作区与"活的"仓库，看分叉了多少。
 
@@ -940,7 +936,6 @@ def main() -> int:
 
 
 
-# ── 沙箱：只让当前 topic 可写，其它 topic 不可见 ──────────────
 
 
 def sandbox_cmd(name: str, argv: list[str], workdir: str | None = None) -> list[str]:

@@ -113,10 +113,6 @@ class ContextTracker:
             return Budget(window=self.window)
         row = self._row(session_id)
         if row is None:
-            # 非 Hermes 会话不在 `~/.hermes/state.db` 里——此前这里直接返回
-            # 空 Budget，导致 claude/codebuddy/mcode/API 会话的 handoff 永远不触发。
-            # 只有调用方显式给了 topic/meter_root（热路径由 _run_session 传入
-            # 当前 topic 根）才查系统自己的计量账本；纯 dbs 注入的单测不碰文件系统。
             if topic or meter_root is not None:
                 mrow = read_turn_meter(
                     session_id, topic=topic, meter_root=meter_root)
@@ -134,20 +130,12 @@ class ContextTracker:
                                   output_tokens=tout, window=self.window,
                                   compress_count=ncompress,
                                   reasons=tuple(reasons))
-            # 会话还没落库（刚起，hermes 写库有延迟）或已被清理。
-            # **不当成"超预算"**：判定不了就是判定不了，给 reasons 会让
-            # should_handoff=True——每个新会话一上来就触发一次无意义的交接，
-            # 交接出的新会话同样不在库里，下一轮再交接一次……一次库延迟
-            # 就能滚成交接风暴。真正的超预算必然伴随"库里读得到大数字"，
-            # 那条路在下面；这里只能诚实地返回"无法判定"。
             return Budget(session_id=session_id, window=self.window)
         tin, tout, ncompress, comp_known = row
         reasons: list[str] = []
         if ncompress >= self.compress_limit:
             reasons.append(f"同会话压缩 {ncompress} 次 ≥ {self.compress_limit}")
         if tin >= self.window and not comp_known:
-            # 有压缩遥测时只认压缩次数；读不到压缩遥测才用"超窗口"兜底，
-            # 避免旧库/别的引擎让交接能力静默失效。
             reasons.append(f"上下文已超窗口（{tin}/{self.window}，压缩遥测不可用）")
         return Budget(session_id=session_id, input_tokens=tin,
                       output_tokens=tout, window=self.window,
@@ -234,10 +222,6 @@ def transcript(session_id: str, dbs: list[Path] | None = None, *,
                                     limit=limit)
     if not rows:
         return ""
-    # rows 是 timestamp desc（最新在前）。从最新整条往回选，超预算
-    # 丢的是最旧整条，不像旧实现那样 reverse 后从头累加、把最新
-    # 进展截掉。最新一条本身超限时保留其尾部（结论通常在尾部）并
-    # 留截断标记，不返空串让交接误以为没有历史。
     if max_chars <= 0:
         return ""
     picked: list[str] = []
@@ -266,7 +250,6 @@ def _all_dbs() -> list[Path]:
     return default_dbs()
 
 
-# ── 非 Hermes 会话计量账本（上下文占用 + 压缩次数） ─────────────────
 def _meter_path(topic: str, meter_root: Path | str | None = None) -> Path | None:
     if not topic:
         return None
@@ -276,7 +259,6 @@ def _meter_path(topic: str, meter_root: Path | str | None = None) -> Path | None
     else:
         from agent_stack.ports.session import topics_root
         base = topics_root()
-    # 与 _transcribe 同一纪律：相对根只出现在测试假存储里，落盘会污染 cwd。
     if not Path(base).is_absolute():
         return None
     from agent_stack.store import transcripts as TR
@@ -473,8 +455,6 @@ def codebuddy_context_meter(session_id: str) -> tuple[int, int, bool]:
     if not session_id or "/" in session_id or "\\" in session_id \
             or ".." in session_id:
         return 0, 0, False
-    # 跟随 AGENT_STACK_HOME：隔离环境不得读宿主真 ~/.codebuddy 里的
-    # 会话转录（那是用户真实私人会话，跨实例串读既污染又泄密）。
     proj_root = _home() / ".codebuddy" / "projects"
     try:
         files = sorted(proj_root.glob(f"*/{session_id}.jsonl"),

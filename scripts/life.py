@@ -105,9 +105,8 @@ DEFAULTS = {
     "proposer_model": "openai/gpt-oss-120b",
     "auditor_model": "qwen/qwen3.8-27b",
     "implementer_profile": "life",
-    # 出厂值只有 config/limits.json 的 SAFE_FALLBACK 一份。这里原来另写了一套更严的
-    # （每日 1 次落地），于是 life.json 读不通的那一天，限制从最里层自己回来了。
-    # 这一层只该在两个文件都读不到时生效，所以它必须和面板的出厂值口径一致。
+    # 出厂值只有 config/limits.json 的 SAFE_FALLBACK 一份。这一层只该在两个文件都读不到时生效，
+    # 所以它必须和面板的出厂值口径一致。
     "max_integrations_per_day": 0,
     "auto_integrate": False,
     "allowed_paths": ["scripts/", "hooks/", "skills/", "docs/", "config/sections/"],
@@ -121,7 +120,6 @@ DEFAULTS = {
 }
 
 
-# ── 基础 ──────────────────────────────────────────────────────
 def now() -> str:
     return datetime.now().strftime("%Y-%m-%d %H:%M:%S")
 
@@ -199,13 +197,7 @@ def write_json(p: Path, d: dict) -> None:
     p.write_text(json.dumps(d, ensure_ascii=False, indent=2), encoding="utf-8")
 
 
-# `extract_json` 已迁到 `agent_stack.core.jsonx`（顶部 import 进来）。
-#
-# 为什么搬走：它原来就住在这个位置，于是 curiosity / idle / hypotheses
-# 想解析一次 JSON 就得 `import life`——而 life 反过来要 import 这三个模块
-# 做阶段调度，形成 6 个导入环。环是用「函数内延迟 import」遮住的：
-# 运行时不出错，但没人能靠读 import 头看懂依赖方向，改 life 的导入时机
-# 就可能踩到半初始化的模块。
+# 环是用「函数内延迟 import」遮住的：运行时不出错，但没人能靠读 import 头看懂依赖方向，改 life 的导入时机就可能踩到半初始化的模块。
 #
 # 纯函数（只依赖 re/json）没有理由待在 2828 行的 god module 里。搬走后
 # 依赖图变成单向：life → {curiosity, idle, hypotheses} → core.jsonx。
@@ -239,16 +231,9 @@ def chat(model: str, prompt: str, timeout: int, system: str = "",
         return out
     # 指定模型挂了（429/502/超时）→ **走策略换一个**。
     #
-    # 为什么必须兜这一层：调用方大多写死了一个模型名（proposer_model 等），
-    # 而策略知道谁在冷却、谁还活着、谁属于哪家供应商。不兜的话，
-    # 网关一耗尽（实测 2026-10-31 01:46 "All models exhausted: 4 routes
-    # checked"）整个自主循环就卡死在这个名字上，明明 AMD / nous 还有空闲模型。
+    # 为什么必须兜这一层：调用方大多写死了一个模型名（proposer_model 等），而策略知道谁在冷却、谁还活着、谁属于哪家供应商。
     #
-    # **空回复也走这条兜底**：推理模型（gpt-oss-120b 等）会把 token 全花在
-    # 思考上，正文为空。原来 `out.startswith(ERR)` 判不出这种情况，
-    # 于是 "" 被当成成功往下传，调用方看到"没有产出"却不知道为什么——
-    # 实测 2026-10-31 02:03/02:05 好奇连续两轮就这么空转，日志只写
-    # 「上游没给结果：」后面是空白。
+    # **空回复也走这条兜底**：推理模型（gpt-oss-120b 等）会把 token 全花在思考上，正文为空。
     alt = LLM.complete(prompt, kind="code", system=system,
                        max_tokens=max_tokens, timeout=timeout,
                        agent=who)
@@ -260,14 +245,12 @@ def chat(model: str, prompt: str, timeout: int, system: str = "",
     return f"{LLM.ERR} 上游返回空内容（{model}；推理模型可能把 token 花在思考上）"
 
 
-# ── 1. observe ────────────────────────────────────────────────
 
 
 
 
 
 
-# ── 1b. derive_findings 的规则分块（每块只回答一个问题，主函数只做编排） ──
 
 #: 结构性必然失败、与 agent 系统无关的单元：headless 机器没有 D-Bus 会话总线，
 #: 每次开机都会失败。一份永远为红的报告等于没有报告，所以这里显式忽略。
@@ -336,7 +319,6 @@ def _maybe_self_review(out: list[dict]) -> bool:
 
 
 
-# ── 2. propose ────────────────────────────────────────────────
 PROPOSE_SYS = (
     "你是一个严谨的系统工程师。你只输出 JSON，不输出任何解释性文字。"
     "你的方案必须小、可验证、可回滚。宁可少改，不要大改。"
@@ -477,11 +459,8 @@ def propose(finding: dict, note: str = "") -> dict:
   "asserts": [{{"cmd": "白名单里的只读命令", "path": "[0].HostConfig.Memory", "op": "==", "value": 536870912}}],
   "reason": "kind=manual 时说明为什么"
 }}"""
-    # **带工具提案**：它原来只能猜——"curiosity.py 里有没有 web_search"
-    # 这种问题，一次纯模型调用是没法回答的，于是它把"我没法验证"当理由推给人
-    # （实测 8 条待办全是这么来的）。给它 terminal+file，它自己 grep 一下就行。
-    # 会话失败（模型不支持工具/超时）自动退回单次调用，不让能力变成故障点。
-    # 会话本身不设秒表：等慢模型不算卡死（见 liveness.py 的判据）。
+    # 给它 terminal+file，它自己 grep 一下就行。会话失败（模型不支持工具/超时）自动退回单次调用，不让能力变成故障点。会话本身不设秒表：
+    # 等慢模型不算卡死（见 liveness.py 的判据）。
     d0 = role_json("propose", prompt)
     if d0 and not drifted(d0, finding):
         return d0
@@ -527,7 +506,6 @@ def propose(finding: dict, note: str = "") -> dict:
             "raw": (raw or "")[:300]}
 
 
-# ── 模型分配（按任务类型 + 错峰）────────────────────────────
 ALLOCATOR = STACK / "scripts" / "model-allocator.py"
 MODELS_CFG = STACK / "config" / "models.json"
 
@@ -538,11 +516,7 @@ MODELS_CFG = STACK / "config" / "models.json"
 
 
 
-# ── 3. implement ──────────────────────────────────────────────
-# ── 角色会话：**任何角色都能用工具** ────────────────────────────
-#
-# 用户 2026-11-02：「让所有 agent 都能调用工具和修改文件，不限制他的能力。
-# 比如探索者等也可以写探索报告，这是例子，需要泛化理解。」
+# 用户，「让所有 agent 都能调用工具和修改文件，不限制他的能力。比如探索者等也可以写探索报告，这是例子，需要泛化理解。」
 #
 # 原来的分层是"实现者有工具，其余角色只有一次模型调用"——理由是省钱、省时间，
 # 以及"盲审的物理基础是审查者不能自己去翻文件"。前两条是真的，第三条站不住：
@@ -556,21 +530,16 @@ MODELS_CFG = STACK / "config" / "models.json"
 #   · explore  可写 `~/life/notes`（探索报告）
 #   · implement 可写 attempts/<id>/artifact（原有的那条）
 #
-# **工具集不再写在角色表里。** 2026-11-02 起统一由
-# `agent_stack.core.capabilities.role_toolsets()` 提供（所有角色同一套）；
-# 这张表只保留每个角色的**超时**与**可写目录**——那是事务边界，不是能力限制。
-# 会话失败（模型不支持工具、超时、没候选）一律**退回单次调用**，
-# 不让"给了能力"变成"多了一个故障点"。
+# **工具集不再写在角色表里。** 统一由`agent_stack.core.capabilities.role_toolsets()`
+# 提供（所有角色同一套）；这张表只保留每个角色的**超时**与**可写目录**——那是事务边界，不是能力限制。会话失败（模型不支持工具、超时、
+# 没候选）一律**退回单次调用**，不让"给了能力"变成"多了一个故障点"。
 
 ROLE_SESSIONS: dict[str, dict] = {
     # role: (可写目录, 要遮掉的路径)
     #
-    # **这里不再有"超时"。** 角色的生与死由 `liveness.py` 读 Hermes 自己的
-    # `state.db`（ended_at / lease holder / expires_at）判定，不靠我们数秒。
-    # 实测 2026-11-02：propose=300s / audit=300s 连续把正在等慢模型的会话
-    # 砍成空产物——"还没回包"和"再也不会回包"从进程外面看一模一样。
-    # 需要强制上限时走 `AGENT_STACK_OPERATOR_TIMEOUT_S`（显式运维开关，
-    # 日志会写明），不再有按角色写死的秒表。
+    # **这里不再有"超时"。** 角色的生与死由 `liveness.py` 读 Hermes 自己的`state.db`（ended_at /
+    # lease holder / expires_at）判定，不靠我们数秒。需要强制上限时走
+    # `AGENT_STACK_OPERATOR_TIMEOUT_S`（显式运维开关，日志会写明），不再有按角色写死的秒表。
     "propose": {"writable": LIFE / "notes" / "propose", "hide": ()},
     "audit":   {"writable": LIFE / "notes" / "audit",
                 # **遮掉 attempts**：里面有提案和实现者的完整输出，
@@ -689,7 +658,6 @@ _IMPL_MODEL_FAIL_MARKS = ("every provider", "rate limit", "429", "No reply",
 
 
 
-# ── 4. audit（盲审）───────────────────────────────────────────
 AUDIT_SYS = (
     "你是一名独立审计员。你没有看到提案者的推理过程，也没有看到实现者的对话记录；"
     "`attempts/` 目录**不在沙箱里**（你不是靠自律不看）——这是刻意的，避免被说服。"
@@ -708,18 +676,14 @@ AUDIT_SYS = (
 
 
 
-# `judge_lost_input` / `manual_verdict` / `merge_audit_rounds`（含四个
-# 判定正则）已迁到 `agent_stack.ops.verdicts`（顶部 import 进来）。
-# 纯函数只依赖 re，没有理由待在巨石里；`life.<名字>` 仍是同一对象，
-# 老调用点不用改。`is_critical` 依赖 rel_dest，随路径簇下次一起搬。
+# 纯函数只依赖 re，没有理由待在巨石里；`life.<名字>` 仍是同一对象，老调用点不用改。`is_critical` 依赖 rel_dest，
+# 随路径簇下次一起搬。
 
 
 # 改这些文件等于**改审计标准本身**，所以要多审两道。
 #
-# 为什么允许改：用户 2026-11-02 明确要求"允许他修改 life.py，但要跟 topic 的
-# 最终检查一样，双重盲审，最后用高 rank 模型审查"。原来冻结它虽然挡住了
-# "给自己松绑"，也挡住了它修自己的主循环——而修主循环正是它最该做的事。
-# 所以不是拆闸，是**换更重的闸**。
+# 为什么允许改：用户，明确要求"允许他修改 life.py，但要跟 topic 的最终检查一样，双重盲审，最后用高 rank 模型审查"。
+# 原来冻结它虽然挡住了"给自己松绑"，也挡住了它修自己的主循环——而修主循环正是它最该做的事。所以不是拆闸，是**换更重的闸**。
 CRITICAL_TARGETS = (
     "scripts/life.py",                      # 自主循环的审计器 + 落地器
     "src/agent_stack/flow/plan_check.py",   # 任务线的闸门（toothless_verify / check_plan）
@@ -817,7 +781,6 @@ def _audit_prompt(proposal: dict, parts: list[str], kind_lines: list[str], det: 
 
 
 
-# ── 5. integrate ──────────────────────────────────────────────
 # 落地前的两道**外部可验证信号**（不依赖模型判断）
 #
 # 参考了三条业界结论：
@@ -845,11 +808,11 @@ FROZEN = STACK / "config" / "frozen.json"
 
 # 需要这些权限的问题，自主循环做不了——直接判 manual，不烧模型调用。
 #
-# 2026-11-01 改：原来是一张手写的 `MANUAL_NEEDS = {"sudo","docker-resize",
-# "kernel","network"}`，注释写着"取值必须与 config/actions.json 对照"，
-# 但**从来没有人真的对照过**。结果 `docker-resize` 被判 manual，
-# 而 `config/actions.json`、`/etc/sudoers.d/*`、`/usr/local/bin/priv-exec`
-# 三层里早就有对应的 `docker update --memory`（免密、有界 128MiB..2GiB）。
+# 改：原来是一张手写的 `MANUAL_NEEDS = {"sudo","docker-resize","kernel","network"}`，
+# 注释写着"取值必须与 config/actions.json 对照"，但**从来没有人真的对照过**。结果 `docker-resize` 被判
+# manual，而 `config/actions.json`、`/etc/sudoers.d/*`、
+# `/usr/local/bin/priv-exec`三层里早就有对应的 `docker update --memory`（免密、有界
+# 128MiB..2GiB）。
 #
 # 实测：`sudo -n /usr/local/bin/priv-exec docker-update-memory nosuchcontainer
 # 134217728` → 拒绝（rc=3，通道通、只是拒绝非法参数）。
@@ -865,7 +828,7 @@ _NEED_ACTIONS = {
     "sudo": None,          # 太宽，不映射到具体动作；由白名单逐条判断
 }
 
-# 回归基线：上一次成功落地时 test-core 的通过数。低于它说明改坏了东西。
+# 低于它说明改坏了东西。
 BASELINE_KEY = "test_baseline"
 
 
@@ -945,10 +908,7 @@ PRE_CANARY = LIFE / "canary-pre.json"
 
 
 
-# ── 过程记忆（MUSE 的 Memorize 阶段）────────────────────────
-# 为什么需要：自主循环原来"成功即结束"，除了 JSONL 归档什么都不留。
-# 下一轮遇到类似问题时，propose 仍然从零设计——这就是它反复产出同类文档、
-# 却积累不出能力的机制性原因。
+# 下一轮遇到类似问题时，propose 仍然从零设计——这就是它反复产出同类文档、却积累不出能力的机制性原因。
 #
 # MUSE 的做法是每个子任务成功后把有效流程提炼成"过程记忆"，失败则出诊断；
 # Voyager 用可执行代码做技能库。这里用最轻的形式：结构化 JSONL + 关键词检索。
@@ -960,8 +920,7 @@ PRE_CANARY = LIFE / "canary-pre.json"
 
 
 
-# 一个测试文件里至少要几条"能失败的断言"。3 条是实测出来的下限：
-# 1 条断言等于只测了一个分支，2 条常常是同一件事写两遍。
+# 一个测试文件里至少要几条"能失败的断言"。
 MIN_ASSERTS = 3
 
 
@@ -1009,9 +968,7 @@ ACTION_EXEC = STACK / "scripts" / "action-exec.py"
 def _integrate_cap(st: dict, today: str, c: dict):
     cap = int(c["max_integrations_per_day"] or 0)
     used = sum(1 for x in st.get("integrated", []) if x.get("date") == today)
-    # cap=0 是**不限量**。原来直接写 `used >= cap`，那么把上限调成 0（本意是"关掉"）
-    # 会变成 `0 >= 0` 恒真——一条集成都落不了地，而且日志只说"达上限"，
-    # 看起来像额度问题，实际是自己把自己锁死了。
+    # cap=0 是**不限量**。
     if cap and used >= cap:
         return {"applied": False, "why": f"今日已集成 {used} 次，达上限 {cap}"}
     return None
@@ -1082,7 +1039,6 @@ def integrate(aid: str, verdict: dict, proposal: dict) -> dict:
            f"风险={risk} 审计={verdict.get('verdict')} (conf {verdict.get('confidence')})\n"
            f"检查点={cp_id or '无'}\n来源尝试={aid}")
 
-    # ── 产物先落独立分支，审批全过再合并进主线 ─────────────────
     base, branch, early = _integrate_git_commit(
         aid, proposal, risk, cp_id, applied, msg)
     if early is not None:
@@ -1114,7 +1070,6 @@ def integrate(aid: str, verdict: dict, proposal: dict) -> dict:
 
 
 
-# ── 主流程 ────────────────────────────────────────────────────
 USER_ACTIVITY = STACK / "scripts" / "user-activity.py"
 
 
@@ -1327,7 +1282,6 @@ def _defer_manual(f0: dict, aid: str):
 
 
 
-# ── 拆分模块：绑定宿主代理 + 显式兼容 re-export ──────────────
 from agent_stack.apps import life_runtime as _life_runtime
 _life_runtime.bind(_life_runtime.GlobalsProxy(globals()))
 

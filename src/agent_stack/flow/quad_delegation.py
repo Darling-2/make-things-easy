@@ -108,9 +108,10 @@ def _classify_work_shape(s: WorkSignals, net: float,
     rationale: list[str] = []
     if (s.risk >= 0.7 and s.verifiability <= 0.4
             and s.coupling <= 0.45 and s.shared_state <= 0.55
-            and s.interface_clarity <= 0.55 and s.budget_pressure <= 0.7):
+            and s.interface_clarity <= 0.55 and s.budget_pressure <= 0.7
+            and net > net_threshold):
         shape, mode, max_children = "tournament", "standard", 3
-        rationale.append("高风险且难客观判定：独立多路尝试的信息价值高于细拆")
+        rationale.append("高风险且难客观判定、净收益过门槛：独立多路尝试的信息价值高于细拆")
     elif (s.independent_slices >= fanout_min and s.coupling <= 0.45
             and s.interface_clarity >= 0.6 and net > net_threshold):
         shape, mode, max_children, note = _fanout_or_tree(s)

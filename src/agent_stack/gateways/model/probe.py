@@ -374,7 +374,6 @@ def apply_to_rank(results: dict | None = None) -> dict:
     return {"updated": n, "states": counts}
 
 
-# ── CLI ──────────────────────────────────────────────────────
 def _main(argv: list[str] | None = None) -> int:
     """`python3 -m agent_stack.gateways.model.probe [--once|--watch N] [--apply] ...`
 

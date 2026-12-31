@@ -260,8 +260,11 @@ def main(argv: list[str]) -> int:
 
     _allow = ("PATH", "SYSTEMROOT", "WINDIR", "COMSPEC", "PATHEXT",
               "LANG", "LC_ALL", "TERM", "TZ")
+    _no_proxy = (os.environ.get("NO_PROXY") or os.environ.get("no_proxy")
+                 or "").strip() or "127.0.0.1,localhost,::1"
     env = {
         **{k: os.environ[k] for k in _allow if k in os.environ},
+        "NO_PROXY": _no_proxy, "no_proxy": _no_proxy,
         "XDG_CONFIG_HOME": str(ROOT / ".localtest" / "xdg-config"),
         "XDG_CACHE_HOME": str(ROOT / ".localtest" / "xdg-cache"),
         "GIT_CONFIG_GLOBAL": str(ROOT / ".localtest" / "gitconfig"),

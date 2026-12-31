@@ -163,9 +163,6 @@ from datetime import datetime
 from pathlib import Path
 
 _SELF = Path(__file__).resolve()
-# 与 eval_scripted.py/lint.py 同款 sys.path 手术（先移除再置顶）：site-packages
-# 的 .pth 会把主仓 src 追加在 sys.path 末尾，worktree 的 editable 安装指向
-# 的路径按字母序更靠前——"已在就跳过"会让本仓 src 被劫持（2026-11-16 实锤）。
 _SRC = _SELF.parents[1] / "src"
 if str(_SRC) in sys.path:
     sys.path.remove(str(_SRC))
@@ -173,8 +170,6 @@ sys.path.insert(0, str(_SRC))
 
 REPO = _SELF.parents[1]
 
-# equal-budget 报告口径的单一事实源在 quad_bench（纯 stdlib，import 轻）；
-# 本文件只复用，不另写一份判定，避免两处口径漂移。
 from agent_stack.flow.quad_bench import (  # noqa: E402
     ReportRefusedError, equal_budget_audit, require_reportable)
 from agent_stack.flow.eval_annotation import (  # noqa: E402
@@ -387,8 +382,6 @@ def run_env(tmp: Path, *, executor: str, repo_root: Path):
     os.environ["AGENT_STACK_HANDOFF_DIR"] = str(tmp / "life" / "handoffs")
     os.environ["AGENT_STACK_WORKTREES"] = str(tmp / "builder" / "worktrees")
     os.environ["AGENT_STACK_PROFILE"] = "test" if offline else "prod"
-    # R1 是历史 unit_runner 对照臂：评测器显式允许旧引擎受理，
-    # 生产入口的 Quad-Step 闸不受影响。
     os.environ["AGENT_STACK_ALLOW_LEGACY_INTAKE"] = "1"
     for k, v in (("AGENT_STACK_TEST", "1" if offline else None),
                  ("AGENT_STACK_LESSONS", "0"),
@@ -416,8 +409,6 @@ def run_env(tmp: Path, *, executor: str, repo_root: Path):
         saved_usage = USG.STORE
     except Exception as exc:  # noqa: BLE001（usage 不可用 = 计量侧降级，live 收割另有 sqlite 直读）
         print(f"  (usage) import 失败：{type(exc).__name__}", file=sys.stderr)
-    # config 的六个根锚全部指到 tmp（原值只用于还原）；STACK 指向 tmp 下
-    # 不存在的路径没关系——CONFIG 单独指 tmp/config，消费方读的是 CONFIG。
     CFG.CONFIG = tmp / "config"
     CFG.HOME = tmp
     CFG.STACK = tmp / "agent-stack"
@@ -426,8 +417,6 @@ def run_env(tmp: Path, *, executor: str, repo_root: Path):
     CFG.HERMES = tmp / ".hermes"
     LIM.LIMITS_FILE = CFG.CONFIG / "limits.json"
     LIM._MERGED.clear()
-    # fake 评测器使用注入式会话执行器，不产生 Hermes state.db；
-    # 关闭 OS 沙箱（live 模式保持真实 runtime 配置）。
     EXEC._CACHE = ({"engine": "hermes", "sandbox": "off",
                     "session_id_regex": ""} if offline else None)
     wiring.install(os.environ["AGENT_STACK_PROFILE"], home=tmp)

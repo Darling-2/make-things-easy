@@ -21,7 +21,6 @@ from agent_stack.apps.console_core import (
 from agent_stack.apps.console_blackboard import blackboard_state
 
 
-# ── 执行者：本机可用 CLI agent / 路由 / 沙箱（只读）───────────────
 def _ao_config(errors):
     from agent_stack.agents import drivers as DRIVERS
     from agent_stack.agents import shell as SHELL
@@ -33,8 +32,6 @@ def _ao_config(errors):
     except Exception as exc:  # noqa: BLE001  # noqa: swallow（路径解析失败：配置区显示空并明说）
         errors.append(f"agents.json 路径解析失败：{type(exc).__name__}: {exc}")
     cfg_exists = bool(agents_path is not None and agents_path.is_file())
-    # DRIVERS.config 对坏 JSON 静默退回出厂默认（起会话热路径的容错），
-    # 但视图上必须点名"文件在、解析失败"——否则会画成"配置为空"。
     if cfg_exists:
         try:
             _raw = json.loads(agents_path.read_text(encoding="utf-8"))
@@ -99,8 +96,6 @@ def _ao_driver_opts(drivers_cfg: dict, name: str) -> dict:
 
 
 def _ao_probe_item(item: dict, d: dict, m: dict, probe: bool, REGISTRY) -> None:
-    # probe=True 时：PATH 上发现的 CLI 已在 build_registry 里探过；
-    # 配置声明的 CLI 若二进制存在也补一次有界 --version（同样只证版本）。
     if not (probe and "probe" not in item and item["kind"] in (
             "cli", "hermes", "command") and item["available"]):
         return
@@ -140,8 +135,6 @@ def _ao_agent_item(d, drivers_cfg, probe, errors, MANIFESTS, REGISTRY, urlsplit)
     }
     if isinstance(d.get("probe"), dict):
         item["probe"] = d["probe"]
-    # 端点只给脱敏后的 scheme://host:port/path（去掉 userinfo 与查询串，
-    # 避免把带 token 的 URL 回显到页面）。
     opts = _ao_driver_opts(drivers_cfg, name)
     item["endpoint"] = _ao_safe_endpoint(str(opts.get("endpoint") or ""), urlsplit)
     _ao_probe_item(item, d, m, probe, REGISTRY)
@@ -194,9 +187,6 @@ def _ao_route_state(reg, default, fallbacks, by_name, REGISTRY, DRIVERS):
     route = None
     if reg:
         try:
-            # 默认执行者本身可用时直接命中默认；route() 的链路是
-            # 「回退优先于默认」（为 Unit 显式指定设计），直接拿来做预览会
-            # 把可用的默认说成被回退掉。
             avail_names = {d.get("name") for d in reg if d.get("available")}
             if default in avail_names:
                 route = {"agent": default, "source": "default",
@@ -244,8 +234,6 @@ def _ao_engine(EXEC):
         else:
             b = EXEC.engine_bin()
             engine["bin"] = b
-            # engine_bin 只算路径（env > 配置 bin > ~/.local/bin），不验证存在；
-            # 这里如实标出文件在不在，前端不把「默认路径」画成「已安装」。
             engine["bin_exists"] = bool(b and _Path(b).is_file())
         return engine
     except Exception as exc:  # noqa: BLE001  # noqa: swallow（引擎配置读不到：写 null）
@@ -292,10 +280,6 @@ def _ao_role_prompts(errors):
 
 
 def _ao_rolebook(roles_cfg, role_files, DRIVERS, SHELL, errors):
-    # ── 内建角色名册：agents/roles 的 6 个角色 + 配置里出现的额外角色 ──
-    # 事实源：ROLE_FILE（职责）/ flow.roles.runnable_roles（能否被规划者派活）/
-    # roles/<role>.md（提示词档案与模型任务类型）/ backend_status(role)
-    # （这个角色现在派发一轮能不能跑、不能跑怎么修）。
     try:
         from agent_stack.flow import roles as FLOW_ROLES
         runnable_set = set(FLOW_ROLES.runnable_roles())
@@ -343,7 +327,6 @@ def _ao_rolebook(roles_cfg, role_files, DRIVERS, SHELL, errors):
 
 
 def _ao_kind_catalog(agents) -> list[dict]:
-    # ── 驱动类型目录：当前代码真能构建的 kind，各被哪些已声明驱动使用 ──
     used_by: dict[str, list[str]] = {}
     for a in agents:
         k = KIND_ALIAS.get(str(a.get("kind") or "").lower(),
@@ -370,7 +353,6 @@ def _ao_kind_catalog(agents) -> list[dict]:
 
 
 def _ao_onboarding(backend):
-    # ── 首次上手判定（只读）：现在能不能跑第一个任务、差了哪一步 ──
     try:
         from agent_stack.apps import onboarding as ONBOARD
         ob = ONBOARD.quick_check(backend=backend)
@@ -387,9 +369,6 @@ def _ao_onboarding(backend):
 
 
 def _ao_backend(SHELL):
-    # ── 默认后端能不能跑：系统自己的「首次使用闭环」判定 ──────────
-    # 与 scripts/flow.py 受理、manager 巡检、autonomy 立项用的是同一个
-    # 函数（agents/shell.backend_status），不是本页另编一套口径。
     try:
         return SHELL.backend_status()
     except Exception as exc:  # noqa: BLE001  # noqa: swallow（判定失败是结果不是异常）

@@ -30,17 +30,14 @@ sys.path.insert(0, str(ROOT / "src"))
 sys.path.insert(0, str(ROOT / "scripts"))
 
 from agent_stack.ports import state as PSTATE  # noqa: E402
-# 根路径推导的唯一出处（原逐字重复的 _stack/_life，2026-11-15 收编）。
 from agent_stack.runtime.paths import life_dir as _life, stack_root as _stack  # noqa: E402
 
-#: 考卷文件：改了它们 = 改了考卷，必须重冻才能继续评分
 EXAM_FILES = [
     "tests/run-local.py",
     "tests/_fixtures.py",
     "scripts/eval_baseline.py",
     "scripts/eval_replay.py",
     "scripts/eval_compare.py",
-    # equal-budget pilot 考卷与评测器：改考卷/判读口径同样必须重冻
     "eval/equal-budget-pilot.json",
     "eval/quad-bench-pilot.json",
     "scripts/validate-pilot-tasks.py",

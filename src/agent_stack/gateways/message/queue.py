@@ -76,9 +76,7 @@ def _env_policy() -> CommunicationPolicy | None:
     flows = [s.strip() for s in raw.replace(";", ",").split(",") if s.strip()]
     return CommunicationPolicy(flows) if flows else None
 
-# 队列里"活着"的状态：这些消息正在被处理，GC 不许动
 LIVE_STATES = {"claimed", "running"}
-# 终态：不会再被重试
 DONE_STATES = {"succeeded", "failed_terminal"}
 
 
@@ -157,9 +155,6 @@ class QueuedMessage:
         )
 
 
-#: Windows 非法文件名字符 + 路径分隔符。主体收件人
-#: ``a2a:<card>`` / ``trigger:<name>`` 含冒号，直接作目录名在
-#: Windows 抛 WinError 123；含 ``/`` 的收件人还会逃出队列根。
 _UNSAFE_DIR_CHARS = set('<>:"/\\|?*')
 _RESERVED_DIR_NAMES = {"con", "prn", "aux", "nul"} | {
     f"{p}{i}" for p in ("com", "lpt") for i in range(1, 10)}
@@ -180,7 +175,6 @@ def _recipient_dir(recipient: str) -> str:
     return quote(name, safe="")
 
 
-# ── 读 ──────────────────────────────────────────────────────
 def inbox(recipient: str, *, limit: int = 50,
           root: Path | None = None) -> list[QueuedMessage]:
     """某个收件箱的消息，按时间倒序（最新在前）。坏文件跳过，不报错。"""
@@ -216,7 +210,6 @@ def counts(root: Path | None = None) -> dict[str, int]:
     return out
 
 
-# ── 写 ──────────────────────────────────────────────────────
 def _atomic(p: Path, d: dict) -> None:
     atomic_json(p, d)
 
@@ -277,7 +270,6 @@ def send(recipient: str, content: str, *, sender: str = "agent-stack",
         "read": False,
     }
     if pol is not None:
-        # 主体标注与矩阵一致：判定用的就是这两个类，落盘留痕。
         d["sender_kind"] = subject_kind(str(sender))
         addr = parse_address(str(recipient))
         d["recipient_kind"] = (subject_kind(str(recipient))
@@ -292,7 +284,6 @@ def send(recipient: str, content: str, *, sender: str = "agent-stack",
                                                        message_id=mid)
 
 
-#: 敲门静默失败只报一次（同一个进程里）。见 `wake()`。
 _WAKE_QUIET = False
 
 
@@ -357,7 +348,6 @@ def set_state(m: QueuedMessage, state: str, **fields) -> bool:
         return False
 
 
-# ── 委派深度 ────────────────────────────────────────────────
 _HOPS_MARK = "[[hops:"
 
 

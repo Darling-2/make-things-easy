@@ -69,15 +69,10 @@ STEP = {
 }
 MIN_N = 20
 _SPLIT_SHAPES = ("fanout", "tree", "pipeline", "tournament")
-# 成功率差小于此视为无信号：不为噪声调阈。
 _SIGNAL = 0.10
-# 两比例 z 检验最低线（约 84% 单侧置信）：与 _SIGNAL 双闸。
 _MIN_Z = 1.0
-# 拆分每成功 token 成本超过 solo 此倍数，成功率优势不算数。
 _MAX_COST_RATIO = 1.5  # 整合裁决取严：capability 线 1.5 倍护栏
-# 调后评估：新 attempt 至少这么多才判调好/调坏。
 EVAL_MIN_N = 40
-# 调后变差判定：成功率跌幅或返工率涨幅超过此值 → 自动回滚。
 _EVAL_DEGRADE = 0.15
 
 
@@ -184,7 +179,6 @@ def _shape_group_stats(items: list[dict]) -> dict:
         "n": n, "success": ok,
         "success_rate": (ok / n) if n else None,
         "tokens": tokens,
-        # 成本归一：无成本数据记 None（未知不写 0），不拿它当证据。
         "tokens_per_success": (round(sum(known) / ok, 1)
                                if known and ok else None),
         "cost_coverage": round(len(known) / n, 4) if n else None,
@@ -226,8 +220,6 @@ def _shape_stats(rows: list[dict]) -> dict:
 
 
 def _overall(rows: list[dict]) -> dict:
-    # checker 词表两套并存：pass/accept=成功，rework/revise=返工
-    # （capability 线钉住：只认 rework 时返工率恒 0、调度权重不调）。
     judged = [r for r in (rows or []) if isinstance(r, dict)
               and r.get("verdict") in ("pass", "accept", "rework",
                                        "revise", "fail", "reject")]
@@ -443,9 +435,6 @@ def tune(rows: list[dict], *, path: Path | None = None,
                     "stats": stats, "version": state["version"],
                     "state_note": note}
         if state.get("pending_evaluation"):
-            # 实验注册纪律：上次调参的评估未结案（新样本不足）
-            # 时冻结新调。否则 pending 单槽被新基线覆盖、回滚
-            # 目标不断前移，持续调参时评估永远攒不满样本。
             return {"changed": False, "values": values, "changes": {},
                     "reason": "调后评估未结案，冻结新调参直至样本达标",
                     "stats": stats, "version": state["version"],
@@ -457,7 +446,6 @@ def tune(rows: list[dict], *, path: Path | None = None,
             values, solo, split, min_n)
         changes.update(del_changes)
         reasons.extend(del_reasons)
-        # 调度权重：返工率信号（全部行）。
         overall = _overall(rows)
         rw_changes, rw_reasons = _rework_adjust(values, overall, min_n)
         changes.update(rw_changes)
@@ -471,8 +459,6 @@ def tune(rows: list[dict], *, path: Path | None = None,
                      "history": history[-50:],
                      "pending_evaluation": state.get("pending_evaluation")}
         if changes:
-            # 登记调后评估：基线是调整时刻的整体表现，之后的新
-            # attempt 攒够样本自动判调好/调坏（见 _evaluate_pending）。
             new_state["pending_evaluation"] = {
                 "at": now_ts, "baseline": overall,
                 "values_before": dict(state["values"]),
@@ -622,10 +608,6 @@ def reconciliation_summary(rows: list[dict], *,
     }
 
 
-# ---- 分解质量事后评分（第九批：证据闭环下半）----
-# 预测（net/plan_score/evidence_coverage）vs 实际（成败/返工/
-# 每成功成本/estimate_ratio）分桶只读报告。权重建议只落建议
-# 账本、永不自动改 plan_scoring.WEIGHTS——确认走人工/校准环。
 _COVERAGE_BUCKETS = (("low<0.5", 0.0, 0.5), ("mid0.5-0.8", 0.5, 0.8),
                      ("high>=0.8", 0.8, 1.0001))
 _SCORE_BUCKETS = (("low<0.5", 0.0, 0.5), ("mid0.5-0.75", 0.5, 0.75),

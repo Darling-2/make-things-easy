@@ -100,9 +100,6 @@ def regression_gate(applied: list[str], pre: dict | None = None) -> tuple[bool, 
     if not any(str(a).startswith(_H().CODE_PATHS) for a in applied):
         return True, "只改文档/配置段，跳过回归"
 
-    # 防递归：test-core 里有测 regression_gate 的用例，如果它真的去跑
-    # test-core，就是无限自我调用（实测过一次：几十个 python 进程把负载顶到 2+）。
-    # 用环境变量标出"我是被门控拉起的"，内层直接跳过。
     if os.environ.get("LIFE_IN_REGRESSION") == "1":
         return True, "嵌套调用，跳过（防递归）"
 
@@ -113,12 +110,6 @@ def regression_gate(applied: list[str], pre: dict | None = None) -> tuple[bool, 
     if not ok:
         return False, why
 
-    # **特权不变量进合并前的门**，不能只在 functest 里事后跑。
-    #
-    # 这套系统会自己改自己：如果某轮把 priv-exec / 沙箱 / 白名单的**行为**改松了，
-    # 而这条只在事后测试里才发现，那中间这些改动已经**自主合并**进主线了。
-    # 冻结区（frozen.json）挡得住"直接改那几个文件"，挡不住"改了别的文件
-    # 之后特权路径的行为变了"——只有行为断言挡得住。所以它和 test-core 同级。
     ok, why = _H().LIFEREG.check_privilege_invariants(
         _H().STACK, _H().STACK / "tests" / "invariants-privilege.py")
     if not ok:
@@ -129,12 +120,6 @@ def regression_gate(applied: list[str], pre: dict | None = None) -> tuple[bool, 
     if not ok:
         return False, why
 
-    # 金丝雀：test-core 只测纯逻辑，覆盖不到"命令还能不能跑"。
-    #
-    # **退化 = 改动前通过、改动后失败**，不是"改动后 vs 存好的基线"。
-    # 前者是"这次改动弄坏了什么"，后者是"现在和三天前不一样"——后者会把
-    # 期间任何一次抖动都记在这次改动头上，而这条链路本来就窄，被抖掉一次
-    # 就等于一整轮白跑。
     post = _H().canary_snapshot()
     return _H().LIFEREG.canary_gate(pre, post, passed, base, stack=_H().STACK)
 
@@ -195,7 +180,6 @@ def remember_success(prop: dict, applied: list[str], aid: str) -> None:
         f = _H().MEMORY / "procedural.jsonl"
         with f.open("a", encoding="utf-8") as fh:
             fh.write(json.dumps(rec, ensure_ascii=False) + "\n")
-        # 只留最近 200 条：记忆也要有界，否则检索会退化成噪声
         lines = f.read_text(encoding="utf-8").splitlines()[-200:]
         f.write_text("\n".join(lines) + "\n", encoding="utf-8")
     except Exception:  # noqa: BLE001  # noqa: swallow（经验记不上就少一条记忆，不影响本轮结论）
@@ -323,10 +307,6 @@ def _check_python_artifact(src: Path, name: str, dest: str, probs: list[str]) ->
     if r.returncode != 0:
         probs.append(f"{name}: Python 语法错误 → {(r.stderr or '')[:120]}")
     elif dest.replace("\\", "/").startswith("tests/") or "/tests/" in dest:
-        # **测试文件必须真能失败。**
-        # 语法过了不代表它是测试：只有 print 的文件永远返回 0，
-        # 能通过任何"跑一下这个文件"的验证，却什么都没证明。
-        # 实测 2026-11-02 06:47 落地过一份零断言的 test-gen-*.py。
         _n = _H().count_asserts(src.read_text(encoding="utf-8", errors="replace"))
         if _n < _H().MIN_ASSERTS:
             probs.append(
@@ -360,7 +340,6 @@ def _verify_artifact_ext(src: Path, name: str, dest: str, probs: list[str]) -> N
 
 
 def _verify_dest_safety(dest: str, probs: list[str]) -> None:
-    # 路径安全检查：解析后的真实路径必须在白名单里（防 ../ 穿越）
     try:
         target = _H().resolve_dest(dest)
         if target is None:

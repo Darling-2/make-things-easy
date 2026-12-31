@@ -17,8 +17,6 @@ class TaskPlanError(ValueError):
     """C1 task plan 无法安全调度。"""
 
 
-#: task 级文本/列表上限。模型偶尔会把整段报告塞进 goal 或把命令写成
-#: 嵌套对象；不设界限会让 JSON 与后续 prompt 随一次规划膨胀。
 _MAX_TEXT = 4000
 _MAX_DEPS = 64
 _MAX_VERIFY = 50
@@ -26,18 +24,13 @@ _MAX_WRITE_SET = 200
 _MAX_TASKS = 32
 _MAX_RUBRIC = 32
 
-#: 验收命令默认/允许超时。长构建或全量回归必须在计划里显式声明，
-#: 否则 120 秒会把“还没跑完”误判成“验收失败”。
 DEFAULT_VERIFY_TIMEOUT = 120
 MIN_VERIFY_TIMEOUT = 60
 MAX_VERIFY_TIMEOUT = 1200
 
-#: 并行默认：不显式关闭就允许并发；实际能开几路由容量准入决定。
 DEFAULT_PARALLEL_ENABLED = True
 DEFAULT_MAX_PARALLEL = 8
 
-#: 调研/设计/文档类任务走结构化 rubric（证据核验清单），不逼模型写无意义
-#: 的 grep 命令；代码/工程类任务仍走可执行命令验证。
 RUBRIC_PURPOSES = frozenset({"discover", "reference", "design", "deliver"})
 COMMAND_PURPOSES = frozenset({"environment", "build", "verify", "integrate"})
 
@@ -179,9 +172,6 @@ def _rubric(raw, task_id: str) -> list[str]:
     return out
 
 
-#: planner 字段契约表：schema（C1 prompt）↔ normalize ↔ prompt 渲染
-#: （prompt_pack）↔ plan_check 四者共用同一词表。语义字段必须透传到
-#: executor/checker，不许白名单静默丢弃；未知字段进 extra 有界透传。
 TASK_FIELDS = (
     "id", "kind", "title", "purpose", "goal", "deliverable", "write_set",
     "read_set", "inputs", "outputs", "ports", "verify_commands",
@@ -189,12 +179,10 @@ TASK_FIELDS = (
     "requirement_ids", "edge_cases", "human_decisions", "docs_impact",
     "cleanup", "ui_impact", "shared_context",
 )
-#: planner 别名字段（消费后不进 extra，避免重复渲染）。
 TASK_FIELD_ALIASES = frozenset({
     "name", "part", "role_phase", "agent", "acceptance",
     "evidence_checklist", "acceptance_rubric", "shared_contract",
 })
-#: 方案五要素（plan_advisories 检查、prompt_pack 下达 executor）。
 FIVE_ELEMENTS = ("edge_cases", "human_decisions", "docs_impact",
                  "cleanup", "ui_impact")
 
@@ -257,8 +245,6 @@ def task_track(task: dict) -> str:
     return "command"
 
 
-#: 三档弹性快车道：direct（强模型/清晰小任务一步直通）、
-#: standard（多 Worker 并发 + 汇总）、full（完整四步微循环）。
 EXECUTION_MODES = frozenset({"direct", "standard", "full"})
 
 
@@ -295,8 +281,6 @@ def normalize_execution_mode(plan: dict, tasks: list[dict]) -> str:
     if mode == "direct" and (
             _direct_blocked_by_explorer_mix(tasks)
             or _direct_blocked_by_missing_verify(tasks)):
-        # direct = 单会话探+写+自测；带 explorer 的混合计划退回 standard，
-        # 避免静默跳过探索任务；rubric-only 也只能证明自述，保留 E1。
         return "standard"
     return mode
 
@@ -346,9 +330,6 @@ def _normalize_verify(task_id: str, item: dict) -> list[str]:
                 f"{task_id}: verify_commands 第 {j} 条必须是字符串")
         cmd = cmd.strip()
         if len(cmd) > _MAX_TEXT:
-            # 验收命令不能静默截断：截断后的 shell 片段可能少引号/少
-            # heredoc 结束符，从“一条长断言”变成“另一条错误命令”。
-            # 与 holdout 的 command_too_long 一致，明确拒绝让规划者拆短。
             raise TaskPlanError(
                 f"{task_id}: verify_commands 第 {j} 条超过 "
                 f"{_MAX_TEXT} 字符，请拆短或提炼成可独立执行的断言")
@@ -379,13 +360,9 @@ def _build_task_record(*, task_id: str, kind: str, goal: str, deps: list,
     """组装归一化 task 字典；语义字段与未知字段有界透传，不做白名单丢弃。"""
     return {
         "id": task_id, "kind": kind,
-        # title 是给人看的短名（会话卡片/任务书标题/planner 也可写）；
-        # 缺省留空，渲染时由 agent_brief.task_title 按目标/写集推导。
         "title": _plain(item.get("title"), field="title",
                         task_id=task_id)[:48],
         "goal": goal[:_MAX_TEXT],
-        # purpose/deliverable 不参与调度，但 C1 的拆分契约要检查：
-        # 这一块是调研、环境准备还是实现，最终交什么可检查的东西。
         "purpose": _plain(item.get("purpose"), field="purpose",
                           task_id=task_id).lower(),
         "deliverable": _plain(item.get("deliverable"), field="deliverable",
@@ -394,22 +371,14 @@ def _build_task_record(*, task_id: str, kind: str, goal: str, deps: list,
         "verify_commands": verify,
         "rubric": rubric,
         "depends_on": deps,
-        # 默认允许并行；显式 parallel:false 才串行。
         "parallel": _flag(item.get("parallel", True)),
-        # 方案五要素字段原样保留：`plan_check.plan_advisories` 要读它们；
-        # 以前在这里丢掉，导致补充检查项对所有计划都报"没写"。
         "edge_cases": _text_list(item.get("edge_cases")),
         "human_decisions": _text_list(item.get("human_decisions")),
         "docs_impact": _advisory_text(item.get("docs_impact")),
         "cleanup": _advisory_text(item.get("cleanup")),
         "ui_impact": _advisory_text(item.get("ui_impact")),
-        # shared_contract 是 planner 词表（agents/planner.py），
-        # plan_advisories 读 shared_context；别名不接等于写了也报没写。
         "shared_context": _advisory_text(
             item.get("shared_context") or item.get("shared_contract")),
-        # 语义字段透传（字段契约表 TASK_FIELDS）：checker 批准的
-        # read_set/inputs/outputs/ports/approval/requirement_ids
-        # 必须到达 executor 与 plan_check，不许白名单静默丢弃。
         "read_set": _path_list(item.get("read_set"), task_id, "read_set"),
         "inputs": _bounded_extra(item.get("inputs")) if item.get("inputs") else [],
         "outputs": _bounded_extra(item.get("outputs")) if item.get("outputs") else [],
@@ -419,9 +388,6 @@ def _build_task_record(*, task_id: str, kind: str, goal: str, deps: list,
         "outreach": (_bounded_extra(item.get("outreach"))
                      if isinstance(item.get("outreach"), dict) else {}),
         "requirement_ids": _text_list(item.get("requirement_ids"), limit=32),
-        # 未知字段有界透传并标注来源：planner 写了语义就不能
-        # 在 normalize 这一跳消失；渲染时标为 planner 附加字段，
-        # 不冒充控制面指令。
         "extra": {str(k): _bounded_extra(v) for k, v in item.items()
                   if k not in TASK_FIELDS
                   and k not in TASK_FIELD_ALIASES},
@@ -440,9 +406,6 @@ def _normalize_task(item, i: int, ids: set) -> dict:
                      or item.get("acceptance_rubric"), task_id)
     write_set = _relative_write_set(item.get("write_set"), task_id)
     if kind == "explorer" and not write_set:
-        # 调查结论不能只藏在被截断的会话回复里：没有声明写集时给一个
-        # 默认调查文档，让 C2/下游能读到完整证据（真实 e2e 2026-12-28：
-        # explorer write_set 为空，输出在验收材料里被截断导致证据覆盖降级）。
         write_set = [f"INVESTIGATION-{task_id}.md"]
     return _build_task_record(
         task_id=task_id, kind=kind, goal=goal, deps=deps, verify=verify,
@@ -450,8 +413,6 @@ def _normalize_task(item, i: int, ids: set) -> dict:
 
 
 def _validate_task_graph(tasks: list[dict]) -> None:
-    # 正向期只规划探索任务或简单任务直通都是合法的；不再硬性要求
-    # 同时存在 explorer + executor。只保留 task DAG 的结构安全校验。
     by_id = {t["id"]: t for t in tasks}
     for task in tasks:
         unknown = [d for d in task["depends_on"] if d not in by_id]

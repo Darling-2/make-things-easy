@@ -600,6 +600,9 @@ const EVENT_TEXT = {
   'unit.budget.reserve': '预算预占',
   'unit.budget.settle': '预算结算',
   'unit.budget.reservation_reclaimed': '预占已回收',
+  'intervention.submitted': '人工介入已提交',
+  'intervention.delivered': '人工介入已送达',
+  'intervention.applied': '人工介入已生效',
 };
 const EVENT_EXTRA_KEYS = {
   count: '数量', deliverables: '交付物', task_type: '类型', reason: '原因',

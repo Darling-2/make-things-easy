@@ -83,8 +83,6 @@ def _parse_audit_result(r):
     """解析 hermes 输出；解析失败时打印错误并返回 None。"""
     doc = extract_json(r.out)
     if not isinstance(doc, dict) or "findings" not in doc:
-        # 扫描器没跑成：没有可解析的结果就是没有结果，和退出码无关。
-        # rc=0 但吐不出 JSON 也要报红——那比 rc=1 更像坏了。
         print(f"供应链扫描没跑成（hermes rc={r.rc}）：\n"
               f"{(r.err or r.out or '（无输出）')[:400]}")
         return None
@@ -183,8 +181,6 @@ def _notify_critical(targets: list[dict]) -> None:
 
 def main() -> int:
     if not _scanner_available():
-        # 扫描器未安装 ≠ 扫描失败：别把"没配 hermes"写成 due 的维护红，
-        # 那会训练人忽略真正的 CRITICAL 告警。
         print(f"供应链扫描器不可用（{HERMES}），本轮跳过（非维护失败）。")
         return 0
     r = PEXEC.run([HERMES, "security", "audit", "--json"], timeout=600)
@@ -198,8 +194,6 @@ def main() -> int:
     targets = _critical_targets(findings)
     if not targets:
         return 0
-    # v6.5.2：已被自愈盯梢的包不再写待人工——它们在 upstream-watch.jsonl
-    # 里自动盯上游、解锁即自愈，人的注意力卡不放这类事。
     targets, exhausted = _drop_watched(targets)
     if exhausted:
         return 0

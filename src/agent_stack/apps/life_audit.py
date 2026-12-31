@@ -37,28 +37,10 @@ def ground_truth() -> str:
             return ""
 
     cfg_txt = _read("config/life.json", 900)
-    # models.json 必须给全：它是"任务类型→模型链 / background_reserve"的唯一事实来源。
-    # 实测审计因为只拿到文件清单，放过了一份把 background_reserve 解释成
-    # "每个模型的后台并发槽位数"的文档——完全说错，却没有任何依据能反驳它。
     models_txt = _read("config/models.json", 2600)
-    # 动作白名单只给名字、风险级别和用途——不把完整命令塞进提示词（省 token）。
-    # 用 actions_whitelist() 而不是在这里再 json.loads 一遍：能力边界只能有一份解析，
-    # 否则"模型看到的能力"和"defer_reason 判定的能力"会是两份会漂移的副本。
     acts = "\n".join(f"- {k}（risk={v.get('risk')}）：{str(v.get('why') or '')[:60]}"
                      for k, v in _H().actions_whitelist().items())
 
-    # **文件清单必须是完整的，不能截断。**
-    #
-    # 原来这里是 `git ls-files ... | files[:700]`，而 700 字符连 `bin/` 和
-    # 几个 `config/` 条目都放不下——`scripts/` 一条都进不去。于是审计员
-    # 面对任何"给 scripts/xxx.py 补测试"的产物，只能得出同一个结论：
-    # 「产物依赖一个事实基线中不存在的 scripts/arch-scan.py」。
-    # 实测 2026-11-02 06:29：`rc=0`、自测有、名字对、裁判 conf=0.88 驳回，
-    # 理由就是"基线里没有这个文件"——它确实没看到，因为我们没给它。
-    #
-    # 完整清单 244 行 / 约 6KB，比一份被截断的清单有用得多：截断的清单会让
-    # 审计员**系统性地**把真文件判成编造。这里也补上 tests/ 和 src/，
-    # 否则"改了 tests/x.py"同样无从核对。
     files = _H()._git_out(["ls-files",
                 "scripts/", "docs/", "config/", "hooks/", "skills/", "bin/",
                 "tests/", "src/"], timeout=10)
@@ -93,7 +75,6 @@ def review_text(payload: str, model: str, timeout: int = 180,
         v["auditor_model"] = model
         v["audited_at"] = _H().now()
         return v
-    # 解析失败重试一次（只重试"格式"，不重试"判断"）
     retry = ("上一次的输出不是合法 JSON。现在只输出一个 JSON 对象，"
              "第一个字符必须是 {，最后一个必须是 }。\n\n" + payload[-2500:])
     raw2 = _H().chat(model, retry, timeout, "只输出 JSON 对象，不要任何其他内容。",
@@ -191,44 +172,32 @@ def audit(aid: str) -> dict:
     d = _H().ATTEMPTS / aid
     proposal = json.loads((d / "proposal.json").read_text(encoding="utf-8"))
 
-    # 延迟导入，不放模块级：worktree 里跑测试时 `agent_stack` 可能解析到主仓库
-    # （editable 安装），那里还没有 ops/checker.py——模块级 import 会让整个
-    # life.py 加载失败，连带 test-core 全红。功能只在这里用，就没必要绑在加载期。
     from agent_stack.ops import checker as CHECKER
 
-    # 审计模型必须和实现者不同家族——同模型给自己打分系统性偏高
     impl_model = ""
     try:
         impl_model = (d / "model.txt").read_text(encoding="utf-8").strip()
     except Exception:  # noqa: BLE001  # noqa: swallow（读不到就留空串：后面按"不知道实现者是谁"选审计家族，不会给自己打分）
         pass
-    # 选谁判放到 `_once()` 里：关键改动要跑三次，每次换一个家族。
 
     parts = _H()._audit_parts(d, proposal)
 
     st = d / "selftest.txt"
     selftest = st.read_text(encoding="utf-8", errors="replace")[:4000] if st.exists() else "（实现者没有留下自测输出）"
 
-    # 目标文件的性质：新建还是覆盖。这决定了"基线里没有它"是否算缺陷。
     kind_lines = _H().target_kinds(proposal)
 
-    # 确定性检查（语法/格式/二进制/路径）由程序做，不让模型猜。
     try:
         vok, vprobs = _H().verify_artifacts(proposal, aid)
         det = "全部通过" if vok else "；".join(vprobs[:5])
     except Exception as exc:  # noqa: BLE001
         det = f"（检查本身失败：{type(exc).__name__}）"
 
-    # 证据强度必须说出来：实测 27 份提案里 11 份（41%）根本没声明验证命令，
-    # 而 run_checks([]) 直接返回 True —— 不告诉裁判，等于默许它当没看见。
     _vcmds = proposal.get("verify_commands") or []
     ev = CHECKER.describe_evidence(_vcmds)
     ev_lv = CHECKER.evidence_strength(_vcmds)
 
     prompt = _H()._audit_prompt(proposal, parts, kind_lines, det, ev, selftest)
-    # 只用**已经挑好的**裁判（跨家族、档位内），失败就在候补里换人——
-    # 不走 `chat()` 的兜底：它换的是 code 链，很可能正好是同家族，
-    # 而且换完不回报实际用了谁，`auditor_model` 就成了谎话。
     def _once(gate: str, exclude_extra: str, tag: str) -> tuple[dict, str, dict]:
         """跑一次盲审。返回 (裁决, 裁判名, pick)。
 
@@ -257,14 +226,6 @@ def audit(aid: str) -> dict:
         _why = ""
         for cand in (_pick["candidates"] or [{"model": _aud, "provider": ""}])[:2]:
             _m = str(cand.get("model") or _aud)
-            # **裁判也能用工具**，但只读、且 `attempts/` 不挂进沙箱。
-            #
-            # 盲审要挡的是"看见提案者/实现者的推理过程"，不是"看见仓库"。
-            # 反过来，能读文件它才能核对"这个函数到底存不存在"——
-            # 实测 06:29 那次驳回理由是"事实基线中不存在的 scripts/arch-scan.py"，
-            # 而那个文件就在仓库里；给它 `ls` 一下就不会判错。
-            # 盲审会话同样不设秒表；`audit_timeout` 只用于下面无工具的
-            # 单次 HTTP 兜底（那是单次请求，不是"多久算卡死"）。
             got = _H().role_json("audit", prompt, model=_m) or {}
             if not got:
                 got = _H().LLM.complete_json(prompt, kind="review", agent="audit",
@@ -276,10 +237,6 @@ def audit(aid: str) -> dict:
                         str(got.get("auditor_model") or cand.get("model") or _aud),
                         _pick)
             _why = str((got.get("reasons") or [""])[0])
-            # 按**真实 provider** 记冷却：`complete_json(model=...)` 钉死模型时用的
-            # provider 是空串，冷却会写到 `(model,"gateway")`，而 available() 查的是
-            # `(model,"ovh"/"custom"/…)`——两把钥匙不一样，写了也没人读，
-            # 于是同一个死模型会被反复选中（实测 22:05 白等 180 秒）。
             try:
                 _H().LLM.report_failure(str(cand.get("model") or ""),
                                    str(cand.get("provider") or ""), _why)
@@ -290,58 +247,18 @@ def audit(aid: str) -> dict:
 
     v, auditor, pick = _once("life", "", "")
 
-    # ── 关键改动：双重盲审 + 高 rank 终审 ──────────────────────
-    #
-    # 用户 2026-11-02：「允许他修改 life.py，但要跟 topic 的最终检查一样，
-    # 双重盲审，最后用高 rank 模型审查」。
-    #
-    # 为什么要加：`scripts/life.py` 是这条链路的**审计器 + 落地器**。它改自己，
-    # 等于"被审计者改审计标准"（I5 的洞）。原来靠冻结挡住，代价是它也修不了
-    # 自己的主循环——而修主循环恰恰是它最该做的事。所以不拆闸，换重闸：
-    #
-    #   ① 第一盲审：跨家族（gate=life）
-    #   ② 第二盲审：跨家族 + **不是第一个裁判的家族**（同一双眼睛看两遍不算两遍）
-    #   ③ 终审：gate=final（高 rank 档），且排除前两位的家族
-    #
-    # 三道**全过**才 pass。任一道 reject 就 reject；任一道 infra 就 infra
-    # ——"没判出来"不能当成"通过了"。
     v, _rounds = _H()._audit_critical_rounds(proposal, _once, v, auditor, pick)
     v["audit_rounds"] = _rounds
 
-    # **裁判说"我看不到产物" ≠ "产物不行"。**
-    #
-    # 实测 2026-11-02 05:34：产物 6398 字节就在 `artifact/test_daily_review.py`，
-    # 而裁判（Qwen3.5-397B，账本里 27% 成功率）的驳回理由是
-    # 「本次输入仅含 1、2，缺 3」——它没看到产物正文。
-    #
-    # 这不是对内容的判断，是**裁判没做出判断**。按 reject 处理会连锁三件事：
-    # 这个问题进 2 小时退避、conductor 记一次失败、还长出一颗假教训种子
-    # ——全都建立在一句幻觉上。
-    #
-    # 判定要**看证据，不能只看措辞**：`parts` 里有没有「（缺失）」是我们自己
-    # 算得出来的事实。产物真的缺 → 裁判说得对，照 reject；产物在、裁判说不在
-    # → 裁判没干活，归 infra，并给它记一次失败（下次换人）。
-    #
-    # 只认很窄的一种说法：「输入…缺/不全/仅含」。宽泛的"产物未提供…"不在此列
-    # ——那多半是裁判对范围的理解错了，属于另一类问题，不该被这条吞掉。
     if _H().judge_lost_input(v, parts):
         v = _H()._audit_lost_input(v, parts, auditor)
 
     if not v:
-        # `infra=True` 是给下游看的**类型标记**：这次不是"审查认为不行"，
-        # 而是"审查根本没跑成"。两者混成一个 error，会造成三件连锁坏事：
-        #   1. 这个问题被 recently_attempted 判 12h 冷却（一次上游抽风换 12 小时）
-        #   2. _failure_seeds 从它长出一颗"审计未通过"的假教训种子
-        #   3. conductor 把它记成一次失败，三次就把推进器停掉
-        # 实测代价：归档 14 条 error 全部写成了"审计未通过"，三件事全中。
-        # `_once()` 保证返回非空 dict，这里是兜底（万一将来有人改了它）。
         v = {"verdict": "error", "infra": True,
              "reasons": ["审计模型没有返回可用结果"]}
 
     v = CHECKER.normalize(v, producer_model=impl_model, auditor=auditor,
                           evidence=ev, evidence_level=ev_lv,
                           gate="life", now=_H().now())
-    # **失败也要落盘**：原来 error 分支直接 return，26 次尝试只有 15 份裁决
-    # 留在磁盘上，剩下 11 次事后完全查不出原因。
     _H().write_json(d / "verdict.json", v)
     return v

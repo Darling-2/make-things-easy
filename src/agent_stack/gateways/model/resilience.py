@@ -139,7 +139,6 @@ def decide(ev: _F.Evidence, *, mode: str = MODE_DIRECT,
                           else "exponential_backoff"), evidence=misc)
 
 
-# ── 多路并发供应池（所有供应同时活跃，软惩罚而非硬踢出）──────────
 RATE_SOFT_S = 6.0          # 临时 429 的短暂停顿（上限 8s，几秒就恢复）
 BUSY_SOFT_S = 8.0          # 忙/无响应/传输的短暂停顿
 EXPLORATION_FLOOR = 0.05   # 任何供应最低保留 5% 权重，保证能观察到恢复
@@ -288,7 +287,6 @@ class ConcurrentPool:
         for s in supplies or []:
             self.add(s)
 
-    # ── 基础 ────────────────────────────────────────────────
     def add(self, supply: Supply) -> None:
         with self._lock:
             self.supplies[supply.name] = supply

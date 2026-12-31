@@ -61,7 +61,6 @@ from pathlib import Path
 
 _HERE = Path(__file__).resolve().parent
 _REPO = _HERE.parent
-# 用自己所在的仓库（worktree 也是）：测试必须跑被测代码，不能跑线上那份
 sys.path.insert(0, str(_REPO / "src"))
 sys.path.insert(0, str(_HERE))
 import msgtypes as MSGTYPES  # noqa: E402  消息类型口径
@@ -75,10 +74,8 @@ HOME = _paths_home()
 STATE = HOME / ".hermes" / "state"
 SCHED = STATE / "scheduler.json"
 USAGE = STATE / "usage-class.jsonl"
-# 配置也读自己仓库里的：worktree 测试改的参数要真的生效
 CONF = _REPO / "config" / "scheduler.json"
 
-# 默认配置（真实值以 config/scheduler.json 为准，该文件在冻结区）
 DEFAULTS = {
     "idle_split": {"p1": 0.9, "p2": 0.1},
     "p2_floor_ratio": 0.05,        # P2 占比低于 5% 时强制先跑 P2
@@ -86,17 +83,11 @@ DEFAULTS = {
     "max_concurrent": "auto",      # 按设备真实资源算；写数字则固定（见 max_concurrent_now）
     "max_concurrent_ceiling": 8,   # auto 模式的运营上限：设备再好也不无限开
     "per_model_concurrent": 1,     # I8
-    # 准入下限：MemAvailable 低于它就不开新会话。
-    # 300 是"单会话实测 240MB + 一点周转"的余量；再低就等着 OOM killer
-    # 去杀别的东西了。注意它和 capacity.RESERVE_MB 是两件事：
-    # RESERVE_MB 是"算能开几个时先扣掉多少"，这个是"单个会话能不能开"。
     "mem_floor_mb": 300,
     "mem_reserve_mb": 300,
     "grace_s": 20,
     "cooldown_s": 60,
     "admit_backoff_h": 12,
-    # 实例记录的存活上限（秒）。超过就认为持有者已死，回收槽位。
-    # 必须大于最长单任务（实测 6187s ≈ 1.7h），6h 有余量。
     "instance_ttl_s": 21600,
     "role_caps": {"planner": 1, "executor": 3, "explorer": 3,
                   "checker": 2, "scribe": 1, "manager": 1},
@@ -121,9 +112,6 @@ def cfg() -> dict:
         c.update(json.loads(CONF.read_text(encoding="utf-8")))
     except Exception:  # noqa: BLE001  # noqa: swallow（配置文件是半截 JSON 就用出厂默认，人改一次设置会重写它）
         pass
-    # 并发与准入节律来自统一的限额面板。**注意**：内存仍是真闸门——
-    # max_concurrent=auto 由 runtime/capacity.py 按 MemAvailable 实时算，
-    # 这里抬高 ceiling 不会让 4GB 的板子多开，只会更早触发抢占。
     try:
         from agent_stack import limits as _LIMITS
         c.update(_LIMITS.overlay_scheduler())
@@ -140,15 +128,6 @@ def _load_state() -> dict:
 
 
 def _save_state(d: dict) -> None:
-    # 走 StatePort：原子写（tmp + os.replace）由端口保证。
-    # 原来手写 tmp 时用的是**固定**文件名 `scheduler.tmp`，多个进程同时写
-    # 会互相搬走对方的临时文件，实测并发注册 100 次里出现过
-    # FileNotFoundError（不只是丢更新）。
-    # 现在所有调用点都在 `_locked()` 里，互斥由 flock 保证。
-    # **写到 SCHED 所在目录，不是 STATE**：调用方（测试、或将来别的入口）
-    # 可能把 SCHED 重定向到临时目录，那时还往 STATE 写就会"读 A 写 B"——
-    # 状态看起来永远是空的，而且会污染线上那份。实测踩过：
-    # invariants 只改 sc.SCHED，三个调度不变量因此全红。
     SCHED.parent.mkdir(parents=True, exist_ok=True)
     PSTATE.JsonState(SCHED.parent).write(SCHED.name, d)
 
@@ -196,9 +175,6 @@ def _prune_stale(st: dict, ttl_s: float | None = None) -> dict:
     now_ts = time.time()
     inst = st.get("instances") or {}
     def _expired(v: dict) -> bool:
-        # started_at 缺失时**不按年龄回收**：未知年龄 ≠ 很久以前。
-        # 误删一个还在跑的实例会让并发被高估（可能 OOM），
-        # 少回收一个只是白占一个槽位——两害相权，宁可不删。
         ts = float(v.get("started_at") or 0)
         return bool(ts) and (now_ts - ts > ttl_s)
 
@@ -257,14 +233,6 @@ def mem_available_mb() -> int:
     return 0
 
 
-# ── 并发上限：按设备算，不写死 ────────────────────────────────
-#
-# 并发度是**设备属性**，不是设计属性。原来写死 3：在 4GB 树莓派上勉强够，
-# 换到 16GB 机器上白白浪费，换到 2GB 机器上又会把内存打爆。更要命的是
-# "换设备就得改配置甚至改代码"——那这套系统就没法移植了。
-#
-# 现在配置里可以写数字（运维显式指定，优先），也可以写 "auto"（默认），
-# 由 `agent_stack.runtime.capacity` 按当前内存/核数/负载算。
 BASE_CONCURRENT = 3          # role_caps 是按这个基准写的比例
 
 
@@ -288,8 +256,6 @@ def max_concurrent_now() -> tuple[int, str]:
         os.cpu_count() or 1,
         load1,
         ceiling=int(c.get("max_concurrent_ceiling") or 8),
-        # 这里用的是"算能开几个时先扣多少"，不是准入下限。
-        # 两个数各管一件事：下限管"单个会话能不能开"，预留管"还能开几个"。
         reserve_mb=int(c.get("mem_reserve_mb") or 300),
     )
 
@@ -305,14 +271,11 @@ def role_cap_now(role: str, n: int) -> int:
     if base >= 99:
         return 99
     if base <= 1:
-        # 单例角色（planner / scribe / manager）不放大：它们本来就该只有一个，
-        # 按比例放大等于允许同时规划两套互相冲突的方案、或两个管理者各判一套。
         return base
     scale = max(1.0, n / float(BASE_CONCURRENT))
     return max(1, int(round(base * scale)))
 
 
-# ── 优先级 ──────────────────────────────────────────────────
 def prio_of(topic: str = "", kind: str = "", sender: str = "") -> str:
     """判定优先级。**只看确定性信号，不看模型说法。**
 
@@ -330,7 +293,6 @@ def prio_of(topic: str = "", kind: str = "", sender: str = "") -> str:
     return P1
 
 
-# ── 9:1 预算 ────────────────────────────────────────────────
 def usage_window(hours: float = 0) -> dict:
     """滚动窗口内各类的 token 用量。"""
     c = cfg()
@@ -390,14 +352,12 @@ def note_usage(cls: str, tokens: int) -> None:
                             "tokens": int(tokens), "at": now()}) + "\n")
 
 
-# ── 资源保护与并发 ──────────────────────────────────────────
 def can_start(role: str = "executor") -> tuple[bool, str]:
     """能不能开新会话。三条硬闸。"""
     c = cfg()
     mem = mem_available_mb()
     if mem and mem < int(c["mem_floor_mb"]):
         return False, f"MemAvailable {mem}MB < 下限 {c['mem_floor_mb']}MB"
-    # 用 _load_live：死掉的实例记录不该继续占槽位（否则"并发 1/2"永远不降）
     st = _load_live()
     inst = st.get("instances") or {}
     n_max, n_why = max_concurrent_now()
@@ -473,8 +433,6 @@ def register_control(role: str, task: str, cls: str = P1,
         if n_role >= cap:
             return False, f"角色 {role} 已有 {n_role} 个，达上限 {cap}"
         inst[task] = {
-            # pid 必须是真的：`_prune_stale` 把 pid=0 视为"已死"，
-            # 控制面槽位会在下一次读时被回收，等于没有角色上限。
             "role": role, "model": "", "pid": int(pid or os.getpid()),
             "class": cls, "started_at": time.time(), "at": now(),
             "control": True,
@@ -524,7 +482,6 @@ def victim() -> tuple[str, str]:
     return cand[0][2], f"选 {cand[0][2]}（class={P2 if cand[0][0]==0 else P1}）"
 
 
-# ── 准入 ────────────────────────────────────────────────────
 def admit(cls: str, key: str, tokens: int = 20000) -> tuple[bool, str]:
     """探索者 backlog 的提案准入：预算 / 资源 / 去重 / 12h 退避。"""
     c = cfg()
@@ -561,7 +518,6 @@ def record_result(key: str, result: str) -> None:
             _save_state(st)
 
 
-# ── 抢占 ────────────────────────────────────────────────────
 def preempt(pid: int, task: str, topic: str = "", grace: int = 0) -> dict:
     """优雅抢占：先落交接包 → SIGTERM → 等 grace → SIGKILL。
 
@@ -572,7 +528,6 @@ def preempt(pid: int, task: str, topic: str = "", grace: int = 0) -> dict:
     t0 = time.time()
     timeline = {"task": task, "pid": pid, "started": now()}
 
-    # 1. 交接包（崩溃也能重建，所以失败不阻断抢占）
     try:
         sys.path.insert(0, str(_REPO / "scripts"))
         import handoff as HF
@@ -583,9 +538,6 @@ def preempt(pid: int, task: str, topic: str = "", grace: int = 0) -> dict:
     except Exception as exc:  # noqa: BLE001
         timeline["handoff"] = f"失败：{type(exc).__name__}"
 
-    # 2. SIGTERM（步骤边界；Windows 无 SIGTERM，taskkill 非强制对控制台
-    # 进程可能返回「只能强制终止」——这表示优雅请求已尝试、进程仍在，
-    # 继续走宽限等待与 force 收尾，不把整次抢占抛崩）。
     try:
         delivered = PPROC.terminate(pid, force=False)
     except OSError as exc:
@@ -599,7 +551,6 @@ def preempt(pid: int, task: str, topic: str = "", grace: int = 0) -> dict:
         timeline["elapsed_s"] = round(time.time() - t0, 1)
         return timeline
 
-    # 3. 等宽限
     deadline = time.time() + grace
     while time.time() < deadline:
         if not PPROC.alive(pid):
@@ -608,7 +559,6 @@ def preempt(pid: int, task: str, topic: str = "", grace: int = 0) -> dict:
             return timeline
         time.sleep(0.5)
 
-    # 4. 强杀
     if PPROC.terminate(pid, force=True):
         timeline["sigkill"] = "已强杀"
     else:
@@ -633,11 +583,6 @@ def p0_pending() -> tuple[bool, str]:
         if not d.is_dir() or not d.name.startswith("user-"):
             continue
         for f in (d / "queue").glob("*/*.json"):
-            # 只算**会触发执行**的消息。response 是投递给人看的回执，
-            # 它不会被执行，会一直躺在队列里。
-            # 原来这里不看类型：两条 response 就让调度器以为"P0 在排队"，
-            # 于是**永久不开工**，而打印的理由是"1 条 P0 排队：resp-179"，
-            # 人会以为真有人在等。这类"功能正常但什么都不做"的退化最难发现。
             try:
                 m = json.loads(f.read_text(encoding="utf-8"))
             except Exception:  # noqa: BLE001  # noqa: swallow（坏文件跳过，下一轮 GC 清理）
@@ -672,7 +617,6 @@ def p0_cleared() -> tuple[bool, str]:
     return True, f"P0 已冷却 {age:.0f}s，可以续旧任务"
 
 
-# ── P2 维护清单（只列不需要特权的）──────────────────────────
 def p2_plan() -> dict:
     c = cfg()
     return {
@@ -708,7 +652,6 @@ def status() -> dict:
     }
 
 
-# ── 自检（纯函数，不碰网络/模型）────────────────────────────
 def selftest() -> int:
     fails = 0
 
@@ -725,7 +668,6 @@ def selftest() -> int:
     ck("维护任务判 P2", prio_of("", "queue-gc") == P2)
     ck("其余判 P1", prio_of("demo", "task_assignment", "pipeline") == P1)
 
-    # 9:1：注入用量验证比例与保底
     global USAGE, SCHED
     import tempfile
     tmp = Path(tempfile.mkdtemp())

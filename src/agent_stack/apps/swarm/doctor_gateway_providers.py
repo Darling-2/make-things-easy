@@ -757,7 +757,6 @@ def _provider_routes(rows: list[dict], egress: str | None,
     """
     by_name = {r["name"]: r for r in rows}
     _provider_fallback_issues(rows, by_name)
-    # fallback 成环检测（每环只报一次）
     _provider_fallback_cycles(rows, by_name, issues)
     for row in rows:
         row["route"] = _provider_route_for(row, by_name, egress)

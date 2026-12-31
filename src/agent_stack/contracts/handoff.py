@@ -30,7 +30,6 @@ REQUIRED_FIELDS = (
 
 @dataclass(frozen=True)
 class HandoffPackage(Contract):
-    # ── 身份 ──────────────────────────────────────────────
     task_id: str = ""
     seq: int = 0
     role: str = ""
@@ -39,7 +38,6 @@ class HandoffPackage(Contract):
     created_at: str = ""
     reason: str = ""            # 为什么交接：context / preempt / crash / manual
 
-    # ── 12 个必填段 ────────────────────────────────────────
     goal: str = ""                              # 这次要做成什么
     constraints: list[str] = field(default_factory=list)   # 硬约束：写集、禁止、冻结区
     done: list[str] = field(default_factory=list)          # 已完成（可核对的动作）
@@ -53,7 +51,6 @@ class HandoffPackage(Contract):
     forbidden: list[str] = field(default_factory=list)     # 明确不许做的
     evidence: list[str] = field(default_factory=list)      # 可核对的事实
 
-    # ── 预算留痕 ──────────────────────────────────────────
     tokens_used: int = 0
     window: int = 0
 

@@ -40,6 +40,9 @@ const state = {
   themeSource: 'system',
   view: 'cockpit',
   topic: '',
+  unit: '',
+  session: '',
+  crumbs: [],
   sidebarCollapsed: false,
   topics: [],
   cockpit: null,
@@ -103,6 +106,11 @@ const ctx = {
   cockpitActionRaw: (payload) => apiPost('/api/console/cockpit_action', payload),
   flow: (verb, topic, text) => window.mte.app.flow(verb, topic, text),
   openTopic: (name) => navigate({ view: 'topics', topic: name }),
+  // 层级小窗口把当前路径同步到标题栏面包屑；切视图时由 mountView 清空。
+  setCrumbs: (items) => {
+    state.crumbs = Array.isArray(items) ? items.filter((c) => c && c.label) : [];
+    renderTitlebar();
+  },
   setTopic: (name) => {
     state.topic = name || '';
     window.mte.app.setSetting('lastTopic', state.topic);
@@ -317,20 +325,34 @@ function renderStatusBar() {
 function renderTitlebar() {
   const el = document.getElementById('titlebar');
   if (!el) return;
+  // 轮询重绘会重建按钮：记住焦点键（aria-label/title），重建后原位归还，
+  // 否则正在用键盘的用户焦点会掉到 body。
+  const prevFocus = el.contains(document.activeElement) ? document.activeElement : null;
+  const focusKey = prevFocus ? (prevFocus.getAttribute('aria-label') || prevFocus.title || '') : '';
   const meta = NAV.find((v) => v.id === state.view) || NAV[0];
   const crumbs = h('div', { class: 'tb-crumbs' },
     icon(meta.icon, 15, 'tb-ic'),
     h('span', { class: 'tb-view', text: meta.title }),
   );
-  // 标题栏只保留「在哪 · 哪个任务」，不重复页面里已有的解释文案。
+  // 标题栏只保留「在哪 · 哪个任务 · 当前层级路径」，不重复页面里已有的解释文案。
   if ((state.view === 'topics' || state.view === 'projects') && state.topic) crumbs.appendChild(h('span', { class: 'tb-sub', text: state.topic }));
+  for (const crumb of state.crumbs) {
+    crumbs.appendChild(h('span', { class: 'tb-sep', text: '›', attrs: { 'aria-hidden': 'true' } }));
+    crumbs.appendChild(h('button', {
+      class: 'tb-crumb',
+      text: crumb.label,
+      title: crumb.label,
+      attrs: { 'aria-label': `返回 ${crumb.label}` },
+      on: { click: () => crumb.run && crumb.run() },
+    }));
+  }
 
   clear(el);
   el.append(
     h('button', { class: 'tb-btn', title: '切换侧栏 (⌥⌘S)', attrs: { 'aria-label': '切换侧栏', 'aria-expanded': state.sidebarCollapsed ? 'false' : 'true' }, on: { click: toggleSidebar } }, icon('sidebar', 16)),
     crumbs,
     h('div', { class: 'tb-actions' },
-      h('button', { class: 'tb-btn', title: '搜索与命令 (⌘K)', attrs: { 'aria-label': '搜索与命令' }, on: { click: openPalette } }, icon('search', 16)),
+      h('button', { class: 'tb-btn', title: '搜索与命令 (⌘K)', attrs: { 'aria-label': '搜索与命令' }, on: { click: () => openPalette() } }, icon('search', 16)),
       h('button', { class: 'tb-btn', title: '刷新 (⌘R)', attrs: { 'aria-label': '刷新' }, on: { click: () => refreshAll({ force: true, toast: true }) } }, icon('refresh', 15)),
       h('button', { class: 'tb-new', title: '新建任务 (⌘N)', on: { click: openComposer } },
         icon('plus', 14),
@@ -339,6 +361,11 @@ function renderTitlebar() {
       ),
     ),
   );
+  if (focusKey) {
+    const again = [...el.querySelectorAll('button')]
+      .find((b) => (b.getAttribute('aria-label') || b.title || '') === focusKey);
+    if (again) again.focus({ preventScroll: true });
+  }
 }
 
 function toggleSidebar() {
@@ -351,13 +378,15 @@ function toggleSidebar() {
 
 // ── 导航与视图生命周期 ───────────────────────────────────────────
 
-function navigate({ view, topic } = {}) {
+function navigate({ view, topic, unit, session } = {}) {
   const nextView = view || state.view;
   const targetView = NAV.some((v) => v.id === nextView) ? nextView : 'cockpit';
   const nextTopic = topic !== undefined ? topic : state.topic;
   const changed = targetView !== state.view || nextTopic !== state.topic;
   state.view = targetView;
   state.topic = nextTopic || '';
+  state.unit = unit || '';
+  state.session = session || '';
   window.mte.app.setSetting('lastView', state.view);
   if (state.topic) window.mte.app.setSetting('lastTopic', state.topic);
   renderSidebar();
@@ -378,13 +407,14 @@ function mountView() {
     }
   }
   viewEpoch += 1;
+  state.crumbs = [];
   const container = document.getElementById('view');
   clear(container);
   container.scrollTop = 0;
   const page = h('div', { class: 'page' });
   container.appendChild(page);
   const mod = VIEW_MODULES[state.view] || VIEW_MODULES.cockpit;
-  currentBundle = mod.mount(ctx, page, { topic: state.topic });
+  currentBundle = mod.mount(ctx, page, { topic: state.topic, unit: state.unit, session: state.session });
   state.activeView = currentBundle;
   renderTitlebar();
 }
@@ -739,6 +769,7 @@ function paletteEntries() {
   const entries = [];
   for (const item of NAV) {
     entries.push({
+      id: `view:${item.id}`,
       group: '跳转',
       label: item.label,
       hint: `⌘${NAV.indexOf(item) + 1}`,
@@ -747,9 +778,10 @@ function paletteEntries() {
     });
   }
   entries.push(
-    { group: '动作', label: '新建任务…', hint: '⌘N', icon: 'plus', run: openComposer },
-    { group: '动作', label: '刷新数据', hint: '⌘R', icon: 'refresh', run: () => refreshAll({ force: true, toast: true }) },
+    { id: 'act:new', group: '动作', label: '新建任务…', hint: '⌘N', icon: 'plus', run: openComposer },
+    { id: 'act:refresh', group: '动作', label: '刷新数据', hint: '⌘R', icon: 'refresh', run: () => refreshAll({ force: true, toast: true }) },
     {
+      id: 'act:theme',
       group: '动作',
       label: '切换外观（跟随系统 / 浅色 / 深色）',
       icon: 'settings',
@@ -764,10 +796,21 @@ function paletteEntries() {
         }
       },
     },
-    { group: '动作', label: '打开仓库目录', icon: 'folder', run: () => window.mte.app.reveal('repo') },
-    { group: '动作', label: '打开交付目录', icon: 'folder', run: () => window.mte.app.reveal('deliverables') },
-    { group: '动作', label: '打开任务目录', icon: 'folder', run: () => window.mte.app.reveal('topics') },
-    { group: '动作', label: '重启本机控制面', icon: 'refresh', run: () => window.mte.app.restartBackend() },
+    { id: 'act:repo', group: '动作', label: '打开仓库目录', icon: 'folder', run: () => window.mte.app.reveal('repo') },
+    { id: 'act:deliverables', group: '动作', label: '打开交付目录', icon: 'folder', run: () => window.mte.app.reveal('deliverables') },
+    { id: 'act:topics', group: '动作', label: '打开任务目录', icon: 'folder', run: () => window.mte.app.reveal('topics') },
+    { id: 'act:restart', group: '动作', label: '重启本机控制面', icon: 'refresh', run: () => window.mte.app.restartBackend() },
+  );
+  // 快捷键速查：点击即执行；`?` 直接打开并预过滤到本组。
+  entries.push(
+    { id: 'key:palette', group: '快捷键', label: '命令面板', hint: '⌘K', icon: 'search', run: () => {} },
+    { id: 'key:new', group: '快捷键', label: '新建任务', hint: '⌘N', icon: 'plus', run: openComposer },
+    { id: 'key:refresh', group: '快捷键', label: '刷新数据', hint: '⌘R', icon: 'refresh', run: () => refreshAll({ force: true, toast: true }) },
+    { id: 'key:views', group: '快捷键', label: '切换视图 驾驶舱…设置', hint: '⌘1–8', icon: 'sidebar', run: () => {} },
+    { id: 'key:sidebar', group: '快捷键', label: '切换侧栏', hint: '⌥⌘S', icon: 'sidebar', run: () => toggleSidebar() },
+    { id: 'key:back', group: '快捷键', label: '层级小窗口退一层', hint: '⌘[', icon: 'back', run: () => {} },
+    { id: 'key:esc', group: '快捷键', label: '退一层 / 关闭窗口', hint: 'Esc', icon: 'x', run: () => {} },
+    { id: 'key:submit', group: '快捷键', label: '提交任务（新建任务弹窗内）', hint: '⌘↵', icon: 'send', run: openComposer },
   );
   const seen = new Set();
   for (const topic of state.topics) {
@@ -775,6 +818,7 @@ function paletteEntries() {
     seen.add(topic.name);
     const st = topicState(topic);
     entries.push({
+      id: `topic:${topic.name}`,
       group: '任务',
       label: topic.name,
       sub: clip(topic.goal, 64),
@@ -786,13 +830,62 @@ function paletteEntries() {
   return entries;
 }
 
-function openPalette() {
+// ── 命令面板：模糊匹配 + 上下文优先 + 最近使用 ────────────────────
+const PALETTE_RECENT_KEY = 'mte.palette.recent';
+
+function recentIds() {
+  try {
+    const raw = JSON.parse(localStorage.getItem(PALETTE_RECENT_KEY) || '[]');
+    return Array.isArray(raw) ? raw.filter((x) => typeof x === 'string').slice(0, 8) : [];
+  } catch {
+    return []; // 隐私模式：仅会话内生效
+  }
+}
+
+function pushRecent(id) {
+  if (!id) return;
+  try {
+    const next = [id, ...recentIds().filter((x) => x !== id)].slice(0, 8);
+    localStorage.setItem(PALETTE_RECENT_KEY, JSON.stringify(next));
+  } catch {
+    // 写不进就只在当前会话生效
+  }
+}
+
+/** 子序列模糊匹配打分：前缀 > 包含 > 子序列；命中越早、越连续分越高。 */
+function paletteScore(entry, q) {
+  if (!q) return 0;
+  const hay = `${entry.label} ${entry.sub || ''} ${entry.hint || ''} ${entry.group}`.toLowerCase();
+  const label = entry.label.toLowerCase();
+  const idx = label.indexOf(q);
+  if (idx === 0) return 120;
+  if (idx > 0) return 100 - Math.min(30, idx);
+  const pos = hay.indexOf(q);
+  if (pos >= 0) return 80 - Math.min(30, pos);
+  // 子序列：按 label 逐字吞 q，连续命中加分
+  let i = 0;
+  let streak = 0;
+  let best = 0;
+  for (const ch of label) {
+    if (i < q.length && ch === q[i]) {
+      i += 1;
+      streak += 1;
+      best = Math.max(best, streak);
+    } else {
+      streak = 0;
+    }
+  }
+  if (i < q.length) return -1;
+  return 60 - Math.max(0, q.length - best) * 2;
+}
+
+function openPalette(initialQuery = '') {
   const listId = 'palette-list';
   const optionId = (index) => `palette-opt-${index}`;
   const input = h('input', {
     class: 'palette-input',
     type: 'text',
-    placeholder: '搜索任务、视图或动作…',
+    placeholder: '搜索任务、视图或动作…（输入 ? 看快捷键）',
     autofocus: true,
     attrs: {
       role: 'combobox',
@@ -807,9 +900,25 @@ function openPalette() {
   let active = 0;
 
   function render() {
-    const q = input.value.trim().toLowerCase();
+    const raw = input.value.trim();
+    const wantsKeys = raw.startsWith('?');
+    const q = (wantsKeys ? raw.slice(1) : raw).trim().toLowerCase();
     const all = paletteEntries();
-    filtered = !q ? all : all.filter((e) => `${e.label} ${e.sub || ''} ${e.group}`.toLowerCase().includes(q));
+    const recent = new Set(recentIds());
+    if (wantsKeys) {
+      const keys = all.filter((e) => e.group === '快捷键');
+      filtered = q ? keys.filter((e) => paletteScore(e, q) >= 0) : keys;
+    } else if (!q) {
+      // 空查询：最近使用置顶（换组名便于识别），其余按原分组顺序
+      const head = all.filter((e) => recent.has(e.id)).map((e) => ({ ...e, group: '最近使用' }));
+      filtered = [...head, ...all.filter((e) => !recent.has(e.id))];
+    } else {
+      filtered = all
+        .map((e) => ({ entry: e, score: paletteScore(e, q) + (recent.has(e.id) ? 25 : 0) }))
+        .filter((x) => x.score >= 0)
+        .sort((a, b) => b.score - a.score)
+        .map((x) => x.entry);
+    }
     if (active >= filtered.length) active = Math.max(0, filtered.length - 1);
     clear(list);
     if (!filtered.length) {
@@ -866,6 +975,7 @@ function openPalette() {
   let handle = null;
   function run(entry) {
     if (!entry) return;
+    pushRecent(entry.id);
     handle.close();
     setTimeout(() => entry.run(), 0);
   }
@@ -902,6 +1012,9 @@ function openPalette() {
       run(filtered[active]);
     }
   });
+  if (initialQuery) {
+    input.value = initialQuery;
+  }
   render();
   setTimeout(() => input.focus(), 40);
 }
@@ -940,6 +1053,9 @@ function bindMainEvents() {
     if (mod && e.key.toLowerCase() === 'k') {
       e.preventDefault();
       openPalette();
+    } else if (e.key === '?' && !mod && !e.altKey) {
+      e.preventDefault();
+      openPalette('快捷键');
     } else if (mod && e.key.toLowerCase() === 'n') {
       e.preventDefault();
       openComposer();

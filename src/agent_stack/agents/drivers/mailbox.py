@@ -55,7 +55,6 @@ def resolve_root(root: str | Path | None = None) -> Path:
 def channel_dir(root: Path | str, channel: str) -> Path:
     safe = "".join(c for c in str(channel or "worker")
                    if c.isalnum() or c in "-_.") or "worker"
-    # "." / ".." 清洗后仍是穿越段（旧版 channel=".." 直达 root/..）。
     if safe in (".", "..") or safe.startswith("."):
         raise ValueError(f"channel 非法：{channel!r}")
     return _expand(root) / safe
@@ -249,7 +248,6 @@ class MailboxDriver:
             time.sleep(self.poll_s)
 
 
-# ── 给外部 agent 的命令行助手用的函数（scripts/agent-inbox.py）────
 def pending_tasks(root: Path | str, channel: str) -> list[dict]:
     """列出还没有结果的待办任务，按创建时间排序。"""
     channel_root = channel_dir(root, channel)

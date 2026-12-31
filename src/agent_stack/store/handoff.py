@@ -30,7 +30,6 @@ from agent_stack.contracts import serde as SERDE
 from agent_stack.ports import filelock as FILELOCK
 from agent_stack.ports.state import fsync_dir
 
-#: 记录类型标记（第九批 serde 逐面迁移）：新写带 ``_record_type``，
 #: 旧包无标记兼容读但同样过校验。load 的既有契约不变（读不到/
 #: 损坏返回 None 不抛）——校验失败同样返回 None：坏包不喂给
 #: 下一个 agent（fail-closed），只是不把恢复路径崩掉。

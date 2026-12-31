@@ -73,8 +73,6 @@ def cmd_show(args) -> int:
     prompt_file = str(task.get("prompt_file") or "")
     prompt = ""
     if prompt_file:
-        # prompt_file 是任务 JSON 里的自报路径：植入 ~/.ssh/id_rsa
-        # 运维一 show 即泄私钥。只读本 channel inbox 内的普通文件。
         inbox = (MB.channel_dir(_root(args), args.channel)
                  / "inbox").resolve()
         try:
@@ -150,7 +148,6 @@ def build_parser() -> argparse.ArgumentParser:
     sub = ap.add_subparsers(dest="command", required=True)
 
     def _root_after(p):
-        # 让 `--root` 写在子命令后也能用；SUPPRESS 保证不覆盖顶层已给的值。
         p.add_argument("--root", default=argparse.SUPPRESS,
                        help="信箱根（也可写在子命令前）")
 

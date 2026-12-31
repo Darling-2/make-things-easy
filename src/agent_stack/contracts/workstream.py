@@ -87,7 +87,6 @@ class Workstream(Contract):
     created_at: str = ""
     updated_at: str = ""
 
-    # ── 递归三角单元字段（B0b，W2 契约层迁移）──────────────────
     #: 全部带默认值，默认值语义 = "本批无单元行为"：旧代码路径完全不变。
     #: 现有 `rounds: int` 保留不动；autonomy.py 的双形兼容代码本批不动（B2 统一）。
     unit_id: str = ""

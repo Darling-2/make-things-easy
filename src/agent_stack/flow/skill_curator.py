@@ -66,7 +66,6 @@ class CuratorError(ValueError):
         self.message = str(message)
 
 
-# ── 路径 ────────────────────────────────────────────────────
 def skills_root(skills_dir: Path | str | None = None) -> Path:
     if skills_dir is not None:
         return Path(skills_dir).expanduser()
@@ -148,7 +147,6 @@ def _safe_inside(root: Path, target: Path) -> Path:
     return resolved
 
 
-# ── frontmatter ─────────────────────────────────────────────
 def parse_frontmatter(text: str) -> tuple[dict, str]:
     """解析 `---\\n...\\n---` 简单键值（name/description/version/pinned）。"""
     m = re.match(r"^---\r?\n(.*?)\r?\n---\r?\n?", str(text or ""), re.S)
@@ -207,7 +205,6 @@ def _validate_content(name: str, content: str) -> dict:
     return fm
 
 
-# ── 事件账 ──────────────────────────────────────────────────
 def _read_events(root: Path) -> list[dict]:
     path = ledger_path(root)
     try:
@@ -444,7 +441,6 @@ def _require_unpinned(root: Path, name: str, st: dict | None, action: str) -> No
             f"技能 {name} 已 pin（{reason}），拒绝{action}；先显式 unpin")
 
 
-# ── 草稿 / 审查 / 发布 ──────────────────────────────────────
 def draft(name: str, content: str, *, author: str, provenance: dict | None = None,
           topic: str = "", skills_dir: Path | str | None = None,
           now: float | None = None) -> dict:
@@ -731,7 +727,6 @@ def rollback(name: str, *, to_version: str = "", actor: str = "",
             "byte_identical": True}
 
 
-# ── pin / 归档 / 策展 ───────────────────────────────────────
 def pin(name: str, *, actor: str = "", reason: str = "",
         skills_dir: Path | str | None = None,
         now: float | None = None) -> dict:
@@ -909,7 +904,6 @@ def apply_archive(proposal_id: str, *, actor: str = "curator",
                        proposal_id=pid, now=now)
 
 
-# ── 只读查询 ────────────────────────────────────────────────
 def _scan_dir(base: Path, source: str, now: float,
               errors: list[dict]) -> list[dict]:
     out: list[dict] = []

@@ -301,11 +301,9 @@ _cache: dict | None = None
 
 
 #: 注册表签名 → Provider 对象表。**必须随 providers.json 失效**：
-#: 原来只判 `_cache is None`，改完注册表（新增一家供应商）当前进程永远
 #: 看不到新条目，必须重启才生效——与"改配置立即生效"的规矩直接冲突。
 _cache: dict | None = None
 _cache_sig: tuple | None = None
-#: 模型名 → 声明它的 Provider（按 priority 从高到低）。`resolve()` 原来
 #: 每个候选都把 46 家供应商的模型表重扫一遍（一次选路 2.4 万次），
 #: 候选链到 1000+ 条时这就是 300ms 起的固定开销。
 _index: dict | None = None

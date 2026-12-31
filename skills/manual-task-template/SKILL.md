@@ -1,6 +1,6 @@
 ---
 name: manual-task-template
-description: "模板化沉淀最近反复手工执行的任务，提供可复用的步骤说明和可选脚本"
+description: "手工任务→技能的起稿模板：把反复手工执行的步骤写成可复用的技能目录（SKILL.md + guide.md + run.sh）。适用于同一手工任务做了第二次、步骤已固定、要沉淀给下次复用的时候。复制到新技能目录再填写。"
 version: "0.1"
 stub: true
 ---

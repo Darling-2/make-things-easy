@@ -48,26 +48,18 @@ from typing import Iterable, Mapping
 
 WILDCARD = "*"
 
-#: 完成类消息类型：必须点对点，禁止群发（Orca worker_done 语义）。
 COMPLETION_TYPES = frozenset({
     "worker_done", "task_completed", "task_done", "completed", "done",
     "result", "delivery",
 })
 
-#: 群地址的保留名：@all 全体、@idle 空闲者；其余 @x 按 agent 名/角色解。
 GROUP_ALL = "all"
 GROUP_IDLE = "idle"
 
-#: 命名空间主体类：远端/外部主体与本地裸名分开判定，类通配
-#: （``a2a:*``）只覆盖同类，不串类、不覆盖本地同名主体。
 SUBJECT_KINDS = ("a2a", "trigger", "tool-approval")
-#: 本地主体类（裸名，如 ``coordinator`` / ``worker-1``）。
 LOCAL_KIND = "local"
-#: 通配主体类（裸 ``*``，只在声明里合法）。
 WILDCARD_KIND = "wildcard"
 
-# 主体名不许含的字符：空白与声明/地址语法分隔符。名字里出现这些
-# 多半是标注拼错，fail-closed 拒绝，不当成一个新主体放行。
 _SUBJECT_BAD_CHARS = frozenset(" \t\r\n@>,;*")
 
 
@@ -349,9 +341,6 @@ def _parse_flow(raw) -> tuple[str, str]:
         raise ValueError(f"flow 声明形状非法: {raw!r}")
     if not sender or not recipient:
         raise ValueError(f"flow 声明端点为空: {raw!r}")
-    # 端点形状校验：发送方必须是主体（群地址不能当发送者），
-    # 收件方是主体或群地址；裸 a2a/trigger、空实例名、类通配
-    # 写错（a2a:**）都在声明时当场炸，不留到运行时静默不匹配。
     parse_subject(sender, allow_wildcard=True)
     if recipient.startswith("@"):
         parse_address(recipient)
@@ -465,10 +454,6 @@ class CommunicationPolicy:
         return self.can_send(sender, recipient)
 
 
-#: 拒绝分类词表：undeclared_edge 未声明边、self_send 自发、
-#: completion_group 完成类群发、invalid_subject 主体/群地址
-#: 标注非法、empty_endpoint 端点为空、other 其余（新理由
-#: 文案未归类时落 other，不丢行）。
 DENY_CATEGORIES = ("undeclared_edge", "self_send",
                    "completion_group", "invalid_subject",
                    "empty_endpoint", "other")

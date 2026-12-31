@@ -9,7 +9,6 @@ critical_weight）/ 证据覆盖 / 预算份额定权重，失败与关键路径
 """
 from __future__ import annotations
 
-#: 保底份额（字符）：失败 > 关键路径 > 普通 > 健康叶子。
 FLOOR_FAILED = 240
 FLOOR_CRITICAL = 200
 FLOOR_NORMAL = 80
@@ -100,7 +99,6 @@ def _empty_allocation(infos: list[dict], demands: list[int]) -> list[dict]:
 
 
 def _allocate_floors(infos: list[dict], caps: list[int], total: int):
-    # 保底：tier 优先级 failed > critical > normal > leaf。
     order = sorted(range(len(infos)),
                    key=lambda i: -infos[i]["floor"])
     alloc = [0] * len(infos)
@@ -114,7 +112,6 @@ def _allocate_floors(infos: list[dict], caps: list[int], total: int):
 
 def _fill_by_weight(infos: list[dict], caps: list[int], alloc: list[int],
                     left: int) -> None:
-    # 剩余按权重水位填充：反复给未达 cap 者按权重比例补。
     while left > 0:
         active = [i for i in range(len(infos)) if alloc[i] < caps[i]]
         if not active:

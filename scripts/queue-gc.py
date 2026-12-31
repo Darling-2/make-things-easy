@@ -42,9 +42,6 @@ import sys
 import time
 from pathlib import Path
 
-# 队列根走网关的同一份 queue_root()（认 AGENT_STACK_QUEUE / AGENT_STACK_HOME）：
-# 脚本里再写一遍 `Path.home()/".hermes"/...` 会在 AGENT_STACK_HOME 隔离的
-# home 里清错目录（或对着空目录说"无事可做"）。
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
 from agent_stack.gateways.message.queue import queue_root  # noqa: E402
 
@@ -87,7 +84,6 @@ def _is_retryable_trigger(d: dict, st, cutoff: float) -> bool:
     if state not in ("succeeded", "failed_terminal", ""):
         return True
     if state == "" and st.st_mtime > cutoff:
-        # 还新，可能只是桥还没来得及认领
         return True
     return False
 
@@ -122,7 +118,6 @@ def main() -> int:
             st = f.stat()
             d = json.loads(f.read_text(encoding="utf-8"))
         except Exception:  # noqa: BLE001
-            # 坏文件（半截 JSON）也删掉，它只会让 bridge 每次报错
             if not args.dry_run and not _try_unlink(f):
                 continue
             removed += 1
@@ -134,12 +129,9 @@ def main() -> int:
             continue
 
         if d.get("type") in KEEP_TYPES and _is_retryable_trigger(d, st, cutoff):
-            # 触发类消息的保留命运：succeeded/failed_terminal 与旧孤儿按天数删；
-            # 可重试状态与宽限期内的新孤儿留着。
             kept += 1
             continue
 
-        # 第一段：非触发类消息标已读，让 pending 反映真实情况
         if _should_mark_read(d, st, read_cutoff):
             if args.dry_run or _mark_read(f):
                 marked += 1

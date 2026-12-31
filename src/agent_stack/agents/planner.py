@@ -29,11 +29,6 @@ from agent_stack.core import token_budget as _TB
 from agent_stack.core.jsonx import find_json_object
 from agent_stack.runtime.paths import stack_root
 
-# 可被派活的角色。**不含 checker / manager / handoff**：
-# 那三个是控制面角色，由流程在固定位置调用，不能被计划派活。
-# 允许规划者派 checker 会让它自己给自己安排审查——审查的独立性就没了。
-# planner 自己可以作为一个工作流被派下去（子规划），用于大项目分段规划；
-# 作用是把规划拆成可并行、可复审的交付物。
 DISPATCHABLE = ("explorer", "planner", "executor", "assembler")
 
 PLAN_SCHEMA = """只输出 JSON：
@@ -243,32 +238,18 @@ PLAN_SYS = """你是规划者。你把一个目标拆成若干**可并行**的�
 @dataclass
 class PlanResult:
     rc: int = 1
-    #: 计划顶层 staged 声明（2026-11-14 阶段化多次规划）：runner 据此在
-    #: 已规划部分全部完成后回 PLANNING 再规划，再进入汇总。
     staged: bool = False
-    #: 规模超常声明（2026-11-14 递归拆分口径）：true = 目标应立为子 epic
-    #: 逐层拆分，runner 收到后走 epic 化路径。
     subdivide: bool = False
     workstreams: list[Workstream] = field(default_factory=list)
     raw: str = ""
     note: str = ""
     parallel_note: str = ""
     model: str = ""
-    #: 规划者可选声明的项目工作流画像（见 core/workflow_profile.py）：
-    #: 只能收紧默认强度，不能改工作流形状。空 dict = 没声明。
     workflow: dict = field(default_factory=dict)
-    #: 选型与许可证声明（v6.23）。空列表 + stack_note 非空 = 明确声明
-    #: "没有新增外部依赖"；两者都空且计划改了依赖清单 → 规划闸拦下。
     stack: list[dict] = field(default_factory=list)
     stack_note: str = ""
-    #: 跨部分共享约定（v6.24）：并行部分必须共同遵守的接口/命名/数据形状。
     shared_contract: str = ""
-    #: **这次调用压根没跑成**（候选全在冷却、上游 5xx、返回的是错误信息）。
-    #: 它和"计划不好"是两件事：把没连上模型记成"这份计划不合格"，
-    #: 既烧掉一次 `plan_rounds` 预算，又把基础设施故障写进了产物账。
     infra: bool = False
-    #: **进程正在停止**：这次规划调用压根没发出去。它既不是"计划不好"，
-    #: 也不该记成上游故障——一次重启不该在产物账上留下痕迹。
     stopped: bool = False
 
     @property
@@ -276,10 +257,6 @@ class PlanResult:
         return self.rc == 0 and bool(self.workstreams)
 
 
-# JSON 抽取只有一份实现：core.jsonx.find_json_object（括号配平 + 跳过
-# 字符串字面量）。这里曾经有一份"第一个 { 到最后一个 }"的粗版：尾随第二个
-# 对象或正文里的 } 都会被吞进来让 json.loads 整体失败。不做容错修复的
-# 口径不变——find_json_object 只截取不修复，坏 JSON 仍在调用方报错。
 
 
 def parse_plan(raw: str, *, topic: str = "",
@@ -309,7 +286,6 @@ def _workflow_of(obj: dict) -> dict:
 def _plan_part_id(p: dict, i: int, seen: dict[str, int],
                   notes: list[str]) -> str:
     pid = str(p.get("id") or f"p{i}").strip()
-    # 去重：模型给两个 p1 时，后一个改名为 p1-2
     if pid in seen:
         seen[pid] += 1
         notes.append(f"id {pid} 重复，第 {seen[pid]} 个改名为 {pid}-{seen[pid]}")
@@ -407,14 +383,10 @@ def _resolve_plan_parts(obj: object, raw: str):
     parts = obj.get("parts") if isinstance(obj, dict) else None
     if isinstance(parts, list) and parts:
         return parts, None
-    # staged 交付声明（2026-11-14 阶段化多次规划）：staged 计划在全部
-    # 阶段完成后输出**空 parts 数组** = "可以交付了，汇总已完成部分"。
-    # 这是合法终态，不是"没有 parts 数组"的错误。
     if isinstance(obj, dict) and obj.get("staged") and isinstance(
             obj.get("parts"), list):
         return None, PlanResult(rc=0, raw=raw, staged=True,
                                 note="交付声明（staged 空计划）")
-    # 兼容模型直接给一个数组
     if isinstance(obj, list):
         return obj, None
     return None, PlanResult(rc=1, raw=raw, note="没有 parts 数组")
@@ -485,13 +457,8 @@ def plan_from_obj(obj: object, *, topic: str = "", limit: int = 16,
     )
 
 
-#: 一份计划的 JSON 有多长。20 个部分 × 每部分约 200 token，加上推理
-#: 模型的 reasoning 也计入 max_tokens——7200 是非推理口径的旧值，会被
-#: reasoning 烧完而截断，表现为"模型没给出 JSON"（额度问题误判成能力
-#: 问题）。与 quad 规划同一档，数值收口在 core.token_budget。
 PLAN_MAX_TOKENS = _TB.PLAN_TOKENS
 
-#: 工作区清单的行数上限。再多对拆分没有信息量，只是在烧上下文。
 _LISTING_LIMIT = 200
 
 
@@ -603,9 +570,6 @@ class Planner(Agent):
 
         log = log or (lambda m: None)
         if SHUTDOWN.requested():
-            # 一次规划调用最坏要等满 `timeout`（实测 420s 被杀过两次）。
-            # 停止中把它发出去**必然跑不完**，还会让上层把"没发出去"记成
-            # "上游不可用"。见 `runtime/shutdown.py`。
             log(f"  ⇢ 停止中：不发起规划调用（{SHUTDOWN.reason()}）")
             return PlanResult(rc=1, stopped=True, note="停止中：规划未发起")
         work = Path(cwd).expanduser().resolve() if cwd else stack_root().resolve()
@@ -615,12 +579,6 @@ class Planner(Agent):
         d = LLM.complete_json(body, kind="plan", agent="planner",
                               max_tokens=PLAN_MAX_TOKENS, timeout=timeout)
         if str(d.get("verdict") or "") == "error":
-            # 两种"没拿到 JSON"必须分开：
-            #   理由带 `__ERROR__` = 一条候选都没跑成（冷却/上游坏）→ **infra**，
-            #     不能记成"这份计划不合格"，更不能烧 plan_rounds；
-            #   否则 = 模型连着两次都吐不出可解析的 JSON → 这是**这一轮的判断
-            #     失败**，该记一轮（`complete_json` 已经把那个模型降级了，
-            #     下一轮不会又选它）。
             why = str((d.get("reasons") or [""])[0])[:200]
             infra = why.startswith(LLM.ERR)
             log(f"  {'⏸ 规划调用没跑成' if infra else '! 规划没有可解析的 JSON'}：{why}")

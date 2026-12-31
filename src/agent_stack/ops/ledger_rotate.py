@@ -85,7 +85,6 @@ def _replace_retry(src: Path, dst: Path) -> None:
 def _rotate_locked(p: Path, keep: int) -> bool:
     """已持锁时做 rename 链。返回是否真的轮转了。"""
     if keep <= 0:
-        # 不保留旧代：截断当前文件（调用方显式配置 keep=0）。
         with open(p, "w", encoding="utf-8"):
             pass
         return True
@@ -99,7 +98,6 @@ def _rotate_locked(p: Path, keep: int) -> bool:
         if src.exists():
             _replace_retry(src, p.with_name(f"{p.name}.{i + 1}"))
     _replace_retry(p, p.with_name(f"{p.name}.1"))
-    # 新建空当前文件：后续 append 写新代；目录刷盘防掉电丢 rename。
     with open(p, "a", encoding="utf-8") as fh:
         fh.flush()
         os.fsync(fh.fileno())
@@ -134,14 +132,11 @@ def rotate_if_big(path: Path | str, *, limit: int | None = None,
         if already_locked:
             return _rotate_locked(p, gens)
         from agent_stack.ports import filelock as FILELOCK
-        # Windows 不能 rename 自己 open 着的文件，锁 sidecar 不锁本体；
-        # POSIX 锁本体与 obslog 写者同锁，串行口径不变。
         lock_path = (p.with_name(f"{p.name}.rotate.lock")
                      if os.name == "nt" else p)
         with open(lock_path, "a+", encoding="utf-8") as fh:
             FILELOCK.lock(fh)
             try:
-                # 锁内复核：等锁期间别人可能已轮转，当前文件已变小。
                 if p.stat().st_size < cap:
                     return False
                 return _rotate_locked(p, gens)

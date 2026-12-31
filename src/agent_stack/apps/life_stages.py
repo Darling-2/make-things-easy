@@ -50,12 +50,6 @@ def run_curiosity(seed_id: str = "", dry_run: bool = False) -> dict:
 
     r = CUR.explore(_chat, seed)
     if not r:
-        # **这不是失败**。三种情况：没有种子、模型暂时不可用、最近 7 天
-        # 已经查过同类（新颖性闸门）。把它当失败会让串行推进器误判成
-        # "审查没过"从而停下来——实测（01:41）就这么误判过一次。
-        #
-        # 具体是哪一种由 curiosity 自己说清楚。合成一句"无种子 / 模型不可用 /
-        # 最近查过同类"等于什么都没说，排查时只能猜。
         why = CUR.last_reason() or "未知"
         print(f"[curiosity] 本次没有产出：{why}")
         return {"stage": "idle", "reason": f"好奇没有产出（{why}）"}
@@ -103,9 +97,6 @@ def _verified_outcome(h: dict, r: dict, tag: str, ok: bool) -> dict:
     out = {"stage": "hypothesis", "ok": ok, "verdict": tag,
            "hypothesis": h.get("hypothesis") or ""}
     if not ok:
-        # 失败原因必须跟着返回。推进器只打印 error/note/reason，
-        # 都不给的话日志里就只剩「未通过」两个字——实测 02:18 就是这样，
-        # 还得回头翻 hypothesis-results.jsonl 才知道是 rc=127 命令不存在。
         out["reason"] = f"验证没跑成（{tag}）：{r.get('why') or r.get('out') or '无输出'}"
     return out
 
@@ -142,21 +133,11 @@ def run_hypothesis(hid: str = "", dry_run: bool = False) -> dict:
 
     r = HYP.run_one(h, _judge)
     tag = r["verdict"]
-    # `no-cmd` 是"没能验"，不是"验完了"。原来它落在 ok=True 里，
-    # 于是推进器的「累计完成 N 件」会把它算成一件成果——实测 2026-10-31
-    # 02:20-02:25 之间 done 从 14 涨到 16，两件全是 no-cmd，一条假设都没测。
-    # 这和 10-30 修的「空回复被当成成功」是同一个模式，换了个地方复发。
-    #
-    # 单独给一个 stage：既不算完成（不涨 done），也不算失败（不计三振），
-    # 只是换下一件。理由见 conductor 里 `untested` 分支的注释。
     if tag == "no-cmd":
         print(f"[hypothesis] 结果：{tag}（没有可跑的命令，什么都没验证）")
         if r.get("why"):
             print(f"[hypothesis] 说明：{r['why']}")
         return _untested_outcome(h, r)
-    # inconclusive 仍算完成：命令真跑了，只是输出与假设无关。
-    # 那是一次**有结果**的验证（结果就是"这条假设目前判不了"），
-    # 和"根本没跑"必须区分开。
     ok = tag not in ("failed", "timeout", "refused")
     _print_hypothesis_run(r, tag)
     return _verified_outcome(h, r, tag, ok)
@@ -238,20 +219,12 @@ def run_project(topic: str, dry_run: bool = False) -> dict:
     import idle as IDLE
 
     c = _H().cfg()
-    # **topic 被暂停/删掉了，就别再复盘它。**
-    # 实测 2026-11-02 02:17：把 4 个验证用 topic 标成 paused 之后，conductor
-    # 仍然锁着 `real` 每 60 秒复盘一次，而 project_review 对不在活跃列表的
-    # topic 返回 None，于是日志写"复盘未产出（模型不可用或无结果）"——
-    # **真实原因是"这个 topic 已暂停"，不是模型挂了**。
-    # 日志说谎比不写更糟：它会让人去查上游，而问题在本地一行配置。
     if not _H()._project_is_active(topic, IDLE):
         print(f"[project] {topic} 已暂停或不在活跃列表，跳过（不调模型）")
         return {"stage": "idle", "topic": topic,
                 "reason": f"{topic} 已暂停/不在活跃列表"}
     print(f"[project] 复盘 {topic} …")
 
-    # 复盘的模型预算同样来自面板。原来这里和 idle.project_review 各写一个 180，
-    # 于是 `timeout_budget.explore_note_s` 改了没有任何地方读它。
     _nt = int(c.get("explore_note_timeout") or 900)
 
     def _chat(prompt: str, timeout: int = 0, max_tokens: int = _H()._TB.JSON_TOKENS) -> str:
@@ -261,10 +234,6 @@ def run_project(topic: str, dry_run: bool = False) -> dict:
 
     r = IDLE.project_review(topic, _chat)
     if not r:
-        # 这是「模型没给出可用结果」，不是「项目没问题」。归 infra：
-        # conductor 对 infra 不计失败、退避后重试。原来返回 stage=project +
-        # ok=False，会被计进三振——实测 2026-11-01 17:34 上游抖动时连撞两次，
-        # 推进器差点进 30 分钟长冷却，而这期间它一件错事都没做。
         print("[project] 复盘未产出（模型不可用或无结果）")
         return {"stage": "infra", "topic": topic, "ok": False,
                 "reason": "复盘未产出：模型不可用或无结果"}
@@ -278,13 +247,6 @@ def run_project(topic: str, dry_run: bool = False) -> dict:
         print("[project] 模型判断已做到位，本轮不动手（不为了花预算而造工作）")
         return {"stage": "project", "topic": topic, "ok": True, "acted": False}
 
-    # **刚失败过的目标不要再跑一遍。**
-    # 实测 2026-11-02 00:20：一个"写 .git/hooks/pre-commit"的任务连撞三轮
-    # stalled（worktree 里 .git 是文件不是目录，建不出来），下一轮复盘又提出
-    # 同一个目标——因为复盘只看现有产物，不看刚失败过什么。于是它在一件
-    # 做不到的事情上无限循环，每圈 20 分钟。
-    # 复盘阶段已经把"试过没成的"写进提示词了；这里是第二道闸：万一模型
-    # 还是提了同一个，也不许再开一轮。
     ideas = _H()._project_filter_failed(ideas, r, IDLE)
     if not ideas:
         return {"stage": "idle", "topic": topic,
@@ -297,20 +259,9 @@ def run_project(topic: str, dry_run: bool = False) -> dict:
         print("[project] dry-run：不实际落地")
         return {"stage": "project", "topic": topic, "ok": True,
                 "acted": False, "would_run": goal}
-    # **tier 不该由这里硬编码。**
-    #
-    # 原来写死 "T1"：于是带「重构」「多个文件」的目标也按 T1 跑。
-    # 优先用 topic meta 里显式登记的 tier（人可以指定），没有就用
-    # `flow/tier.decide_tier` 的同一套规则判（原 pipeline 判据，已迁移）。
-    # tier 记进 intake note 供回溯；Quad 的拆分深度由分解闸按目标本身
-    # 决定，不消费这个调度标签。
     _tier, _tier_why = _H()._project_tier(topic, goal)
     print(f"[project] 分级 {_tier}（{_tier_why}）")
 
-    # **必须兜住**：落地路径任何异常都不该让整个生命循环退出。
-    # 实测（2026-10-31 00:38）：经典 pipeline 抛 TypeError，life 进程
-    # 直接 exit 1，systemd 把服务标成 failed，之后 39 分钟什么都没干。
-    # 一个任务失败是**数据**，不是服务故障。Quad 路径同理兜住。
     res = _H()._project_submit(topic, goal, _tier)
     if isinstance(res, dict):
         return res

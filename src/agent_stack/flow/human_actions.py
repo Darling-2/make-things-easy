@@ -74,8 +74,6 @@ from agent_stack.flow.human_ledger import (
     _chain, _finish, append_audit_row, audit_path, audit_verify,
     read_audit_rows, short_code)
 
-#: 可恢复到的运行阶段（与 flow.intake.RETRY_PHASES 同集；不 import intake
-#: 是为了不把入口层的重依赖拖进这个叶子动作面）。
 RECOVER_PHASES = frozenset({
     TopicPhase.RECEIVED.value, TopicPhase.TAGGED.value,
     TopicPhase.DISCOVERING.value, TopicPhase.PLANNING.value,
@@ -90,7 +88,6 @@ _DURATION_RE = re.compile(r"^(\d+(?:\.\d+)?)\s*([mhd])?$", re.IGNORECASE)
 _MAX_SNOOZE_H = 168.0  # 与控制台 nh_snooze 的钳制口径一致（最长挂一周）
 
 
-# ── 编号 ─────────────────────────────────────────────────────────────
 
 def item_id(row: dict, ordinal: int) -> str:
     """人可读编号：`H<当前序号>-<稳定短码>`。定位只认短码。"""
@@ -106,7 +103,6 @@ def quarantine_id(topic: str, ordinal: int) -> str:
     return f"Q{int(ordinal)}-{quarantine_code(topic)}"
 
 
-# ── 读账 ─────────────────────────────────────────────────────────────
 
 def _rows(life: Path | None) -> list[dict]:
     return [r for r in _state(life).read_lines(NEEDS_HUMAN_FILE)
@@ -147,10 +143,6 @@ def _recover_target(t, phase: str = "") -> tuple[str, str]:
 def actions_for(row: dict, store: TopicStore | None) -> list[str]:
     acts = ["resolve", "snooze"]
     if str(row.get("gate_id") or "").strip():
-        # gate 镜像行：裁决动作 = gate 自身选项 id（镜像 decision
-        # 字段携带；旧镜像行无 decision 时退回 allow/deny）。
-        # 此前一律 allow/deny，question 类 gate 的
-        # provided/proceed_without 等自定义选项在 Web 上是死路。
         from agent_stack.flow.human_decision import choice_ids
         acts += choice_ids(row.get("decision")) or ["allow", "deny"]
     topic = str(row.get("topic") or "").strip()
@@ -186,15 +178,10 @@ def list_pending(*, life: Path | None = None,
             "kind": str(row.get("kind") or ""),
             "by": str(row.get("by") or ""),
             "sig": str(row.get("sig") or ""),
-            # 与控制台 _needs_human 同字段集：blocked_by 是"卡在谁那"
-            # 的唯一说明，dead_key/snooze_until 是定位与回屏依据，
-            # CLI 清单以前把它们丢掉，两边看到的不是同一条待办。
             "blocked_by": str(row.get("blocked_by") or ""),
             "dead_key": str(row.get("dead_key") or ""),
             "snooze_until": str(row.get("snooze_until") or ""),
             "gate_id": str(row.get("gate_id") or ""),
-            # 结构化决策原样透传：此前不透传，驾驶舱要按 sig
-            # 回账本二次合并（整表读、无锁、失败静默）。
             "decision": row.get("decision")
             if isinstance(row.get("decision"), dict) else None,
             "actions": actions_for(row, store),
@@ -229,7 +216,6 @@ def list_quarantined(*, store: TopicStore | None = None) -> dict:
     return {"count": len(items), "items": items}
 
 
-# ── 编号定位 ─────────────────────────────────────────────────────────
 
 def _code_of_ref(ref: str) -> str:
     """从 H<序号>-<短码> 或纯短码引用中取出短码；纯序号/sig 返回空串。"""
@@ -318,7 +304,6 @@ def _mutate_row(life: Path | None, code: str, nowkey: str,
     return outcome["status"], outcome["row"]
 
 
-# ── 动作 ─────────────────────────────────────────────────────────────
 
 def _resolve_gate_mirror(*, life, row: dict, gate_id: str,
                          option: str, note: str, who: str, code: str,
@@ -356,8 +341,6 @@ def _resolve_gate_mirror(*, life, row: dict, gate_id: str,
         who=who, action="resolve", target=code, now=now)
 
 
-#: 无结构化 decision 的旧行按 kind 认的 choice id（驾驶舱对
-#: personal-proposal 旧行同样给推进/不做按钮，落账口径一致）。
 _KIND_CHOICE_IDS = {
     "personal-proposal": ("approve", "reject"),
 }
@@ -402,8 +385,6 @@ def resolve(ref: str, *, note: str = "", who: str = "human",
     if gate_result is not None:
         return gate_result
     if str(option or "").strip():
-        # option 是 gate 裁决参数；非 pending gate 镜像行带
-        # option 是调用方搞混了 option/choice，拒绝不打假收据。
         return _finish(life, {"ok": False,
             "why": "option 只对待裁决的 gate 镜像行有效；"
                    "业务选项请用 choice"},
@@ -552,7 +533,6 @@ def _resolve_quarantine_name(ref: str, store: TopicStore):
         return hits[0]["topic"], ""
     if len(hits) > 1:
         return "", code
-    # 隔离列表查无：短码由 topic 名派生，已恢复的 topic 仍可反查。
     named = [t.name for t in store.list()
              if quarantine_code(t.name) == code]
     if len(named) == 1:
@@ -666,7 +646,6 @@ def retry(ref: str, *, phase: str = "", who: str = "human",
                    target=topic, now=now)
 
 
-# ── CLI ──────────────────────────────────────────────────────────────
 
 _USAGE = """用法: agent-stack needs-human [list]
       agent-stack needs-human resolve <编号> [裁决选项] [--note 说明]  （gate 镜像行必须带裁决选项）
@@ -741,7 +720,6 @@ def _run_cli_action(cmd: str, rest: list[str], note: str, phase: str,
                     option: str, choice: str = "") -> dict | None:
     """执行 resolve/snooze/retry/recover；参数不匹配返回 None（打印用法）。"""
     if cmd == "resolve" and len(rest) == 2 and not option:
-        # 兼容位置参数：resolve <id> <option>（--option 已显式给出时不覆盖）。
         option, rest = rest[1], rest[:1]
     if cmd == "resolve" and len(rest) == 1:
         return resolve(rest[0], note=note, option=option, choice=choice)

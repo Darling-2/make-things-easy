@@ -91,9 +91,6 @@ def main(argv: list[str] | None = None) -> int:
     written_pid: int | None = None
 
     try:
-        # Line-buffered text files make crash logs visible without waiting for
-        # a large buffer to flush.  The task scheduler itself does not provide
-        # a convenient per-task stdout file.
         out_handle = out_path.open("a", encoding="utf-8", errors="replace",
                                    buffering=1)
         err_handle = err_path.open("a", encoding="utf-8", errors="replace",

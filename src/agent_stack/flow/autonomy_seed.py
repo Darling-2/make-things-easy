@@ -19,16 +19,10 @@ _stack = stack_root
 
 
 
-#: 默认探索方向。用户的原话是"探索 agent 搜索了网页、GitHub，发现有个项目
-#: 应用到设备会更好"。这三条就是那个动作的具体化：**先看现成的**，再看
-#: 自己的失败模式，最后看通用技术。顺序有意义——从便宜到贵。
 DEFAULT_SEEDS = (
     "在 GitHub 与网页上寻找适合 4GB 树莓派 5 的个人 agent 基础设施项目："
     "能在免费/离线模型下运行、能提升多 agent 协作或可观测性的。"
     "只考虑最近一年有维护、许可证清晰、依赖能在 aarch64 上装起来的。",
-    # 分工口径（2026-11-07）：探索者管**向外升级**（外部新可能），向内的
-    # 系统体检归管理者（manager_tick）。失败根因不用占轮换位——failed
-    # topic 本来就有独立的 failure 种子机制。
     "在网上与 GitHub 上寻找能直接借鉴的 agent skills、工具与工作流实践"
     "（上下文管理、评测、沙箱、记忆、提示词模式），核对许可证与落地成本，"
     "评估引入后能替换或增强本系统的哪一块。",
@@ -44,8 +38,6 @@ def _latest_failed_topic(store: TopicStore, st: dict):
               if t.name not in tried]
     if not failed:
         return None
-    # 按**最近一次更新**取，不是按名字字典序取最后一条：字典序选中的
-    # 永远是"名字排在最后的旧 topic"，新失败反而永远排不上。
     return sorted(failed, key=lambda x: (x.updated_at or "", x.name))[-1]
 
 
@@ -186,8 +178,6 @@ def _pick_seed(store: TopicStore, st: dict) -> tuple[str, str, str, str]:
     五夜转，既没搜网页也没看 github，完全偏离了"发现问题"这条线的设计。
     退休它，而不是把它当成永久的作业。
     """
-    # 提案选择走进化账本评分（价值/成本/风险/证据/战绩/老化），
-    # 不再 FIFO；reject 负知识与冻结触碰提案永不自动选中。
     _sync_proposals(st)
     EV = _evolution()
     try:
@@ -198,9 +188,6 @@ def _pick_seed(store: TopicStore, st: dict) -> tuple[str, str, str, str]:
         weak = set()
     p = EV.select_next(weak_themes=weak)
     if p and str(p.get("analyzer") or "") == "deterministic":
-        # 确定性阈值提案（最大文件这类卫生信号）让位于具体的新
-        # 失败：失败现场有根因可查，卫生信号下轮还在。模型综合
-        # 提案与外部提案不受此限（证据更具体）。
         t = _latest_failed_topic(store, st)
         if t is not None:
             return _failure_seed(t)

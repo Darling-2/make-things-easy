@@ -46,15 +46,9 @@ from agent_stack.ports import process as PPROC
 from agent_stack.runtime.paths import home, life_dir, stack_root
 from agent_stack.store.topic import TopicStore, now
 
-# ── 提议结构 ────────────────────────────────────────────────
 REUSE_MODES = ("adopt", "adapt", "reject")
 ORIGIN_KINDS = ("external", "internal")
 
-#: 提案字段单一事实源：normalize 产出、evolution 账本、autonomy 投影与
-#: seed 装配共用同一张表。以前三处各写一份白名单且都漏掉
-#: alternatives/touched_paths/new_dimensions/producer_model——normalize
-#: 保住的字段在入账时被丢，frozen 检查只能扫正文，触冻结区提案正文
-#: 不写路径就自动入选。新增字段只改这里。
 PROPOSAL_FIELDS = (
     "id", "source", "author", "origin_kind", "problem", "proposal",
     "evidence", "sources", "diff_vs_self", "reuse_mode",
@@ -65,9 +59,6 @@ PROPOSAL_FIELDS = (
     "variant_note",
 )
 
-#: 一条可审查提案应带的字段（manager/explorer schema 要求面）。
-#: 缺失不拒绝入库（探索者顺带提议常缺），但必须显式标注完整性，
-#: 检查者与评分能区分"查过没有风险"与"根本没填"。
 PROPOSAL_REQUIRED_FIELDS = (
     "evidence", "risks", "alternatives", "touched_paths",
     "expected_benefit",
@@ -88,7 +79,6 @@ def _proposal_ls(raw: dict, key: str, cap: int = 6, width: int = 600) -> list[st
     out = []
     for x in v if isinstance(v, (list, tuple)) else []:
         if isinstance(x, dict):
-            # dict 条目取文本键，不把 Python repr 当证据存进队列。
             x = next((x[k] for k in ("url", "path", "text", "evidence",
                                      "problem", "title")
                       if str(x.get(k) or "").strip()), "")
@@ -163,13 +153,7 @@ def _build_proposal_dict(raw: dict, *, problem: str, proposal: str,
         "cost": _pstr(raw, "cost", "effort", cap=200),
         "risks": risks[:6],
         "theme": _pstr(raw, "theme", cap=80),
-        # 分析器来源：model / deterministic / deterministic-fallback:<因>。
-        # 深度对比与保底评估的产出质量不同，检查者必须能区分。
         "analyzer": _pstr(raw, "analyzer", cap=80),
-        # Finding 形状字段保真：manager 的 Finding.to_dict() 经这里入队，
-        # 以前 alternatives/touched_paths/new_dimensions/producer_model/
-        # extra_proposals/streams 全被丢掉，检查者看不到备选与影响面，
-        # 立项审查也排除不了生产者家族。
         "alternatives": _proposal_ls(raw, "alternatives"),
         "touched_paths": _proposal_ls(raw, "touched_paths", cap=16, width=300),
         "new_dimensions": _proposal_ls(raw, "new_dimensions"),
@@ -178,11 +162,7 @@ def _build_proposal_dict(raw: dict, *, problem: str, proposal: str,
         "effort": _pstr(raw, "effort", cap=32),
         "extra_proposals": _proposal_dicts(raw, "extra_proposals", 2),
         "streams": _proposal_dicts(raw, "streams", 8),
-        # 已消费标记保真：重归一化一条已用过的提议不能把它复活成未用。
         "used_at": _pstr(raw, "used_at", cap=32),
-        # 谱系：变体提案指向父提案 + 写清改了什么。没有谱系的
-        # "改进版"与原提案在新颖度检查下同罪，系统学不到哪条
-        # 谱系在进步（DGM archive 父代选择的确定性版）。
         "parent_id": _pstr(raw, "parent_id", cap=80),
         "variant_note": _pstr(raw, "variant_note", cap=400),
     }
@@ -213,13 +193,7 @@ def normalize_proposal(raw: dict, *, origin_kind: str, author: str) -> dict | No
     out = _build_proposal_dict(
         raw, problem=problem, proposal=proposal, origin_kind=origin_kind,
         author=author, sources=sources, reuse=reuse, risks=risks)
-    # 完整性显式标注：缺 evidence/risks/alternatives/touched_paths/
-    # expected_benefit 的提案不拒绝，但检查者/评分必须看得出缺了什么，
-    # 不能把"没填"读成"查过且没有"。
     out["completeness"] = proposal_completeness(out)
-    # 实验契约清洗：自报指标不在注册表（无法自动复测）→ 丢弃
-    # 契约本身而非整条提案，评分侧按无实验处理；baseline 在
-    # 立项派生时以实测回填，这里不采信自报基线。
     from agent_stack.flow.evolution_experiment import (
         normalize_experiment)
     exp = normalize_experiment(raw.get("experiment"))
@@ -245,9 +219,6 @@ def enqueue(existing: list[dict], new: list[dict]) -> tuple[list[dict], list[dic
     return list(existing or []) + added, added
 
 
-# ── 探索者：能力缺口 → 研究任务 ─────────────────────────────
-#: 自身能力面清单：每项 = (theme, 缺口描述, 检索词, 与自身现状的对比基线)。
-#: 探索者不是漫无目的上网：先有"自己缺什么"，再去外面找谁做得好。
 CAPABILITY_GAPS = (
     ("multi-agent-orchestration", "递归委派/调度经济学是否落后于现役框架",
      "recursive multi-agent orchestration delegation",
@@ -309,8 +280,6 @@ def research_tasks(metrics: dict | None = None, *, cursor: int = 0,
     start = int(cursor or 0) % len(gaps)
     ordered = gaps[start:] + gaps[:start]
     ordered.sort(key=rank)
-    # 对比基线带上内部实况：analyzer 对比的不是静态文案，
-    # 是系统现在的真实数字。
     live = ""
     if metrics:
         live = (f"；内部实况 attempts={metrics.get('attempts')} "
@@ -334,7 +303,6 @@ def research_tasks(metrics: dict | None = None, *, cursor: int = 0,
     return tasks
 
 
-# ── 探索者：外部源 fetcher（协议化，可注入）─────────────────
 class FetchError(RuntimeError):
     """外部源取数失败。调用方必须显式降级，不许伪造。"""
 
@@ -449,8 +417,6 @@ class HttpFetcher:
     def _url(kind: str, query: str) -> str:
         q = urllib.parse.quote(query)
         if kind == "github":
-            # 按 stars 排而不是 updated：最近更新的无名 repo 不是
-            # 值得学习的证据，社区验证过的成熟项目才是。
             return (f"https://api.github.com/search/repositories"
                     f"?q={q}&sort=stars&order=desc&per_page=5")
         if kind == "arxiv":
@@ -572,8 +538,6 @@ def _default_analyzer(task: dict, docs: list[dict]) -> list[dict]:
     for d in docs:
         text = f"{d.get('title', '')} {d.get('summary', '')}".lower()
         cover = (sum(1 for w in words if w in text) / len(words)) if words else 0
-        # 结构化信号参与判定：无许可证/已归档/无摘要的外部方案，
-        # 相关性再高也不 adapt——借鉴的前提是能合法且持续地用。
         license_id = _doc_license(d)
         blockers = _doc_blockers(d, license_id)
         if cover >= 0.34 and not blockers:
@@ -585,7 +549,6 @@ def _default_analyzer(task: dict, docs: list[dict]) -> list[dict]:
     return out
 
 
-# ── 探索者：模型深度对比 analyzer（执行壳会话，有界 + 降级）──
 _ANALYZER_SCHEMA = """只输出一个 JSON 数组（不要解释文字），每项：
 {"problem": "能力缺口与外部方案的差距（具体）",
  "proposal": "adopt/adapt/reject 后具体做什么",
@@ -617,8 +580,6 @@ def _analyzer_prompt(task: dict, docs: list[dict], max_chars: int) -> str:
         "# 外部文档（只能引用这些）",
     ]
     for i, d in enumerate(docs, 1):
-        # 深挖摘录拼在 summary 400 字之后：固定截 400 等于
-        # 深挖预算白花、模型只看到一句话摘要。deep 文档放宽。
         cap = 2400 if d.get("deep") else 400
         lines.append(f"[{i}] ({d.get('kind')}) {d.get('title') or ''}\n"
                      f"    {d.get('url')}\n"
@@ -635,7 +596,6 @@ def _parse_analyzer_output(text: str) -> list[dict] | None:
         s = m.group(1).strip()
     i, j = s.find("["), s.rfind("]")
     if not (0 <= i < j):
-        # 容忍 {"proposals": [...]} 形状
         i, j = s.find("{"), s.rfind("}")
         if not (0 <= i < j):
             return None
@@ -658,8 +618,6 @@ def _default_model_runner(prompt: str, *, timeout_s: int) -> str:
     """
     from agent_stack.agents import session as S
     from agent_stack.runtime.paths import stack_root
-    # 无 agent 预检：没有可用后端就立刻降级确定性评估，
-    # 不起一个注定超时/失败的会话空烧时间。
     try:
         from agent_stack.agents.shell import backend_status
         backend = backend_status("explorer")
@@ -779,8 +737,6 @@ def make_model_analyzer(*, runner=None, max_docs: int = 8,
             if proposal is not None:
                 out.append(proposal)
         if not out and raw_items:
-            # 模型给了东西但全被防伪造闸丢掉：这是信号不是空结果，
-            # 降级产出并标注，不让一轮研究白跑也不放行伪造。
             return _deterministic_fallback(
                 task, bounded, analyze,
                 "deterministic-fallback:unverifiable-sources", log)
@@ -898,7 +854,6 @@ def explorer_research(*, metrics: dict | None = None, cursor: int = 0,
             "next_cursor": int(cursor or 0) + len(tasks)}
 
 
-# ── 管理者：内部指标 → 内部提议 ─────────────────────────────
 def _metric_failures(rows: list) -> Counter:
     failures = Counter(str(r.get("defect_fingerprint") or r.get("gate") or "")
                        for r in rows
@@ -909,7 +864,6 @@ def _metric_failures(rows: list) -> Counter:
 
 
 def _metric_disagreements(rows: list) -> list:
-    # checker 分歧：verify_ok 与 verdict 不一致，或低置信 pass
     return [r for r in rows
             if (r.get("verify_ok") is True
                 and str(r.get("verdict") or "").lower() in {"fail", "reject"})
@@ -999,9 +953,6 @@ def collect_internal_metrics(store, *, stack_root: Path | str | None = None) -> 
     phases = Counter(str(getattr(t, "phase", "") or "") for t in topics)
     code = _code_signals(Path(stack_root)) if stack_root else {}
     weak = _metric_weak_themes(failures, stall, tokens, rows)
-    # 时间窗趋势：全历史指标会让三个月前的失败永远触发同一提案。
-    # 近 7 天 vs 此前（有 ts 的行）分开算，管理者看的是"在变好
-    # 还是变坏"，不是一本永远只增不减的旧账。
     now_ts = time.time()
     recent = _window_rows(rows, now_ts, True)
     prior = _window_rows(rows, now_ts, False)
@@ -1033,8 +984,6 @@ def _code_signals(root: Path) -> dict:
             continue
         n = text.count("\n") + 1
         total += n
-        # 路径统一 posix：同一问题在 Windows/Linux 上必须是同一
-        # 身份，否则去重/冷却按分隔符分叉、重复提案。
         files.append((n, p.relative_to(root).as_posix()))
         try:
             tree = ast.parse(text)
@@ -1207,9 +1156,6 @@ def internal_proposals(metrics: dict,
     props = [p for p in (normalize_proposal(r, origin_kind="internal",
                                             author="manager") for r in out)
              if p]
-    # 管理者提案生来带实验契约：指标就是触发它的那个内部
-    # 指标，baseline 是当前实测——落地后观察窗满自动判兑现，
-    # 不再靠 expected_benefit 自由文本自说自话。
     from agent_stack.flow.evolution_experiment import derive_experiment
     for p in props:
         exp = derive_experiment(p, metrics)
@@ -1222,7 +1168,6 @@ __all__ = ["CAPABILITY_GAPS", "FetchError", "HttpFetcher",
            "explorer_research", "make_model_analyzer",
            "collect_internal_metrics", "internal_proposals"]
 
-# ── 系统摘要（管理者看的材料）────────────────────────────────
 def _digest_engine() -> str:
     from agent_stack.ops import engine as EN
     try:
@@ -1239,7 +1184,6 @@ def _digest_engine() -> str:
 
 
 def _digest_device() -> str:
-    # 资源（跨平台：内存/磁盘/负载都走平台适配，Windows 上没有 /proc 也能读）
     try:
         from agent_stack.runtime import platform_resources as PR
         mem = PR.memory_status()
@@ -1268,11 +1212,6 @@ def _digest_device() -> str:
 
 
 def _digest_services() -> str:
-    # 服务状态：管理者的职责第一条就是"确认查过服务"，但它只有只读工具，
-    # 跑不了服务命令。控制面把结果采集进来，它才能核对"某个服务是不是
-    # 真的挂了"，而不是凭感觉报正常/异常。
-    # S3b：统一走 agent_stack.ops.services（Linux systemd / macOS launchd /
-    # Windows Task Scheduler），不再直调 systemctl；问不到显式 unknown。
     try:
         from agent_stack.ops import services
         from agent_stack.ops.loopd import service_state_text
@@ -1280,9 +1219,6 @@ def _digest_services() -> str:
                  "agent-supervisor.service", "agent-bridge.service"]
         try:
             from agent_stack.ops import engine as _EN
-            # 推进器单元名**不写死**：`ops/engine` 是唯一事实源。
-            # 写死一份的后果和控制在别处写死一样——换引擎后这里还在看
-            # 一个不存在的单元，服务表永远显示 inactive。
             units = list(dict.fromkeys([_EN.ENGINE_UNITS["flow"],
                                         *units, *_EN.LOOP_UNITS]))
         except Exception:  # noqa: BLE001  # noqa: swallow（引擎模块读不到：用固定清单，少几个别名）
@@ -1295,9 +1231,6 @@ def _digest_services() -> str:
                     b = b[len(pre):]
             return b.removesuffix(".service")
 
-        # 事件触发型单元 inactive 是**正常**：bridge 由消息队列的 path 单元
-        # 拉起，一轮处理完就退出。不标注的话，每次体检都会把它报成
-        # "服务挂了"，真正的异常反而被这条噪音淹没。
         expect_inactive = {
             "agent-bridge": "事件触发，inactive 正常",
         }
@@ -1319,8 +1252,6 @@ def _digest_services() -> str:
 
 
 def _digest_needs_human() -> str:
-    # 待人工（授权/外部动作）：管理者需要知道"有没有事在等人"，
-    # 否则它会把"人的授权没到"误判成"系统卡住"，或者反过来漏报。
     try:
         nh = life_dir() / "needs-human.jsonl"
         rows: list[dict] = []
@@ -1349,8 +1280,6 @@ def _digest_topic_row(store: TopicStore, t) -> str:
     ws = store.load_workstreams(t.name)
     quad_note = ""
     if getattr(t, "engine_version", "") == "quad_step_v1":
-        # Quad 的进度在 nodes/{unit}/unit.json，不在 workstream.json；
-        # 只读旧账本会让管理者看到的所有 Quad topic 都像空壳。
         try:
             from agent_stack.store.quad import QuadStore
             units = [u for u in QuadStore(store, t.name).list()
@@ -1370,10 +1299,6 @@ def _digest_topic_row(store: TopicStore, t) -> str:
 
 
 def _digest_topic_sections(store: TopicStore, topics: list) -> list[str]:
-    # topic 账本：异常优先，其次在飞，最后最近收尾的几条。
-    # 以前这里 `store.list()` 排序后取 `rows[-20:]`，取到的是**目录名字典序
-    # 最后 20 个**，不是最近 20 个——管理者看到的可能是一批早已结束的旧 topic，
-    # 真正的失败/隔离反而被挤掉。
     odd = [t for t in topics
            if t.phase in (TopicPhase.FAILED.value,
                           TopicPhase.QUARANTINED.value,
@@ -1399,7 +1324,6 @@ def _digest_topic_sections(store: TopicStore, topics: list) -> list[str]:
 
 
 def _digest_events(store: TopicStore, topics: list) -> str:
-    # 最近事件：按更新时间取最近 6 个 topic，而不是目录名字典序的最后 6 个。
     evs: list[str] = []
     recent_topics = sorted(topics, key=lambda t: (t.updated_at or "", t.name),
                            reverse=True)[:6]
@@ -1421,7 +1345,6 @@ def _digest_events(store: TopicStore, topics: list) -> str:
 
 
 def _digest_module_sizes() -> str:
-    # 代码规模（架构漂移的粗信号）
     try:
         src = stack_root() / "src" / "agent_stack"
         counts = {}
@@ -1432,7 +1355,5 @@ def _digest_module_sizes() -> str:
         return ("# 模块规模（.py 文件数）\n" +
                 "、".join(f"{k}={v}" for k, v in counts.items()))
     except OSError as exc:
-        # 这一节是给管理者看架构漂移用的粗信号：读不到必须写成"读不到"。
-        # 整节消失会被读成"模块没变化"，那是相反的结论。
         return (f"# 模块规模（.py 文件数）\n- 读不到："
                 f"{type(exc).__name__}: {exc}")

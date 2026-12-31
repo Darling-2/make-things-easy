@@ -28,8 +28,6 @@ from agent_stack.store.jsonio import atomic_json, atomic_text, read_json
 
 BRIEF_JSON = "brief.json"
 BRIEF_MD = "BRIEF.md"
-#: holdout 判据存 topic 私有区（不在 workspace 内，executor 沙箱不可见）；
-#: 与 brief.json 分开存，brief 的一切读者（规划/执行 prompt）都看不到原文。
 HOLDOUT_JSON = "holdout.json"
 HOLDOUT_SCHEMA = "holdout_v1"
 _MAX_HOLDOUT = 32
@@ -51,7 +49,6 @@ def load_brief(store, topic: str) -> dict:
         return {}
     if validate_brief(data):
         return {}
-    # 纵深防御：即便旧 brief.json 混入 holdout_commands，读者也拿不到。
     data = {k: v for k, v in data.items() if k != "holdout_commands"}
     return data
 
@@ -120,7 +117,6 @@ def ensure_holdout(store, topic: str, delivery=None, *, log=None) -> dict:
     out = _commit_holdout(store, topic, commands, source="intake", log=log)
     dropped = sum(1 for x in raw_items if x) - len(commands)
     if dropped > 0 and store.exists(topic):
-        # intake 判据被清洗丢弃（超长/重复）必须留痕，不静默少判据。
         store.append_event(topic, {
             "event": "topic.holdout.trimmed",
             "count": len(commands),
@@ -148,8 +144,6 @@ def _commit_holdout(store, topic: str, commands: list[str], *,
         "status": "committed",
         "degraded": False,
         "reason": "",
-        # 生成判据强度评估（不含原文）；用户判据无此字段=未评估，
-        # 不冒充 strong。weak = 质量降级标注，终审材料可见。
         "quality": quality if isinstance(quality, dict) else {},
     }
     target = store.dir(topic)
@@ -324,7 +318,6 @@ def ensure_brief(store, topic: str, *, goal: str = "", delivery=None,
     t = store.load(topic) if store.exists(topic) else None
     if delivery is None:
         delivery = dict(t.delivery or {}) if t else {}
-    # holdout 先落私有区再建任务书；且从 delivery 摘掉，不进 brief。
     ensure_holdout(store, topic, delivery, log=log)
     delivery = {k: v for k, v in dict(delivery or {}).items()
                 if k != "holdout_commands"}
@@ -362,7 +355,6 @@ def brief_text(store, topic: str, *, limit: int = 2200) -> str:
     brief = load_brief(store, topic)
     if not brief:
         return ""
-    # load_brief 已摘 holdout_commands；这里再显式排除，防 prompt 泄漏判据。
     brief = {k: v for k, v in brief.items() if k != "holdout_commands"}
     return brief_prompt_text(brief, limit=limit)
 

@@ -74,7 +74,6 @@ def _max_handoffs() -> int:
         pass
     return MAX_HANDOFFS
 
-# 规格要求的 12 个字段，一个不能少
 REQUIRED = [
     "task_id", "original_goal", "current_state", "completed_work",
     "changed_files", "failed_attempts", "remaining_work", "next_action",
@@ -162,8 +161,6 @@ def _build_checkpoint(task_id: str, fields: dict) -> dict:
         "artifacts": fields.get("artifacts") or [],
         "checkpoint_version": VERSION,
         "handoff_reason": str(fields.get("handoff_reason") or ""),
-        # 规格 §2.8 要求交接包里带验收命令——继任者要靠它知道"什么算完成"。
-        # 第一版漏了这个字段，导致校验永远报"字段为空：verify_commands"。
         "verify_commands": [str(c) for c in (fields.get("verify_commands") or [])],
         "created_at": now(),
     }
@@ -405,13 +402,7 @@ def main() -> int:
         return _cmd_verify(args.task, args.evidence)
     return 1
 
-# ── 交接包（markdown 形态，规格 §2.8）───────────────────────
-# 为什么同时有 JSON 和 md：
-#   JSON（上面的 save/load）给机器用，做漂移检测与次数上限；
-#   md（下面）给人/继任模型用，因为继任者要"读一份文档"而不是解析 JSON。
-# 两者共用同一个 seq，md 文件按 handoffs/<task>-<n>.md 命名。
 PKG_DIR = HOME / "handoffs"
-# 规格 §2.8 的字段顺序（也是 md 里的二级标题顺序）
 PKG_FIELDS = [
     ("task_id", "任务唯一标识"),
     ("original_goal", "原始目标（交接时不许改写）"),
@@ -435,8 +426,6 @@ def _render_md(task_id: str, seq: int, ck: dict) -> str:
         lines.append(f"<!-- {desc} -->")
         val = ck.get(key)
         if key == "changed_files":
-            # changed_files 在 JSON 里是 [{path, sha256}]，渲染成 "path sha256"。
-            # 直接 str(dict) 会写出 `{'path': ...}`，校验时被当成路径、必然找不到文件。
             items = [f"{x.get('path')} {x.get('sha256')}"
                      if isinstance(x, dict) else str(x) for x in (val or [])]
             for v in items:
@@ -489,7 +478,6 @@ def parse_pkg(path: Path) -> dict:
             out[cur].append(line[2:].strip())
         elif line.strip():
             out[cur].append(line.strip())
-    # 单值字段还原成字符串
     for k, v in list(out.items()):
         if k in ("task_id", "original_goal", "current_state", "next_action",
                  "handoff_reason", "checkpoint_version"):
@@ -512,7 +500,6 @@ def validate_pkg(path: Path, workspace: Path) -> tuple[bool, list[str]]:
         val = d.get(key)
         if not val:
             probs.append(f"字段为空：{key}")
-    # changed_files 里带指纹的，文件必须真实存在
     for item in (d.get("changed_files") or []):
         rel = str(item).split()[0] if str(item).strip() else ""
         if not rel or rel.startswith("（"):
@@ -521,10 +508,7 @@ def validate_pkg(path: Path, workspace: Path) -> tuple[bool, list[str]]:
         target = q if q.is_absolute() else (workspace / rel)
         if not target.exists():
             probs.append(f"引用文件不存在：{rel}")
-    # verify_commands 必须能跑（rc 不为 127 = 命令存在）
     for c in (d.get("verify_commands") or [])[:3]:
-        # 交接包里的 verify_commands 也是模型写的。这里只为判断"命令是否存在"，
-        # 但它照样会真的执行——所以同样要过词表 + 沙箱。
         why = SANDBOX.refuse_reason(c)
         if why:
             probs.append(f"验证命令含特权/越界动作，拒绝：{c}")
@@ -561,7 +545,6 @@ def _changed_files_with_sha(workspace: Path) -> list[str]:
     """git diff 出的改动文件，逐条附上 workspace 内 sha；git 不可用时返回空。"""
     changed: list[str] = []
     try:
-        # workspace 是 agent 可写的，diff 走 gitcmd 硬化防 textconv 执行
         try:
             r = GITCMD.run(["diff", "--name-only", "HEAD"],
                            cwd=workspace, timeout=20)
@@ -586,7 +569,6 @@ def _scribe_fields(workspace: Path, ledger_task: dict | None,
         "original_goal": lt.get("goal") or "（书记员未能从账本取到目标）",
         "current_state": lt.get("state") or "running",
         "completed_work": works or ["（progress.jsonl 里没有成功记录）"],
-        # 下面几项也必须非空，否则交接包过不了校验
         "failed_attempts": failed or ["（书记员未发现失败记录）"],
         "remaining_work": ["按 verify_commands 补齐未通过项"],
         "next_action": (lt.get("next_action")
@@ -594,8 +576,6 @@ def _scribe_fields(workspace: Path, ledger_task: dict | None,
         "constraints": ["只改 write_set 内文件", "不改 tests/ 与 config/frozen.json"],
         "artifacts": [str(workspace)],
         "handoff_reason": "书记员重建（执行者未留下交接包，可能被 kill -9）",
-        # 没有改动时给一个占位路径，否则 changed_files 为空 → 校验必报空。
-        # 用 workspace 里真实存在的 .gitkeep 之类不现实，这里显式写占位并说明。
         "files": [c.split()[0] for c in changed] or ["（本次无可记录的改动）"],
         "verify_commands": lt.get("verify_commands") or [],
         "workspace": str(workspace),
@@ -617,7 +597,6 @@ def scribe(task_id: str, topic: str, progress: Path, workspace: Path,
     return save_pkg(task_id, fields)
 
 
-# ── 触发器（从会话库检测，不依赖模型自觉）────────────────────
 CONTEXT_WINDOW = int(os.environ.get("HANDOFF_CONTEXT_WINDOW", "131072"))
 INPUT_RATIO = float(os.environ.get("HANDOFF_INPUT_RATIO", "0.65"))
 COMPRESS_LIMIT = int(os.environ.get("HANDOFF_COMPRESS_LIMIT", "2"))
@@ -653,10 +632,6 @@ def triggers(session_id: str = "", db: Path | None = None) -> tuple[bool, list[s
                 reasons.append(f"input 占比 {ratio:.0%} ≥ {INPUT_RATIO:.0%}"
                                f"（{row[0]}/{CONTEXT_WINDOW}）")
 
-        # 压缩次数：**只在能确定会话时才用**。
-        # 试过"数最近 50 条"，结果把跨会话的历史累计算进来，默认阈值下就误报
-        # "近期压缩 3 次 ≥ 2"，让每个任务一上来就触发交接。
-        # 归不到单会话时宁可不用这个信号——input 占比与上下文超限仍然有效。
         try:
             ucols = {r[1] for r in c.execute("pragma table_info(session_model_usage)")}
             if "session_id" in ucols and session_id:

@@ -49,7 +49,6 @@ METRIC_CHECKER_PANELS = "agent_stack.checker.panels"
 METRIC_CHECKER_DISAGREEMENT_RATE = "agent_stack.checker.disagreement_rate"
 METRIC_CHECKER_DISAGREEMENTS = "agent_stack.checker.disagreements"
 
-# (name, kind, unit, description) —— kind: counter / histogram
 INSTRUMENTS = (
     (METRIC_UNIT_COMPLETED, "counter", "{unit}", "Unit 终态计数"),
     (METRIC_UNIT_DURATION, "histogram", "s", "Unit/attempt 耗时"),
@@ -101,9 +100,6 @@ class ConfirmingExporter:
         self.results: list = []
 
     def __getattr__(self, name):
-        # PeriodicExportingMetricReader 读 exporter 的
-        # _preferred_temporality/_preferred_aggregation 等内部
-        # 属性；透传给真 exporter，wrapper 只拦截 export 结果。
         return getattr(self.__dict__["inner"], name)
 
     def export(self, *args, **kwargs):
@@ -210,7 +206,6 @@ class OtelMetrics:
         """是否会真的发送：metrics endpoint 显式配置是唯一开关。"""
         return bool(self.endpoint)
 
-    # ── 记录面（只入队；非法点拒绝并留痕，不伪造）──────────────────
     def _enqueue(self, name: str, value, attributes: dict) -> bool:
         attrs = {k: v for k, v in attributes.items()
                  if v not in ("", None)
@@ -334,7 +329,6 @@ class OtelMetrics:
                         "agent_stack.checker.conclusion", "")})
         return len(self._queue) - before
 
-    # ── 发送面 ──────────────────────────────────────────────────────
     def _ensure_instruments(self):
         """建 provider/meter/instruments；SDK 缺失返回 None。只建一次。"""
         if self._instruments:

@@ -190,7 +190,6 @@ def session_id(*parts) -> str:
     return "as-" + hashlib.sha256(raw.encode("utf-8")).hexdigest()[:24]
 
 
-# ── 观测面（只读证据）─────────────────────────────────────────
 def _get_json(url: str, timeout: float = DEFAULT_TIMEOUT_S,
               key: str = "") -> tuple[object | None, str]:
     headers = {"Accept": "application/json",

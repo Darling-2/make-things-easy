@@ -66,9 +66,6 @@ def _warnings_denial_trend(row: dict, warn) -> None:
 
 def _warnings_ledger_rows(ledgers: dict, out: list, warn) -> None:
     for row in ledgers.get("ledgers") or []:
-        # decision/audit/denial 账本无其它面代报：读不出/
-        # 坏行在本面直接进 warnings（trigger/push 已由
-        # 各自面报，不重复）。
         if row["name"] in ("decision", "audit", "denial") \
                 and row.get("error"):
             tail = _warnings_ledger_error_tail(row["name"])
@@ -151,9 +148,6 @@ def _warnings(switches: list[dict], configs: list[dict],
                         "remedy": f"修 {c['path']}（loader 当场报错口径）"})
     return out
 
-# 九面耗时剖面的面名/中文名与慢面 remedy（第五十二批）：面名与
-# snapshot 键同名，定位时对得上；remedy 只指本面最常见的慢因，
-# 不替人下结论。
 _PERF_FACES = (
     ("switches", "开关面",
      "纯 env 解析，慢说明机器负载异常，先看系统负载再怀疑本面"),
@@ -331,9 +325,6 @@ def snapshot(store: TopicStore | None = None,
             "warnings": warnings}
 
 
-# snapshot 契约的顶层形状（第五十三批）：list 面与 dict 面分开
-# 钉类型；未知新键允许（同版本加法演进，消费方忽略不认识的
-# 键），已有键缺失/改类型是契约破坏，校验当场报。
 _SNAPSHOT_LIST_KEYS = ("switches", "configs", "dependencies",
                        "warnings")
 _SNAPSHOT_DICT_KEYS = ("ledger", "a2a", "triggers", "ledgers",

@@ -26,7 +26,6 @@ import hashlib
 import json
 import re
 
-#: route_to 合法角色（与 ops/checker._ROUTES、flow/roles._RUNNABLE 同口径）。
 VALID_ROUTES = frozenset({"explorer", "executor", "planner", "assembler"})
 
 _SEVERITY_ORDER = {"blocker": 0, "major": 1, "minor": 2}
@@ -107,9 +106,6 @@ def feedback_fingerprint(verdict: dict, defects: list[dict] | None = None) -> st
 
 
 def is_actionable(defect: dict) -> bool:
-    # anchor_unverified：where 的文件路径在 checker 材料+证据里定位不到
-    # （ops.checker.defect_anchors 判定），疑似编造位置——降为待补证，
-    # 不进必修、不烧返工轮次，但仍渲染给生产者看。
     if defect.get("anchor_unverified"):
         return False
     return bool(_text(defect.get("where")) and _text(defect.get("fix")))
@@ -144,7 +140,6 @@ def annotate_defects(verdict: dict, *, gate: str = "",
         d["actionable"] = is_actionable(d)
         d["vague"] = not d["actionable"]
         out.append(d)
-    # 必修在前：blocker/major 且 actionable 优先，vague 沉底分流。
     out.sort(key=lambda d: (0 if d["actionable"] else 1,
                             _SEVERITY_ORDER.get(d["severity"], 9)))
     for index, d in enumerate(out):

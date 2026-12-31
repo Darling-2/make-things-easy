@@ -83,9 +83,6 @@ class ServiceStatus:
         return asdict(self)
 
 
-# ---------------------------------------------------------------------------
-# Paths and low-level command execution
-# ---------------------------------------------------------------------------
 
 
 def _home() -> Path:
@@ -182,8 +179,6 @@ def _exec2(argv: list[str], timeout: float = 15.0,
            env: dict[str, str] | None = None) -> tuple[int, str]:
     if run is not None:
         try:
-            # 注入的旧测试 runner 常把第二参命名为 ``t``，必须位置传参，
-            # 不能用 timeout= 关键字。
             result = run([str(x) for x in argv], timeout)
         except Exception as exc:  # noqa: BLE001 - injected test/exec boundary
             return -1, f"{type(exc).__name__}: {exc}"
@@ -210,9 +205,6 @@ def _command_error(backend: str, argv: list[str], rc: int,
     return f"{backend} {' '.join(str(x) for x in argv[:3])} failed: {detail}"
 
 
-# ---------------------------------------------------------------------------
-# Unit naming
-# ---------------------------------------------------------------------------
 
 
 def _split_unit(unit: str) -> tuple[str, str]:
@@ -272,9 +264,6 @@ def _argv_sidecar(unit: str) -> Path | None:
     return _windows_service_dir(create=False) / f"{_base(unit)}.argv.json"
 
 
-# ---------------------------------------------------------------------------
-# Backend availability and bus environment
-# ---------------------------------------------------------------------------
 
 
 def backend_name() -> str:
@@ -327,9 +316,6 @@ def bus_env(base: dict[str, str] | None = None) -> dict[str, str]:
     return env
 
 
-# ---------------------------------------------------------------------------
-# Linux systemd implementation
-# ---------------------------------------------------------------------------
 
 
 def _linux_has_bus(*, run: _RunFn | None = None) -> bool:
@@ -342,8 +328,6 @@ def _linux_has_bus(*, run: _RunFn | None = None) -> bool:
         return False
     if rc == 0:
         return True
-    # "degraded" means the bus answers; a failed unit does not mean the bus is
-    # absent.  Connection errors are the only unknown-bus shape.
     text = (out or "").lower()
     if any(x in text for x in (
         "failed to connect", "not defined", "no such file", "dbus",
@@ -375,7 +359,6 @@ def _linux_enabled_state(unit: str, *, run: _RunFn | None = None) -> bool | None
         return True
     if text in ("disabled", "masked", "not-found", "indirect"):
         return False
-    # Unknown state output must not be guessed as disabled.
     return None
 
 
@@ -571,7 +554,6 @@ def _linux_uninstall(unit: str, *, run: _RunFn | None = None
     ) if run is None else (*_exec2(
         ["systemctl", "--user", "disable", "--now", name], run=run
     ), "")
-    # A missing unit is an idempotent uninstall success.
     if rc != 0 and "not-found" not in f"{out} {err}".lower():
         return _fail(_command_error("systemd", ["disable"], rc, out, err))
     path = _linux_unit_file(unit)
@@ -617,9 +599,6 @@ def _linux_failed_units(*, run: _RunFn | None = None) -> list[str]:
     return sorted(set(names))
 
 
-# ---------------------------------------------------------------------------
-# macOS launchd implementation
-# ---------------------------------------------------------------------------
 
 
 def _mac_uid() -> str:
@@ -627,8 +606,6 @@ def _mac_uid() -> str:
 
 
 def _mac_label(unit: str) -> str:
-    # Explicit backend so cross-backend tests on Windows/Linux still render
-    # the launchd identifier instead of the host backend's label.
     return label(unit, "launchd")
 
 
@@ -658,7 +635,6 @@ def _mac_is_disabled(label_name: str, *, run: _RunFn | None = None
     for found_label, state in pattern.findall(out):
         if found_label == label_name:
             return state == "disabled"
-    # An explicit enabled state is absent means launchd reports it enabled.
     return False
 
 
@@ -772,7 +748,6 @@ def _mac_install(
     effective_env.update(env or {})
     path = _mac_write_plist(unit, argv, workdir, effective_env, logs)
 
-    # Idempotent reinstall: remove the old loaded instance before bootstrap.
     ok, message = _mac_bootout(unit, run=run)
     if not ok:
         return _fail(message)
@@ -781,8 +756,6 @@ def _mac_install(
         ["bootstrap", f"gui/{_mac_uid()}", str(path)], run=run
     )
     if rc != 0:
-        # Already bootstrapped can happen if bootout raced; kickstart is the
-        # idempotent recovery path.
         if "already bootstrapped" in f"{out} {err}".lower():
             rc, out, err = _mac_launchctl(
                 ["kickstart", "-k", f"gui/{_mac_uid()}/{label_name}"],
@@ -870,17 +843,11 @@ def _mac_failed_units(*, run: _RunFn | None = None) -> list[str]:
         if rc != 0:
             continue
         parsed = _mac_parse_print(out)
-        # launchd keeps the last exit code even after a successful restart.
-        # Only report a job that is not currently running and has a nonzero
-        # last result; a running KeepAlive job has recovered.
         if (parsed["state"] != "running" and parsed["last_exit"] not in (None, 0)):
             failed.append(label_name.removeprefix(_LAUNCHD_PREFIX))
     return sorted(set(failed))
 
 
-# ---------------------------------------------------------------------------
-# Unified status and actions
-# ---------------------------------------------------------------------------
 
 
 def _status_linux(unit: str, *, run: _RunFn | None = None) -> ServiceStatus:
@@ -891,8 +858,6 @@ def _status_linux(unit: str, *, run: _RunFn | None = None) -> ServiceStatus:
     active = _linux_active_state(unit, run=run)
     pid, pid_queried = _linux_pid_state(unit, run=run)
     if not pid_queried and not installed:
-        # A query failure while the file is absent is still unknown, but the
-        # file itself is a local fact.  Keep installed=True if it exists.
         detail = "systemd status query failed"
     elif active is None or enabled is None or not pid_queried:
         detail = "systemd bus unavailable or output unrecognized"
@@ -927,9 +892,6 @@ def _status_macos(unit: str, *, run: _RunFn | None = None) -> ServiceStatus:
     pid: int | None = None
     substate = ""
     detail = "plist not installed"
-    # Query launchd even when the plist is absent: it can still be loaded after
-    # an external file deletion, and a definite "not found" is different from
-    # a backend/permission failure.
     rc, out, err = _mac_print(unit, run=run)
     if rc == 0:
         parsed = _mac_parse_print(out)
@@ -1076,8 +1038,6 @@ def pid_state(unit: str, *, run: _RunFn | None = None
             return _linux_pid_state(unit, run=run)
         st = status(unit)
         if st.active is True:
-            # Task Scheduler can report Running while the PID file is stale;
-            # that is an unknown PID, not a known stopped process.
             return st.main_pid, st.main_pid is not None
         if st.active is False:
             return None, True
@@ -1250,9 +1210,6 @@ def diagnose() -> dict[str, Any]:
     }
 
 
-# 依赖方向：Windows 实现位于 services_windows.py，本模块在文件尾导入它并
-# 调用 _bind_services 注入自身；后者不导入本模块，调用时读属性以保留测试
-# patch 面。本模块再导出 Windows 面，保证 services._windows_* 属性面不变。
 from . import services_windows as _services_windows  # noqa: E402
 from .services_windows import (  # noqa: F401, E402  再导出保面
     _WINDOWS_NS,

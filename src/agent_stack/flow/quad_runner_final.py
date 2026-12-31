@@ -43,7 +43,6 @@ from agent_stack.flow.holdout_arbitration import _maybe_arbitrate_holdout  # noq
 from agent_stack.flow.quad_flow_bridge import QR as _QR
 
 
-# ── F1 双裁判 panel 按需接线 ─────────────────────────────────────
 # 阈值写死标注（未校准）：大树或降级交付才付双裁判成本，
 # 小任务单裁判；panel 第二裁判缺失不降级放行（final_review 语义）。
 _PANEL_MIN_UNITS = 12

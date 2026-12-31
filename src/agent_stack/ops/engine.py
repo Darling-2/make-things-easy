@@ -36,25 +36,13 @@ from agent_stack.ops import services
 from agent_stack.ports import filelock as FILELOCK
 from agent_stack.runtime.paths import home as _paths_home
 
-#: 引擎名 → 单元名。加一个引擎 = 加一条表项；下游一律从这里取名字。
 ENGINE_UNITS = {"flow": "agent-flow.service"}
-#: 没装 systemd、或没启用时的默认司机。
-#: 这一条是**迁移期**的默认值（v3 还没跑通过真实 topic），
-#: 不是"永远用 v2"——切换之后 enabled 状态就是答案，这里只是兜底。
 DEFAULT_ENGINE = "flow"
 
-#: 单元名 → 引擎名（`resolve` 报的是 active 单元，要能反查回去）。
 UNIT_ENGINE = {v: k for k, v in ENGINE_UNITS.items()}
 
-#: 推进器在协作图 / 日报里的**节点名**。放在这里而不是各页面里写死：
-#: 写死 "conductor" 的话，切到 v3 之后图上挂着一个其实没在跑的 conductor，
-#: 而真正在推东西的那个没有名字——报表会变成一张看起来合理的假图。
 PERSONA = {"flow": "flow"}
 
-#: 推进器自己那份累计状态（done/fails/trips/stage/topic）。
-#: v2 叫 `conductor.json`，v3 叫 `flow.json`——**分开**是有意的：切了引擎
-#: 之后老账本还在，日报/看板上"这一段时间跑了多少件"才不会拿 v2 的累计
-#: 冒充 v3 的成绩。读的时候按 `resolve()` 给的那份读，别两份都读再合并。
 STATE_FILES = {"flow": "flow.json"}
 
 LOOP_UNITS = tuple(ENGINE_UNITS.values())
@@ -156,8 +144,6 @@ def lease_path() -> Path:
     return home() / "life" / "loop.lease"
 
 
-#: `is-system-running` 在"总线在、但机器状态不好"时的输出。
-#: 这些是**答案**，不是"问不到"，所以算有总线。
 _SYSTEM_STATES = ("offline", "degraded", "initializing", "stopping",
                   "aborted", "maintenance")
 
@@ -173,14 +159,11 @@ def has_bus(run=_sh) -> bool:
     return services.has_bus()
 
 
-#: `is-enabled` 各种输出的归类。"启用"= 开机后应当开车。
 _ENABLED_YES = ("enabled", "enabled-runtime", "static", "alias", "linked")
 _ENABLED_NO = ("disabled", "masked", "indirect", "not-found", "inactive")
-#: `is-active`：`activating` 也算在跑—— systemd 正在起它，此刻并不空闲。
 _ACTIVE_YES = ("active", "activating", "reloading")
 _ACTIVE_NO = ("inactive", "failed", "deactivating", "deactivated", "not-found")
 
-#: 连不上总线时 systemctl 的输出形状（"Failed to connect to bus: …"）。
 _UNDETERMINED = ("", "Failed", "Connection", "Cannot", "Unknown", "not found")
 
 
@@ -189,8 +172,6 @@ def _classify(out: str, yes: tuple[str, ...], no: tuple[str, ...]) -> bool | Non
         return True
     if out in no:
         return False
-    # 既不在"是"也不在"否"的取值里 = 这台机器根本没给答案。
-    # 当成 False 会谎报"没在跑"，当成 True 会谎报"在跑"，所以返回 None。
     return None
 
 
@@ -233,10 +214,7 @@ def resolve(run=_sh) -> dict:
     why: list[str] = []
     degraded = False
     if len(live) > 1:
-        # **这是唯一会真踩脚的状态**，必须吵，不能只是"记一笔"。
         degraded = True
-        # 原因里写**单元名**而不是引擎名：运维看到就要能直接拿去
-        # `systemctl --user stop …`，还要能对照 `holder()` 里谁占着租约。
         why.append("两个推进器**同时在跑**（" + "、".join(ENGINE_UNITS[e] for e in live) +
                    "）：认领 topic 的租约只允许一个推进事物化，"
                    "另一个应在下一轮自行退出——若没退，看它的日志")
@@ -248,9 +226,6 @@ def resolve(run=_sh) -> dict:
         degraded = True
         why.append("两个推进器都没启用：自主循环不会自己跑")
 
-    # 选择次序：启用者优先；两个都启用时取**正在跑的**那个（它才是事实）；
-    # 一个都没启用时取正在跑的（有人手工 start 了没 enable 的单元）；
-    # 什么都没有 → 出厂默认，并已经用上面的 why 说明"没启用"。
     if len(on) == 1:
         engine = on[0]
     elif len(on) > 1:
@@ -273,7 +248,6 @@ def loop_unit(run=_sh) -> str:
     return resolve(run=run)["unit"]
 
 
-# ── 跨引擎租约 ──────────────────────────────────────────────
 def _open_lease(path: Path | None = None):
     p = Path(path) if path else lease_path()
     p.parent.mkdir(parents=True, exist_ok=True)
@@ -300,8 +274,6 @@ def claim(loop: str, path: Path | None = None, run=_sh):
     except OSError:
         fh.close()
         return None
-    # 先截断再写：上一任司机可能留了更长的内容，直接覆盖会留下尾巴，
-    # 而 `holder()` 读到的是"半新半旧"的一行 JSON——那比读不到更糟。
     payload = json.dumps({"loop": loop, "pid": os.getpid(),
                           "at": time.strftime("%Y-%m-%d %H:%M:%S")},
                          ensure_ascii=False)
@@ -310,9 +282,6 @@ def claim(loop: str, path: Path | None = None, run=_sh):
     fh.write(payload)
     fh.flush()
     if os.name == "nt":
-        # Windows 字节锁是强制锁：锁住第 0 字节后，其他句柄读 lease 会
-        # PermissionError。锁仍留在 lease 上（互斥），owner 另写旁路供
-        # holder() 在持锁期间读；未持锁时 holder 仍以 lease 正文为准。
         try:
             _lease_owner_path(Path(path) if path else lease_path()).write_text(
                 payload, encoding="utf-8")
@@ -349,8 +318,6 @@ def holder(path: Path | None = None) -> dict:
         return {}  # noqa: swallow（没有文件/半个 JSON 都算"没人"）
 
 
-#: 看门狗。它自己也"知道该谁开车"（盯推进器的 pidfd、退出就拉），
-#: 所以**它是不是新代码**直接决定 `switch` 会不会被它打败。
 WATCHDOG_UNIT = "agent-supervisor.service"
 
 
@@ -372,12 +339,8 @@ def _proc_age(pid: int, proc: Path | None = None) -> float | None:
         uptime = float((root / "uptime").read_text(encoding="utf-8").split()[0])
         return uptime - started
     except (OSError, ValueError, IndexError, AttributeError):
-        # AttributeError 是 Windows：那里没有 `os.sysconf`，也没有 `/proc`。
-        # macOS 也没有 /proc，但可以用 ps 的相对 elapsed time 兜底；显式
-        # 传入测试 proc 根时仍严格只认替身，不偷偷读本机进程。
         if proc is None and sys.platform == "darwin":
             return _darwin_proc_age(pid)
-        # 判不了就说判不了，不许退化成"那就是新的"。
         return None
 
 
@@ -408,7 +371,6 @@ def _darwin_proc_age(pid: int) -> float | None:
         return None
 
 
-#: 只当**解释器**用的可执行文件：它们的 mtime 说明不了"这个服务跑的是哪版代码"。
 _INTERPRETERS = ("python", "python3", "python3.11", "python3.12", "python3.13",
                  "python3.14", "bash", "sh", "dash", "zsh", "node", "ruby", "perl")
 
@@ -445,8 +407,6 @@ def _script_from_exec_start(exec_start: str) -> Path:
     for t in toks[1:]:
         if "/" in t or "\\" in t:
             p = Path(t)
-            # 参数里点了个路径而它不存在：入口文件已经没了或还没装。
-            # 这时拿解释器的新旧顶上去，等于给出一个自信的"是新的"。
             return p if p.is_file() else Path()
     exe_name = exe.name.lower().removesuffix(".exe")
     if exe.is_file() and exe_name not in _INTERPRETERS:
@@ -461,8 +421,6 @@ def _repo_root() -> Path:
     from agent_stack.runtime.paths import stack_root
     return stack_root()
 
-#: 会被这些服务 import 进去的目录。`tests` 不在里面（改了测试不需要重启任何
-#: 服务），`__pycache__` / `.localtest` 在 `repo_sources()` 里显式排除。
 _SOURCE_DIRS = ("src", "scripts", "lib", "plugins")
 
 
@@ -504,17 +462,8 @@ def repo_sources(root: Path | None = None) -> list[Path]:
     return out
 
 
-#: 入口不在这个仓库、但会把**这个仓库的代码**吃进内存的单元。
-#: `hermes-gateway` 跑的是 hermes 自己的可执行文件，而它加载的
-#: `~/.hermes/plugins/agent_stack/__init__.py` 里写着 `STACK = ~/agent-stack`
-#: 并 `sys.path.insert(STACK/"src")`——外部工具的真身（`gateways/external`）
-#: 住在我们的 `src/` 里。只比入口文件时，部署一次外部工具的改动，这个单元
-#: 永远报 current，而内存里那份模块确实是旧的（2026-11-04 实测：`_HOWTO`
-#: 落盘 6 分钟后仍判 current）。名字只在这里出现一次，shell 也从这里取。
 LOADED_UNITS: tuple[str, ...] = ("hermes-gateway.service",)
 
-#: 入口在仓库里、长期驻留内存的其余用户单元。bridge.path 每次事件新起进程，
-#: 不存在“盘上新、内存旧”；真正需要问进程年龄的是这两个常驻服务。
 RESIDENT_UNITS: tuple[str, ...] = (
     "agent-autonomy.service", "agent-dashboard.service")
 
@@ -549,36 +498,16 @@ def _loads_repo(unit: str, script: Path, root: Path) -> bool:
             tuple(u.removesuffix(".service") for u in LOADED_UNITS):
         return True
     try:
-        # macOS 的 /var 是 /private/var 的符号链接；比较前两侧都要 resolve，
-        # 否则临时目录里的入口会被误判为仓库外。
         root_resolved = Path(root).resolve()
         return script.resolve().is_relative_to(root_resolved)
     except (OSError, ValueError):   # resolve 失败（符号链环、权限）→ 不猜
         return False
 
 
-#: 名字是**算出来的**装载方式：静态看不出目标 → 放大到整个 `src/`。
 _NAME_LOADERS = ("import_module", "__import__", "run_module")
-#: 按路径/按点号名载入，目标一定以字面量躺在同一条调用里 → 能精确抓到。
-#: `load` 是兼容壳 `scripts/_shell.py` 的入口名（`load("agent_stack.x.y")`）。
 _PATH_LOADERS = ("spec_from_file_location", "SourceFileLoader", "run_path",
                  "load")
-#: 放大（"名字算出来的装载，目标抓不到"）时收进来的包根：我们自己的进程按名字
-#: 能找到的只有这两处。`plugins/` 不在这里——它是投递给 Hermes 的那份（见
-#: `_NAME_ROOTS` 与 `unit_sources` 里的 `esc_roots`）。
 _PKG_ROOTS = ("src", "lib")
-#: 点号名（`agent_stack.flow`、裸的 `delegation`）能落在哪些目录里。
-#: `scripts/` 在内：入口脚本 import 兄弟脚本靠的是"导入方自己那一层"（Python
-#: 把脚本所在目录放进 `sys.path[0]`），shim 与 daily_review 还显式
-#: `sys.path.insert(0, STACK/"scripts")`，所以 `from delegation import …` 真的
-#: 会读 `scripts/delegation.py`。
-#: **不含 `plugins/`**：那是 Hermes 的插件目录，而且 Hermes 按路径加载它、还把
-#: 模块改名成 `hermes_plugins.agent_stack`（2026-11-04 实测：`_load_directory_module`
-#: 用 `submodule_search_locations` + `_directory_module_name`）。我们自己的进程
-#: 把 `src` 插进 `sys.path`，所以 `import agent_stack` 绑的是 `src/agent_stack/`。
-#: 把 `plugins/` 当名字搜索根的后果是**每个常驻单元都认领了那份 shim**，再顺着
-#: shim 的 `from delegation import …` 认领 `scripts/delegation.py`——flow 并不
-#: 加载它（只有 Hermes 进程和 bridge/tell/room 这些**独立进程**加载）。
 _NAME_ROOTS = ("src", "scripts", "lib")
 
 
@@ -664,9 +593,6 @@ def _imported_names(node: ast.AST, importer: Path) -> list[str]:
     for n in ast.walk(node):
         if isinstance(n, ast.Import):
             for a in n.names:
-                # `import a.b.c` 会把 `a/__init__.py`、`a/b/__init__.py` 一起
-                # 装进内存，所以每一级前缀都要算——只算最末一级会漏掉"只改了
-                # 包壳"的那次部署，而包壳里往往是 re-export 与初始化。
                 parts = a.name.split(".")
                 out.extend(".".join(parts[:i]) for i in range(1, len(parts) + 1))
         elif isinstance(n, ast.ImportFrom):
@@ -696,7 +622,6 @@ def _resolve(name: str, importer: Path, root: Path) -> list[Path]:
             return []
         rel = Path(*parts)
         cand = [Path(loc) / f"{rel}.py", Path(loc) / rel / "__init__.py"]
-        # `from .base import Contract` 里的 `base` 也可能是个包目录
         return [p for p in cand if p.is_file()]
     return _target_files(name, importer, root)
 
@@ -711,9 +636,6 @@ def _scan_source(p: Path):
     try:
         tree = ast.parse(p.read_text(encoding="utf-8"))
     except (OSError, SyntaxError, ValueError):  # noqa: BLE001  # 放大，不放行
-        # `SyntaxError` **不是** `ValueError` 的子类（很多人以为它是），只写
-        # ValueError 的解析器会把语法错的文件当异常抛出整个判定——实测在
-        # [11] 那条"解析不动的文件按最大范围算"上炸过一次。
         return None
     names = _imported_names(tree, p)
     dyn = False
@@ -759,20 +681,12 @@ def _handle_loaded_unit_shim(unit: str, root: Path, base: Path,
     if str(unit).removesuffix(".service") not in \
             tuple(u.removesuffix(".service") for u in LOADED_UNITS):
         return False
-    # 外部入口（hermes）真正吃进去的是这个 shim，它再 sys.path.insert(STACK/"src")。
-    # shim 不在（还没装、或装在别处）时**退回全集**：入口在仓库外，看不见它
-    # import 了什么，这时"判不出"不能被写成"是新的"。
     shim = root / "plugins" / "agent_stack" / "__init__.py"
     if shim.is_file():
         _seed_in_repo(shim, base, queue)
         escalate = False
     else:
         escalate = True
-    # 只有这个单元会把 `plugins/` 整棵读进去：那份目录是 install.sh 投递给
-    # Hermes 的插件（`plugins/agent_stack` → `~/.hermes/plugins/`，
-    # `plugins/web/local_http` → hermes 的 bundled 目录），我们的进程按名字
-    # 找不到它（见 `_NAME_ROOTS`）。让 flow / supervisor / conductor 也认领
-    # plugins/，等于每次改插件都在三个不相干的单元头上各造一条假警报。
     esc_roots.append("plugins")
     return escalate
 
@@ -794,8 +708,6 @@ def _drain_import_queue(queue: list[Path], got: set[Path],
         if dyn:
             escalate = True
         for name in names:
-            # 解析不到的点号名多半是标准库/第三方（`json`、`argparse`），
-            # 它们不在这个仓库里，也就不会影响"要不要重启"。
             for t in _resolve(name, p, root) or _target_files(name, p, root):
                 if t not in got:
                     queue.append(t)
@@ -850,9 +762,6 @@ def unit_sources(unit: str, script: Path,
     queue: list[Path] = []
     escalate = False        # 有一次动态装载抓不到目标 → 整个包根都算它的代码
 
-    # 只种**仓库里**的 .py。仓库外的入口不参与：`hermes-gateway.service` 的
-    # ExecStart 是仓库外二进制，塞进来 ast.parse 必失败 → 放大到整个包根；
-    # 入口自身 mtime 由 running_stale 单独比，这里不收不影响新旧结论。
     _seed_in_repo(script, base, queue)
     esc_roots = list(_PKG_ROOTS)      # 放大时收哪些目录，见 plugins 处理
     escalate = _handle_loaded_unit_shim(
@@ -913,9 +822,6 @@ def running_stale(unit: str, run=_sh, proc: Path | None = None,
                 "script": str(script), "msg": "读不到进程年龄或入口脚本，无法判定新旧"}
     mod_age = now - script.stat().st_mtime
     newest = script
-    # 入口在仓库里 → 整个包的 `.py` 都算这个服务的代码（见 `repo_sources`）。
-    # `sources=None` 才自动扫：单测传 `[]` 就退回"只看入口脚本"的老语义，
-    # 两种语义在同一次调用里各测各的，不靠临时目录碰巧没有 src/。
     if sources is None:
         root_ = Path(root) if root else _repo_root()
         sources = (unit_sources(unit, script, root_)

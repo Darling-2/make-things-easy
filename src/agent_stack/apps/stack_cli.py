@@ -318,7 +318,6 @@ def keys(args: list[str] | None = None) -> int:
         _bad("用法: agent-stack keys [list|test|login <平台>]")
         return 2
 
-    # 延迟 import：keys list 不需要模型/网关模块的重依赖。
     from agent_stack import config as C
 
     root = stack_root()
@@ -414,7 +413,6 @@ def inbox(args: list[str] | None = None) -> int:
 
 def agents(_args: list[str] | None = None) -> int:
     root = stack_root()
-    # 原 bash 即使 tell.py 非零也会 echo 空行并继续发现矩阵，这里保持该顺序。
     _run_script("tell.py", ["agents"], root)
     print()
     return _run_module("agent_stack.apps.discovery", [], root)

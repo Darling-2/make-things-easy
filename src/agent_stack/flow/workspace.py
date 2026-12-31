@@ -35,7 +35,7 @@ from agent_stack.ports import exec as PEXEC
 from agent_stack.ports import filelock as FILELOCK
 from agent_stack.ports import gitcmd as GITCMD
 from agent_stack.runtime import sandbox as SANDBOX
-# 根路径推导的唯一出处（原三份逐字重复的 _stack_root 之一，2026-11-15 收编）。
+# 根路径推导的唯一出处（原三份逐字重复的 _stack_root 之一，收编）。
 from agent_stack.runtime.paths import home as _home
 from agent_stack.runtime.paths import stack_root as _stack_root
 from agent_stack.runtime.paths import topics_dir as _topics_dir
@@ -301,7 +301,6 @@ def commit_lock(ws: Path):
             fh.close()
 
 
-# ── 宿主 git 硬化 ───────────────────────────────────────────
 # 实现下沉 ports/gitcmd（全仓共用）；本文件只保留 _git 薄封装，
 # 调用点不变。硬化口径见 ports/gitcmd.py docstring。
 def _git(args: list[str], *, cwd: Path | str, **kwargs):
@@ -312,7 +311,6 @@ def _git(args: list[str], *, cwd: Path | str, **kwargs):
     return GITCMD.run(args, cwd=cwd, **kwargs)
 
 
-# ── 仓库与 worktree ─────────────────────────────────────────
 @contextmanager
 def repo_lock(ws: Path):
     """同一 topic 仓库的临界区：建 worktree 与 merge 必须串行。
@@ -618,14 +616,10 @@ def make_worktree(ws: Path, topic: str, tid: str,
             shutil.rmtree(d, ignore_errors=True)
 
         def _add() -> object:
-            # 分支尖端保留（2026-11-20 孤儿实锤）：`-B` 不带起点会把分支
-            # 重置到 workspace HEAD——执行者按增量提交纪律 commit 的进度
-            # 在每轮重建时全灭（panel 13 文件被两次重启抹掉）。起点=分支
-            # 自身（存在时）：重建后 worktree 停在上一轮已提交状态，fresh
-            # 会话从磁盘看到真实进度接着干。11-04 教训的正解是"磁盘与
-            # 记忆一致"，而不是双双清零；分支不存在（首轮）才用默认起点。
-            # 分支尖端存在性是文件系统事实（松散 ref / packed-refs），
-            # 不必 rev-parse spawn；add 本身仍由 git 校验起点。
+            # 分支尖端保留：`-B` 不带起点会把分支重置到 workspace HEAD——执行者按增量提交纪律 commit 的进度在每轮重建时全灭（panel
+            # 13 文件被两次重启抹掉）。起点=分支自身（存在时）：重建后 worktree 停在上一轮已提交状态，fresh 会话从磁盘看到真实进度接着干。
+            # 11-04 教训的正解是"磁盘与记忆一致"，而不是双双清零；分支不存在（首轮）才用默认起点。分支尖端存在性是文件系统事实（松散 ref /
+            # packed-refs），不必 rev-parse spawn；add 本身仍由 git 校验起点。
             start = ([f"pipe/{topic}/{tid}"]
                      if _branch_exists(ws, f"pipe/{topic}/{tid}")
                      else [])
@@ -689,7 +683,6 @@ def resolve_worktree(ws_row, workspace: Path, topic: str) -> Path:
     return make_worktree(workspace, topic, str(getattr(ws_row, "id", "") or ""))
 
 
-# ── 改动清单 ────────────────────────────────────────────────
 def _status_path(raw: str) -> str:
     """还原 porcelain 里被引号包住的路径（含空格/非 ASCII 时 git 会加引号）。"""
     s = str(raw or "").strip()
@@ -772,9 +765,6 @@ def stray_files(changed: list[str], write_set: list[str]) -> list[str]:
         # **只豁免 git 元数据本身**，不豁免 `.git*`。
         if cc == ".git" or cc.startswith(".git/"):
             continue
-        # __pycache__/*.pyc 是 python 运行的编译产物，不是执行者的决定——
-        # 实测 1-P0-Immediate-config-on 的 p1 因 worktree 里的 .pyc 被判
-        # 越界而整轮返工（写集纪律的正确性输给了字节码噪声）。
         if "__pycache__/" in cc or cc.endswith(".pyc"):
             continue
         out.append(c)
@@ -798,7 +788,6 @@ def workspace_fingerprint(ws: Path) -> tuple[str, str] | None:
             st.stdout or "")
 
 
-# ── 提交与合并 ──────────────────────────────────────────────
 def _nothing_staged(wd: Path) -> bool:
     """`git add -A` 之后暂存区是不是**结构上**空的。
 
@@ -1065,7 +1054,6 @@ def merge(topic: str, task: dict, ws: Path) -> tuple[bool, str]:
     return False, f"合并冲突：{((r.stdout or '') + (r.stderr or ''))[:200]}"
 
 
-# ── 验证 ────────────────────────────────────────────────────
 def _verify_excerpt(text: str, *, limit: int = 2000) -> str:
     """verify 输出摘录：保头+保尾、保留换行，traceback 的 file:line 不丢。
 
@@ -1110,8 +1098,6 @@ def verify(task: dict, wd: Path, *, timeout: int = 120) -> tuple[bool, str]:
     for idx, raw_c in enumerate(commands):
         c = raw_c
         # 解释器归一：模型产出的判据爱写 `python -m …`，本机只有 python3。
-        # 不归一的话 rc=127 永远过不了，执行者会为一个不可能的验证
-        # 空转到 stalled（实测 health_demo-m1 两个部分烧了 8 轮）。
         #
         # **只在 POSIX 上归一**：Windows 的 `python` 是真实命令、`python3`
         # 反而常常不存在；照搬会把一条能跑的命令改写成 127，验收被当成
@@ -1177,7 +1163,6 @@ def is_upstream_failure(rc: int, out: str) -> bool:
     return rc != 0 and bool(INFRA_PAT.search(out or ""))
 
 
-# ── 交给检查者的材料 ────────────────────────────────────────
 CHANGE_LIMIT = 12000
 
 
@@ -1247,7 +1232,6 @@ def frozen_hit(paths: list[str], frozen: Path | None = None) -> list[str]:
     return PC.frozen_match(paths, frozen_patterns(frozen))
 
 
-# ── 乐观并发：write_set 软指引 + 轻量临时工作树/分支 ────────────────
 def changed_since(wd: Path, base_ref: str = "") -> list[str]:
     """返回相对 base_ref 的真实改动（已提交 + 工作区未提交），含越界文件。"""
     wd = Path(wd)

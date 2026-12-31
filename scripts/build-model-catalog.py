@@ -51,12 +51,10 @@ DB = HOME / "free-llm-stack" / "flm-data" / "freeapi.db"
 TODAY = date.today().isoformat()
 IGNORE_HISTORY = False
 
-# 有密钥的平台 = 网关真的能路由。其余平台在目录里标 locked。
 KEYED_PLATFORMS = {"custom", "nvidia", "groq", "kilo", "ovh", "aihorde",
                    "keenable", "aisense", "halx", "parallel", "radeon"}
 
 
-# ── 环境 ─────────────────────────────────────────────────────
 def env() -> dict:
     out = {}
     for env_file in (ENV, PRIVATE_ENV):  # 旧版先读，私有分区覆盖
@@ -72,7 +70,6 @@ def env() -> dict:
         except FileNotFoundError:  # noqa: swallow（两个文件都可缺：缺省按未配置处理）
             continue
         except Exception as exc:  # noqa: BLE001
-            # 静默返回空 dict 会让后面的请求全部"没密钥"，排查时看不出根因。
             print(f"  ! 读 {env_file} 失败：{type(exc).__name__}: {exc}", file=sys.stderr)
     return out
 
@@ -87,7 +84,6 @@ def http_json(url: str, key: str = "", timeout: int = 25) -> dict:
         return json.loads(r.read().decode())
 
 
-# ── 分类：哪些能 chat，哪些只是 embedding/解析/守卫 ──────────
 EMBED_MARKS = ("embed", "nvclip", "nemoretriever", "arctic-embed", "bge-", "e5-")
 PARSE_MARKS = ("nemotron-parse", "deplot", "kosmos-2", "synthetic-video-detector",
                "nemotron-4-340b-reward", "ising-calibration")
@@ -110,9 +106,6 @@ def kind_of(model_id: str) -> str:
     return "chat"
 
 
-# ── 打分：没有榜单分时的代理分（透明、可复算）────────────────
-# 逻辑：参数量是能力的第一近似（对数），家族口碑给 ±4 的修正。
-# 分数区间刻意压在 20~50，**不让代理分盖过榜单分**（榜单条目 46~51）。
 FAMILY_BONUS = {
     "claude": 4.0, "gpt-5": 4.0, "gpt-4": 3.0, "o3": 4.0, "o4": 4.0,
     "gemini-3": 3.5, "gemini-2": 2.0, "gemini": 1.5,
@@ -130,9 +123,6 @@ FAMILY_BONUS = {
 
 SIZE_RE = re.compile(r"(\d+(?:\.\d+)?)\s*b(?![a-z0-9])")
 
-# 名字里没有参数量的模型（claude-opus / gpt-5.6-luna / kimi-k3…）光靠参数量估分
-# 会全部掉到 35 分，把真正强的模型排到二线去。所以先按系列给基准分，
-# 只有系列没命中才退回参数量估算。数值口径对齐榜单条目的 20~51 区间。
 SERIES_SCORE = [
     ("claude-opus", 50.0), ("claude-sonnet", 48.0), ("claude-haiku", 44.0),
     ("claude", 44.0),
@@ -173,7 +163,6 @@ def params_b(model_id: str) -> float | None:
     cands = [c for c in cands if 0.3 <= c <= 2000]
     if not cands:
         return None
-    # 取最大那个：MoE 名字里同时有总参和激活参，总参才是能力上限
     return max(cands)
 
 
@@ -202,7 +191,6 @@ def proxy_score(model_id: str) -> float:
     return round(min(50.0, max(20.0, base)), 1)
 
 
-# ── 数据源 ───────────────────────────────────────────────────
 def gateway_models() -> dict:
     """网关 /v1/models：id → {available, reason}。"""
     try:
@@ -258,7 +246,6 @@ def nim_models(d: dict, err: str = "") -> list[dict]:
             if str(e.get("provider") or "") == "nvidia" and e.get("model")]
 
 
-# ── 组装 ─────────────────────────────────────────────────────
 def load_curated(d: dict, err: str = "") -> tuple[dict, dict, dict]:
     """现有 rank 表里**人工/榜单**给过的分。
 
@@ -276,8 +263,6 @@ def load_curated(d: dict, err: str = "") -> tuple[dict, dict, dict]:
     byname: dict = {}
     history: dict = {}
     if err:
-        # 读不到旧表就退化成"没有榜单分"，全是 proxy 分——不说出来的话，
-        # 重建出来的表看起来正常，实际把实测结果全丢了。
         print(f"  ! 读 {CONFIG / 'model-rank.json'} 失败，本次按空表重建：{err}",
               file=sys.stderr)
         return exact, byname, history
@@ -302,7 +287,6 @@ def declared_free(m) -> bool:
 def _gateway_catalog(rows: list[dict], gw: dict,
                      seen: set[tuple[str, str]]) -> list[dict]:
     out: list[dict] = []
-    # 1) 网关目录（含付费的也记，但标 paid，方便以后要不要接）
     for r in rows:
         mid, plat = str(r["model_id"]), str(r["platform"])
         if (plat, mid) in seen:
@@ -319,15 +303,10 @@ def _gateway_catalog(rows: list[dict], gw: dict,
         elif g:
             state = "busy"
         else:
-            # 网关 /v1/models 是**去重后的规范名列表**，不是全部可路由名。
-            # 实测：`nvidia/nemotron-3-ultra-550b-a55b` 不在列表里，但调用成功；
-            # 平台有 key 就说明这条路可能通，按乐观处理，让运行时冷却兜底。
             state = "unlisted"
         out.append({
             "model": mid, "provider": plat, "kind": kind_of(mid),
             "free": free, "state": state, "locked": not keyed,
-            # 免费额度的硬上限。最紧的有 rpd=20（一天 20 次）、rpm=1（一分钟 1 次），
-            # 不看这两个就会一头撞 429。带上它们，选型时才能避开已经打满的。
             "rpm": r.get("rpm_limit"), "rpd": r.get("rpd_limit"),
             "ctx": r.get("context_window"), "tools": bool(r.get("supports_tools")),
             "catalog_rank": r.get("intelligence_rank"),
@@ -341,7 +320,6 @@ def _gateway_catalog(rows: list[dict], gw: dict,
 def _nim_catalog(nim: list[dict],
                  seen: set[tuple[str, str]]) -> list[dict]:
     out: list[dict] = []
-    # 2) NVIDIA 名单（从现有 rank 继承；请求仍经网关，不再直连 NIM）
     for m in nim:
         mid = m["model_id"]
         if ("nvidia", mid) in seen:
@@ -360,7 +338,6 @@ def _nim_catalog(nim: list[dict],
 def _provider_catalog(reg: dict,
                       seen: set[tuple[str, str]]) -> list[dict]:
     out: list[dict] = []
-    # 3) AMD / Nous 来自 providers.json 的显式声明
     for pname, spec in (reg.get("providers") or {}).items():
         if pname in ("gateway", "nvidia"):
             continue
@@ -372,15 +349,10 @@ def _provider_catalog(reg: dict,
             out.append({
                 "model": mid, "provider": pname,
                 "kind": "chat" if m.get("chat", True) else "other",
-                # providers.json 声明可显式标 free:false（占位/收费示例）；
-                # 未写默认 True，保持已声明免费名单的旧口径。
                 "free": declared_free(m),
                 "state": "busy" if m.get("busy") else "ok",
                 "locked": False, "ctx": None, "tools": False,
                 "catalog_rank": None,
-                # role_routed：路由型选择器（magpie 主供伪模型）的声明位。
-                # 它的 score 是置顶分不是能力分，难度上限对它不适用——
-                # 不传下去的话，每次重建都会把豁免冲掉（policy._eligible 静默收紧）。
                 "role_routed": bool(m.get("role_routed")),
                 "display": mid, "src": "providers.json", "note": m.get("note", ""),
             })
@@ -404,11 +376,6 @@ def _rank_entry_base(c: dict, curated: dict, curated_byname: dict):
         "model": mid, "provider": plat, "group": group_of(mid),
         "score": score, "score_src": src, "family": family,
         "tier": tier,
-        # `free` = **厂商挂牌价是否为 0**，不是我们的账单。
-        # 网关的 paid_input_per_m/paid_output_per_m 只被 analytics 用来算
-        # est_savings（"按挂牌价买要花多少"）。实测 11 个密钥全是免费档，
-        # 走网关不产生费用。这个字段留给 `policy.free_only` 这个**默认关**
-        # 的开关用，平时只作展示。
         "free": bool(c.get("free", True)),
         "alive": c["state"] in ("ok", "unlisted"),
         "state": c["state"],
@@ -427,7 +394,6 @@ def _rank_entry_base(c: dict, curated: dict, curated_byname: dict):
 
 
 def _apply_rank_history(e: dict, h: dict) -> None:
-    # 实测历史优先于目录标记：探测过的条目，state/alive 以探测为准。
     e["alive"] = bool(h.get("alive"))
     e["state"] = str(h.get("state") or e["state"])
     e["probed_at"] = h.get("probed_at") or e["probed_at"]
@@ -450,7 +416,6 @@ def _rank_entry(c: dict, curated: dict, curated_byname: dict,
         e["ctx"] = c["ctx"]
     if c.get("role_routed"):
         e["role_routed"] = True
-    # 额度上限只在真有值时才写，避免给 600 多条加上一堆 null
     if c.get("rpm"):
         e["rpm"] = c["rpm"]
     if c.get("rpd"):
@@ -459,7 +424,6 @@ def _rank_entry(c: dict, curated: dict, curated_byname: dict,
 
 
 def _group_and_sort_entries(entries: list[dict]) -> list[dict]:
-    # 同模型的多个供应商要相邻（policy 以 group 为排序单位，这里先按 group 聚一下）
     order: list[str] = []
     buckets: dict[str, list[dict]] = {}
     for e in entries:
@@ -469,8 +433,6 @@ def _group_and_sort_entries(entries: list[dict]) -> list[dict]:
             order.append(g)
         buckets[g].append(e)
     flat: list[dict] = []
-    # 文件里的顺序与 policy.entries() 的排序契约保持一致：**可用优先，再按分数**。
-    # 不然人打开 json 看到的第一条是个 busy 的 502 模型，会以为表坏了。
     for g in sorted(order, key=lambda g: (
             not any(x["alive"] for x in buckets[g]),
             -max(x["score"] for x in buckets[g]), g)):
@@ -491,14 +453,12 @@ def build() -> tuple[dict, dict]:
     seen: set[tuple[str, str]] = set()
     catalog = _gateway_catalog(rows, gw, seen)
     catalog.extend(_nim_catalog(nim, seen))
-    # 3) AMD / Nous 来自 providers.json 的显式声明
     try:
         reg = json.loads((CONFIG / "providers.json").read_text(encoding="utf-8"))
     except Exception:  # noqa: BLE001  # noqa: swallow（providers.json读坏按空注册表，目录只含网关与NIM来源）
         reg = {}
     catalog.extend(_provider_catalog(reg, seen))
 
-    # ── rank 表：所有 kind=chat 的条目都进链（含 busy / no_key）──
     entries: list[dict] = []
     for c in catalog:
         if c["kind"] != "chat":
@@ -550,8 +510,6 @@ def guess_family(mid: str) -> str:
 def group_of(mid: str) -> str:
     """同 group = 同一个底座模型（不同供应商）。去掉供应商前缀后归一。"""
     low = mid.lower().strip()
-    # openrouter/：magpie 暴露的模型 id 带 provider 前缀（openrouter/<vendor id>），
-    # 剥掉才能与 llmhub 同底座模型同组（同模型不同供应商必须相邻）。
     for p in ("ddgw/", "tinfoil/", "openai/", "openrouter/", "meta-llama/", "nvidia/", "meta/",
               "google/", "mistralai/", "qwen/", "deepseek-ai/", "moonshotai/",
               "z-ai/", "minimaxai/", "stepfun-ai/", "ibm/", "microsoft/", "cohere/",
@@ -561,8 +519,6 @@ def group_of(mid: str) -> str:
     low = low.replace("_", "-").replace(":", "-")
     low = re.sub(r"-(instruct|it|chat|preview|latest)$", "", low)
     low = re.sub(r"-v\d+(\.\d+)*$", "", low)
-    # 归一掉 - 和 .：`qwen-3.5-397b-a17b` 与 `qwen3.5-397b-a17b` 是同一个模型，
-    # 不归一就会被拆成两个 group，同模型的另一家供应商就不再相邻了。
     return re.sub(r"[-.]", "", low)
 
 

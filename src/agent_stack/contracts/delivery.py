@@ -69,7 +69,7 @@ class DeliveryEnvelope(Contract):
     summary: str = ""              # 结构化交付报告（markdown，必含四节：结论/变更/验证/限制）
     files: list = field(default_factory=list)      # [{path, sha256, bytes, role: code|doc|data|config}]
     artifacts: list = field(default_factory=list)  # [{artifact_id(对齐骨架), path, sha256, kind}]
-    evidence: list = field(default_factory=list)   # [{cmd, rc, duration_s, output_sha256}]  verify 实跑记录
+    evidence: list = field(default_factory=list)   # [{cmd, rc, duration_s, output_sha256}] verify 实跑记录
     digest_ref: str = ""           # 单元 digest 引用（blackboard 相对路径）
     tests: list = field(default_factory=list)      # 本单元新增/更新的验收命令
     notes: list = field(default_factory=list)      # 已知限制/未完成项（诚实交付，不许空话）

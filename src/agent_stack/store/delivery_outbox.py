@@ -55,7 +55,6 @@ _STATES = {QUEUED, SENDING, DELIVERED, ACKED, DEAD}
 #: 崩溃重投提示（写进行与 sent 副本，外部按 id 幂等去重）。
 DUPLICATE_NOTICE = ("上一条发送尝试未落账（发送中崩溃/租约过期），"
                     "本回执可能是重复投递；请按 id 幂等去重")
-#: 记录类型标记（第九批 serde 逐面迁移）：新写带 ``_record_type``，
 #: 旧行无标记兼容读但同样过校验；坏行明确 SerdeError，不再当空行
 #: 静默跳过（list/prune 隔离进 corrupt_rows 留清单，不砖全箱）。
 DELIVERY_RECORD = "delivery.v1"

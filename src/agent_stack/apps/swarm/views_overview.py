@@ -112,7 +112,6 @@ def _run_faces_parallel(specs, skipped_keys, workers, timeout_ms):
     return results
 
 
-# ── 汇总入口 ─────────────────────────────────────────────────────────
 
 _META_SOURCE = ("swarm_overview 逐面计时（第五十二批，本机串行"
                 "投影实测，非端到端延迟）")
@@ -273,9 +272,6 @@ def swarm_overview(store: TopicStore | None = None, name: str = "",
     契约版本，同版本只做加法，口径见模块头；消费方校验
     用 validate_overview。
     """
-    # 面函数经注入的 views 模块动态取：测试 monkeypatch SV.panel_summary 等
-    # 改的是 views 命名空间，组装必须看得见，不能绑死本模块导入时的引用。
-    # 绑定由 views.py 在文件尾完成，避免模块级反向导入成环。
     _V = _views_module()
     store = store or TopicStore()
     dep_env = dict(os.environ) if dependencies_env is None \
@@ -287,9 +283,6 @@ def swarm_overview(store: TopicStore | None = None, name: str = "",
         dep_env, parallel, parallel_workers, parallel_timeout_ms)
 
     def face_store():
-        # 并行时 store 面各用独立 TopicStore（同 root）：list()
-        # 会写实例 corrupt_topics，共享实例跨线程竞态；串行
-        # 旧口径用注入实例本身。
         return TopicStore(store.root) if enabled else store
 
     specs = [
@@ -331,8 +324,6 @@ def swarm_overview(store: TopicStore | None = None, name: str = "",
         results = {key: _run_face(key, fn, skipped=key in skipped_keys)
                    for key, fn in specs}
     wall_ms = round((time.perf_counter() - wall_started) * 1000, 3)
-    # 契约版本首键（第五十四批，同 doctor snapshot）：消费方
-    # 先看 schema_version 再读面，遗留/新版形状不硬读。
     out: dict = {"schema_version": OVERVIEW_SCHEMA_VERSION}
     faces: dict = {}
     for key in _FACE_KEYS:

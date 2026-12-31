@@ -37,7 +37,6 @@ SCORECARD_SCHEMA = "delivery_scorecard_v1"
 RESULT_MD = "RESULT.md"
 RESULT_SCHEMA = "delivery_result_v1"
 
-#: 报告标准四节 → 标题别名（大小写不敏感；中文按包含匹配）。
 SECTION_ALIASES: dict[str, tuple[str, ...]] = {
     "conclusion": ("结论", "总结", "摘要", "summary", "conclusion"),
     "deliverables": ("交付物", "产物", "变更", "deliverables", "files",
@@ -192,7 +191,6 @@ def _artifact_row_problem(row, agg: Path, index: int) -> tuple[str | None, bool]
         return f"{rel} 缺合法 sha256", False
     if not isinstance(size, int) or isinstance(size, bool) or size < 0:
         return f"{rel} bytes 不合法", False
-    # 与 agg 保留名同名的交付物快照在 _snapshot/ 下（manifest.snapshot）。
     target = _safe_agg_file(agg, str(row.get("snapshot") or rel))
     if target is None:
         return f"{rel} 在聚合快照中不存在或路径越界", False
@@ -348,8 +346,6 @@ def _final_verify_blocked(result: dict, title: str, detail: str,
         return _check("final_verify", title, False,
                       detail or "复验超时被截断（censored，不标 pass）")
     if result.get("env_failure"):
-        # 环境不可执行（含复验执行异常落盘的空命令 env_failure 记录）是
-        # infra 判不了，不是"构建类零判据"的确定性产物失败。
         return _check("final_verify", title, False,
                       detail or "判据环境不可执行（infra，判不了）",
                       required=True, applicable=False)
@@ -668,8 +664,6 @@ def _result_files(manifest: dict) -> list[dict]:
 
 
 def _result_usage(store, topic: str, root_id: str) -> dict:
-    # 用量披露：CLI 模式下 token 多为控制面估算值（上游未回报真实 usage），
-    # 结果卡必须明示 estimated，不能让人把估算当真实账单。
     try:
         from agent_stack.store.quad import QuadStore
         root_unit = QuadStore(store, topic).load(root_id)

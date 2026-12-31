@@ -35,30 +35,20 @@ import time
 from datetime import datetime
 from pathlib import Path
 
-# 走端口，不走裸 subprocess / 裸 json 读写。
-# tests/test-layering.py 锁着这两条：`subprocess.run` 上限 0 处，
-# 直接 JSON 读写只许降不许升。新代码必须用 PEXEC / PSTATE。
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
 from agent_stack.ports import exec as PEXEC      # noqa: E402  唯一执行实现
 from agent_stack.ports import gitcmd as GITCMD  # noqa: E402  宿主 git 硬化入口
 from agent_stack.ports import state as PSTATE    # noqa: E402  唯一状态实现
 from agent_stack.runtime.paths import home as _paths_home, life_dir  # noqa: E402
 
-# 个人目录根必须走 AGENT_STACK_HOME（测试/多 home 隔离）。
-# 仓库根优先 env，否则按本文件定位——写死 `~/agent-stack` 会在
-# "仓库不在默认位置"的部署里备份/调用另一份旧副本。
 HOME = _paths_home()
 STACK = Path(os.environ.get("AGENT_STACK_ROOT")
              or Path(__file__).resolve().parents[1])
 LIFE = life_dir()
 TOPICS = HOME / "topics"
 ROOT = HOME / "backups" / "auto"
-#: 会话库：全部对话拓扑/消息/父子会话关系都在这里，hermes-gateway 持有。
-#: 不快照它，git bundle + life/topics 保不住"系统记得什么"。
 STATE_DB = HOME / ".hermes" / "state.db"
 
-# 打进 state.tar.gz 的目录。checkpoints 只留最近几个：
-# 它是"改动前快照"，历史价值低于体积成本。
 INCLUDE = ("life", "topics")
 SKIP_PARTS = {".git/objects", "__pycache__"}
 
@@ -200,7 +190,6 @@ def _write_manifest(dest: Path, tarball: Path, bundle: Path,
         "state_db_verified": db_ok,
         "state_db_why": db_why,
     }
-    # 走 StatePort：原子写（tmp + os.replace），断电不会留半截清单。
     PSTATE.JsonState(dest).write("MANIFEST.txt", man)
     return man, files
 
@@ -222,28 +211,23 @@ def make(keep: int = 7, dry: bool = False) -> int:
         return 0
     dest.mkdir(parents=True, exist_ok=True)
 
-    # ① git 全量：所有分支和 tag，一个文件就能还原整个仓库
     bundle = dest / "agent-stack.bundle"
     bundle_err = _git_bundle(dest)
     if bundle_err:
         print(bundle_err)
         return 1
 
-    # ② 运行态：life + topics
     tarball = dest / "state.tar.gz"
     dropped, pack_err = _pack_state(tarball)
     if pack_err:
         print(pack_err)
         return 1
 
-    # ②½ 会话库快照：库存在但快不出来 = 备份残缺，宁可报错重试，
-    # 不能让"缺了整本回忆的备份"顶着绿色清单混进保留轮换。
     db_bytes, db_ok, db_why, db_fatal = _snapshot_state_db(dest)
     if db_fatal:
         print(db_fatal)
         return 1
 
-    # ③ 清单：以后要判断"这份备份完不完整"靠它
     man, files = _write_manifest(
         dest, tarball, bundle, dropped, db_bytes, db_ok, db_why)
 
@@ -257,7 +241,6 @@ def make(keep: int = 7, dry: bool = False) -> int:
     if dropped:
         print(f"  checkpoints 只带了最近 5 个（跳过 {dropped} 个旧快照）")
 
-    # ④ 清理：只留最近 keep 份
     _rotate_old(dest, keep)
     return 0
 

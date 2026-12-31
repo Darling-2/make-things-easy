@@ -44,7 +44,6 @@ from agent_stack.store.jsonio import atomic_json, read_json
 FINAL_VERIFY_JSON = "final_verify.json"
 FINAL_VERIFY_SCHEMA = "final_verify_v1"
 
-#: 任务书类型中"必须有可执行判据"的构建类；零判据时 pass 通道堵死。
 BUILD_TASK_TYPES = {"code_change", "build_tool", "automation", "ops"}
 _BUILD_SPEC_KINDS = {"build", "code", "implement", "fix", "tool"}
 
@@ -204,8 +203,6 @@ def _overlay_one_row(row, agg: Path, snapshot: Path) -> bool:
         dst = snapshot / rel
         if dst.is_symlink() or not snap_root.is_dir():
             return False
-        # 逐段拒绝符号链接父目录：否则快照里既有链接会被 copyfile
-        # 跟随写到快照外；Windows 反斜杠路径也已在 _safe_rel 拒绝。
         cur = snapshot
         for part in Path(rel).parts[:-1]:
             cur = cur / part
@@ -253,9 +250,6 @@ def _copy_snapshot(topics, ws: Path, why: str) -> tuple[Path | None, bool, str, 
     snap = Path(tempfile.mkdtemp(prefix=".final-verify-",
                                   dir=str(ws.parent)))
     try:
-        # symlinks=True：不 dereference 链接。否则工作区里的 symlink（venv/
-        # node_modules/系统字体等）会被跟随复制目标内容，既可能触发 SIP 等
-        # 读取 EPERM 让整份快照失败，也会把链接目标悄悄复制进快照。
         shutil.copytree(ws, snap, dirs_exist_ok=True, symlinks=True,
                         ignore=shutil.ignore_patterns(
                             ".git", "__pycache__", "*.pyc"))
@@ -328,10 +322,6 @@ def _make_snapshot(topics, topic: str) -> tuple[Path | None, bool, str, bool]:
         shutil.rmtree(snap, ignore_errors=True)
         detail = ((r.stderr or "") + (r.stdout or "")).strip()[:160]
         return _copy_snapshot(topics, ws, f"worktree 快照失败：{detail}")
-    # 叠加工作区当前形态（未提交交付产物）：交付形态 = HEAD + 工作区
-    # 变更，只跑 HEAD 会让 verify 找不到 executor 刚交付未提交的文件，
-    # 把快照口径错误误判为产物失败。快照仍隔离：verify 的写入不污染
-    # 共享工作区；已删除的跟踪文件同步删除。
     try:
         _overlay_tree(ws, snap)
         deleted = PEXEC.run(["git", "ls-files", "--deleted", "-z"],
@@ -405,7 +395,6 @@ def _run_verify_command(cmd: dict, snap, WS, timeout: int) -> dict:
     row["censored"] = (not ok and not env
                        and "TimeoutExpired" in body)
     row["ok"] = bool(ok) and not env
-    # holdout 原文不进落盘 detail（detail 含命令前 60 字）。
     row["detail"] = ("" if cmd["source"] == "holdout"
                      else body[:240])
     return row

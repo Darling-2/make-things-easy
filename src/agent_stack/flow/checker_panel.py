@@ -58,7 +58,6 @@ def normalize_word(v: Verdict) -> str:
         return "infra"
     w = str(v.verdict or "").strip().lower()
     if w in _PASS:
-        # 与 Verdict.passed 同口径：pass 带 blocker/major 不是 pass。
         if any(d.severity != "minor" for d in v.issues):
             return "reject"
         return "pass"
@@ -141,8 +140,6 @@ class PanelVerdict:
 
 
 def _defect_key(d: Defect) -> tuple:
-    # 同一缺陷的判据：位置 + 分类 + 描述归一。描述只做空白/大小写
-    # 归一，不做语义合并——把两条不同的缺陷并成一条比重复列一条更糟。
     what = " ".join(str(d.what or "").split()).lower()
     return (str(d.where or "").strip(), str(d.category or ""), what)
 
@@ -170,7 +167,6 @@ def _union_defects(votes: Iterable[PanelVote]) -> list:
                        supporters=len(merged[k][1]),
                        supporter_ids=tuple(merged[k][1]))
            for k in order]
-    # blocker 在前、同级支持者多的在前：返工清单的阅读顺序即优先级。
     out.sort(key=lambda p: (-_SEVERITY_RANK.get(p.defect.severity, 0),
                             -p.supporters))
     return out
@@ -225,17 +221,12 @@ def _panel(votes: list, topology: str, *, weighted: bool = False,
     defects = _union_defects(defect_votes if defect_votes is not None
                              else valid)
     if not valid:
-        # 全 infra / 无票：面板没判成。归 infra 让调用方走重试/降级，
-        # 不归 pass，也不伪装成 reject 让生产者白返工。
         return PanelVerdict(conclusion="infra", topology=topology,
                             defects=defects, votes=list(votes),
                             valid_votes=0, infra_votes=infra,
                             rounds=rounds, meta=dict(meta or {}))
     winner, share, tie = _tally(valid, weighted)
     conclusion = "manual" if tie else winner
-    # pass 守卫：并集里有 blocker/major 时，多数 pass 也不能成立——
-    # 少数派指出的硬缺陷不会因为投票输掉就消失（与 Verdict.passed
-    # 同口径，只是证据面从一位 checker 扩到全并集）。
     hard = [d for d in defects if d.defect.severity != "minor"]
     downgraded = False
     if conclusion == "pass" and hard:

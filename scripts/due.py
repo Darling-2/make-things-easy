@@ -48,9 +48,6 @@ from agent_stack.ports import exec as PEXEC  # 唯一执行实现
 from agent_stack.ports import state as PSTATE  # 唯一状态实现
 from agent_stack.runtime.paths import home as _paths_home, life_dir
 
-# 仓库根：优先 env；否则**按本文件定位**。写死 `~/agent-stack` 会让
-# "仓库不在默认位置"的部署（开发机、测试夹具、迁移目录）把所有维护任务
-# 指向一个不存在或过期的旧副本——任务照样"成功"派出，只是跑的不是本仓库。
 HOME = _paths_home()
 STACK = Path(os.environ.get("AGENT_STACK_ROOT")
              or Path(__file__).resolve().parents[1])
@@ -76,19 +73,13 @@ def _scale() -> float:
     except Exception:  # noqa: BLE001  面板坏了按原节律跑，不能把维护全停掉  # noqa: swallow（due节律面板坏了按1.0倍原节律跑，维护任务不停摆）
         return 1.0
 
-# 顺序 = 优先级。同一天同时到期时，先做便宜的、影响面小的。
 TASKS: dict[str, dict] = {
-    # 备份排第一：它最便宜（6 秒 / 22MB），而**丢了就找不回来**。
-    # 排在维护后面意味着"维护跑太久 → 备份被推迟 → 恰恰在最需要它的时候没有"。
     "backup": {
         "every_h": 24,
         "cmd": [PY, str(STACK / "scripts" / "backup.py")],
         "timeout": 600,
         "why": "状态备份（git bundle 已校验 + life/topics 归档），保留最近 7 份",
     },
-    # 夜间汇总：纯事实底稿（合并了什么/失败几件/检查者各触发几次/提交了哪些）。
-    # 模型自己写的"阶段小结"也追加到同一个文件，两者互补——
-    # 模型会漏会美化，这份不会。
     "nightly_report": {
         "every_h": 12,
         "cmd": [PY, str(STACK / "scripts" / "nightly-report.py"),
@@ -96,12 +87,6 @@ TASKS: dict[str, dict] = {
         "timeout": 300,
         "why": "夜间汇总（纯事实底稿 + 推送），追加到 ~/life/reports/nightly-<日期>.md",
     },
-    # 交付质量基线（2026-11-13）：零额度只读账本出 first_pass/中位耗时/
-    # 闸门命中账。此前**没有任何自动调用点**（闸门存在但没人开门的又一例）
-    # ——baseline 断了夜，console 质量卡就停在旧文件上（实测 11-13 读到的
-    # 还是 11-12 的档），最近 7 天口径（closed_recent 等）也没有分母。
-    # 长期记忆库管理（2026-11-14）：INDEX/陈旧引用每周一刷；状态卡每日刷新
-    # （flow 启动也会刷——双保险防"其他 agent 读到过时信息"）。
     "memory_manager": {
         "every_h": 168,
         "cmd": [PY, str(STACK / "scripts" / "memory_manager.py"), "--index"],
@@ -114,12 +99,6 @@ TASKS: dict[str, dict] = {
         "timeout": 300,
         "why": "记忆条目里引用的脚本/测试已不存在的陈旧检测",
     },
-    # 长期卫生周检（2026-11-15）：放任迭代的项目有五类典型失控——样式不复用/
-    # 硬编码泛滥/重复逻辑/冗余残留/文档过期。增长有闸（lint 的 dup-logic、
-    # docscheck 的 docs-stale-path、reuse-search 写前搜），存量没人看——
-    # 本任务是那个"每周看一眼"的侦察口：死代码候选/小重复/魔法数字/
-    # 前端样式重合。报告型（退出码恒 0），不拦门，发现项落
-    # ~/life/hygiene/report-<日期>.json。
     "hygiene": {
         "every_h": 168,
         "cmd": [PY, str(STACK / "scripts" / "hygiene.py")],
@@ -139,33 +118,18 @@ TASKS: dict[str, dict] = {
         "timeout": 300,
         "why": "交付质量基线（只读账本零额度）：first_pass/中位/闸门命中账，落 ~/life/eval/baseline-<日期>.json",
     },
-    # 投递≠生效：仓库里的 config/systemd/skill 与设备上的那份是否还一致。
-    # `install.sh --check` 是**只读**的（实测：跑完之后 ~/.hermes/config.yaml 的 md5
-    # 和两个常驻单元的 active 状态一字不变），1.65 秒，所以可以跑得勤。
-    # 为什么排这么前：这个项目反复踩的坑都是"改了文件但没投递"——doctor 只看仓库，
-    # 单元文件写的是 Install 段的目标，两边都好看起来是对的。
-    # 而这条**原来没有任何自动调用点**（只有人手动 `agent-stack install` 和开发机测试），
-    # 也就是说"闸门存在但没人开门"，2026-11-04 逐条查出来的。
     "drift_check": {
         "every_h": 12,
         "cmd": ["/usr/bin/bash", str(STACK / "install.sh"), "--check"],
         "timeout": 180,
         "why": "投递≠生效：config/单元/skill 与设备实际是否一致（install.sh --check，只读）",
     },
-    # 队列清理：**没有任何定时器/任务在调它**，只能人手动跑。
-    # 实测 2026-11-02：`human` 队列积了 16 条 response——它们不触发执行，
-    # 但会一直躺着，直到有人想起来跑一次 gc。这类"只增不减"的目录
-    # 不接进周期任务，迟早会把磁盘和可读性一起吃掉。
     "queue_gc": {
         "every_h": 24,
         "cmd": [PY, str(STACK / "scripts" / "queue-gc.py"), "--days", "1"],
         "timeout": 120,
         "why": "清理过期/孤儿队列消息（response 回执、从没被认领的 request）",
     },
-    # 目录整洁（2026-11-12）：每个实体一个文件夹是设计，垃圾在周边——
-    # 闭环/隔离 topic 的陈旧 worktree 检出、life 根下零引用死残留、
-    # /tmp 回归临时目录。tidy.py 默认只报告，--gc 才动手；允许清单里的
-    # 文件逐个 grep 过零引用，归档不删除；在飞相位的 worktree 永不碰。
     "deliverables": {
         "every_h": 24,
         "cmd": [PY, str(STACK / "scripts" / "collect_deliverables.py")],
@@ -178,11 +142,6 @@ TASKS: dict[str, dict] = {
         "timeout": 300,
         "why": "目录整洁：陈旧 worktree 回收 + life 死残留归档 + /tmp 临时目录",
     },
-    # 管理者巡检（2026-11-07）：确认每个工作流正常且符合预期，错误时调整。
-    # 第一段纯程序扫描（零模型成本），有异常才起管理者会话做决策，
-    # 程序执行白名单动作（retry/intervene/escalate，各类每轮 ≤2）。
-    # 为什么 every_h=2：审计发现 failed topic 的陪葬 pending 平均 27h 无人管；
-    # 2h 是"引擎犯错到管理者纠偏"的最长窗口，模型成本只在有异常时发生。
     "manager_patrol": {
         "every_h": 2,
         "cmd": [PY, str(STACK / "scripts" / "manager_patrol.py")],
@@ -219,12 +178,6 @@ TASKS: dict[str, dict] = {
         "timeout": 3600,
         "why": "全量存活测试，把 busy 的模型重新捡回来",
     },
-    # 供给自学习：从 calls.jsonl 学限速节奏/按 kind 质量/供应商突发，
-    # 写 config/model-supply.json 供 policy 排序消费（读端按签名缓存，
-    # 学完即生效）。只读账本+原子写，任何时候跑都安全。
-    # skill 资产盘点：只读。Curator 管"新鲜度"（stale/归档），这里管
-    # "漂移/缺元数据/幽灵提及"——profile 副本落后于全局库时 agent 用的
-    # 还是旧版，这类问题只有盘点头才看得见。
     "skills_audit": {
         "every_h": 168,
         "cmd": [PY, str(STACK / "scripts" / "skills-audit.py"), "--json"],
@@ -232,24 +185,6 @@ TASKS: dict[str, dict] = {
         "why": "393 个 skill 分散在全局库与 3 个 profile 副本里，"
                "漂移与缺元数据只有盘点才发现",
     },
-    # `hermes sessions optimize`（FTS 段合并 + VACUUM）**不排期**，只手工做。
-    # 原来这条注册在表里，注释写着"state.db 被占用时它自己会拒，下轮再来"——
-    # 那个前提是错的：它拒完就返回 rc=1，而这套系统 7×24 有活写者，"下轮再来"
-    # 就是永远不来。实测 2026-11-06 两次都是 2 秒 rc=1，`due.json` 上留着一个
-    # 永远修不好的红：一个恒红的闸门不是"提醒"，是训练人去忽略 rc=1。
-    # 而它能省的空间也量过了：主库 freelist 103 页 ≈ 0.4MB；worker 库 11 天
-    # 679 会话共 94MB（≈8.5MB/天），盘上还有 399G 空闲——按这个速率几十年
-    # 都轮不到"空间不够"。真要做要在**停掉 gateway/dashboard 的窗口**里跑：
-    #     ~/.local/bin/hermes sessions optimize
-    # （`--force` 会在有写者时重写存储，上游明说这会让所有 agent 拒绝接活。）
-    # 供应链漏洞扫描（OSV.dev，只读查询 + 本地清单比对）。
-    # 执行体是 `scripts/security-audit.py` 而不是直接调 hermes：hermes 的
-    # 退出码表达的是"发现了漏洞"，和 due 的"任务跑砸了"撞在同一个字段上，
-    # 于是 doctor 把一次成功的扫描报成维护失败，而真正要人看的 CRITICAL
-    # 清单没人接。原因与接法写在那个文件的 docstring 里。
-    # v6.5.2 全自愈（用户口径 2026-11-13）：扫描+自愈一体——CRITICAL
-    # 自动升级（代际回滚兜底）+验证链；失败×3 才升级 needs-human；
-    # 上游阻塞转 upstream-watch 盯梢台账，解锁即自动走全流程。
     "security_audit": {
         "every_h": 168,
         "cmd": [PY, str(STACK / "scripts" / "patch-selfheal.py")],
@@ -269,9 +204,6 @@ TASKS: dict[str, dict] = {
         "why": "免费上游的限速节奏要从自己的 429 经验里学——"
                "policy 排序消费这份经验（间距/供应商分散/按 kind 质量）",
     },
-    # 全量供给重建：网关 DB 里新增/下线模型、上游改了 RPM/RPD、榜单变了，
-    # 都只有重读 DB 才知道。它不探活（不花额度），只做三件事：
-    # 把 728 个启用模型全部纳入 rank、生成逐模型限额、按 kind 重排。
     "supply_sync": {
         "every_h": 24,
         "cmd": [PY, str(STACK / "scripts" / "model-supply-sync.py")],
@@ -279,20 +211,6 @@ TASKS: dict[str, dict] = {
         "why": "静态 rank 会把 700+ 免费模型锁成 67 个 alive；"
                "逐模型限额与按任务类型排行必须从上游 DB 重建",
     },
-    # 确定性回归套件（`tests/run-local.py`：81 个文件、约 2600 条 check，
-    # 离线、不调模型、不花额度）。
-    #
-    # 为什么必须由这里跑：这套闸门原来**没有任何自动调用点**——
-    # `systemd/*.service` 里没有一处执行 tests/，只有 agent 自觉手跑时才绿。
-    # "有测试"和"测试在守"是两件事：2026-11-06 把整条交付线卡死在终审的
-    # 浅评审判据（读错会话库、执行工具名对不上）就是带着零覆盖合进 main 的，
-    # 而它红的第一信号本该是这里的 rc。
-    #
-    # 排最后：它最贵（实测 7 分钟）。红了会落在 `due.json` 与
-    # `agent-stack doctor` 的"最近一次维护失败"行里，不需要再发明一套报警。
-    # `tests/unit/*` 里有一处问 systemd 要入口路径，靠推进器环境里的用户总线
-    # （实测 XDG_RUNTIME_DIR / DBUS_SESSION_BUS_ADDRESS 都在）；从没有总线的
-    # shell 里手跑会得到一条与本仓库无关的红。
     "regression_suite": {
         "every_h": 24,
         "cmd": [PY, str(STACK / "tests" / "run-local.py")],
@@ -355,8 +273,6 @@ def next_due(*, eligible=None) -> dict | None:
     best_over = -1.0
     scale = _scale()
     for name, spec in TASKS.items():
-        # 本机专属脚本（如 probe-all.py，发布副本刻意排除）在新克隆上
-        # 不存在：跳过派发而不是每周期必失败一次。
         _script = (spec.get("cmd") or [None, None])[1]
         if _script and str(_script).endswith(".py") \
                 and not Path(str(_script)).exists():
@@ -371,7 +287,6 @@ def next_due(*, eligible=None) -> dict | None:
                 "need_h": need, **spec}
         if name in forced:
             task.update(reason="事件触发（模型全挂）", age_h=1e9, need_h=0.0)
-        # 先筛选再排序，否则未达门槛的队首会饿死后面已满足条件的任务。
         if eligible is not None and not eligible(task):
             continue
         if name in forced:
@@ -430,9 +345,6 @@ def status() -> list[dict]:
             "scale": sc,
             "age_h": None if age == float("inf") else round(age, 1),
             "due": age >= need,
-            # 超期多久（小时）。`None` = 从来没跑过，比任何数字都严重。
-            # doctor 拿它判红：到期本身可能是"推进器刚起来还没轮到"，
-            # 而**超过一个整周期**只有一种解释——没有人调用 due。
             "overdue_h": None if age == float("inf")
             else round(max(0.0, age - need), 1),
             "last_run": rec.get("last_run") or "",
@@ -447,8 +359,6 @@ def main() -> int:
     cmd = argv[0] if argv else "status"
     if cmd == "status":
         if "--json" in argv:
-            # 给 doctor 那一类"要按字段判"的消费者用。打印人看的表格没法判红黄，
-            # 而靠 grep 表头迟早和列宽一起漂移——同一个坑在 providers-status 踩过。
             print(json.dumps(status(), ensure_ascii=False))
             return 0
         for r in status():
@@ -472,8 +382,6 @@ def main() -> int:
         if name not in TASKS:
             print(f"没有这个任务：{name}")
             return 1
-        # `--reason`：推进器派发时要把**为什么**带进账本，否则 due.json 里
-        # 全是"手动"——事后看"这一轮备份是谁做的"就只有一个错的答案。
         reason = (argv[argv.index("--reason") + 1]
                   if "--reason" in argv and argv.index("--reason") + 1 < len(argv)
                   else "手动")

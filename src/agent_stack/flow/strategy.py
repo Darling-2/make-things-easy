@@ -45,7 +45,6 @@ def _state() -> JsonState:
 
 def _limits() -> dict:
     out = dict(DEFAULTS)
-    # 测试/离线回归里不要让 autonomy.tick 意外打真模型。
     if os.environ.get("AGENT_STACK_STRATEGY") == "0":
         out["enabled"] = False
     try:
@@ -96,7 +95,6 @@ def _existing_context(store: TopicStore) -> tuple[str, set[str]]:
             continue
         topics.append(f"- [{t.phase}] {t.goal[:180]}")
         existing.add(slug(t.goal, limit=40).lower())
-    # epic 立项上下文已随 epic 退役（2026-11-19）：提案去重只看 topics。
     return "\n".join(topics[-30:]), existing
 
 

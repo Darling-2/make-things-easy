@@ -112,8 +112,6 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
 from agent_stack.apps.swarm.doctor import (  # noqa: E402
     CLI_BOOLEAN_FLAGS, CLI_USAGE, CLI_VALUE_FLAGS, main)
 
-# 参数表与 usage 单一事实源在模块（第六十四批），薄入口
-# 只引用不复制，防两处漂移。
 _USAGE = CLI_USAGE
 _KNOWN = CLI_BOOLEAN_FLAGS + CLI_VALUE_FLAGS
 
@@ -127,15 +125,11 @@ def run(argv: list[str] | None = None) -> int:
         print(__doc__)
         return 0
     if "--diff" in args:
-        # --json 是布尔开关，重复给出幂等（第六十四批与
-        # 其它模式对齐，此前 diff 模式独严）。
         rest = [a for a in args if a != "--json"]
         if not (len(rest) == 3 and rest[0] == "--diff"):
             print(_USAGE, file=sys.stderr)
             return 2
         return main(args)
-    # 自检模式：只放行已知参数形状，细校验（缺值/冲突/env
-    # 口径）由 main 单一事实源判，薄入口不复制一份逻辑。
     i = 0
     while i < len(args):
         if args[i] not in _KNOWN:

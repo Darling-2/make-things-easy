@@ -1,5 +1,6 @@
 // transcript.js — 会话转录渲染（安全 Markdown-lite 气泡，任务详情与项目抽屉共用）
 import { h, pill, md, fmtInt, humanRole } from '../dom.js';
+import { digestBanner } from './visual-blocks.js';
 
 const ROLE_TEXT = { user: '任务指令', assistant: '输出', tool: '工具', system: '系统' };
 const TOOL_TEXT = { cli: '命令行', human: '人工', api: '接口' };
@@ -48,7 +49,8 @@ export function messageBlock(m) {
     ));
   }
   const body = h('div', { class: 'msg-body' });
-  body.appendChild(md(main));
+  const digest = known === 'assistant' ? digestBanner(main, { label: '输出摘要', renderFull: (txt) => md(txt) }) : null;
+  body.appendChild(digest || md(main));
 
   // 任务指令（派给 agent 的长 prompt）默认折叠成几行；助手长输出同样可展开。
   const promptLong = known === 'user' && main.length > 360;

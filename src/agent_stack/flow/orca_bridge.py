@@ -38,12 +38,10 @@ DOMAIN = "agent.execution"
 STATE_NAME = "bridge.json"
 DEFAULT_STALE_S = 600
 
-#: Orca 明确终态（proven exit：可以释放槽位）。
 EXIT_STATUSES = frozenset({
     "completed", "failed", "cancelled", "canceled", "exited", "stopped",
     "aborted", "terminated", "done", "error",
 })
-#: Orca 明确在跑/排队（不释放槽位）。
 ALIVE_STATUSES = frozenset({
     "starting", "running", "active", "busy", "dispatched", "pending",
     "queued", "ready", "in_progress",
@@ -185,7 +183,6 @@ def update_link(key: str, root=None, *, status: str = "",
         return dict(cur)
 
 
-# ── 能力绑定：agent.execution ─────────────────────────────────
 def execution_binding(*, trust: str = "", force_probe: bool = False) -> dict:
     """解析 `agent.execution` 当前该用谁（默认内置 shell）。"""
     try:
@@ -412,8 +409,6 @@ def _record_worker_done(root, key: str, link: dict, ev: dict,
                         attempt_no: int, wave: int) -> dict:
     target_key = str(key or link.get("key") or "")
     if target_key:
-        # poll_events 按 task/dispatch 反查可能命中同 id 的旧映射；
-        # 等待方明确知道自己在等哪条 key，直接落这一条的证据。
         update_link(
             target_key, root, status="worker_done",
             outcome=str(ev.get("outcome") or "unknown"),
@@ -489,7 +484,6 @@ def wait_for_done(driver, root=None, *, key: str = "", topic_id: str = "",
                               f"{last_err or '无匹配事件'}")}
         time.sleep(max(0.01, float(poll_s or 0.01)))
 
-# ── 事件消费与归一化 ─────────────────────────────────────────
 def normalize_message(msg: dict) -> dict:
     """一条 Orca 收件箱消息 → 我方稳定事件（output/question/escalation/
     blocked/worker_done）。缺字段留空，不编造。"""
@@ -519,7 +513,6 @@ def normalize_message(msg: dict) -> dict:
     if kind == "worker_done":
         ev["outcome"] = ORCA._msg_field(msg, "outcome").lower() or "unknown"
         ev["files"] = ORCA._msg_files(msg)
-        # **证据不是交付**：worker_done 不得直接让 Unit 完成/合并。
         ev["evidence_only"] = True
         ev["counts_as_delivery"] = False
     if kind in ("question", "escalation"):
@@ -681,7 +674,6 @@ def poll_events(driver, root=None, *, run_id: str, cwd=None,
     return {"ok": True, "events": events, "duplicates": duplicates,
             "cursor": cursor_view, "error": ""}
 
-# ── 存活语义与对账（只读观测，不改 Quad 状态）─────────────────
 def classify_liveness(link: dict, dispatch: dict | None = None, *,
                       now: float | None = None,
                       stale_after_s: float = DEFAULT_STALE_S) -> dict:

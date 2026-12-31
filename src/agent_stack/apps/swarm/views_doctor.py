@@ -67,8 +67,6 @@ def _history_rows(trend: dict) -> list[dict]:
             "readable": False,
             "error": _HISTORY_ERROR_CODES.get(code, "bad_shape"),
             "error_code": code})
-    # 存档名即时间序（doctor list_history 同口径），points 与
-    # skipped 合并后按名定序，不靠两边各自的到达序。
     rows.sort(key=lambda r: r["name"])
     return rows
 
@@ -143,7 +141,6 @@ def _alert_threshold_config(env: dict, worsened_param,
                         f"{key} 须为 ≥1 的整数"
                         f"（env {env_name}={text!r}）")
             else:
-                # 非整数原值照报（字符串），不猜不回默认。
                 value, source = text, "env"
                 errors.append(
                     f"{key} 须为 ≥1 的整数（env {env_name}={text!r}）")
@@ -210,8 +207,6 @@ def _doctor_history_compare(rows: list[dict], readable: list[dict],
     if latest is not None and latest["readable"]:
         previous = readable[-2] if len(readable) >= 2 else None
     else:
-        # 最新坏档：previous 是它之前最近一份可读（只作参照，
-        # 趋势仍 unknown，不冒充最新）。
         previous = readable[-1] if readable else None
     if latest is not None and not latest["readable"]:
         trend = "unknown"
@@ -224,8 +219,6 @@ def _doctor_history_compare(rows: list[dict], readable: list[dict],
         trend = "insufficient_data"
         trend_note = "可读存档不足两份，无趋势可判"
     else:
-        # 方向取 history_trend 的 latest_step（同账），本面
-        # 只做 same→stable 词表映射，不重算 level 高低。
         step = trend_data["level"]["latest_step"]
         trend = {"worsened": "worsened", "improved": "improved",
                  "same": "stable"}.get(step, "unknown")
@@ -240,26 +233,13 @@ def _doctor_history_compare(rows: list[dict], readable: list[dict],
     return previous, trend, trend_note, warnings_delta
 
 
-# ── doctor 历史存档面（snapshot 历史，第五十七批；第五十八批
-# 收敛复用 doctor history_trend 单一事实源）──────────────────
 
 _DOCTOR_HISTORY_SOURCE = (
     "swarm_doctor history_trend（最近 20 份窗口只读趋势读法，"
     "与 doctor --trend 同一事实源；不跑 doctor、不存档）")
 _DOCTOR_HISTORY_WINDOW = 20
 _DOCTOR_HISTORY_RECENT = 10
-# 告警阈值 env（第六十一批）：overview 经 dependencies_env
-# 同包透传到 doctor_history_view，部署方不必改代码调阈值。
-# doctor 导出状态（第六十二批）：导出落点无登记表，控制台
-# 只扫约定目录一层并验文件头认真导出；目录口径 export_dir
-# 参数 > env AGENT_STACK_DOCTOR_EXPORT_DIR > 存档目录同扫。
-# 导出扫描有界化（第六十三批）：验头文件数上限。轮转双
-# 格式 keep 默认各 20 份共 40，100 留单份导出堆积余量；
-# 验头读量随之有界（每份至多 _EXPORT_HEAD_BYTES）。
-# 超限只验最近的窗口并 truncated 明说，不冒充全量数。
 EXPORT_SCAN_LIMIT = 100
-# 扫描上限 env（第六十四批）：参数 > env > 默认，overview
-# 经 dependencies_env 同包透传，部署方不必改代码调上限。
 EXPORT_SCAN_LIMIT_ENV = "AGENT_STACK_CONSOLE_EXPORT_SCAN_LIMIT"
 
 def _history_error_codes(error_rule: dict):
@@ -352,8 +332,6 @@ def _history_alerts_summary(trend_data: dict, thresholds: dict,
             error_rule, codes, longest_new, thresholds),
         "note": note}
     if latest_unreadable:
-        # 最新坏档未进 points：alerts 只覆盖到上一份可读，
-        # 当前是否触发未知，reasons/进度按上一份口径保留。
         summary["status"] = "unknown"
         summary["triggered"] = None
         summary["note"] = (
@@ -402,14 +380,11 @@ def _export_scan_limit_config(env: dict, param):
                 "导出扫描上限须为 ≥1 的整数"
                 f"（env {EXPORT_SCAN_LIMIT_ENV}={text!r}）")
         return value, "env", ""
-    # 非整数原值照报（字符串），不猜不回默认。
     return None, "env", (
         "导出扫描上限须为 ≥1 的整数"
         f"（env {EXPORT_SCAN_LIMIT_ENV}={text!r}）")
 
 def _export_scan_window(root: Path, scan_limit: int):
-    # 最近优先有界窗口：同后缀普通文件只以大小 scan_limit 的堆保留最近的，
-    # 候选总数照数；非普通文件不占验头名额、全量计 unrecognized。
     window: list = []
     candidate_count = 0
     unrecognized = 0
@@ -423,7 +398,6 @@ def _export_scan_window(root: Path, scan_limit: int):
             unrecognized += 1
             continue
         if not _stat.S_ISREG(stat.st_mode):
-            # 符号链接/目录等不跟随不冒充导出文件。
             unrecognized += 1
             continue
         candidate_count += 1
@@ -505,8 +479,6 @@ def _doctor_exports_status(env: dict, history_root,
     写 None），参数给定时 env 不咨询。
     """
     root, dir_source = _doctor_exports_root(env, history_root, export_dir)
-    # 上限解析（第六十四批）：参数 > env > 默认，来源随
-    # 投影明说；非法 limit 为 None、error 明说原值。
     scan_limit, scan_limit_source, limit_error = \
         _export_scan_limit_config(env, scan_limit)
     limit_ok = scan_limit is not None
@@ -544,9 +516,6 @@ def _doctor_exports_status(env: dict, history_root,
                 "candidate_count": 0, "scanned_count": 0,
                 "omitted_count": 0, "truncated": False,
                 "note": f"约定导出目录不存在，数过为零。{scope}"}
-    # 最近优先有界窗口（第六十三批）：同后缀普通文件只以
-    # 大小 scan_limit 的堆保留最近的，候选总数照数；
-    # 非普通文件不占验头名额、全量计 unrecognized。
     try:
         window, candidate_count, unrecognized = _export_scan_window(
             root, scan_limit)
@@ -562,8 +531,6 @@ def _doctor_exports_status(env: dict, history_root,
     unrecognized += extra_unrecognized
     latest = None
     if recognized:
-        # 窗口是最近的候选：未扫的都更旧（同刻按文件名
-        # 定序），窗口内最近认出即全目录最近认出。
         latest = {k: v for k, v in recognized[-1].items()
                   if not k.startswith("_")}
     note = _export_note(
@@ -677,10 +644,6 @@ def doctor_history_view(env: dict | None = None, *,
     else:
         keep, keep_error = HISTORY_KEEP_DEFAULT, None
         keep_source = "default"
-    # 告警阈值（第六十一批）：逐阈值参数 > env > doctor
-    # 默认常量，来源随摘要明说。非法阈值（参数或 env）不
-    # 静默回默认冒充判定——数据面仍按默认阈值读 trend，
-    # 告警摘要写未知带 errors。
     thresholds, threshold_source, threshold_errors = \
         _alert_threshold_config(
             env, alert_worsened_steps, alert_error_streak,
@@ -730,8 +693,6 @@ def doctor_history_view(env: dict | None = None, *,
         alert_worsened_steps=effective["worsened_steps"],
         alert_error_streak=effective["error_code_streak"])
     if trend_data["errors"]:
-        # history_trend 的 errors 带目录路径原文，投影只给
-        # 失败类别不回显路径（dir_source 已明说来源）。
         detail = trend_data["errors"][0].replace(
             f"（{root}）", "").replace(f"({root})", "")
         base["exists"] = root.exists()

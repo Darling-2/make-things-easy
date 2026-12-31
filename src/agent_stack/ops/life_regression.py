@@ -72,8 +72,6 @@ def canary_check(stack: Path) -> tuple[bool, str]:
         if c.returncode == 2:
             return False, f"金丝雀退化：{ctail[:160]}"
         if c.returncode != 0:
-            # canary.py 的 check 只会返回 0 或 2；返回别的值是它自己崩了。
-            # 崩了不等于通过——这条闸门守着"能不能改代码"，报"通过"就是假绿。
             return False, (f"金丝雀检查自身失败（rc={c.returncode}）："
                            f"{ctail[:160] or '（无输出）'}")
     except Exception as exc:  # noqa: BLE001
@@ -93,7 +91,6 @@ def canary_gate(pre: dict | None, post: dict | None, passed: int,
         tail = f"，另有 {len(fixed)} 条改动前就不稳、这次反而过了" if fixed else ""
         return True, (f"回归通过 {passed} 项（基线 {base or passed}）"
                       f"+ 金丝雀无退化（前后各 {len(post)} 条{tail}）")
-    # 拿不到 pre（快照命令失败）：退回和存好的基线比，宁可严一点
     ok, why = canary_check(stack)
     if not ok:
         return False, why

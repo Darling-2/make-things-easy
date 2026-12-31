@@ -29,7 +29,6 @@ DELIVERY_HASH_FILE_BYTES = 8 * 1024 * 1024
 DELIVERY_HASH_TOTAL_BYTES = 32 * 1024 * 1024
 LEVELS = ("ok", "warn", "error", "unknown")
 SEVERITY = {"error": 3, "warn": 2, "unknown": 1, "ok": 0}
-#: 主题列表里"还在推进"的阶段（与 `TopicStore.open_topics` 的排除口径一致）。
 OPEN_PHASES = {p.value for p in TopicPhase} - set(TERMINAL_PHASES)
 AREAS = (
     ("engine", "推进器"),
@@ -45,7 +44,6 @@ AREAS = (
 AREA_LABEL = dict(AREAS)
 
 
-# ── 小工具 ──────────────────────────────────────────────────
 def _now() -> str:
     return datetime.now().strftime("%Y-%m-%d %H:%M:%S")
 
@@ -65,8 +63,6 @@ def _rel(path: Path, home_dir: Path | None = None) -> str:
     """把绝对路径压成 ~/...，证据里短一点，且不泄漏无关的上级目录名。"""
     try:
         p = Path(path)
-        # 默认基准与构造侧同一推导（paths.home）：隔离家下构造的路径
-        # 才能压成 ~/...；裸 Path.home() 会对不上、漏出临时家全路径。
         h = Path(home_dir) if home_dir else home()
         return "~/" + p.resolve().relative_to(h.resolve()).as_posix()
     except (OSError, ValueError):
@@ -211,7 +207,6 @@ def _find_cycle(graph: dict[str, list[str]]) -> list[str]:
     return []
 
 
-# ── 检查项 ──────────────────────────────────────────────────
 def _check(checks: list[dict], cid: str, area: str, title: str, level: str,
            summary: str, *, evidence: list[dict] | None = None,
            paths: list[str] | None = None, topics: list[str] | None = None,
@@ -220,7 +215,6 @@ def _check(checks: list[dict], cid: str, area: str, title: str, level: str,
     if level not in LEVELS:
         raise ValueError(f"未知检查等级：{level}")
     if level in ("error", "warn") and not remedy:
-        # 自查：会红的检查必须告诉人下一步去哪，否则等于只喊"坏了"。
         raise ValueError(f"检查 {cid} 报 {level} 却没写 remedy")
     checks.append({
         "id": cid, "area": area, "area_label": AREA_LABEL.get(area, area),

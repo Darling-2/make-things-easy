@@ -50,7 +50,6 @@ from agent_stack.store.topic import TopicStore, now
 INTERVENTIONS_DIR = "interventions"
 MAX_PROMPT = 4000
 
-#: 反馈键 → 阶段。`topic` 不是阶段，是"当前阶段的生产者都该看到"。
 KEY_PLAN = "plan"
 KEY_ASSEMBLY = "assembly"
 KEY_TOPIC = "topic"
@@ -59,14 +58,10 @@ SCOPE_TO_PHASE = {
     InterventionScope.PLAN.value: TopicPhase.PLANNING.value,
     InterventionScope.WORKSTREAM.value: TopicPhase.RUNNING.value,
     InterventionScope.ASSEMBLY.value: TopicPhase.ASSEMBLING.value,
-    # 终审的意见不该由终审自己消化：它看到的是整体，改不了局部。
-    # 打回汇总者，让它带着人的判断重新拼一遍。
     InterventionScope.FINAL.value: TopicPhase.ASSEMBLING.value,
     InterventionScope.TOPIC.value: "",          # 不换阶段
 }
 
-#: 换阶段时要清零的计数器。`final` 打回汇总，两本账都要清：
-#: 否则 `final_rounds` 还挂着上一轮的失败，人介入一次也救不回来。
 RESET_ROUNDS = {
     TopicPhase.PLANNING.value: (TopicPhase.PLANNING.value,),
     TopicPhase.RUNNING.value: (TopicPhase.RUNNING.value,),
@@ -92,7 +87,6 @@ def _read(path: Path) -> Intervention | None:
     return Intervention.from_dict(d) if isinstance(d, dict) else None
 
 
-# ── 提交 ────────────────────────────────────────────────────
 def submit(store: TopicStore, topic: str, *, scope: str, prompt: str,
            target: str = "", author: str = "human",
            mode: str = InterventionMode.STEER.value,
@@ -105,8 +99,6 @@ def submit(store: TopicStore, topic: str, *, scope: str, prompt: str,
     text = str(prompt or "").strip()
     scope = str(scope or "").strip().lower()
     mode = str(mode or InterventionMode.STEER.value).strip().lower()
-    # 同秒两次提交不能落到同一个文件名：旧格式只有秒级时间+pid，
-    # 第二次会原子覆盖第一次的意见文件（人以为提了两条，实际只剩一条）。
     iid = (f"h-{datetime.now().strftime('%Y%m%d-%H%M%S')}-"
            f"{os.getpid() % 1000:03d}-{uuid.uuid4().hex[:6]}")
     iv = Intervention(id=iid, topic=topic, scope=scope, target=str(target or ""),
@@ -181,7 +173,6 @@ def mark(store: TopicStore, topic: str, iid: str, **fields) -> Intervention | No
     return iv
 
 
-# ── 应用 ────────────────────────────────────────────────────
 def feedback_key(iv: Intervention, current_phase: str) -> str:
     """这条意见该落到哪个反馈槽。"""
     if iv.scope == InterventionScope.WORKSTREAM.value:
@@ -191,9 +182,6 @@ def feedback_key(iv: Intervention, current_phase: str) -> str:
     if iv.scope in (InterventionScope.ASSEMBLY.value,
                     InterventionScope.FINAL.value):
         return KEY_ASSEMBLY
-    # scope=topic：跟着当前阶段走。规划阶段的生产者是规划者，汇总阶段是
-    # 汇总者，运行阶段是每个执行者——"给这个 topic 补一句话"在三个阶段
-    # 里指的是同一件事：让正在干活的人看到。
     return current_phase or KEY_TOPIC
 
 
@@ -212,7 +200,6 @@ def _merge_feedback(fb: dict, iv, key: str) -> None:
 
 
 def _mark_applied(store: TopicStore, topic: Topic, iv, key: str) -> None:
-    # 审计流水：意见已经进了待交付队列
     mark(store, topic.name, iv.id, applied_at=now(),
          applied_phase=topic.phase, feedback_key=key,
          rewind_to=SCOPE_TO_PHASE.get(iv.scope, "") or topic.phase)
@@ -230,8 +217,6 @@ def _reset_phase_rounds(store: TopicStore, topic: Topic,
         phase = target_phase
         for r in RESET_ROUNDS.get(target_phase, (target_phase,)):
             extra[f"rounds.{r}"] = 0
-    # `set_phase` 的 extra 是"直接覆盖 meta 的键"，不支持 `rounds.x` 这种路径。
-    # 所以轮数单独走 `set_round`（它有自己的锁，语义也更清楚）。
     store.set_phase(topic.name, phase, **{k: v for k, v in extra.items()
                                           if not k.startswith("rounds.")})
     for r in RESET_ROUNDS.get(target_phase, ()):
@@ -241,10 +226,6 @@ def _reset_phase_rounds(store: TopicStore, topic: Topic,
 
 def _rewind_running_workstreams(store: TopicStore, topic: Topic,
                                applied: list) -> int:
-    # 只有**真的回 RUNNING 重跑工作流**的介入（scope=workstream）才动
-    # 工作流账，而且只动点名的那些——人改的是一个部分，不该把别的部分
-    # 的成果一起作废。scope_ids 为空时一个都不动（那说明提交方校验
-    # 失守了，让 _validate 去拦，不在这里把全部成果悄悄作废）。
     scope_ids = [x.target for x in applied
                  if x.scope == InterventionScope.WORKSTREAM.value]
     rewound = 0
@@ -306,11 +287,6 @@ def apply_pending(store: TopicStore, topic: Topic, *,
                                         "ids": [x.id for x in applied]})
         log(f"  ↺ 人工介入：{len(applied)} 条意见 → 回到 {phase}（重跑 {rewound} 个部分）")
     elif target_phase:
-        # 回 PLANNING / ASSEMBLING 的介入**不碰工作流**。原来这里会把全部
-        # SUCCEEDED 的工作流重置成 PENDING，而阶段却停在 ASSEMBLING——
-        # 汇总只收 SUCCEEDED 的部分，于是"人在汇总阶段说一句话"反而把
-        # topic 判死（没有任何路径会回到 RUNNING 重跑它们）。
-        # 规划会整表重写工作流，汇总只改拼装方式，各部分成果都该保留。
         store.append_event(topic.name, {"event": "topic.rewound",
                                         "to": phase, "rewound": 0,
                                         "ids": [x.id for x in applied]})
@@ -318,11 +294,9 @@ def apply_pending(store: TopicStore, topic: Topic, *,
     return applied
 
 
-#: 工作流证据里"这是人工打回"的前缀。`workstream._rework_reason` 认它。
 HUMAN_PREFIX = "人工介入："
 
 
-# ── 交付 ────────────────────────────────────────────────────
 def take(topic: Topic, *keys: str) -> str:
     """取这一轮该给生产者看的**人工**反馈。**取而不清**：跑挂了下一轮还要给。"""
     return _pick(topic.human_feedback, keys)
@@ -333,7 +307,6 @@ def _pick(queue: dict, keys) -> str:
     return "\n\n".join(p for p in parts if p)
 
 
-# ── 检查者的意见：另一条待交付队列 ──────────────────────────
 """`human_feedback` 记的是**人说的话**，这条记的是**检查者上一轮没被消化掉的
 缺陷**。为什么要分两条队列：
 
@@ -425,9 +398,6 @@ def settle(store: TopicStore, topic: str, *keys: str) -> None:
             mark(store, topic, iv.id, delivered_at=now())
     store.append_event(topic, {"event": "intervention.delivered",
                                "keys": hit})
-    # 教训层：**人为什么要说话**。人的原话是"系统哪里不合期望"的最高质量
-    # 信号——话送达并跑成之后，把它提炼成可泛化的教训（人纠的是哪一类
-    # 问题、下次怎么不犯），而不是只留一份审计流水。失败不影响交付。
     try:
         from agent_stack.flow import lessons as LS
         if LS is not None and LS.lessons_enabled():

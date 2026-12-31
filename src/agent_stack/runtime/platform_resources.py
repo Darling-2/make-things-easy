@@ -516,13 +516,9 @@ def cpu_times(platform_name: str | None = None) -> CpuTimes:
     return reader()
 
 
-# ── 单进程峰值内存（会话准入的数据源，跨平台）───────────────────
-# 之前只有 Linux 能从 /proc/<pid>/status 读 VmHWM；Windows/macOS 上的
-# 执行器读不到样本 → admission 永远没有实测值 → configured_ceiling() 恒为
-# 1，并发被锁死在 1 路。这里把"读一个进程的峰值常驻内存"收口成跨平台
-# 原语：Linux 读 VmHWM（真峰值），Windows 读 PeakWorkingSetSize（内核
-# 记账的真峰值），macOS 读 proc_pid_rusage 的 ri_phys_footprint（当前
-# 占用，由调用方采样取最大近似峰值；该路径未在 macOS 真机验证）。
+# 之前只有 Linux 能从 /proc/<pid>/status 读 VmHWM；这里把"读一个进程的峰值常驻内存"收口成跨平台原语：Linux 读
+# VmHWM（真峰值），Windows 读 PeakWorkingSetSize（内核记账的真峰值），macOS 读 proc_pid_rusage 的
+# ri_phys_footprint（当前占用，由调用方采样取最大近似峰值；该路径未在 macOS 真机验证）。
 
 
 class _PROCESS_MEMORY_COUNTERS(ctypes.Structure):

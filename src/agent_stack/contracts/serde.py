@@ -135,7 +135,6 @@ register_type("date", date, lambda v: v.isoformat(), date.fromisoformat)
 register_type("path", type(Path()), str, Path)
 
 
-# ── 记录类型白名单（第八批：store 读面逐面迁移）──────────────────
 # 整文件信封会打断直读 meta.json/unit.json 的旧读者（v2 脚本、看板），
 # 故记录面用带内标记：新写带 ``_record_type``，旧读者忽略多余字段；
 # 旧格式（无标记）兼容读，但同样过校验器——坏字段明确报错，不静默

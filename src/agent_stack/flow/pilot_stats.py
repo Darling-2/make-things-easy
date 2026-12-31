@@ -23,7 +23,6 @@ def exact_mcnemar_p(wins: int, losses: int) -> float | None:
     if n <= 0:
         return None
     k = min(b, c)
-    # 整数组合精确求和，再转 float，避免逐项浮点累计误差
     lower_tail = sum(math.comb(n, i) for i in range(k + 1))
     p = 2.0 * lower_tail / float(1 << n)
     return min(1.0, p)

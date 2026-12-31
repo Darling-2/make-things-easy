@@ -15,6 +15,10 @@
     delivery [NAME|--all]            交付物集中：~/deliverables/<topic>/（含回填）
     deliveries                       外部回执箱：列出/补发/投递/确认
     handoff TASK_ID [--seq N]        读交接包
+    gates [list|scan|approve|reject] 闸门候选：同错成闸队列（人工审批，不改冻结区）
+    decisions TOPIC [--write]         从账本派生 DECISIONS.md / decisions.tsv
+    verify-skill init|check|prove   项目级验证技能（.agent-stack/verify）脚手架/校验/自证
+    cost TOPIC [--json]              阶段成本分账：生成/验证/返工 token（尝试账本只读派生）
     phases                           打印阶段机（调试用）
     quad-escalations TOPIC [UNIT]    查看 Quad 失败升级与决议状态
     quad-escalation-resolve          受控保留失败或重开 Quad Unit
@@ -66,6 +70,24 @@ from flow_loop import (  # noqa: E402,F401
     _make_busy_maintenance,
     _topic_tally,
 )
+
+from flow_methods import (  # noqa: E402
+    cmd_gates,
+    cmd_verify_skill,
+    cmd_cost as _cmd_cost_impl,
+    cmd_decisions as _cmd_decisions_impl,
+)
+
+
+def cmd_decisions(args) -> int:
+    return _cmd_decisions_impl(args, store_fn=_store,
+                               topic_not_found=_topic_not_found)
+
+
+def cmd_cost(args) -> int:
+    return _cmd_cost_impl(args, store_fn=_store,
+                          topic_not_found=_topic_not_found)
+
 
 def _lease_refusal(args) -> int:
     """租约被常驻推进器占着时的拒绝：给真实下一步，不裸抛 why。"""
@@ -1011,6 +1033,41 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("name")
     p.add_argument("--json", action="store_true")
     p.set_defaults(fn=cmd_brief)
+
+    p = sub.add_parser("gates", help="闸门候选：查看/扫描同类缺陷/审批（同错成闸）")
+    p.add_argument("action", nargs="?", default="list",
+                   choices=["list", "scan", "approve", "reject"])
+    p.add_argument("id", nargs="?", default="")
+    p.add_argument("--status", default="pending",
+                   choices=["pending", "approved", "rejected", "all"])
+    p.add_argument("--min-count", type=int, default=2)
+    p.add_argument("--by", default="")
+    p.add_argument("--note", default="")
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(fn=cmd_gates)
+
+    p = sub.add_parser("decisions", help="从账本派生 DECISIONS.md/tsv（决策/返工/人工介入）")
+    p.add_argument("topic")
+    p.add_argument("--write", action="store_true")
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(fn=cmd_decisions)
+
+    p = sub.add_parser("cost", help="阶段成本分账：生成/验证/返工 token（只读账本）")
+    p.add_argument("topic")
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(fn=cmd_cost)
+
+    p = sub.add_parser("verify-skill", help="项目级验证技能（.agent-stack/verify）：初始化/校验/自证")
+    p.add_argument("action", choices=["init", "check", "prove"])
+    p.add_argument("name", nargs="?", default="")
+    p.add_argument("--workspace", default=".")
+    p.add_argument("--surface", default="cli")
+    p.add_argument("--title", default="")
+    p.add_argument("--feature", default="")
+    p.add_argument("--strict", action="store_true",
+                   help="prove 必须配置 mutation 负向证明，否则不算通过")
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(fn=cmd_verify_skill)
 
     p = sub.add_parser("retry", help="把人处理过的判死 topic 放回队列（只接 failed）")
     p.add_argument("name")

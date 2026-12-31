@@ -45,7 +45,6 @@ HOME = _paths_home()
 TOPICS = HOME / "topics"
 STACK = Path(os.environ.get("AGENT_STACK_ROOT") or Path(__file__).resolve().parent.parent)
 
-# 动作词：出现这些基本可以判定"这是一件要做的事"，不是提问
 TASK_VERBS = (
     "帮我", "给我", "创建", "新建", "加个", "加一个", "添加", "增加",
     "修改", "改成", "改为", "修复", "修好", "重构", "删除", "删掉",
@@ -53,10 +52,8 @@ TASK_VERBS = (
     "实现", "补上", "补一个", "整理", "拆分", "合并", "替换", "优化",
     "chmod", "install", "create", "add ", "fix ", "refactor", "rename",
 )
-# 提问词：出现这些且没有动作词 → 更可能是查询
 ASK_WORDS = ("什么", "为什么", "怎么", "是否", "吗？", "吗?", "多少",
              "哪个", "哪几", "有没有", "能不能", "是不是", "如何")
-# 停用词：不参与关键词重合
 STOP = set("""
 的 了 和 与 或 在 是 我 你 他 它 这 那 个 们 就 都 也 很 要 会 能 可以
 把 被 给 让 对 从 到 用 做 一个 一些 什么 怎么 如何 现在 然后 但是 因为
@@ -127,12 +124,9 @@ def _files_in(text: str) -> list[str]:
 def _score_topic(p: dict, words: set, low: str,
                  named: list[str]) -> tuple[float, list, list[str]]:
     inter = words & p["_words"]
-    # 分母用请求自己的词数：**请求里有多少能被这个 topic 解释**
     score = len(inter) / max(1, len(words))
-    # 直接喊出项目名 → 强命中，不受分词影响
     if p["name"] and p["name"] in low:
         score = max(score, 0.9)
-    # 请求点名的文件正好在该 topic 工作区里 → 也算证据
     hit_files = [f for f in named
                  if any(f == x or f.endswith("/" + x) for x in p["files"])]
     if hit_files:
@@ -141,8 +135,6 @@ def _score_topic(p: dict, words: set, low: str,
 
 
 def _classify_reason(kind: str, best: dict | None) -> tuple[str, str]:
-    # 归入阈值：0.34 大致相当于"请求里三分之一的词能被这个项目解释"。
-    # 低于它就建议新建——**塞错项目的代价远大于多建一个目录**。
     if kind != "task":
         return "", f"不是任务（kind={kind}），不需要建 topic"
     if best and best["score"] >= 0.34:

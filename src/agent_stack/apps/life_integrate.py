@@ -22,11 +22,6 @@ from agent_stack.apps.life_runtime import host as _H
 
 def _integrate_precheck(aid: str, verdict: dict, proposal: dict):
     if verdict.get("verdict") != "pass":
-        # **把真实原因写出来，不要只写一个词。**
-        # 实测 2026-11-02 02:54：日志是「[integrate] 未落地：审计未通过：error」，
-        # 而真实原因是「实现者没有产出任何文件」——这是实现失败，不是审计驳回。
-        # 两者处置完全不同：前者该换模型/换思路，后者该改产物。
-        # 只写 verdict 的单词，等于让人去翻 verdict.json 才能知道发生了什么。
         _why = next((str(x) for x in (verdict.get("reasons") or []) if x), "")
         _tag = str(verdict.get("verdict") or "?")
         return {"applied": False,
@@ -46,7 +41,6 @@ def _integrate_precheck(aid: str, verdict: dict, proposal: dict):
     if risk == "defer":
         return {"applied": False, "why": "C 类：目标不在任何白名单，拒绝自动落地"}
 
-    # 确定性检查必须在动文件之前
     ok, probs = _H().verify_artifacts(proposal, aid)
     if not ok:
         return {"applied": False, "why": f"确定性检查未通过：{probs[0][:80]}"}
@@ -55,10 +49,6 @@ def _integrate_precheck(aid: str, verdict: dict, proposal: dict):
 
 def _integrate_manager_review(aid: str, proposal: dict, verdict: dict,
                               risk: str):
-    # 系统管理者：**落地前的全局影响审查**。
-    # 审计判"产物对不对"，冻结区判"能不能自动改"，管理者判"放进整个系统
-    # 会不会碰到别人的接口/topic/服务路径"——三个问题互不替代。
-    # 只有结构触发才起会话（ops/manager.triggers）；调用异常一律 fail-closed。
     try:
         _mv = _H().MGR_IO.review_proposal(aid, {**proposal, "risk": risk},
                                      verdict, log_fn=print)
@@ -94,8 +84,6 @@ def _integrate_apply_targets(aid: str, proposal: dict, cp_id: str):
             why = _H().rollback(cp_id, applied) if applied else "未落地任何文件"
             return [], [], {"applied": False,
                             "why": f"目标路径非法：{dest}（{why}）"}
-        # 内容完全相同就不算集成。否则「什么都没改」也会被记成一次成功，
-        # 集成率会虚高，而且会往 git 里塞空提交。
         try:
             if dst.exists() and dst.read_bytes() == src.read_bytes():
                 unchanged.append(dest)
@@ -104,8 +92,6 @@ def _integrate_apply_targets(aid: str, proposal: dict, cp_id: str):
             pass
         dst.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(src, dst)
-        # 记归一化后的仓库相对路径：原始 dest 可能是 agent-stack/docs/X.md，
-        # 拿它去做 git checkout 回滚会失败（路径不存在）。
         applied.append(_H().rel_dest(dest) or dest)
     if not applied:
         if unchanged:
@@ -125,9 +111,6 @@ def _integrate_git_commit(aid: str, proposal: dict, risk: str,
         why = _H().rollback(cp_id, applied)
         return base, branch, {"applied": False,
                               "why": f"建分支失败：{(r.stderr or '')[:100]}（{why}）"}
-    # **只暂存这一轮真正落地的文件，不要 `git add -A`。**
-    # applied 里可能混着 `~/...` 这种仓库外的绝对目标，git 会直接报错，
-    # 所以先筛成仓库内相对路径；筛完为空就用 --allow-empty 留下诚实的空提交。
     repo_paths = [str(a) for a in applied
                   if a and not str(a).startswith(("~", "/"))]
     _H()._gitrun(["add", "-A", "--", *repo_paths], cwd=_H().STACK)
@@ -136,8 +119,6 @@ def _integrate_git_commit(aid: str, proposal: dict, risk: str,
          "commit", "-q"] + (["--allow-empty"] if not repo_paths else []) +
         ["-m", msg], cwd=_H().STACK)
     if r.returncode != 0:
-        # 先回主线再回滚：rollback 用的是 `git checkout --`，它作用于**当前分支**。
-        # 留在 life 分支上会把文件恢复成「刚提交的内容」，等于没回滚。
         _H()._gitrun(["checkout", "-q", base], cwd=_H().STACK)
         why = _H().rollback(cp_id, applied)
         _H()._gitrun(["branch", "-D", branch], cwd=_H().STACK)
@@ -149,8 +130,6 @@ def _integrate_git_commit(aid: str, proposal: dict, risk: str,
 
 def _integrate_git_merge(aid: str, applied: list[str], cp_id: str,
                          base: str, branch: str):
-    # 回主线合并。冲突说明主线在审批期间被动过——宁可拒绝，不自动解冲突：
-    # 自动解冲突等于让模型替人决定两份改动的语义，这一步不该自动化。
     _H()._gitrun(["checkout", "-q", base], cwd=_H().STACK)
     r = _H()._gitrun(
         ["-c", "user.name=life", "-c", "user.email=life@local",
@@ -184,18 +163,15 @@ def _integrate_pre_canary(proposal: dict) -> dict:
 
 def _integrate_verify(applied: list[str], proposal: dict, pre_canary: dict,
                       cp_id: str):
-    # ── 外部可验证信号 1：提案自己声明的验证命令 ──────────────
     v_ok, v_details = _H().run_checks(proposal.get("verify_commands") or [])
     if not v_ok:
         why = _H().rollback(cp_id, applied)
         return {"applied": False, "why": f"验证命令未通过（{why}）",
                 "checks": v_details}
-    # ── 外部可验证信号 2：回归基线（held-out gate）────────────
     g_ok, g_why = _H().regression_gate(applied, pre_canary)
     if not g_ok:
         why = _H().rollback(cp_id, applied)
         return {"applied": False, "why": f"回归门控未通过：{g_why}（{why}）"}
-    # 落地后冒烟检查；不过就回滚
     smoke_ok, smoke_why = _H().post_apply_check(applied)
     if not smoke_ok:
         why = _H().rollback(cp_id, applied)

@@ -17,4 +17,3 @@ from agent_stack.apps.swarm.guardrail_ledger import (
     _guardrail_build_ledger, _guardrail_new_acc, _guardrail_scan_topic)
 
 ORCA_QUERY_ENV = "AGENT_STACK_ORCA_CONSOLE_QUERY"
-# _TRUTHY 单一事实源在 doctor_shared（同包共享常量），此处 re-export。

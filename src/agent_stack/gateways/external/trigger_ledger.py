@@ -81,19 +81,9 @@ from agent_stack.gateways.external import ledger_rotation as ROT
 from agent_stack.ports.obslog import redact
 
 LEDGER_ENV = "AGENT_STACK_TRIGGER_LEDGER"
-#: dispatch 结果三态词表（读面补零计数、坏行判定的单一事实源）。
 OUTCOMES = ("accepted", "filtered", "rejected")
-#: gateway 入口层结果词表（第三十六批）：与 dispatch 三态
-#: 分开，不混计数口径。unknown_trigger=未知/非 HTTP 类源
-#: 打 triggers 路由，config_error=触发配置读不了，
-#: challenge=Slack url_verification 验签后应答。
 ENTRY_OUTCOMES = ("unknown_trigger", "config_error", "challenge")
-#: 全部合法 outcome（扫描坏行判定用）。
 ALL_OUTCOMES = OUTCOMES + ENTRY_OUTCOMES
-#: 原因码词表：created/duplicate 是受理两形，filtered 是
-#: 结构合法不受理，signature/invalid 是验签与形状拒绝，
-#: submit_rejected 是 intake 闸门/配额拒绝，error 是未预期
-#: 异常；入口三码与 ENTRY_OUTCOMES 同名一一对应。
 REASON_CODES = ("created", "duplicate", "filtered", "signature",
                 "invalid", "submit_rejected", "error") + ENTRY_OUTCOMES
 MAX_REASON_CHARS = 400
@@ -178,8 +168,6 @@ def record_dispatch(*, trigger: str, kind: str, scheme: str = "",
         "outcome": outcome,
         "reason_code": reason_code,
         "reason": _clean(reason, MAX_REASON_CHARS),
-        # 幂等键/topic 读不到写 null 不写空串冒充有值：过滤/
-        # 验签拒绝时归一化没产出 request_id，这是事实。
         "request_id": _clean(request_id) if request_id else None,
         "topic_ref": (hashlib.sha256(
             str(topic).encode("utf-8")).hexdigest()[:16]
@@ -188,8 +176,6 @@ def record_dispatch(*, trigger: str, kind: str, scheme: str = "",
     }
     info = ROT.append_ledger_line(
         target, json.dumps(row, ensure_ascii=False), env=env)
-    # 轮转信息只进返回值不落账：落账行形状不变，调用方/
-    # 测试据此看本轮是否轮转、轮转是否失败（不丢新行）。
     return {**row, "rotation": info}
 
 

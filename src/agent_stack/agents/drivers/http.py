@@ -46,7 +46,6 @@ class HttpDriver:
         # core.token_budget；显式配置优先，超限降档、空/截断升档重试。
         self.max_tokens = int(opts.get("max_tokens") or _TB.API_AGENT_TOKENS)
 
-    # ── 请求体 ──────────────────────────────────────────────
     def _body(self, req: RunRequest, model: str,
               max_tokens: int | None = None) -> dict:
         if self.mode == "openai":
@@ -160,7 +159,6 @@ class HttpDriver:
             meta={"protocol": PROTOCOL, "endpoint": self.endpoint,
                   "http_status": status})
 
-    # ── 主入口 ──────────────────────────────────────────────
     def run(self, req: RunRequest) -> RunResult:
         started = time.time()
         if not self.endpoint:

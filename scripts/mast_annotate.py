@@ -82,7 +82,6 @@ sys.path.insert(0, str(_SRC))
 AGENT = "mast_annotator"      # 门面署名（llm_shim 署名闸）
 EVIDENCE_MAX = 200            # evidence_span 入 CSV 的截断上限（prompt 同要求）
 
-# ── 材料截断策略常量（docstring 有完整说明）──────────────────
 EVENT_LINE_MAX = 200          # 单条事件摘要字符上限
 EVENTS_HEAD = 20              # 保留头部事件数
 EVENTS_TAIL = 60              # 保留尾部事件数
@@ -93,14 +92,12 @@ REPORT_EXCERPT_MAX = 4000     # 终审/汇总报告摘录字符上限
 MATERIALS_MAX_CHARS = 24000   # 材料总预算（超出硬截断并打标记）
 RUN_BRIEF_MAX = 800           # run 概要字符上限
 
-# ── MAST 三类十四模式（官方 codebook 转写；校准状态见模块 docstring）──
 MAST_CATEGORIES = {
     "C1": "Specification and System Design Issues（规范与系统设计问题）",
     "C2": "Inter-Agent Misalignment（智能体间失调）",
     "C3": "Task Verification Issues（任务验证问题）",
 }
 
-#: id -> (category, 官方英文模式名, 判定标准)
 MAST_PATTERNS = {
     "1.1": ("C1", "Disobey Task Specification",
             "agent 或系统没有遵守任务给定的约束/要求/规范——可能因指令含糊、"
@@ -153,7 +150,6 @@ CSV_FIELDS = ("run_id", "task", "arm", "defect_ref", "mast_category",
               "annotator", "status", "notes")
 
 
-# ── 材料组装 ──────────────────────────────────────────────────
 
 def _read_jsonl(p: Path) -> list[dict]:
     """读 jsonl（坏行跳过并出声——不静默吞）。"""
@@ -288,7 +284,6 @@ def build_materials(run: dict, topic_dir: Path) -> str:
     return text
 
 
-# ── 标注 prompt（14 模式全表逐条进 prompt）───────────────────
 
 def build_prompt(materials: str) -> str:
     """单调用标注 prompt：14 模式（编号+名称+判定标准）全表 + 标注要求 + 材料。"""
@@ -326,7 +321,6 @@ def build_prompt(materials: str) -> str:
     return "\n".join(lines)
 
 
-# ── 输出校验与单 run 标注 ─────────────────────────────────────
 
 def validate_output(d: object) -> tuple[list[dict], str]:
     """校验 LLM 标注输出。返回 (annotations, "") 或 ([], 失败原因)。
@@ -424,7 +418,6 @@ def annotate_run(run: dict, topic_dir: Path, *, annotator: str = "A",
                  notes=f"两次校验都不过：{last_fail}")]
 
 
-# ── 双标注一致性（kappa + 简化一致性率 + 分歧行）──────────────
 
 def cohen_kappa(votes: list[tuple[int, int]]) -> float | None:
     """展平二值判定的 Cohen kappa。
@@ -565,7 +558,6 @@ def cmd_check(a) -> int:
                                kappa, divergences)
 
 
-# ── annotate CLI ──────────────────────────────────────────────
 
 from paper_common import load_jsonl_rows as _load_run_rows  # 共享助手（paper_common，lint dup 闸）
 

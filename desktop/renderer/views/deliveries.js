@@ -3,6 +3,8 @@ import {
   h, icon, clear, pill, relTime, fmtBytes, fmtInt, clip, emptyState, loadingBlock, md, fileLabel, displayPath,
   tabAttrs, setupTablist, createScope,
 } from '../dom.js';
+import { LayeredWindowHost, createChain } from '../components/layered-window.js';
+import { metricStrip, gateRail, digestBanner } from '../components/visual-blocks.js';
 
 const COMPLETE_CN = { complete: '完整', incomplete: '不完整', partial: '部分完整', unknown: '未知' };
 
@@ -44,6 +46,18 @@ export function mount(ctx, container) {
   let mode = 'deliveries'; // deliveries | outbox
   let outbox = null;
   let outboxError = null;
+
+  // 与「任务 → 单元 → 会话」共用同一套层级小窗口引擎，仅声明本场景的三层内容。
+  const hostWrap = h('div', { class: 'lw-host' });
+  const lwHost = new LayeredWindowHost(hostWrap, {
+    rootLabel: '交付层级窗口',
+    notify: (msg) => ctx.toast(msg, 'warn'),
+    onChange: (stack) => ctx.setCrumbs(stack.map((f) => ({
+      label: f.title,
+      run: () => chain && chain.closeTo(f.id),
+    }))),
+  });
+  let chain = null;
 
   function numOrDash(v) {
     return v === null || v === undefined ? '—' : fmtInt(v);
@@ -218,11 +232,13 @@ export function mount(ctx, container) {
     else if (fileData.kind === 'image') body.appendChild(h('img', { attrs: { src: fileData.dataUrl, alt: fileData.name || '' } }));
     else {
       const text = fileData.text || '';
-      if (/\.(md|markdown)$/i.test(selectedFile.path) || selectedFile.path === 'README.md' || selectedFile.path === 'REPORT.md') {
-        body.appendChild(md(text));
-      } else {
-        body.appendChild(h('pre', { text: text.length > 60000 ? `${text.slice(0, 60000)}\n…（已截断）` : text }));
-      }
+      const isMd = /\.(md|markdown)$/i.test(selectedFile.path) || selectedFile.path === 'README.md' || selectedFile.path === 'REPORT.md';
+      const digest = text.length > 500
+        ? digestBanner(text, { label: isMd ? '文档摘要' : '文本摘要', renderFull: isMd ? (t) => md(t) : null })
+        : null;
+      if (digest) body.appendChild(digest);
+      else if (isMd) body.appendChild(md(text));
+      else body.appendChild(h('pre', { text: text.length > 60000 ? `${text.slice(0, 60000)}\n…（已截断）` : text }));
       if (fileData.truncated) body.appendChild(h('div', { class: 'small faint', style: { marginTop: '8px' }, text: '内容过长，已截断显示。' }));
     }
     return h('div', { class: 'file-preview' }, head, body);
@@ -300,6 +316,123 @@ export function mount(ctx, container) {
     );
   }
 
+  async function loadChainFile({ topic, path, bytes, inline, text }) {
+    const token = ++fileToken;
+    inlinePreview = inline ? { label: path, text } : null;
+    selectedFile = { path, bytes: inline ? String(text || '').length : bytes };
+    fileData = null;
+    fileError = '';
+    fileLoading = !inline;
+    lwHost.refresh();
+    if (inline) return;
+    // 文件读取按所属交付包定位（安全白名单按 name=<topic> 解析），不能用列表当前选中项。
+    if (!topic) {
+      fileError = '缺少所属交付包，无法读取文件';
+      fileLoading = false;
+      lwHost.refresh();
+      return;
+    }
+    try {
+      const res = await window.mte.app.readFile('deliverable-file', topic, path);
+      if (!scope.alive || token !== fileToken) return;
+      if (!res || !res.ok) fileError = (res && res.error) || '读取失败';
+      else fileData = res;
+    } catch (err) {
+      if (scope.alive && token === fileToken) fileError = err.message || '读取失败';
+    } finally {
+      if (scope.alive && token === fileToken) {
+        fileLoading = false;
+        lwHost.refresh();
+      }
+    }
+  }
+
+  // 第二条层级链：交付包 → 文件清单 → 文件内容（复用同一引擎与相同交互语义）。
+  chain = createChain(lwHost, {
+    levels: [
+      {
+        kind: 'delivery-list',
+        title: () => '交付包',
+        subtitle: () => '第 1 层 · 选择交付包',
+        badge: () => '层级 1/3',
+        render: (body, props, api) => {
+          const list = h('div', { class: 'lw-unit-list' });
+          for (const item of items || []) {
+            const gates = (item.verify && item.verify.gates) || [];
+            const passed = gates.filter((g) => g.passed).length;
+            list.appendChild(h('button', {
+              class: 'lw-unit-row',
+              on: { click: (e) => api.drill('package', { topic: item.topic }, e.currentTarget) },
+            },
+              h('span', { class: 'lw-unit-name', text: item.topic }),
+              pill(`${item.count || 0} 文件`, 'muted'),
+              gates.length ? pill(`门禁 ${passed}/${gates.length}`, passed === gates.length ? 'ok' : 'warn') : null,
+              h('span', { class: 'grow' }),
+              icon('chevronRight', 13, 'faint'),
+            ));
+          }
+          body.appendChild(list);
+        },
+      },
+      {
+        kind: 'package',
+        title: (props) => props.topic || '交付包详情',
+        subtitle: () => '第 2 层 · 门禁与文件清单',
+        badge: () => '层级 2/3',
+        render: (body, props, api) => {
+          ensureDetail(props.topic);
+          if (detailLoading && (!detail || detail.topic !== props.topic)) return body.appendChild(loadingBlock('读取交付包…'));
+          if (detailError && (!detail || detail.topic !== props.topic)) return body.appendChild(ctx.errorBlock(detailError, () => ensureDetail(props.topic, true)));
+          if (!detail || detail.topic !== props.topic) return body.appendChild(loadingBlock('读取交付包…'));
+          const gates = (detail.verify && detail.verify.gates) || [];
+          const files = Array.isArray(detail.files) ? detail.files : [];
+          body.appendChild(metricStrip([
+            { icon: 'deliveries', label: '状态', value: detail.ready ? '就绪' : '未收口', tone: detail.ready ? 'ok' : 'warn' },
+            { icon: 'file', label: '文件', value: detail.count || files.length },
+            { icon: 'agents', label: '体积', value: fmtBytes(detail.bytes || 0) },
+            { icon: 'shield', label: '门禁', value: `${gates.filter((g) => g.passed).length}/${gates.length}` },
+          ]));
+          if (gates.length) {
+            body.appendChild(h('div', { class: 'kv-label', style: { marginTop: '10px' }, text: '门禁结论' }));
+            const gateMap = {};
+            for (const g of gates) gateMap[g.gate] = { verdict: g.passed ? 'pass' : 'fail', defects: g.failures ? [1] : [] };
+            body.appendChild(gateRail(gateMap, { compact: true }));
+          }
+          body.appendChild(h('div', { class: 'kv-label', style: { marginTop: '10px' }, text: '交付文件' }));
+          const list = h('div', { class: 'lw-unit-list' });
+          for (const f of files) {
+            const label = fileLabel(f.path);
+            list.appendChild(h('button', {
+              class: 'lw-unit-row',
+              title: f.path,
+              on: { click: (e) => api.drill('file', { topic: props.topic, path: f.path, bytes: f.bytes }, e.currentTarget) },
+            },
+              icon('file', 12),
+              h('span', { class: 'lw-unit-name', text: label.base }),
+              label.dir ? h('span', { class: 'vb-chip', text: label.dir }) : null,
+              h('span', { class: 'grow' }),
+              f.bytes !== null && f.bytes !== undefined ? h('span', { class: 'vb-chip mono', text: fmtBytes(f.bytes) }) : null,
+              icon('chevronRight', 13, 'faint'),
+            ));
+          }
+          body.appendChild(files.length ? list : emptyState('没有文件', ''));
+        },
+      },
+      {
+        kind: 'file',
+        title: (props) => fileLabel(props.path).base,
+        subtitle: () => '第 3 层 · 文件内容',
+        badge: () => '层级 3/3',
+        render: (body, props, api) => {
+          const same = selectedFile && selectedFile.path === props.path
+            && Boolean(inlinePreview) === Boolean(props.inline);
+          if (!same) loadChainFile({ topic: props.topic, path: props.path, bytes: props.bytes, inline: props.inline, text: props.text });
+          body.appendChild(previewBlock());
+        },
+      },
+    ],
+  });
+
   function render() {
     if (!scope.alive) return;
     const scrollHost = container.closest('#view');
@@ -324,6 +457,11 @@ export function mount(ctx, container) {
     container.appendChild(h('div', { class: 'row wrap', style: { marginBottom: '12px', alignItems: 'center' } },
       tabBar,
       h('span', { class: 'grow' }),
+      mode === 'deliveries' && items && items.length ? h('button', {
+        class: 'btn sm',
+        title: '按交付包 → 文件清单 → 文件内容逐层展开小窗口',
+        on: { click: (e) => chain.open({ topic: selected }, { trigger: e.currentTarget }) },
+      }, icon('topology', 13), '层级展开') : null,
       h('button', { class: 'btn sm', on: { click: () => window.mte.app.reveal(mode === 'outbox' ? 'outbox' : 'deliverables') } },
         icon('folder', 13), mode === 'outbox' ? '打开回执目录' : '打开交付目录'),
     ));
@@ -343,8 +481,11 @@ export function mount(ctx, container) {
       return;
     }
 
-    const left = h('div', { class: 'list-pane' }, items.map(row));
-    container.appendChild(h('div', { class: 'split' }, left, h('div', { class: 'grow' }, detailPane())));
+    container.appendChild(hostWrap);
+    lwHost.setBase(h('div', { class: 'split' },
+      h('div', { class: 'list-pane' }, items.map(row)),
+      h('div', { class: 'grow' }, detailPane())));
+    if (!lwHost.empty()) lwHost.refresh();
     if (scrollHost) scrollHost.scrollTop = prevScroll;
   }
 
@@ -398,7 +539,10 @@ export function mount(ctx, container) {
   render();
   return {
     refresh,
-    destroy() { scope.dispose(); },
+    destroy() {
+      lwHost.destroy();
+      scope.dispose();
+    },
     showError(err) {
       listError = err;
       if (!items) render();

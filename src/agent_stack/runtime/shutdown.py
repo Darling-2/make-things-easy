@@ -62,7 +62,6 @@ __all__ = ["request", "requested", "reason", "install_check", "clear",
 #: 住在这里而不是某个 agent 模块里，是因为**三层都要返回或比较它**：
 #: `agents/session.py`（v3 的上层闸门）、`runtime/liveness.wait_session`
 #: （起进程的唯一通路）、以及 `flow/workstream.py` 和各脚本的记账。
-#: 原来它定义在 `agents/session.py`，于是编排层要判"这一轮到底起没起会话"，
 #: 得反向 import 一个具体 agent 模块——那是分层里最没道理的一条边。
 STOPPED_RC = -1
 

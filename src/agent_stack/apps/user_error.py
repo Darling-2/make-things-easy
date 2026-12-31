@@ -26,7 +26,6 @@ from __future__ import annotations
 import json
 from dataclasses import dataclass
 
-#: 退出码口径：2=用法/参数错，1=运行失败，3=需要人决定（watch 用）。
 EXIT_BY_CODE = {
     "usage": 2,
     "not_found": 2,

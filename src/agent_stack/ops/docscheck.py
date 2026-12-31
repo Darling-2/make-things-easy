@@ -650,6 +650,90 @@ def skill_stub_mismatches(limit: int = 20, stack: Path | None = None) -> list[di
     return out
 
 
+#: 技能导向文件（guide.md / *.sh）里要核对的仓库目录前缀与文件后缀。
+#: 技能是模型照抄的操作手册，路径写错就会照着敲空；只报"仓库目录前缀 +
+#: 文件后缀"形状的引用，`.agent-stack/...`、`~/life/...` 这类仓库外路径不碰。
+_SKILL_REF_PREFIXES = (
+    "src", "scripts", "bin", "config", "docs", "tests", "dashboard", "systemd",
+)
+_SKILL_REF_SUFFIXES = (
+    "py", "sh", "md", "json", "yaml", "yml", "toml", "service", "html",
+)
+#: 裸写的仓库路径（可出现在 `$ROOT/scripts/x.py` 这类变量前缀之后——前面
+#: 允许是 `/`，所以否定断言只排除单词字符与点）。行尾句点不算路径的一部分。
+_SKILL_BARE_PATH_RE = re.compile(
+    r"(?<![\w.-])((?:"
+    + "|".join(_SKILL_REF_PREFIXES)
+    + r")/[A-Za-z0-9_./-]+\.(?:"
+    + "|".join(_SKILL_REF_SUFFIXES) + r"))(?![\w-])")
+
+
+def _skill_ref_candidates(line: str) -> list[str]:
+    """一行文本里引用的仓库路径：反引号路径 + 裸写路径（去重、保序）。"""
+    out: list[str] = []
+    for m in _DOC_PATH_RE.finditer(line):
+        if m.group(1) not in out:
+            out.append(m.group(1))
+    for m in _SKILL_BARE_PATH_RE.finditer(line):
+        p = m.group(1).rstrip(".")
+        if p not in out:
+            out.append(p)
+    return out
+
+
+def skill_ref_mismatches(limit: int = 20, stack: Path | None = None) -> list[dict]:
+    """`skills/*/guide.md` 与 `skills/*/*.sh` 引用的仓库路径必须真的存在。
+
+    为什么需要它：技能存根闸（skill_stub_mismatches）只看元数据与 guide.md
+    非空，不看正文靠不靠谱。实测 skills/ 里有坏件：daily-refresh 指向不存在
+    的 `scripts/daily-refresh.sh`，failed-units 教人用 journalctl/systemctl
+    管 Quad Unit——两处都能过存根闸，却会把照做的 agent 带进沟里。
+
+    误报控制：只扫描 `skills/*/guide.md` 与 `skills/*/*.sh`；只认以仓库目录
+    前缀开头且带文件后缀（.py/.sh/.md/.json/.yaml/.yml/.toml/.service/.html）
+    的路径；仓库外路径（`.agent-stack/...`、`~/life/...`）与纯命令文本
+    （`python3 scripts/flow.py ...` 里的 `scripts/flow.py` 存在即跳过）不误报。
+    反引号路径复用 `_DOC_PATH_RE`（含 lib/ plugins/ hooks/ 前缀），裸写路径用
+    `_SKILL_BARE_PATH_RE`——后者会匹配 `$ROOT/scripts/x.py` 的 `scripts/x.py`
+    段，这是期望行为（变量前缀不影响存在性核对）。
+    """
+    if limit <= 0:
+        return []
+    base = Path(stack) if stack else (globals().get("STACK") or _stack_root())
+    skills = base / "skills"
+    if not skills.is_dir():
+        return []
+    files: list[Path] = []
+    for pattern in ("*/guide.md", "*/*.sh"):
+        files.extend(sorted(skills.glob(pattern)))
+    out: list[dict] = []
+    seen: set[tuple[str, str]] = set()
+    for f in sorted(set(files)):
+        rel = f.relative_to(base).as_posix()
+        try:
+            txt = f.read_text(encoding="utf-8", errors="replace")
+        except Exception:  # noqa: BLE001  # noqa: swallow（单个技能文件读不到就跳过，其余照查）
+            continue
+        for line_no, line in enumerate(txt.splitlines(), 1):
+            for path in _skill_ref_candidates(line):
+                key = (rel, path)
+                if key in seen:
+                    continue
+                seen.add(key)
+                if (base / path).exists() or _local_generated_config(path, base):
+                    continue
+                out.append({
+                    "id": "skill-ref-missing",
+                    "severity": "low",
+                    "title": f"技能引用的文件不存在：`{path}`（{rel}:{line_no}）",
+                    "evidence": f"{rel}:{line_no} 引用 `{path}`，仓库里没有这个文件",
+                    "measurable": "修复该引用或删除误导性路径后重跑 docscheck",
+                })
+                if len(out) >= limit:
+                    return out
+    return out
+
+
 #: help 反向完整性核对清单（批4 收窄版）：分发表全量核对会把
 #: 内部/别名命令（act/arch/unit 等 13 个不在 help）全判红，
 #: 那是刻意的内部面不是漂移；只核人真正会敲的核心命令必须
@@ -733,6 +817,52 @@ def help_mismatches(stack: Path | None = None) -> list[dict]:
     return out
 
 
+AGENT_DOC_LIMITS = {
+    "AGENTS.md": 16384,
+    "docs/README.md": 12288,
+    "docs/STATUS_ZH.md": 80000,
+}
+_ROLE_DOC_LIMIT = 4096
+_SKILL_GUIDE_LIMIT = 12288
+
+
+def agent_doc_budget(stack: Path | None = None) -> list[dict]:
+    """agent-facing 文本预算（报告型，不改变退出码）：行/字节与阈值。"""
+    base = Path(stack) if stack else (globals().get("STACK") or _stack_root())
+    targets: list[tuple[str, Path, int]] = []
+    for rel, lim in AGENT_DOC_LIMITS.items():
+        targets.append((rel, base / rel, lim))
+    for p in sorted((base / "roles").glob("*.md")):
+        targets.append((p.relative_to(base).as_posix(), p, _ROLE_DOC_LIMIT))
+    for p in sorted((base / "skills").glob("*/guide.md")):
+        targets.append((p.relative_to(base).as_posix(), p, _SKILL_GUIDE_LIMIT))
+    rows: list[dict] = []
+    for rel, path, limit in targets:
+        try:
+            data = path.read_bytes()
+        except OSError:  # noqa: swallow（文件不存在/读不到：预算表跳过该项，不冒充超限）
+            continue
+        rows.append({"path": rel, "lines": data.count(b"\n") + 1,
+                     "bytes": len(data), "limit": limit,
+                     "over": len(data) > limit})
+    return rows
+
+
+def doc_budget_warnings(stack: Path | None = None) -> list[dict]:
+    out: list[dict] = []
+    for row in agent_doc_budget(stack):
+        if not row.get("over"):
+            continue
+        out.append({
+            "id": "agent-doc-budget", "severity": "low",
+            "title": (f"agent 文档超预算：{row['path']} "
+                      f"{row['bytes']} B > {row['limit']} B"),
+            "evidence": f"{row['path']} {row['lines']} 行 / {row['bytes']} 字节",
+            "measurable": "删复述/指针化或经评审调整 AGENT_DOC_LIMITS",
+        })
+    return out
+
+
 def main(argv: list[str]) -> int:
     """命令行入口：让这份检查**有一个能跑的调法**。
 
@@ -759,6 +889,7 @@ def main(argv: list[str]) -> int:
     found += help_mismatches(stack)
     found += stale_code_doc_refs(limit, stack)
     found += skill_stub_mismatches(limit, stack)
+    found += skill_ref_mismatches(limit, stack)
     drift = version_drift(stack)
     if not found:
         print("文档与 CLI 一致（子命令与选项都能在 bin/agent-stack 找到）")
@@ -770,4 +901,6 @@ def main(argv: list[str]) -> int:
     for d in drift:
         print(f"✗ 版本漂移：{d['where']}")
         print(f"    {d['evidence']}")
+    for w in doc_budget_warnings(stack):
+        print(f"· {w['title']}（报告型，不拦门）")
     return 1 if (found or drift) else 0

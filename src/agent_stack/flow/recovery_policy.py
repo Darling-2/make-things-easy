@@ -28,7 +28,6 @@ from __future__ import annotations
 PATHS = ("local_rework", "retry_replace", "degrade", "prune",
          "wait_infra", "escalate_human")
 
-# 建议路径 → partial disposition 对应值（推翻判定用）。
 PATH_DISPOSITION = {
     "degrade": "degraded", "prune": "pruned",
     "retry_replace": "replaced_by",

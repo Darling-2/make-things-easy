@@ -29,12 +29,10 @@ from __future__ import annotations
 
 # 全部合法阶段。新增阶段必须同时更新这里、conductor 的分支、和 tests/test-contract.py。
 STAGES = frozenset({
-    # ── 成功 ──
     "done",          # 自改路径落地（或 dry-run）
     "project",       # 项目流水线跑完
     "curiosity",     # 好奇产出了知识/假设
     "hypothesis",    # 假设验证完成
-    # ── 不算成功，也不算失败 ──
     "manual",        # 这件事该人来（冻结区/需特权/需决策）
     "idle",          # 没活可做
     "budget",        # 当日预算用完
@@ -42,7 +40,6 @@ STAGES = frozenset({
     "infra",         # 上游/审计没跑成（不是产物的问题）
     "untested",      # 试了但没能验
     "partial",       # 部分任务合并了、部分没过
-    # ── 失败 ──
     "propose",       # 提案阶段失败
     "error",         # 未分类异常
 })

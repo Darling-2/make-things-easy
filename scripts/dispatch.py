@@ -31,14 +31,9 @@ from agent_stack.llm import usage
 from agent_stack.ops import dispatch as D
 from agent_stack.core import token_budget as _TB
 
-# 顾问的"能力上限"。调度判断是短文本分类，不需要榜一模型；
-# 压到 normal 档附近既省钱，也让顾问调用更快。
 ADVISOR_MAX_SCORE = float(os.environ.get("AGENT_STACK_DISPATCH_MAX_SCORE") or 47.5)
-# **短超时 + 少量候选**：顾问是热路径上的可选增强，不能为了它让整波晚开工。
-# 8s 足够一个短 JSON；候选 3 个，全挂最多 24s，随后 fail-open 到规则。
 ADVISOR_TIMEOUT_S = int(os.environ.get("AGENT_STACK_DISPATCH_TIMEOUT") or 8)
 ADVISOR_TRIES = int(os.environ.get("AGENT_STACK_DISPATCH_TRIES") or 3)
-# 实测 p95 超过这个值的模型，排到候选最后：短调用等不起 20s 的大模型。
 ADVISOR_BRISK_MS = 8000
 
 
@@ -191,7 +186,6 @@ def advise(topic: str, runnable: list[dict], cap: int, *,
         if raw and str(raw.get("verdict") or "") != "error":
             decision = D.parse_decision(raw, runnable, cap)
             decision.update(wave=wave, topic=topic)
-            # parse_decision 自己会填 auditor_model；模型没回显时用实际调用的那个。
             decision["auditor_model"] = decision.get("auditor_model") or model
             try:
                 POL.ok(model)              # 顾问成功：清掉它的失败计数
@@ -204,7 +198,6 @@ def advise(topic: str, runnable: list[dict], cap: int, *,
                        f"（{decision['reason']}）")
             return decision
 
-        # 上游错误：记冷却，换下一个。不要把"顾问挂了"伪装成"模型没建议"。
         why = "；".join(str(x) for x in (raw.get("reasons") or [])) \
             if isinstance(raw, dict) else ""
         last = why or "顾问没有返回 JSON"

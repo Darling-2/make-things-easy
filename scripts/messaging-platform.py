@@ -33,7 +33,6 @@ HERMES = (Path(os.environ.get("AGENT_STACK_HOME") or Path.home()).expanduser()
 ENV = HERMES / ".env"
 CFG = HERMES / "config.yaml"
 
-# 平台 → (必填环境变量, 说明)
 PLATFORMS = {
     "wecom": (
         ["WECOM_BOT_ID", "WECOM_SECRET"],
@@ -83,7 +82,6 @@ def set_platform_enabled(name: str, enabled: bool) -> None:
     val = "true" if enabled else "false"
 
     if re.search(r"^platforms:", text, re.M):
-        # 已有 platforms 段：找到它，检查有没有 <name> 子键
         m = re.search(r"^platforms:\s*\n", text, re.M)
         start = m.end()
         nxt = re.search(r"^[a-zA-Z_]+:", text[start:], re.M)
@@ -92,7 +90,6 @@ def set_platform_enabled(name: str, enabled: bool) -> None:
 
         sub = re.search(rf"^  {re.escape(name)}:\s*\n", seg, re.M)
         if sub:
-            # 已有该平台子段，替换其 enabled
             s2 = start + sub.end()
             n2 = re.search(r"^  [a-zA-Z_]+:", seg[sub.end():], re.M)
             e2 = s2 + (n2.start() if n2 else len(seg) - sub.end())

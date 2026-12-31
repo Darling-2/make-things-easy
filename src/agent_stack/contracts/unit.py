@@ -61,7 +61,6 @@ ALLOWED_TRANSITIONS = {
     QuadPhase.FAILED.value: set(),
 }
 
-# ── 三轴状态合法性矩阵（ADR-0009 / F2）──────────────────────────────
 # phase × schedule_state × control_state 的允许组合**只在这一处定义**：
 # 调度/干预/返工/诊断问"这个状态合法吗"一律走 validate_state()，不再各自
 # 写 if。规则即文档（下面 R1–R7，每条都注了现役写入点）；LEGAL_STATES 由

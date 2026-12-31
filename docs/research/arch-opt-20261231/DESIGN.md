@@ -210,3 +210,25 @@ P0 断环 → 静态闸门(循环=0) → P1 执行链路 → 单测闸门 → P2
 - 每个 helper 用原代码文本搬移，不改判断顺序、不改文案；`# noqa: swallow（理由）` 与设计注释随迁。
 - lint 注释/docstring 棘轮：新 helper docstring 首行免费，正文尽量一行；超基线即删饰词。
 - 每处完成即跑该表验证命令；全部完成后 `archify code-analysis prepare` 复跑确认 warning 6→1，刷新 `07-code-analysis-after.html`，一批次一增量提交（不 push）。
+
+### 8.7 落地状态（2026-12-31 22:35，外部 agent 批次）
+
+5 处热点已按 §8.1–§8.5 拆分落地，全部是机械抽 helper、判断顺序与文案保持原样；本机无 `archify` CLI，
+未能复跑 `code-analysis` 复核 warning 6→1，改用本地 AST 圈复杂度脚本（同口径：分支 + 布尔连接 + 推导式 if）
+实测拆前/拆后：
+
+| 函数 | 拆前 cc | 拆后 cc | 新增 helper |
+|---|---|---|---|
+| `scripts/flow_methods.py::cmd_verify_skill` | 37 | 3 | `_verify_skill_init/_resolve_dir/_prove/_list`（+`_print_prove_result/_print_verify_skill_rows`） |
+| `src/agent_stack/flow/arena.py::select` | 26 | 8 | `_arena_rows/_arena_survivors/_arena_apply_judge/_arena_rank/_judge_pick` |
+| `src/agent_stack/flow/lessons.py::_validate` | 28 | 4 | `_lesson_fields/_lesson_gate/_lesson_check_spec/_lesson_record`（+`_txt/_txt_list/_lesson_applies`） |
+| `src/agent_stack/flow/quad_runner.py::_run_arena_phase_task` | 45 | 10 | `_arena_prepare_candidates/_arena_run_candidates/_arena_judge_fn/_arena_record/_arena_candidate_rows/_arena_cleanup_candidates/_arena_fail_result` |
+| `src/agent_stack/flow/verify_skill.py::prove_skill` | 30 | 7 | `_proof_feature/_proof_setup/_proof_timeout/_proof_after_drive/_proof_after_cleanup/_proof_mutation_phase/_proof_fail`（+`_mutation_breakable`） |
+
+拆前读数为本地脚本；与 §8 设计稿的 archify 读数（36/26/28/39/30）差 ≤6，属布尔连接计数口径差异。
+新增 helper 中仅 `_arena_record` 为 11、`_proof_mutation_phase`/`_judge_pick` 为 10，其余均 ≤9。
+
+验证：`tests/unit/test_arena.py` 9/9、`tests/unit/test_method_pack.py` 32/32、`tests/unit/test_autonomy.py` 95/0、
+`tests/test-architecture.py` 64/0、`lint`（539 文件）、`docscheck`、`arch-map --check` 0 失败、`entrypoint-check` 通过；
+全量 `run-local.py -j 8`（`/tmp/runlocal11.out`）**365 通过 / 21 失败 / 4 跳过**，失败集合与基线 21 项环境失败一致、无新增。
+状态：**已实现并验证（静态）**；`archify code-analysis prepare` 复跑与 `07-code-analysis-after.html` 刷新待有 CLI 的环境补做。

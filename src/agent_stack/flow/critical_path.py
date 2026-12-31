@@ -42,7 +42,6 @@ def dependents_graph(units: list) -> dict[str, set[str]]:
         parent = getattr(unit, "parent_id", "") or ""
         if parent in dependents:
             dependents[unit.unit_id].add(parent)
-    # 只保留活节点之间的边：终态/retired 既不解锁也不被解锁
     return {uid: {x for x in nxt if x in by_id and _live(by_id[x])}
             for uid, nxt in dependents.items()
             if uid in by_id and _live(by_id[uid])}
@@ -65,7 +64,6 @@ def remaining_weight(unit, units_by_id: dict) -> float:
     spent = float(usage.get("tokens_in") or 0) + float(
         usage.get("tokens_out") or 0)
     remaining = 1.0 - spent / est_tokens
-    # 已超估算仍留 5% 地板：节点还活着就还有收口工作，不归零
     return share * min(1.0, max(0.05, remaining))
 
 

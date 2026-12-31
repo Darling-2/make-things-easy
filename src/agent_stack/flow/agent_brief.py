@@ -33,13 +33,11 @@ KIND_LABEL = {
     "discover": "调研（discover）", "reference": "参考调研（reference）",
 }
 
-#: 目标里出现的动词优先级（越靠前越优先作为任务名的动词）。
 _GOAL_VERBS = ("修复", "重构", "实现", "编写", "补充", "补齐", "补全", "完善",
                "更新", "修改", "添加", "设计", "搭建", "调研", "调查", "梳理",
                "整理", "核对", "验证", "生成", "汇总", "整合", "交付", "迁移",
                "接入", "检查")
 
-#: 非交付主体文件（证据/报告/说明），推任务短名时不拿它们当对象。
 _NON_SUBJECT_NAMES = frozenset({
     "evidence.json", "report.md", "readme.md", "investigation.md",
     "plan.md", "notes.md", "changelog.md", "manifest.json", "summary.md",
@@ -89,10 +87,8 @@ def unit_label(unit_id, spec_name="", *, is_root: bool = False) -> str:
     return f"单元 {short}" if short else "单元"
 
 
-# ── 任务短名 ──────────────────────────────────────────────────────
 
 
-#: 通用容器目录：`src/foo.py` 的 src 不是模块名，跳过它再判断模块目录。
 _GENERIC_TOPS = frozenset({
     "src", "lib", "libs", "app", "apps", "pkg", "packages",
     "scripts", "tests", "test", "docs",
@@ -133,13 +129,11 @@ def _subject_file(write_set) -> str:
         candidates.append(name)
         if not low.endswith(_NON_SUBJECT_SUFFIXES):
             return name
-    # 没有源码文件时，退而用写集里第一个实物文件（如 hello.txt）。
     return candidates[0] if candidates else ""
 
 
 def action_phrase(goal, *, limit: int = 24) -> str:
     """从目标里取一个「动宾短语」当任务名：跳过先读/等待/前置条件类分句。"""
-    # 只去 Markdown 修饰符，别把文件名里的下划线（legacy_inventory.py）剥掉。
     text = str(goal or "").replace("`", "").replace("**", "").replace("__", "")
     text = re.sub(r"(?m)^[#>\s]+", "", text).strip()
     if not text:
@@ -150,7 +144,6 @@ def action_phrase(goal, *, limit: int = 24) -> str:
             if not seg:
                 continue
             seg = re.sub(r"^(等待|等)[^，。]{0,48}?后[，,]?", "", seg).strip()
-            # 去掉「在 xx 目录/工作区/仓库根目录」这类地点前缀。
             seg = re.sub(
                 r"^在[^，。]{0,28}?(目录|工作区|仓库|工程|项目|根目录)(内|里|中)?",
                 "", seg).strip()
@@ -164,7 +157,6 @@ def action_phrase(goal, *, limit: int = 24) -> str:
             seg = re.sub(r"^(完成(?!的)|进行)", "", seg).strip()
             if not seg:
                 continue
-            # 「调查 a.py、b.py、c.md」只留第一个对象，别把一串清单当标题。
             if "、" in seg:
                 head = seg.split("、", 1)[0].strip(" ，,：:")
                 if len(head) >= 4:
@@ -282,7 +274,6 @@ def task_title(task: dict, *, role: str = "") -> str:
     return _fallback_title(purpose, kind, verb, goal)
 
 
-# ── 契约 / 交接 / 检索的人话渲染 ──────────────────────────────────
 
 
 def _contract_items(contract: dict) -> list[tuple[str, str]]:
@@ -593,7 +584,6 @@ def context_brief(context_json, *, unit_goal: str = "",
 def _contract_one_line(row: dict) -> str:
     if not any(k in row for k in ("interface_name", "provider_id",
                                    "consumer_id", "version")):
-        # 非标准形状（旧数据/测试夹具）：原样压成一行短文本，别丢字段。
         return clip_text(json.dumps(row, ensure_ascii=False, sort_keys=True), 140)
     kind = str(row.get("kind") or "").strip()
     iface = str(row.get("interface_name") or "").strip() or "（未命名接口）"

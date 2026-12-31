@@ -35,7 +35,6 @@ SECTIONS_DIR = STACK / "config" / "sections"
 ENV_FILE = STACK / "config" / "stack.env"
 PRIVATE_ENV_FILE = STACK / "config" / "private" / "secrets.env"
 
-# 本项目全权管理的段（整段替换）
 OWNED = [
     "model",
     "agent",
@@ -57,11 +56,8 @@ def load_env() -> dict[str, str]:
     env = {
         "GATEWAY_URL": "http://127.0.0.1:3001/v1",
         "GATEWAY_KEY": "",
-        # hook 的 command 走 shlex.split，不做变量展开，只能写绝对路径。
-        # 用 ${HOME} 占位，安装时按当前用户渲染，换用户也不会写死。
         "HOME": str(Path.home()),
     }
-    # 旧版 stack.env 先读，私有分区 secrets.env 覆盖它（与 agent_stack.config.secret 同序）
     for env_file in (ENV_FILE, PRIVATE_ENV_FILE):
         if not env_file.exists():
             continue
@@ -73,7 +69,6 @@ def load_env() -> dict[str, str]:
             val = v.strip().strip('"').strip("'")
             if val or k.strip() not in env:
                 env[k.strip()] = val
-    # 环境变量优先
     for k in list(env):
         if os.environ.get(k):
             env[k] = os.environ[k]
@@ -127,7 +122,6 @@ def ensure_enabled_plugins(text: str, names: list[str]) -> str:
         block = "plugins:\n  enabled:\n" + "".join(f"    - {n}\n" for n in names)
         return text.rstrip() + "\n\n" + block
 
-    # 找到 plugins 段的结束位置
     seg_start = m.end()
     nxt = re.search(r"^[a-zA-Z_]+:", text[seg_start:], re.M)
     seg_end = seg_start + (nxt.start() if nxt else len(text) - seg_start)
@@ -135,17 +129,10 @@ def ensure_enabled_plugins(text: str, names: list[str]) -> str:
 
     em = re.search(r"^  enabled:\s*$", segment, re.M)
     if em is None:
-        # 段里没有 enabled，插在段首
         new_seg = "\n  enabled:\n" + "".join(f"    - {n}\n" for n in names) + segment.lstrip("\n")
         return text[:seg_start] + new_seg + text[seg_end:]
 
-    # 已有 enabled 列表：解析现有项，补齐缺的
     list_start = seg_start + em.end()
-    # 列表项缩进可能是 2 空格也可能是 4 空格（取决于这份配置是谁生成的）。
-    # 原来的正则只认 4 空格：profile 里是 2 空格 → 匹配失败 → 插入位置错乱
-    # （在 2 空格列表前面插了一条 4 空格的）→ 生成的 YAML 非法 →
-    # apply-config --profile 静默失败 → profile 配置永远停在旧值。
-    # 这是个真 bug：worker/life 的配置一直没被更新过。
     list_m = re.match(r"\n((?:[ ]{2,6}- .*\n)+)", text[list_start:])
     missing = [n for n in names if n not in
                ([ln.strip()[2:].strip() for ln in (list_m.group(1) if list_m else "").splitlines()
@@ -181,19 +168,12 @@ def concrete_chain() -> list[str]:
         chain = list(((d.get("task_types") or {}).get("code") or {}).get("chain") or [])
         return [m for m in chain if m and not m.startswith("auto:")]
     except Exception as exc:  # noqa: BLE001
-        # 不要静默返回空列表：那样 fallback 里的 auto:* 会原样留在 profile 里，
-        # 而这正是要消除的东西。说清楚，让人能看见。
         print(f"  ! 读不出 models.json（{type(exc).__name__}: {exc}），"
               f"profile 的回退链仍会含 auto:*", file=sys.stderr)
         return []
 
 
 def _adjust_model_section(text: str, yaml) -> str:
-    # profile 的默认模型用**具体名字**，不用 auto:* 档位。
-    # auto:* 是网关内部的 fallback 链，Hermes 的模型目录里查不到窗口，
-    # 一次性会话在"策略没拿到模型、退回默认"时会按兜底窗口判断，
-    # 容易误判"对话太大"再触发一次注定失败的压缩。
-    # provider 仍然固定 llmhub——默认值只是兜底，不是出口。
     d = yaml.safe_load(text) or {}
     m = dict(d.get("model") or {})
     m["default"] = "qwen/qwen3.8-27b"
@@ -203,14 +183,6 @@ def _adjust_model_section(text: str, yaml) -> str:
 
 
 def _adjust_agent_section(text: str, profile: str, yaml) -> str:
-    # 一次性会话的轮数上限 = **思考深度**，由限额面板统一给。
-    #
-    # 原来这里硬写 20。后果不是"少几轮"，是**面板上的滑块是假的**：
-    # 网页把 life/worker 的 max_turns 调到 80，limits.apply_turns() 写进
-    # profile；下一次 install/apply-config 又把它压回 20——同一字段两个写入方。
-    # 现在两个写入方读同一个真值，谁后跑都是同一个数。
-    #
-    # 40 轮主会话是给人交互用的；面板不可用时才退回旧的 20。
     d = yaml.safe_load(text) or {}
     knob = {"life": "turns.life_profile_max_turns",
             "worker": "turns.worker_profile_max_turns",
@@ -227,11 +199,6 @@ def _adjust_agent_section(text: str, profile: str, yaml) -> str:
 
 
 def _adjust_compression_section(text: str, yaml) -> str:
-    # 一次性会话不做上下文压缩。
-    # 理由：压缩本身是一次模型调用，profile 里配的是 auto:executor 档位
-    # （模型目录查不到窗口 → 兜底值 → 误判"对话太大"），压不动还占一次调用。
-    # profile 的会话由 agent.max_turns 和消息长度天然有界；真的撑爆时
-    # bridge 会重试、life 的 implement 有 `default` profile 兜底路径。
     d = yaml.safe_load(text) or {}
     d["compression"] = {**(d.get("compression") or {}), "enabled": False}
     return yaml.safe_dump(d, allow_unicode=True, sort_keys=False)
@@ -316,7 +283,6 @@ def main() -> int:
     if not env["GATEWAY_KEY"]:
         print("  ! GATEWAY_KEY 为空，providers 段会缺少 api_key", file=sys.stderr)
 
-    # profile 的配置要按"一次性会话"改造，不能原样照抄主 profile
     is_profile = bool(args.profile)
 
     changed = []
@@ -333,18 +299,15 @@ def main() -> int:
         changed.append(key)
         rendered[key] = body
 
-    # 截掉上一次安装留下的管理块（从标记行前面的分隔线开始），保证幂等
     marker = "# 以下段由 agent-stack 管理"
     if marker in text:
         idx = text.index(marker)
         head = text[:idx]
-        # 往回退到那行 `# ====` 分隔线
         lines = head.splitlines()
         while lines and lines[-1].lstrip().startswith("#"):
             lines.pop()
         text = "\n".join(lines)
 
-    # 统一追加在末尾，顺序固定，便于 diff
     text = text.rstrip() + "\n\n# " + "=" * 74 + "\n"
     text += "# 以下段由 agent-stack 管理（~/agent-stack/config/sections/）\n"
     text += "# Hermes 升级后重跑 `agent-stack install` 即可恢复，不要手工改\n"
@@ -352,12 +315,8 @@ def main() -> int:
     for key in changed:
         text += "\n" + rendered[key].strip() + "\n"
 
-    # 用户插件是 opt-in 的，必须登记到 plugins.enabled 才会加载。
-    # 注意：local-http 抓取器装在 bundled 目录（plugins/web/local_http），
-    # bundled backend 插件自动加载，不需要登记。这里只登记用户插件。
     text = ensure_enabled_plugins(text, ["agent-stack-tools"])
 
-    # 校验 YAML
     import yaml
 
     try:

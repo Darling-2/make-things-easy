@@ -31,12 +31,8 @@ class RemoteCard:
     capabilities: dict = field(default_factory=dict)   # {streaming: bool...}
     input_modes: list[str] = field(default_factory=list)
     output_modes: list[str] = field(default_factory=list)
-    # securitySchemes 原样保留校验过的形状（name → scheme dict）；
-    # security 是要求列表 [{scheme_name: [scopes]}]。两者缺失=空，
-    # 不猜远端要什么鉴权。
     security_schemes: dict = field(default_factory=dict)
     security: list[dict] = field(default_factory=list)
-    # A2A v1.0.1 发现面；旧字段 url/security 继续保留。
     protocol_version: str = ""
     supported_interfaces: list[dict] = field(default_factory=list)
     security_requirements: list[dict] = field(default_factory=list)
@@ -75,7 +71,6 @@ class RemoteCard:
 
     @property
     def supports_streaming(self) -> bool:
-        # 只认显式 true：缺失/False 都不许猜它支持流式。
         return self.capabilities.get("streaming") is True
 
     @property
@@ -87,7 +82,6 @@ class RemoteCard:
 
     @property
     def supports_push(self) -> bool:
-        # 同口径：只认显式 true，缺失不猜它会回调。
         return self.capabilities.get("pushNotifications") is True
 
 
@@ -124,7 +118,6 @@ def _validate_skills(raw: dict) -> list[dict]:
     return skills
 
 
-#: 能力开关字段：决定 client 是否敢用流式/push，必须是真布尔。
 _BOOL_CAPABILITIES = frozenset({"streaming", "pushNotifications"})
 
 
@@ -155,7 +148,6 @@ def _validate_capabilities(raw: dict) -> dict:
                 capabilities[key] = _validate_extensions(v)
             elif isinstance(v, bool):
                 capabilities[key] = v
-            # 未知非布尔字段：容忍存在，不采用、不据此判能力。
     return capabilities
 
 
@@ -273,8 +265,6 @@ def _validate_security(raw: dict, security_schemes: dict) -> list[dict]:
     security = _validate_requirements(raw, "security", security_schemes)
     v1 = _validate_requirements(
         raw, "securityRequirements", security_schemes)
-    # 两版字段同时存在时必须表达同一组要求；否则拒绝采用，避免客户端
-    # 按旧字段选了与服务端 v1 声明不一致的鉴权方式。
     if raw.get("securityRequirements") is not None \
             and raw.get("security") is not None and security != v1:
         raise A2AClientError(

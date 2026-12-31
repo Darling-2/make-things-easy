@@ -64,9 +64,6 @@ def sh(cmd: list[str], timeout: int = 5) -> str:
     return _G.PEXEC.run(cmd, timeout=timeout).out
 
 
-# ── 带 TTL 的缓存 ─────────────────────────────────────────────
-# 看板每 3 秒刷一次，但网关探测最坏要 4 秒/个、SQLite 也没必要每次都读。
-# 缓存住这几项，既不拖慢刷新，也不会在网关挂掉时把请求堆起来。
 _CACHE: dict[str, tuple[float, object]] = {}
 _CACHE_INFLIGHT: dict[str, Future] = {}
 _CACHE_LOCK = threading.Lock()
@@ -130,7 +127,6 @@ def _read_json_checked(p: _G.Path) -> tuple[dict, str]:
         return {}, f"{type(exc).__name__}: {exc}"
 
 
-# ── 正在运行的 agent：解析 ps ─────────────────────────────────
 def running_agents() -> list[dict]:
     out = []
     raw = _G.sh(["ps", "-eo", "etimes=,args="])
@@ -150,21 +146,17 @@ def running_agents() -> list[dict]:
             elapsed = 0
         profile = m.group(1) or "default"
         prompt = (m.group(2) or "").strip().strip('"').strip("'")
-        # 去掉我们自动加的说明性前缀，只留用户真正要它做的事
         if "---" in prompt:
             body = prompt.split("---")
             prompt = body[1].strip() if len(body) > 1 else prompt
         out.append({
             "profile": profile,
             "elapsed": elapsed,
-            # 300 → 120：看板是**无鉴权**的局域网服务，ps 里那一行是模型的
-            # 完整 prompt（可能含用户原话、文件内容）。够看清"在干什么"就行。
             "prompt": prompt[:120],
         })
     return out
 
 
-# ── 消息流 ────────────────────────────────────────────────────
 def agent_names() -> list[str]:
     if not _G.QUEUE.is_dir():
         return []
@@ -220,7 +212,6 @@ def messages(limit: int = 60) -> list[dict]:
 def agent_summary() -> list[dict]:
     names = set(_G.agent_names())
     msgs = _G.messages(600)
-    # ps 是这里最贵的一步（每 3 秒一次没必要），缓存 2 秒
     run = {r["profile"]: r for r in _G.cached("ps", 2, _G.running_agents)}
 
     out = []
@@ -239,7 +230,6 @@ def agent_summary() -> list[dict]:
             "current": run.get(n, {}).get("prompt"),
             "elapsed": run.get(n, {}).get("elapsed"),
         })
-    # 有进程但队列里没有的 agent 也补上
     for p, r in run.items():
         if p not in names:
             out.append({
@@ -250,7 +240,6 @@ def agent_summary() -> list[dict]:
     return out
 
 
-# ── 任务 ──────────────────────────────────────────────────────
 def task_state() -> dict:
     counts = {}
     for st in ("queued", "running", "completed", "failed", "claimed", "retry_wait", "cancelled"):
@@ -271,7 +260,6 @@ def task_state() -> dict:
     return {"counts": counts, "recent": recent}
 
 
-# ── 投递日志（最近若干行）────────────────────────────────────
 def bridge_tail(n: int = 40) -> list[str]:
     if not _G.BRIDGE_LOG.exists():
         return []
@@ -282,7 +270,6 @@ def bridge_tail(n: int = 40) -> list[str]:
         return []
 
 
-# ── 服务与资源 ────────────────────────────────────────────────
 def services() -> list[dict]:
     """服务状态。用户级和系统级分开查（xrdp 属于系统级）。
 
@@ -387,7 +374,6 @@ def gateways() -> list[dict]:
 
     out = []
 
-    # magpie：模型管理层
     magpie_key = _G._magpie_key()
     ok, body = probe(
         "http://127.0.0.1:3425/v1/models",
@@ -398,7 +384,6 @@ def gateways() -> list[dict]:
     out.append({"name": "magpie", "port": 3425, "role": "模型管理 / 网关",
                 "up": ok, "models": n})
 
-    # FreeLLMAPI：路由与故障转移（/v1/models 需要鉴权）
     gateway_key = _G._stack_env("GATEWAY_KEY")
     ok2, body2 = probe(
         "http://127.0.0.1:3001/v1/models",
@@ -409,7 +394,6 @@ def gateways() -> list[dict]:
     out.append({"name": "FreeLLMAPI", "port": 3001, "role": "路由 / 故障转移",
                 "up": ok2, "models": n2})
 
-    # OmniRoute：备用免费池
     ok3, _ = probe("http://127.0.0.1:20128/api/health")
     if not ok3:
         ok3, _ = probe("http://127.0.0.1:20128/")
@@ -442,8 +426,6 @@ def rsi_state() -> dict:
         "review_ago_min": int((now - s["last_review"]) / 60) if s.get("last_review") else None,
         "plan_ago_min": int((now - s["last_plan"]) / 60) if s.get("last_plan") else None,
         "counter": c.get("n") if not counter_error else None,
-        # 与 agent-bridge.py 的默认值保持一致：触发在那边，这里只是显示。
-        # 两边默认值不同会让看板显示 3、实际 10 才触发。
         "threshold": int(_G.os.environ.get("RSI_REVIEW_EVERY_N", "10")),
         "error": "; ".join(errors),
     }
@@ -477,10 +459,6 @@ def life_state() -> dict:
     }
 
 
-# ── 实时拓扑：谁在给谁发消息 ────────────────────────────────────
-# 这份数据只服务一个目的：**完全可观测**。所以宁可多给（消息全文、每条边的
-# 条数与最后一条内容、每个 agent 的模型/任务/工具调用），也不在这里做聚合
-# 摘要——摘要由前端按需折叠，后端不做有损处理。
 ROLE = {"human": "用户", "bridge": "消息总线", "conductor": "推进器",
         "flow": "推进器（v3）",
         "life": "自主线", "planner": "规划者", "executor": "执行者",
@@ -529,8 +507,6 @@ def active_sessions() -> dict:
 
 
 def _flow_normalize_messages() -> list[dict]:
-    # 广播目录在队列里叫 _broadcast，直接当节点名会冒出一个"_broadcast"，
-    # 既不是 agent 也不好读。统一映射成 broadcast 节点。
     msgs = []
     for m in _G.messages(200):
         m = dict(m)
@@ -543,19 +519,10 @@ def _flow_normalize_messages() -> list[dict]:
 
 
 def _flow_names(summ: dict, sess: dict, msgs: list[dict]) -> set[str]:
-    # 节点集合 = 队列里的 agent ∪ 消息里出现过的收发双方 ∪ 活跃会话的 profile
-    # ∪ 固定入口。**消息里的发送方必须收进来**：daily-review 这类只在发、
-    # 没有收件箱目录的角色，否则会变成一条"来源不明"的边。
     names = set(summ) | set(sess) | {"human", "bridge"}
     names.update(m["from"] for m in msgs)
     names.update(m["to"] for m in msgs)
-    # sh() 的返回值带换行，直接比 "active" 永远不成立（实测踩过）。
-    # 推进器节点按**当前启用的引擎**收：原先这里写死 conductor / agent-arch /
-    # agent-selfdev，后两个 2026-11-01 就退役卸载了（永远 inactive，纯摆设），
-    # 而第一个在切到 v3 之后会把一个没在跑的 conductor 画进图里。
     for _u in _G.EN.LOOP_UNITS:
-        # 走统一服务层；未知/不可用按"未确认运行"处理（与旧 is-active != active
-        # 一致：不把查不到当成 active 画进流程图）。
         try:
             from agent_stack.ops import services
             is_up = services.is_active(_u)
@@ -601,7 +568,6 @@ def flow_snapshot() -> dict:
     for n in sorted(names):
         sm = summ.get(n, {})
         ss = sess.get(n, {})
-        # 进程活着才算 busy；session 未结束只说明"没记结束"，进程可能已被 kill
         busy = bool(sm.get("running"))
         agents.append({
             "name": n,
@@ -642,7 +608,6 @@ def snapshot() -> dict:
     }
 
 
-# ── 限额面板数据组装（自 agent-dashboard.py 迁入，结构收敛）──────
 def _ledger_counts() -> dict:
     """今天 / 最近一小时的模型调用数（读本地账本，不调上游）。"""
     p = _G.HOME / ".hermes" / "state" / "llm" / "calls.jsonl"
@@ -663,9 +628,6 @@ def _ledger_counts() -> dict:
             try:
                 ts = float(r.get("ts") or 0)
             except (TypeError, ValueError):
-                # 这条记录读不懂 ≠ 这次调用没发生。原来这里直接 continue，
-                # 于是"今天调了几次"可以在账本格式变了之后安静偏小——
-                # 看板上少一个数没人会怀疑，偏偏它是判断额度用没用完的依据。
                 out["bad_rows"] += 1
                 continue
             m = str(r.get("model") or "?")
@@ -698,8 +660,6 @@ def _life_usage() -> dict:
                                          if x.get("date") == today)
     except Exception:  # noqa: BLE001  # noqa: swallow（状态没落盘就显示 0）
         pass
-    # 推进器"现在在干什么"：状态文件按**当前引擎**取（v2 写 conductor.json、
-    # v3 写 flow.json，两份都读会拿上一任的 stage 冒充现任），心跳放最后覆盖。
     for _p in (_G.EN.state_file(), _G.HOME / "life" / "heartbeat.json"):
         try:
             d = _G.read_json(_p)
@@ -784,8 +744,6 @@ def _limits_payload() -> dict:
             "saved_at": L.load().get("_saved_at", ""),
             "schema": L.schema_for_ui(),
             "presets": {k: v["desc"] for k, v in L.PRESETS.items()},
-            # 「一键不限量」到底动了多少行、故意不动哪几行：直接发给前端，
-            # 这样承诺是**数出来的**，不是靠一句文案让人信。
             "preset_rows": len(set(L.RANGE) | set(L.LISTS) | set(L.BOOLS)),
             "preset_coverage": {k: len(v["values"]) for k, v in L.PRESETS.items()},
             "preset_exempt": [{"path": p,

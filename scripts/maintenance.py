@@ -37,7 +37,6 @@ from agent_stack.ports import exec as PEXEC  # 唯一执行实现
 from agent_stack.ports import gitcmd as GITCMD  # 宿主 git 硬化入口
 from agent_stack.runtime.paths import home as _paths_home, life_dir  # noqa: E402
 
-# 个人目录根走 AGENT_STACK_HOME（测试/多 home 隔离），life 根走 life_dir()。
 HOME = _paths_home()
 LIFE = life_dir()
 REPORTS = LIFE / "reports"
@@ -76,7 +75,6 @@ def _git_sh(args: list[str], cwd, timeout: int = 300) -> tuple[int, str]:
     return r.rc, r.all
 
 
-# ── 1. curator：技能自维护 ─────────────────────────────────────
 def step_curator(dry: bool) -> dict:
     """先备份再跑。curator 只归档、不删除，且 bundled/hub 技能不碰。"""
     rc, out = sh([str(HERMES), "curator", "status"], timeout=60)
@@ -91,14 +89,10 @@ def step_curator(dry: bool) -> dict:
             "backup": out_b[-300:], "run": out_r[-800:]}
 
 
-# ── 2. sessions：回收空间（只合并索引 + VACUUM，不动数据）────────
 def step_sessions(dry: bool) -> dict:
     if dry:
         return {"step": "sessions", "dry": True, "would": ["hermes sessions optimize"]}
     rc, out = sh([str(HERMES), "sessions", "optimize"], timeout=600)
-    # 网关活着的时候它会**主动拒绝**（"Rewriting the database under a live writer"）——
-    # 这是正确的保护，不是失败。把它记成 error 会让维护报告长期飘红，
-    # 人就再也不看报告了。
     if "live writer" in out or "live reader" in out:
         return {"step": "sessions", "status": "skipped", "rc": rc,
                 "why": "网关正在写 state.db，拒绝在线重写（这是保护）",
@@ -107,7 +101,6 @@ def step_sessions(dry: bool) -> dict:
             "rc": rc, "out": out[-500:]}
 
 
-# ── 3. security：供应链扫描（OSV.dev）────────────────────────────
 def step_security(dry: bool) -> dict:
     if dry:
         return {"step": "security", "dry": True, "would": ["hermes security audit --json"]}
@@ -121,8 +114,6 @@ def step_security(dry: bool) -> dict:
         findings = json.loads(out).get("finding_count")
     except Exception:  # noqa: BLE001  # noqa: swallow（写不下不影响扫描本身）
         pass
-    # `security audit` 用非 0 退出表示"有发现"，不是"扫描失败"。
-    # 把两者混为一谈的后果：121 个告警会让维护永远显示 error。
     status = "ok" if findings is not None else ("error" if rc else "ok")
     return {"step": "security", "status": status, "rc": rc,
             "findings": findings, "report": path,
@@ -130,7 +121,6 @@ def step_security(dry: bool) -> dict:
                    if findings is not None else out[:300]}
 
 
-# ── 4. worktree GC：只删"确定安全"的 ────────────────────────────
 def _owner_repo(wt: Path) -> Path | None:
     """~/builder/worktrees/<topic>-<tid> → ~/topics/<topic>/workspace"""
     name = wt.name
@@ -192,7 +182,6 @@ def step_worktrees(dry: bool) -> dict:
         if dry:
             removed.append({"path": str(wt), "why": f"已合并 + 干净 + 闲置 {age:.0f} 天（dry-run）"})
             continue
-        # 不用 --force：git 自己会拒绝任何它认为不安全的删除
         rc, out = _git_sh(["worktree", "remove", str(wt)], repo, timeout=60)
         if rc == 0:
             removed.append({"path": str(wt), "why": f"已合并 + 干净 + 闲置 {age:.0f} 天"})

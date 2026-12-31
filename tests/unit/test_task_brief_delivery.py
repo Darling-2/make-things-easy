@@ -178,6 +178,34 @@ class BriefContractTests(unittest.TestCase):
         self.assertNotIn("用户给定事实", prompt)
         self.assertNotIn("用户期望", prompt)
 
+    def test_brief_prompt_keeps_quality_rubric_and_dod_under_budget(self) -> None:
+        brief = {
+            "objective": "长目标描述" * 400,
+            "task_type": "build_tool",
+            "deliverables": [{
+                "id": "d1", "name": "主交付物",
+                "description": "说明" * 80,
+                "acceptance": "DELIV-MARKER 验收"}],
+            "constraints": ["CONSTRAINT-MARKER 必须保持" + "约束" * 60],
+            "non_goals": ["NONGOAL-MARKER"],
+            "assumptions": ["ASSUME-MARKER"],
+            "definition_of_done": ["DOD-MARKER 全部产出" + "完成" * 60],
+            "quality_rubric": [
+                {"dimension": "correctness", "label": "正确",
+                 "bar": "RUBRIC-MARKER 关键断言有证据" + "标准" * 30},
+                {"dimension": "quality", "label": "质量",
+                 "bar": "体验达到对标基准"},
+            ],
+            "clarifications": [{"question": "Q", "default_assumption": "默认"}],
+        }
+        for limit in (1400, 2400):
+            text = brief_prompt_text(brief, limit=limit)
+            self.assertLessEqual(len(text), limit)
+            self.assertNotIn("省略章节", text)
+            for marker in ("DELIV-MARKER", "CONSTRAINT-MARKER", "DOD-MARKER",
+                           "RUBRIC-MARKER"):
+                self.assertIn(marker, text, f"limit={limit} 缺 {marker}")
+
 
 class BriefLifecycleTests(unittest.TestCase):
     def test_ensure_brief_idempotent(self) -> None:

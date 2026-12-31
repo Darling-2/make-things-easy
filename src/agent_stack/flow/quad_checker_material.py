@@ -217,7 +217,8 @@ def _checker_contract_text(ctx: QuadContext, u: QuadUnit,
     except Exception:  # noqa: BLE001  # noqa: swallow（Field Guide 注入失败不阻断检查材料）
         guide = ""
     if guide:
-        parts.append("### Field Guide（探索已证实事实/约束）\n" + guide)
+        parts.append("### Field Guide（探索已证实事实/约束）\n"
+                     + FG.without_heading(guide))
     human = _human_text(ctx, surface)
     if human:
         parts.append("### Human Directives\n" + _cap(human, 1000))

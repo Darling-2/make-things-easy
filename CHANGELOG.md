@@ -6,6 +6,18 @@
 
 格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)。
 
+## [Unreleased] — 2026-12-31（终审材料保真：质量合同不省略 + 主交付物正文直读）
+
+### Fixed
+- **任务书提示词节不再整节省略**（`contracts/brief.py::_fit_prompt_sections`）：旧固定比例预算把真实 F1 材料里的「质量评分标准 / 完成定义 DoD / 约束 / 待澄清」挤进省略清单，终审看不到质量 rubric；改为每节保底可见 + 短节结余按权重迭代补给长节（只在本节内截断），质量评分标准权重 12→20。C1/C4/E1/F1 的 brief 块同样受益。
+
+### Added
+- **F1 主交付物正文摘录**（`flow/deliverable_samples.py` + `quad_runner_final._final_material`）：从项目工作区按浅层/文档优先选最多 4 个文本产物摘录前部（路径限制在工作区内、拒绝符号链接/越界、文本 2MB 上限、跳过 vendor/缓存/内部报告/证据 JSON），非文本产物列路径+大小；注入 F1 材料独立章节，让终审直接核对真实产物是否偏题/空泛/与合同矛盾，而非只信报告转述。
+
+### Tests
+- `tests/unit/test_task_brief_delivery.py`：新增预算内保留质量 rubric/DoD/约束/交付物且无省略章节断言（limit 1400/2400）。
+- `tests/unit/test_delivery_completeness.py`：新增主交付物采样（正文摘录/二进制元数据/排除内部报告、vendor、越界路径）与 F1 材料注入断言。
+
 ## [Unreleased] — 2026-12-31（Topic Field Guide：探索产出确定性交接下游）
 
 ### Added

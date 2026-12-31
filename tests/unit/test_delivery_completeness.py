@@ -752,6 +752,61 @@ class DeliverySecurityTests(unittest.TestCase):
         IMP.configure_project(self.store, name, enabled=False)
         self.assertFalse(IMP.load_project(self.store, name)["enabled"])
 
+    def test_deliverable_samples_read_primary_text_and_metadata(self) -> None:
+        from agent_stack.flow import deliverable_samples as DSL
+        ws = self.store.dir("samples") / "workspace"
+        ws.mkdir(parents=True)
+        (ws / "README.md").write_text(
+            "# 标题行\n\n**一句话**：SAMPLE-README-BODY 核心说明\n"
+            + "正文" * 200 + "\n", encoding="utf-8")
+        (ws / "promo.md").write_text(
+            "# 文案\n\nSAMPLE-PROMO-BODY 发布说明\n", encoding="utf-8")
+        (ws / "report.md").write_text(
+            "INTERNAL-REPORT 不应进入摘录\n", encoding="utf-8")
+        (ws / "evidence.json").write_text('{"secret": "no"}', encoding="utf-8")
+        (ws / "main.mp4").write_bytes(b"video")
+        (ws / "cover.png").write_bytes(b"image")
+        (ws / "vendor").mkdir()
+        (ws / "vendor" / "lib.md").write_text("VENDOR-NOISE", encoding="utf-8")
+        outside = self.store.dir("samples") / "outside.md"
+        outside.write_text("OUTSIDE-SECRET", encoding="utf-8")
+        manifest = self.store.dir("samples") / "manifest.json"
+        manifest.write_text(json.dumps({"files": [
+            {"path": "README.md"}, {"path": "promo.md"},
+            {"path": "report.md"}, {"path": "main.mp4"},
+            {"path": "cover.png"}, {"path": "vendor/lib.md"},
+            {"path": "../outside.md"}]}), encoding="utf-8")
+        text = DSL.samples(ws, manifest_path=manifest, max_chars=800)
+        self.assertTrue(text.startswith("## 主交付物正文摘录"), text[:80])
+        self.assertLessEqual(len(text), 800)
+        self.assertIn("SAMPLE-README-BODY", text)
+        self.assertIn("SAMPLE-PROMO-BODY", text)
+        self.assertIn("main.mp4", text)
+        self.assertIn("cover.png", text)
+        self.assertNotIn("INTERNAL-REPORT", text)
+        self.assertNotIn("VENDOR-NOISE", text)
+        self.assertNotIn("OUTSIDE-SECRET", text)
+        self.assertNotIn("evidence.json", text)
+        fallback = DSL.samples(ws, max_chars=500)
+        self.assertIn("SAMPLE-README-BODY", fallback)
+
+    def test_f1_material_includes_deliverable_excerpts(self) -> None:
+        from agent_stack.contracts.unit import QuadUnit
+        from agent_stack.flow import prompt_pack as PP
+        from agent_stack.flow.quad_runner_final import _final_material
+        ws = self.store.dir("f1-samples") / "workspace"
+        ws.mkdir(parents=True)
+        (ws / "README.md").write_text(
+            "# 标题\n\nSAMPLE-F1-BODY 最终交付正文\n", encoding="utf-8")
+        unit = QuadUnit(unit_id="root", topic_id="f1-samples",
+                        parent_id=None, goal="目标", worktree=str(ws))
+        material, _ev = _final_material(
+            unit, human="", brief_block="任务书", scorecard_text="评分卡",
+            final_verify_text="复验", report_text="报告", evidence_text="{}",
+            units=[], PP=PP)
+        self.assertIn("主交付物正文摘录", material)
+        self.assertIn("SAMPLE-F1-BODY", material)
+
     def test_readme_is_summarized_for_large_file_lists(self) -> None:
         files = []
         for i in range(150):

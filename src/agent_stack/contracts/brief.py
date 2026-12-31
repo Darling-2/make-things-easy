@@ -775,7 +775,7 @@ def _prompt_rubric_section(brief: dict):
         return None
     return ("质量评分标准", "；".join(
         f"{_clean(r.get('label')) or _clean(r.get('dimension'))}="
-        f"{_clean(r.get('bar'))}" for r in rubric[:8]), 12)
+        f"{_clean(r.get('bar'))}" for r in rubric[:8]), 20)
 
 
 def _prompt_clarifications_section(brief: dict):
@@ -793,22 +793,52 @@ def _prompt_clarifications_section(brief: dict):
 
 def _fit_prompt_sections(sections: list[tuple[str, str, int]],
                          room: int) -> list[str]:
-    """按权重分配预算并逐节截断；预算不足的小节进入省略清单。"""
-    total_weight = sum(w for _, _, w in sections) or 1
+    """按权重分配预算并逐节截断；每节保底可见，不再整节省略。
+
+    旧分配用固定比例 ``room * weight / total``，长 objective 挤占后
+    质量评分标准/DoD 会因预算 <160 被整节丢进省略清单——真实 F1 材料里
+    「质量评分标准」正是这样消失的，终审无法按 rubric 判质量。
+    现改为：先给每节保底前缀，短节用不完的预算按权重迭代补给长节，
+    任何一节都不会静默消失（超长只在本节内截断并留标记）。
+    """
+    if not sections:
+        return []
+    n = len(sections)
+    texts = [f"{label}：{body}" for label, body, _ in sections]
+    room = max(n * 12, int(room))
+    floor = max(24, min(180, room // n))
+    alloc = [0] * n
+    remaining = room
+    for i, text in enumerate(texts):
+        take = min(len(text), floor, remaining)
+        alloc[i] = take
+        remaining -= take
+    # 短节没用完的预算不浪费：按权重迭代补给仍被截断的长节。
+    while remaining > 0:
+        needy = [i for i in range(n) if alloc[i] < len(texts[i])]
+        if not needy:
+            break
+        total_w = sum(sections[i][2] for i in needy) or 1
+        progressed = 0
+        for i in needy:
+            if remaining <= 0:
+                break
+            share = max(1, remaining * sections[i][2] // total_w)
+            take = min(share, len(texts[i]) - alloc[i], remaining)
+            alloc[i] += take
+            remaining -= take
+            progressed += take
+        if progressed == 0:
+            break
+    marker = "…[本节截断，完整见 BRIEF.md]"
     parts: list[str] = []
-    omitted: list[str] = []
-    for label, body, weight in sections:
-        budget = max(120, room * weight // total_weight)
-        text = f"{label}：{body}"
-        if len(text) > budget:
-            if budget < 160:
-                omitted.append(label)
-                continue
-            text = text[:budget - 24] + "…[本节截断，完整见 BRIEF.md]"
-        parts.append(text)
-    if omitted:
-        parts.append("省略章节（预算不足）：" + "、".join(omitted)
-                     + "（完整任务书见 BRIEF.md）")
+    for i, text in enumerate(texts):
+        if alloc[i] >= len(text):
+            parts.append(text)
+        elif alloc[i] >= len(marker) + 12:
+            parts.append(text[: alloc[i] - len(marker)] + marker)
+        else:
+            parts.append(text[: max(8, alloc[i])] + "…")
     return parts
 
 
@@ -848,7 +878,7 @@ def brief_prompt_text(brief, limit: int = 2200) -> str:
     if len(objective) > obj_budget:
         objective = objective[:obj_budget] + "…[objective 截断，完整见 BRIEF.md]"
     head = f"任务书 objective：{objective}\n{header}"
-    room = limit - len(head) - 120  # 省略说明预留
+    room = limit - len(head) - 20  # 换行/兜底余量（每节已保底可见，无省略清单）
     parts = [head] + _fit_prompt_sections(sections, room)
     text = "\n".join(parts)
     if len(text) > limit:  # 兜底：仍超限只切尾部并留标记

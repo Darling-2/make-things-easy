@@ -432,6 +432,14 @@ def for_unit(topic_dir: Path | str, workspace: Path | str | None = None,
     return _clip_lines(text, int(limit)) if limit and limit > 0 else text
 
 
+def without_heading(text: str) -> str:
+    """去掉首行 `# ...` 标题，供调用方嵌入自己的标题下避免双标题。"""
+    lines = str(text or "").splitlines()
+    if lines and lines[0].lstrip().startswith("#"):
+        return "\n".join(lines[1:]).lstrip()
+    return str(text or "")
+
+
 def for_workspace(workspace: Path | str | None, *,
                   limit: int = _INLINE_LIMIT) -> str:
     """从项目工作区路径反推 topic 目录；不在标准项目布局下返回空串。"""
@@ -448,4 +456,5 @@ def for_workspace(workspace: Path | str | None, *,
     return for_unit(topic, ws, limit=limit)
 
 
-__all__ = ["GUIDE_FILE", "build_guide", "for_unit", "for_workspace"]
+__all__ = ["GUIDE_FILE", "build_guide", "for_unit", "for_workspace",
+           "without_heading"]

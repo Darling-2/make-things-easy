@@ -292,30 +292,87 @@ def _candidate_name(store: TopicStore, base: str, version: str,
     return candidate
 
 
+def _schedule_skip_reason(store: TopicStore, project: str,
+                          prev_topic: str) -> tuple:
+    """幂等前置闸：未配置/未启用/在飞。返回 (skip_reason, data, its, latest_idx)。"""
+    data = load_project(store, project)
+    if not data:
+        return f"项目 {project} 未配置持续改进", data, [], 0
+    if not data.get("enabled") or not _enable_tag(list(data.get("tags") or [])):
+        return "持续改进未启用", data, [], 0
+    its = [r for r in (data.get("iterations") or []) if isinstance(r, dict)]
+    data["iterations"] = its
+    latest_idx = max((int(r.get("index") or 0) for r in its), default=0)
+    active = str(data.get("active_topic") or "").strip()
+    if active and active != prev_topic and _active_in_flight(store, active):
+        return f"已有在飞版本 {active}", data, its, latest_idx
+    return None, data, its, latest_idx
+
+
+def _max_iter_result(store: TopicStore, project: str, latest_idx: int,
+                     max_iter: int) -> dict | None:
+    """达版本上限：落事件并返回 complete 结果；未达上限返回 None。"""
+    if latest_idx < max_iter:
+        return None
+    store.append_event(project, {
+        "event": "project.improvement.complete",
+        "versions": latest_idx, "max_iterations": max_iter,
+        "note": "达到版本上限；调高 max_iterations 或关闭标签后停止"})
+    return {"complete": True, "versions": latest_idx,
+            "max_iterations": max_iter}
+
+
+def _verification_regression_guard(store: TopicStore, project: str,
+                                   its: list, prev_topic: str,
+                                   data: dict) -> tuple:
+    """验证覆盖只增不减：上一版有覆盖基线而当前下降时拒绝派新版。
+
+    返回 (data, cur_cov, skip_reason)；reason 非 None 时事件已落、项目已存。"""
+    cur_cov = _verification_coverage(store, prev_topic)
+    prev_rows = sorted((r for r in its if isinstance(r, dict)),
+                       key=lambda r: int(r.get("index") or 0))
+    cur_row = next((r for r in prev_rows
+                    if str(r.get("topic") or "") == prev_topic), None)
+    before = [r for r in prev_rows
+              if cur_row is None
+              or int(r.get("index") or 0) < int(cur_row.get("index") or 0)]
+    if cur_row is not None:
+        cur_row["verification_coverage"] = cur_cov
+    if not (before and before[-1].get("verification_coverage") is not None):
+        return data, cur_cov, None
+    try:
+        prev_cov = int(before[-1].get("verification_coverage") or 0)
+    except (TypeError, ValueError):  # noqa: swallow（旧版脏值按无基线处理，不误拦）
+        prev_cov = None
+    if prev_cov is not None and cur_cov < prev_cov:
+        store.append_event(project, {
+            "event": "project.improvement.verification_regressed",
+            "from": prev_topic, "previous": prev_cov, "current": cur_cov,
+            "note": "验证覆盖只增不减：Feature Map/验证技能回退，拒绝派下一版"})
+        _save(store, project, data)
+        return (data, cur_cov,
+                f"验证覆盖下降：{prev_cov} → {cur_cov}"
+                "（修复验证技能/Feature Map 后再推进）")
+    return data, cur_cov, None
+
+
 def schedule_next(store: TopicStore, project: str, prev_topic: str, *,
                   log=None) -> dict:
     """为项目创建下一个迭代 Topic（幂等）。"""
     log = log or (lambda m: None)
-    data = load_project(store, project)
-    if not data:
-        return {"skipped": f"项目 {project} 未配置持续改进"}
-    if not data.get("enabled") or not _enable_tag(list(data.get("tags") or [])):
-        return {"skipped": "持续改进未启用"}
-    its = [r for r in (data.get("iterations") or []) if isinstance(r, dict)]
-    data["iterations"] = its
+    skip, data, its, latest_idx = _schedule_skip_reason(
+        store, project, prev_topic)
+    if skip:
+        return {"skipped": skip}
     max_iter = int(data.get("max_iterations") or DEFAULT_MAX_ITERATIONS)
-    latest_idx = max((int(r.get("index") or 0) for r in its), default=0)
-    active = str(data.get("active_topic") or "").strip()
-    if active and active != prev_topic and _active_in_flight(store, active):
-        return {"skipped": f"已有在飞版本 {active}"}
-    if latest_idx >= max_iter:
-        store.append_event(project, {
-            "event": "project.improvement.complete",
-            "versions": latest_idx, "max_iterations": max_iter,
-            "note": "达到版本上限；调高 max_iterations 或关闭标签后停止"})
-        return {"complete": True, "versions": latest_idx,
-                "max_iterations": max_iter}
+    done = _max_iter_result(store, project, latest_idx, max_iter)
+    if done:
+        return done
     _gate_candidates_note(log)
+    data, cur_cov, guard_skip = _verification_regression_guard(
+        store, project, its, prev_topic, data)
+    if guard_skip:
+        return {"skipped": guard_skip}
     next_idx = latest_idx + 1
     version = f"v{next_idx}"
     base = project
@@ -347,7 +404,8 @@ def schedule_next(store: TopicStore, project: str, prev_topic: str, *,
         "index": next_idx, "version": version, "topic": new_topic,
         "status": "pending", "previous_topic": prev_topic,
         "delivery_dir": str(delivery_dir(new_topic)),
-        "baseline_files": stats["files"], "created_at": now()})
+        "baseline_files": stats["files"], "created_at": now(),
+        "verification_coverage": cur_cov})
     data["iterations"] = its
     data["active_topic"] = new_topic
     data = _save(store, base, data)
@@ -375,6 +433,14 @@ def _is_terminal(phase: str) -> bool:
     return str(phase) in TERMINAL_PHASES
 
 
+def _verification_coverage(store: TopicStore, topic: str) -> int:
+    try:
+        from agent_stack.flow import verify_skill as VS
+        return VS.coverage_count(Path(store.dir(topic)) / "workspace")
+    except Exception:  # noqa: BLE001  # noqa: swallow（验证覆盖读不到按 0，不阻断收口/调度）
+        return 0
+
+
 def on_topic_finalized(store: TopicStore, topic: str, *, log=None) -> dict:
     """Topic 收口后调用：记录版本；若项目启用持续改进则自动派下一版。"""
     log = log or (lambda m: None)
@@ -393,6 +459,7 @@ def on_topic_finalized(store: TopicStore, topic: str, *, log=None) -> dict:
     row = next((r for r in its if str(r.get("topic") or "") == topic), None)
     if row is None:
         row = _ensure_iteration(store, data, topic)
+    row["verification_coverage"] = _verification_coverage(store, topic)
     info = _topic_brief(store, topic)
     row["status"] = info["phase"] or row.get("status") or ""
     row["delivery_dir"] = str(delivery_dir(topic))

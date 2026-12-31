@@ -675,7 +675,10 @@ fixed/persistent（已修不要再列入 defects，仍在的列入 defects 并�
 
 #: checker 材料总预算（字符）。合同类章节优先装配，证据/报告类随后；
 #: 超预算按章节截断并显式列省略清单，永不头部硬截断把队尾合同切掉。
-MATERIAL_BUDGET = 12000
+#: 真实任务试跑里 C1 的 6 个 task 验收 + 任务书事实 + 计划在 12K 内装不下，
+#: 后几个 task/verify 被二次截断导致 C1 按可见部分误判；各调用方已做
+#: 结构化优先压缩（不重复 task、合法 JSON），预算略抬到 14K 避免二次腰斩。
+MATERIAL_BUDGET = 14000
 EVIDENCE_BUDGET = 12000
 
 #: 装配期稳定机器标记。`_checker_contract_text` 产出的整段合同节由装配器

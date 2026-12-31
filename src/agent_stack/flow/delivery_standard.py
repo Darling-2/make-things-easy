@@ -784,9 +784,18 @@ def _result_outcome_text(card: dict) -> str:
 def _result_delivery_lines(delivery: dict) -> list[str]:
     if delivery.get("ready"):
         comp = delivery.get("completeness") or {}
+        skipped = int(comp.get("skipped_count") or 0)
+        missing = int(comp.get("missing_count") or 0)
+        tail = ""
+        if comp:
+            tail = f" · 完整性 `{comp.get('status')}`"
+            if missing:
+                tail += f"（缺件 {missing}）"
+            if skipped:
+                tail += f"（按策略跳过 {skipped}，见 README）"
         return [
             f"- 交付包：`{delivery.get('dir')}` · {delivery.get('files')} 个文件"
-            + (f" · 完整性 `{comp.get('status')}`" if comp else "")]
+            + tail]
     return ["- 交付包：尚未收口（关闭后自动生成）"]
 
 
@@ -878,19 +887,32 @@ def _result_scorecard_lines(scorecard: dict) -> list[str]:
     return lines
 
 
+def _result_file_depth(f: dict) -> int:
+    """结果卡主产物排序：相对包内路径越浅越靠前。"""
+    path = str(f.get("path") or "")
+    parts = [p for p in path.split("/") if p]
+    if parts and parts[0] == "files":
+        parts = parts[1:]
+    if len(parts) >= 3 and parts[0] == "units":
+        parts = parts[3:]
+    return len(parts)
+
+
 def _result_files_lines(files: list) -> list[str]:
     if not files:
         return []
-    lines = ["", "## 交付物清单", "",
+    ordered = sorted(
+        [f for f in files if isinstance(f, dict)],
+        key=lambda f: (_result_file_depth(f), -int(f.get("bytes") or 0),
+                       str(f.get("path") or "")))
+    lines = ["", "## 主要交付物（按路径层级取前 60 个；完整见 README/manifest）", "",
              "| 文件 | 大小 | sha256 |", "|---|---|---|"]
-    for f in files[:60]:
-        if not isinstance(f, dict):
-            continue
+    for f in ordered[:60]:
         lines.append(
             f"| `{f.get('path')}` | {f.get('bytes')} B | "
             f"`{str(f.get('sha256') or '')[:16]}…` |")
-    if len(files) > 60:
-        lines.append(f"| …另有 {len(files) - 60} 个文件 | | |")
+    if len(ordered) > 60:
+        lines.append(f"| …另有 {len(ordered) - 60} 个文件 | | |")
     return lines
 
 

@@ -565,6 +565,131 @@ class DeliverySecurityTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             list(QR._declared_files(ws, "scripts/render/"))
 
+    def test_too_large_is_skipped_not_incomplete(self) -> None:
+        name = "too-large-skip"
+        agg = self.quad(name)
+        body = b"too large\n"
+        small = b"ok\n"
+        (agg / "big.txt").write_bytes(body)
+        (agg / "small.txt").write_bytes(small)
+        write_manifest(self.store, name, [
+            {"path": "big.txt", "bytes": len(body),
+             "sha256": hashlib.sha256(body).hexdigest()},
+            {"path": "small.txt", "bytes": len(small),
+             "sha256": hashlib.sha256(small).hexdigest()}])
+        old_limit = DLV.MAX_FILE_BYTES
+        DLV.MAX_FILE_BYTES = 4
+        try:
+            manifest = self.collect(name)
+        finally:
+            DLV.MAX_FILE_BYTES = old_limit
+        comp = manifest["completeness"]
+        self.assertEqual(comp["status"], "complete", comp)
+        self.assertTrue(comp["complete"], comp)
+        self.assertEqual(comp["counts"].get("too_large"), 1, comp)
+        self.assertEqual(comp["skipped_count"], 1, comp)
+        self.assertEqual(manifest["skipped"][0]["kind"], "too_large")
+        self.assertTrue(manifest["skipped"][0]["path"].endswith("big.txt"))
+        readme = (DLV.delivery_dir(name) / "README.md").read_text(encoding="utf-8")
+        self.assertIn("按策略未收集", readme)
+
+    def test_vendor_and_tmp_artifacts_not_delivered(self) -> None:
+        name = "vendor-skip"
+        agg = self.quad(name)
+        body = b"deliverable\n"
+        (agg / "out.txt").write_bytes(body)
+        for rel in ("scripts/render/vendor/py312/PIL/x.py",
+                    "scripts/render/.tmp_build_1/enc.log", ".DS_Store"):
+            p = agg / rel
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_bytes(b"noise\n")
+        rows = [{"path": "out.txt", "bytes": len(body),
+                 "sha256": hashlib.sha256(body).hexdigest()}]
+        for rel in ("scripts/render/vendor/py312/PIL/x.py",
+                    "scripts/render/.tmp_build_1/enc.log"):
+            p = agg / rel
+            data = p.read_bytes()
+            rows.append({"path": rel, "bytes": len(data),
+                         "sha256": hashlib.sha256(data).hexdigest()})
+        write_manifest(self.store, name, rows, declared=[
+            "out.txt", "scripts/render/vendor", "scripts/render/.tmp_build_1"])
+        manifest = self.collect(name)
+        self.assertEqual(manifest["completeness"]["status"], "complete",
+                         manifest["completeness"])
+        self.assertEqual(manifest["completeness"]["file_count"], 1,
+                         manifest["completeness"])
+        dest = DLV.delivery_dir(name) / "files"
+        copied = [p.relative_to(dest).as_posix()
+                  for p in dest.rglob("*") if p.is_file()]
+        self.assertEqual(copied, ["units/root/out.txt"])
+
+    def test_manifest_with_explicit_missing_list_softens_stale_declared(self) -> None:
+        name = "stale-declared"
+        agg = self.quad(name)
+        body = b"present\n"
+        (agg / "a.txt").write_bytes(body)
+        write_manifest(self.store, name, [{
+            "path": "a.txt", "bytes": len(body),
+            "sha256": hashlib.sha256(body).hexdigest()}],
+            declared=["a.txt", "scripts/render/old_font.ttc"],
+            missing=[])
+        manifest = self.collect(name)
+        comp = manifest["completeness"]
+        self.assertEqual(comp["status"], "complete", comp)
+        self.assertEqual(comp["counts"].get("stale_declared"), 1, comp)
+        self.assertEqual(manifest["skipped"][0]["kind"], "stale_declared")
+
+    def test_changed_files_not_treated_as_declared_missing(self) -> None:
+        from agent_stack.flow import quad_aggregation_flow as QAF
+        from agent_stack.flow import quad_runner as QR
+
+        name = "changed-not-declared"
+        agg = self.quad(name)
+        ws = self.store.dir(name) / "workspace"
+        (ws / "present.txt").write_text("present\n", encoding="utf-8")
+        node = self.store.dir(name) / "nodes" / "root"
+        (node / "phase3_aggregated").mkdir(parents=True, exist_ok=True)
+        tasks = [{"id": "t1", "write_set": ["present.txt"]}]
+        ctx = QR.QuadContext(topics=self.store, topic=name, root_id="root",
+                             llm=None, session=None, checker=None)
+        root = QuadStore(self.store, name).load("root")
+        with patch.object(QR, "_load_task_runs", return_value={"tasks": {
+                "t1": {"status": "completed",
+                       "changed_files": ["present.txt", "gone_soft.txt"]}}}):
+            QAF._collect_aggregation_manifest(ctx, root, tasks,
+                                              node / "phase3_aggregated", ws)
+        data = json.loads((node / "phase3_aggregated" / "manifest.json")
+                          .read_text(encoding="utf-8"))
+        self.assertEqual(data["declared"], ["present.txt"])
+        self.assertEqual(data["missing"], [])
+        paths = [x["path"] for x in data["files"]]
+        self.assertIn("present.txt", paths)
+
+    def test_readme_is_summarized_for_large_file_lists(self) -> None:
+        files = []
+        for i in range(150):
+            files.append({
+                "path": f"files/units/u{i:02d}/scripts/deep/file_{i}.txt",
+                "source": f"scripts/deep/file_{i}.txt",
+                "bytes": 100 + i, "workstream": "unit:u"})
+        files.append({"path": "files/units/u00/mte-intro-60s.mp4",
+                      "source": "mte-intro-60s.mp4",
+                      "bytes": 7_000_000, "workstream": "unit:u"})
+        manifest = {
+            "topic": "demo", "goal": "g", "closed_reason": "done",
+            "closed_at": "now", "audit": {"verdict": "pass"},
+            "files": files, "missing": [], "skipped": [],
+            "completeness": {"status": "complete", "file_count": len(files)},
+            "dir": "/tmp/demo", "collected_at": "now",
+        }
+        readme = DLV._render_readme(manifest)
+        self.assertLess(len(readme), 20000)
+        self.assertIn("产物总览", readme)
+        self.assertIn("主要产物", readme)
+        self.assertIn("mte-intro-60s.mp4", readme)
+        self.assertIn("manifest.json", readme)
+        self.assertNotIn("file_000.txt", readme)
+
 
 def main() -> int:
     rc = legacy_main()

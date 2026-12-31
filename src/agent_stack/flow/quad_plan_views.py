@@ -4,11 +4,9 @@
 """
 from __future__ import annotations
 
-import json
 from pathlib import Path
 
 from agent_stack.flow.quad_context import QuadContext
-from agent_stack.flow.quad_verify_view import _cap
 from agent_stack.contracts.unit import QuadUnit
 from agent_stack.flow import evidence_ledger as EL
 from agent_stack.flow import planner_evidence as PE
@@ -77,20 +75,26 @@ def _planner_brief_block(ctx: QuadContext, u: QuadUnit, limit: int = 1400) -> st
 
 def _macro_material(decision: dict, brief_block: str, report_text: str,
                     evidence_text: str) -> str:
-    """C4 检查材料：总长压在 gate_prompt 的 12K 截断线以内且结构完整。
+    """C4 检查材料：合法 JSON + 章节感知摘要，压在 gate_prompt 预算内。
 
-    decision / 任务书 / 报告各留预算；证据用紧凑 JSON 而非原始 20K 文本，
-    避免 ``material[:12000]`` 截在 JSON 中间。细节走 evidence= 参数（不截断）。
+    旧实现 ``json.dumps(decision)[:4200]`` / ``report_text[:1800]`` 会把
+    拆分约束与报告尾部的「限制」节腰斩，checker 只能凭猜测判。现在
+    decision 走结构化优先收缩（children/aspects 先于记账字段），报告按
+    关键章节优先保留，证据视图顶层交付物优先。
     """
     from agent_stack.flow import prompt_pack as PP
+    from agent_stack.flow.quad_checker_material import _compact_macro_decision
     return (
-        _cap(json.dumps(decision, ensure_ascii=False, sort_keys=True), 4200)
+        _compact_macro_decision(decision, 5200)
         + "\n\n## 任务书（交付合同，C4 必须核对决策是否对齐）\n"
         + (brief_block or "（无）")
-        + "\n\n## Delivery Report\n" + _cap(report_text, 1800)
+        + "\n\n## Delivery Report\n"
+        + PP.compact_document(
+            report_text, 2200,
+            priority_headings=("结论", "限制", "未完成", "风险", "交付物"))
         + "\n\n## Evidence\n"
-        + PP.compact_evidence_text(evidence_text, limit=3400, phase2_limit=800,
-                                   task_verify_limit=300, task_output_limit=300))
+        + PP.compact_evidence_text(evidence_text, limit=3800, phase2_limit=700,
+                                   task_verify_limit=420, task_output_limit=260))
 
 
 

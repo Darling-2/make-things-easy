@@ -49,9 +49,12 @@ README = "README.md"
 FILES_DIR = "files"
 #: 单文件副本上限（防呆：账本/日志误入 write_set 时别把 1GB 拷进来）
 MAX_FILE_BYTES = 10 * 1024 * 1024
-#: 这些名字不是交付物：执行者的流水、git 元数据、python 字节码
-SKIP_DIRS = {".git", "__pycache__", ".pytest_cache", ".mypy_cache"}
-SKIP_FILES = {".gitkeep", "progress.jsonl"}
+#: 这些名字不是交付物：执行者的流水、git 元数据、python 字节码、
+#: 可复现依赖目录（vendored 依赖/虚拟环境留在工作区不带进交付包）与缓存。
+SKIP_DIRS = {".git", "__pycache__", ".pytest_cache", ".mypy_cache",
+             ".ruff_cache", ".cache", "node_modules", "vendor",
+             ".venv", "venv", "site-packages"}
+SKIP_FILES = {".gitkeep", "progress.jsonl", ".DS_Store", "Thumbs.db"}
 
 _TEXT_SUFFIX = {
     ".md", ".txt", ".json", ".jsonl", ".yaml", ".yml", ".py", ".sh", ".toml",
@@ -116,11 +119,14 @@ def _norm_rel(rel: str) -> str:
 
 
 def _skipped(rel: str) -> bool:
-    parts = rel.split("/")
-    if any(p in SKIP_DIRS for p in parts[:-1]):
+    parts = [p for p in str(rel or "").split("/") if p]
+    if not parts:
+        return True
+    # 任一路径分量命中依赖/缓存/临时目录（含目录声明本身如 .../vendor）都跳过。
+    if any(p in SKIP_DIRS or p.startswith(".tmp") for p in parts):
         return True
     name = parts[-1]
-    return name in SKIP_FILES or name.endswith(".pyc")
+    return name in SKIP_FILES or name.endswith(".pyc") or name.endswith(".tmp")
 
 
 def _iter_walk_entry(ws_dir: Path, base: str, name: str, UA):
@@ -360,6 +366,7 @@ class _DeliveryCollector:
         self.old = load_manifest(topic)
         self.files: list[dict] = []
         self.missing: list[dict] = []
+        self.skipped: list[dict] = []
         self.seen: dict[str, str] = {}
         self.quad_units: list[dict] = []
         self.report_entry: dict | None = None
@@ -387,6 +394,12 @@ class _DeliveryCollector:
         row["kind"] = kind
         self.missing.append(row)
 
+    def note_skipped(self, row: dict, kind: str) -> None:
+        """按交付策略跳过的文件（oversize/历史声明残留）：披露但不判缺件。"""
+        row = dict(row)
+        row["kind"] = kind
+        self.skipped.append(row)
+
     def add_source(self, src_rel: str, workstream: str,
                    root: Path | None = None) -> None:
         hit = False
@@ -402,7 +415,7 @@ class _DeliveryCollector:
                 from agent_stack.flow import unit_aggregation as UA
                 data = UA._read(base, rel)
                 if len(data) > MAX_FILE_BYTES:
-                    self.note_missing(
+                    self.note_skipped(
                         {"path": rel,
                          "why": f"超过 {MAX_FILE_BYTES // 1048576}MB 上限，未复制"},
                         "too_large")
@@ -549,7 +562,7 @@ class _DeliveryCollector:
                 "unverified")
             return
         if len(data) > MAX_FILE_BYTES:
-            self.note_missing(
+            self.note_skipped(
                 {"path": out_rel,
                  "why": f"超过 {MAX_FILE_BYTES // 1048576}MB 上限，未复制"},
                 "too_large")
@@ -592,6 +605,7 @@ class _DeliveryCollector:
                 {"path": f"units/{unit.unit_id}/manifest.json",
                  "why": "聚合清单 declared 不是列表"}, "manifest_error")
             declared = []
+        has_missing_list = isinstance(man.get("missing"), list)
         for value in declared:
             rel = _norm_rel(str(value or ""))
             if not rel:
@@ -603,11 +617,21 @@ class _DeliveryCollector:
                 continue
             covered = any(x == rel or x.startswith(rel + "/")
                           for x in generated | reported_missing)
-            if not covered:
-                self.note_missing(
+            if covered:
+                continue
+            if has_missing_list:
+                # 聚合器已显式给出 missing 列表（[] 表示汇总时确认无缺件）；
+                # declared 里未被覆盖的条目来自历史/真实改动记录（曾经存在、
+                # 后来被清理的临时文件/符号链接），不是缺交付，记入 skipped。
+                self.note_skipped(
                     {"path": f"units/{unit.unit_id}/{rel}",
-                     "why": "C1 已声明，但聚合清单和工作区均无产物"},
-                    "missing")
+                     "why": "历史声明残留（聚合清单已确认无缺件；曾存在后清理）"},
+                    "stale_declared")
+                continue
+            self.note_missing(
+                {"path": f"units/{unit.unit_id}/{rel}",
+                 "why": "C1 已声明，但聚合清单和工作区均无产物"},
+                "missing")
 
     # ── 叶树成果回收 ─────────────────────────────────────────
     def collect_leaf_worktrees(self) -> None:
@@ -627,7 +651,7 @@ class _DeliveryCollector:
             from agent_stack.flow import unit_aggregation as UA
             data = UA._read(wt_src, _norm_rel(rel))
             if len(data) > MAX_FILE_BYTES:
-                self.note_missing(
+                self.note_skipped(
                     {"path": f"leaf_output/{w.id}/{rel}",
                      "why": f"超过 {MAX_FILE_BYTES // 1048576}MB 上限，未复制"},
                     "too_large")
@@ -791,7 +815,7 @@ class _DeliveryCollector:
 
     def _completeness(self) -> dict:
         counts: dict[str, int] = {}
-        for row in self.missing:
+        for row in [*self.missing, *self.skipped]:
             kind = str(row.get("kind") or "missing")
             counts[kind] = counts.get(kind, 0) + 1
         quad_topic = str(getattr(self.t, "engine_version", "")) == "quad_step_v1"
@@ -813,12 +837,17 @@ class _DeliveryCollector:
             "file_count": len(self.files),
             "issue_count": len(self.missing) + int(counts.get("empty", 0)),
             "missing_count": len(self.missing),
+            "skipped_count": len(self.skipped),
             "empty": bool(counts.get("empty")),
             "counts": counts,
             "examples": [{"path": str(x.get("path") or "")[:240],
                           "kind": str(x.get("kind") or "missing"),
                           "why": str(x.get("why") or "")[:300]}
                          for x in self.missing[:8]],
+            "skipped_examples": [{"path": str(x.get("path") or "")[:240],
+                                  "kind": str(x.get("kind") or "skipped"),
+                                  "why": str(x.get("why") or "")[:300]}
+                                 for x in self.skipped[:6]],
         }
 
     def _copy_brief(self, brief, brief_to_markdown):
@@ -869,6 +898,7 @@ class _DeliveryCollector:
             "workstreams": _workstream_entries(self.wss),
             "files": self.files,
             "missing": self.missing,
+            "skipped": self.skipped,
             "completeness": completeness,
             "quad_units": self.quad_units,
             "report": self.report_entry or None,
@@ -983,6 +1013,14 @@ def _audit_line(audit: dict | None) -> str:
 
 
 def _readme_base_lines(m: dict) -> list[str]:
+    comp = m.get("completeness") or {}
+    comp_bits = []
+    if comp.get("status"):
+        comp_bits.append(f"完整性 `{comp.get('status')}`")
+    if comp.get("missing_count"):
+        comp_bits.append(f"缺件 {comp.get('missing_count')}")
+    if comp.get("skipped_count"):
+        comp_bits.append(f"按策略跳过 {comp.get('skipped_count')}（见下）")
     return [
         f"# {m.get('topic', '')} · 交付包",
         "",
@@ -994,7 +1032,8 @@ def _readme_base_lines(m: dict) -> list[str]:
         f"- 关闭时间：{m.get('closed_at') or '未知'}",
         f"- 终审：{_audit_line(m.get('audit'))}",
         f"- 产物：{len(m.get('files') or [])} 个文件 · "
-        f"{_human_bytes(sum(int(f.get('bytes') or 0) for f in (m.get('files') or [])))}",
+        f"{_human_bytes(sum(int(f.get('bytes') or 0) for f in (m.get('files') or [])))}"
+        + (f" · {'；'.join(comp_bits)}" if comp_bits else ""),
         f"- 来源：{m.get('origin') or '未知'}"
         + (f"（{m.get('submitted_by')}）" if m.get("submitted_by") else ""),
     ]
@@ -1077,18 +1116,89 @@ def _readme_nav_lines(m: dict) -> list[str]:
     ]
 
 
-def _readme_file_table_lines(files: list) -> list[str]:
+def _readme_group_key(f: dict) -> str:
+    """交付包文件的分组键：units/<短 id> 或顶层目录（用于总览）。"""
+    path = str(f.get("path") or "")
+    parts = [p for p in path.split("/") if p]
+    if parts and parts[0] == FILES_DIR:
+        parts = parts[1:]
+    if len(parts) >= 2 and parts[0] == "units":
+        return f"{parts[0]}/{parts[1][:8]}"
+    if len(parts) >= 2:
+        return parts[0] + "/"
+    return parts[0] if parts else "（根目录）"
+
+
+def _readme_group_lines(files: list) -> list[str]:
+    from collections import Counter, defaultdict
     if not files:
         return []
-    lines = ["## 产物清单", "",
+    cnt: Counter = Counter()
+    size: defaultdict[str, int] = defaultdict(int)
+    for f in files:
+        key = _readme_group_key(f)
+        cnt[key] += 1
+        size[key] += int(f.get("bytes") or 0)
+    lines = ["## 产物总览", "", "| 分组 | 文件数 | 大小 |", "|---|---:|---:|"]
+    items = sorted(cnt.items(), key=lambda kv: (-kv[1], kv[0]))
+    for key, n in items[:24]:
+        lines.append(f"| `{_cell(key, 60)}` | {n} | {_human_bytes(size[key])} |")
+    if len(items) > 24:
+        lines.append(f"| …另有 {len(items) - 24} 个分组 | | |")
+    lines.append("")
+    return lines
+
+
+def _readme_primary_depth(f: dict) -> int:
+    """主产物排序：包内相对路径越浅越靠前（顶层成片/报告优先）。"""
+    path = str(f.get("path") or "")
+    parts = [p for p in path.split("/") if p]
+    if parts and parts[0] == FILES_DIR:
+        parts = parts[1:]
+    if len(parts) >= 3 and parts[0] == "units":
+        parts = parts[3:]
+    return len(parts)
+
+
+def _readme_file_table_lines(files: list, limit: int = 40) -> list[str]:
+    if not files:
+        return []
+    ordered = sorted(files, key=lambda f: (
+        _readme_primary_depth(f), -int(f.get("bytes") or 0),
+        str(f.get("path") or "")))
+    shown = ordered[:limit]
+    lines = ["## 主要产物（按路径层级/大小取前 %d 个；完整 %d 个见 manifest.json）"
+             % (min(limit, len(files)), len(files)), "",
              "| 文件 | 大小 | 来源 | 工作流 |",
              "|---|---|---|---|"]
-    for f in files:
+    for f in shown:
         lines.append(
-            f"| `{_cell(f.get('source') or f.get('path'), 80)}` "
+            f"| `{_cell(f.get('source') or f.get('path'), 100)}` "
             f"| {_human_bytes(int(f.get('bytes') or 0))} "
-            f"| `{_cell(f.get('path'), 80)}` "
+            f"| `{_cell(f.get('path'), 100)}` "
             f"| {_cell(f.get('workstream') or '—', 24)} |")
+    if len(files) > len(shown):
+        lines.append(f"| …另有 {len(files) - len(shown)} 个文件 | | | |")
+    lines.append("")
+    return lines
+
+
+def _readme_skipped_lines(skipped: list) -> list[str]:
+    if not skipped:
+        return []
+    from collections import Counter
+    kinds = Counter(str(x.get("kind") or "skipped") for x in skipped
+                    if isinstance(x, dict))
+    summary = "、".join(f"{k}×{v}" for k, v in sorted(kinds.items()))
+    lines = ["## 按策略未收集（不计入缺件）", "",
+             f"- 共 {len(skipped)} 项：{summary}（超大文件/依赖缓存/历史声明残留；"
+             "完整清单见 manifest.json 的 skipped 节）"]
+    for x in skipped[:5]:
+        if isinstance(x, dict):
+            lines.append(f"- `{_cell(x.get('path'), 100)}` — "
+                         f"{_cell(x.get('why'), 120)}")
+    if len(skipped) > 5:
+        lines.append(f"- …另有 {len(skipped) - 5} 项")
     lines.append("")
     return lines
 
@@ -1131,7 +1241,9 @@ def _readme_verify_lines(m: dict) -> list[str]:
 def _render_readme(m: dict) -> str:
     lines = _readme_overview_lines(m)
     lines += _readme_nav_lines(m)
+    lines += _readme_group_lines(m.get("files") or [])
     lines += _readme_file_table_lines(m.get("files") or [])
+    lines += _readme_skipped_lines(m.get("skipped") or [])
     lines += _readme_missing_lines(m.get("missing") or [])
     lines += _readme_verify_lines(m)
     return "\n".join(lines)

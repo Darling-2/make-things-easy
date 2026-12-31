@@ -119,7 +119,7 @@ def _aggregating(ctx: QuadContext, u: QuadUnit) -> tuple[str, str]:
         return staged
     feedback = _QR._feedback_path(ctx, u, QuadPhase.AGGREGATING.value)
     human = _human_text(ctx, "assembly")
-    brief_block = _brief_text(ctx, limit=1200)
+    brief_block = _brief_text(ctx, limit=2200)
     feedback_text = (feedback.read_text(encoding="utf-8", errors="replace")
                      if feedback.exists() else "")
     fact_boundary = _QR._assembler_fact_boundary(tasks, run_rows)
@@ -797,7 +797,7 @@ def _maybe_second_candidate(ctx: QuadContext, u: QuadUnit,
     children = decision.get("children") or []
     shape = str((decision.get("economics") or {}).get("shape") or "")
     lens = _second_lens(shape)
-    brief_block = _brief_text(ctx, limit=1400)
+    brief_block = _brief_text(ctx, limit=2000)
     prompt = _QR._second_candidate_prompt(ctx, u, children, shape, lens, brief_block)
     estimate, cap = _QR._second_candidate_cost_cap(ctx, u, prompt)
     record = {"first_hash": first_hash, "epoch": int(u.epoch),

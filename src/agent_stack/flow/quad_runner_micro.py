@@ -6,7 +6,6 @@
 """
 from __future__ import annotations
 
-import json
 import re
 from pathlib import Path
 
@@ -329,7 +328,7 @@ def _maybe_generate_holdout(ctx: QuadContext, u: QuadUnit) -> dict:
     early, _brief = _holdout_precheck(ctx, u)
     if early is not None:
         return early
-    brief_text = _brief_text(ctx, limit=1800) or "（无）"
+    brief_text = _brief_text(ctx, limit=2600) or "（无）"
     prompt = _build_holdout_prompt(ctx, u, brief_text)
     excluded = _producer_families([ctx.planner_model])
     result, degraded = _generate_holdout_raw(ctx, u, prompt, excluded)
@@ -413,6 +412,13 @@ _MICRO_PLAN_SPEC = (
     "探索完成后系统会基于证据 confirm 或 revise。目标清晰紧凑、一个 agent 能连贯完成时用 direct"
     "（需有可失败的 verify_commands；rubric-only 会被系统升为 standard）；"
     "目标模糊、跨模块、需要先探索或验证成本高时用 standard/full，不要让默认字段替你做决定。\n"
+    "- 递归按需而不是按层级：如果一个目标包含多个可独立交付、可分别验收的成果面"
+    "（如调研/设计/实现/验证/分发各有独立产物），不要为了省事把全部压进单个 task；"
+    "给出可独立验收的多个 task 并选 standard/full，让系统按证据继续细分或并行。"
+    "direct 只留给真正单一内聚成果；单 task 本身不是优点。\n"
+    "- 若任务书含用户给定事实/用户期望/质量 rubric：计划与验收必须逐条对齐，并按产物类型"
+    "安排可复核的质量自检（不能只安排格式/存在性检查）；成品内容服务用户目标与受众，"
+    "不要把内部边界/免责当主体。\n"
     "- task 按可独立验收的成果切分（explorer 查证，executor 交付），写清 title（给人看的短名，"
     "如「实现 alpha 模块」「修复登录校验」，会显示在会话卡片/任务书标题）、goal、deliverable、"
     "软建议 write_set 和验收；explorer 给一个调查文档路径（如 INVESTIGATION.md）作为 write_set，"
@@ -510,7 +516,7 @@ def _micro_generate_plan(ctx: QuadContext, u: QuadUnit, plan_path: Path,
         knowledge = ""
     _ensure_running(ctx, u)
     _write_text(knowledge_path, knowledge)
-    brief_block = _planner_brief_block(ctx, u, limit=1400)
+    brief_block = _planner_brief_block(ctx, u, limit=2600)
     prompt = (_QR._micro_prompt_head(ctx, u, brief_block) + _QR._MICRO_PLAN_SPEC)
     prompt = _QR._micro_append_context(ctx, u, prompt, knowledge, feedback_text)
     _QR._micro_ask_planner(ctx, u, prompt, plan_path)
@@ -542,14 +548,23 @@ def _micro_deterministic_problems(ctx: QuadContext, u: QuadUnit,
 
 def _micro_check_material(ctx: QuadContext, u: QuadUnit, tasks: list[dict],
                           plan: dict, knowledge: str) -> str:
-    brief_block = _brief_text(ctx, limit=1400)
+    """C1 审查材料：合同去掉重复 Task Specs，Plan 用全 task 可见的紧凑视图。
+
+    旧材料在合同与 Plan 里各放一份 tasks，且 Plan 用 ``[:7000]`` 腰斩，
+    t4–t6 的交付物与 verify_commands 整段消失。现在合同只留 Unit/契约
+    段落，完整 plan 走 ``compact_plan_json``（所有 task 必保、次要字段
+    有界截断、合法 JSON），既不重复也不丢验收。
+    """
+    from agent_stack.flow import prompt_pack as PP
+    brief_block = _brief_text(ctx, limit=2600)
     brief_label = ("上级任务书（Topic 级合同；C1 按当前 Unit 目标核对本单元计划，"
                    "子单元不要求独自覆盖根级全部交付）")
-    return (_checker_contract_text(ctx, u, tasks, surface="plan")
+    return (_checker_contract_text(ctx, u, tasks, surface="plan",
+                                   include_tasks=False)
             + f"\n\n## {brief_label}\n" + (brief_block or "（无）")
             + "\n\n## Plan\n```json\n"
-            + _cap(json.dumps(plan, ensure_ascii=False, sort_keys=True), 7000)
-            + "\n```\n\n## Knowledge Sources\n" + _cap(knowledge, 1200))
+            + PP.compact_plan_json(plan, 9800)
+            + "\n```\n\n## Knowledge Sources\n" + _cap(knowledge, 800))
 
 
 

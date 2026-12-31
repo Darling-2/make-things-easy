@@ -115,8 +115,27 @@ _CONSTRAINT_RE = re.compile(
 )
 _CLAUSE_SPLIT = re.compile(r"[。；;！!？?\n]+")
 _TITLE_CAP = 48
-_MAX_CONSTRAINTS = 8
+_MAX_CONSTRAINTS = 10
 _MAX_CLAUSE = 180
+#: 用户目标里的结构化分区（【项目事实】【硬性交付物】【过程与质量要求】…）
+#: 与编号条目：确定性抽取成 brief 的显式交付物/事实/期望，避免长 objective
+#: 在提示词里被截断后丢掉真正约束，也避免通用模板交付物盖过用户原话。
+_SECTION_RE = re.compile(r"【([^】\n]{2,40})】")
+_ITEM_RE = re.compile(r"^\s*(?:\d+\s*[.、)）]|[-*•])\s+(.+)$")
+_DELIVERABLE_BLOCK_RE = re.compile(r"交付物|交付清单|产出物|交付内容|deliverable", re.I)
+_FACT_BLOCK_RE = re.compile(r"事实|背景|现状|context|fact", re.I)
+_REQ_BLOCK_RE = re.compile(r"要求|约束|质量|标准|风格|受众|注意|过程|原则|规范|边界|限制")
+_EXPERIENCE_RE = re.compile(
+    r"吸引|好用|好看|好听|优秀|效果|质量|易懂|看懂|清晰|流畅|质感|美感|观感|"
+    r"传播|受众|观众|读者|体验|风格|文案|介绍|讲解|演示|视频|海报|封面|宣传|"
+    r"发布|排版|视觉|语气|口吻|AI\s*味|ai\s*味")
+_EXPECTATION_RE = re.compile(
+    r"目的|为了|让人|快速|易懂|看懂|吸引|希望|优先|最好|优秀|高质量|风格|"
+    r"语气|口吻|不要|避免|拒绝|受众|观众|读者|体验|效果|只要|中文版|最后交给|"
+    r"必须以|必须让人")
+_MAX_EXPECTATIONS = 12
+_MAX_FACTS = 16
+_MAX_DELIVERABLE_TEXT = 1200
 
 _TYPE_DELIVERABLES: dict[str, list[dict]] = {
     "code_change": [
@@ -141,8 +160,10 @@ _TYPE_DELIVERABLES: dict[str, list[dict]] = {
          "description": "端到端运行或测试的真实结果",
          "acceptance": "至少一条运行级验收命令返回成功并记录在 evidence.json"},
         {"id": "d4", "name": "限制与风险", "required": True,
-         "description": "已知边界、未完成项与使用风险",
-         "acceptance": "汇总报告的「限制」节明确写出"},
+         "description": "交付说明/汇总报告中的已知边界、未完成项与使用风险"
+                        "（内部披露，不是主交付物正文的免责声明）",
+         "acceptance": "汇总报告/交付说明的「限制」节明确写出；"
+                       "除非用户要求，不把自我审查式免责写进面向受众的主交付物"},
     ],
     "research": [
         {"id": "d1", "name": "调研报告", "required": True,
@@ -233,8 +254,19 @@ _COMMON_RUBRIC: list[dict] = [
     {"dimension": "usability", "label": "可用性",
      "bar": "用户可按说明直接使用、复现或接手"},
     {"dimension": "honesty", "label": "诚实性",
-     "bar": "未验证项、限制与风险明确写出，不夸大"},
+     "bar": "未验证项、限制与风险在交付报告/说明中明确写出，不夸大；"
+            "主交付物正文按受众与目标组织，不把内部风险披露/自我免责塞进成品"},
 ]
+
+#: 当目标含受众/质量/观感/风格要求时追加的体验 rubric（通用，不绑定产物类型）：
+#: 把「效果好」变成方案与自检里可复核的要求，而不是只看格式存在。
+_EXPERIENCE_RUBRIC: dict = {
+    "dimension": "experience", "label": "体验与受众效果",
+    "bar": "目标含受众/质量/观感/风格要求时：方案写明目标受众、核心信息或功能目标与"
+           "对标标准，交付前给出按产物类型的可复核质量自检（如音视频的响度/削波/"
+           "静音/节奏与抽样观看听审、界面与文档的可读/一致/可用性等）；"
+           "不能只靠格式或文件存在证明效果好，也不得让内部术语/自我免责淹没用户目标",
+}
 
 _TYPE_RUBRIC: dict[str, list[dict]] = {
     "code_change": [
@@ -301,7 +333,9 @@ _DOD = (
     "任务书列出的必需交付物全部产出，并可在交付包或工作区定位",
     "验收命令已真实执行且结果为通过（evidence.json 可核对）",
     "汇总报告包含 结论/交付物/验证/限制 四节，且内容与证据一致",
-    "限制与未验证项已明确写出，无隐瞒",
+    "限制与未验证项在交付报告/说明中明确写出，无隐瞒"
+    "（内部报告 ≠ 面向受众的主交付物正文）",
+    "用户明确提出的质量/受众/风格要求有可复核证据（如适用）",
     "最终交付经独立终审（F1）通过",
 )
 
@@ -321,6 +355,8 @@ class TaskBrief(Contract):
     clarifications: list = field(default_factory=list)
     quality_rubric: list = field(default_factory=list)
     definition_of_done: list = field(default_factory=list)
+    facts: list = field(default_factory=list)
+    user_expectations: list = field(default_factory=list)
     source: str = "deterministic"
     created_at: str = ""
 
@@ -356,7 +392,7 @@ def extract_constraints(goal: str) -> list[str]:
     out: list[str] = []
     for sentence in _CLAUSE_SPLIT.split(str(goal or "")):
         sentence = _clean(sentence)
-        if not sentence:
+        if not sentence or sentence.startswith("【"):
             continue
         match = _CONSTRAINT_RE.search(sentence)
         if not match:
@@ -368,11 +404,164 @@ def extract_constraints(goal: str) -> list[str]:
         text = sentence[cut + 1:].strip() if cut >= 0 else sentence
         if not text or len(text) > _MAX_CLAUSE:
             continue
+        # 结构化分区里的括号说明被句子切分后会留下孤立半句（如「…原因）」），
+        # 不是独立约束，跳过避免污染约束清单。
+        if text.count("（") != text.count("）") or text.count("(") != text.count(")"):
+            continue
         if text not in out:
             out.append(text)
         if len(out) >= _MAX_CONSTRAINTS:
             break
     return out
+
+
+def _goal_blocks(goal: str) -> list[tuple[str, str]]:
+    """抽取【标题】分区及正文（到下一个【】/空行段落/文末）；确定性、不改写。"""
+    lines = str(goal or "").splitlines()
+    out: list[tuple[str, str]] = []
+    title: str | None = None
+    body: list[str] = []
+
+    def flush() -> None:
+        if title is not None:
+            text = "\n".join(body).strip().strip("：:").strip()
+            out.append((title, text))
+
+    for i, raw in enumerate(lines):
+        stripped = raw.strip()
+        m = _SECTION_RE.search(stripped) if stripped.startswith("【") else None
+        if m and m.start() == 0:
+            flush()
+            title, body = m.group(1).strip(), []
+            rest = stripped[m.end():].strip()
+            if rest:
+                body.append(rest)
+            continue
+        if title is not None and not stripped:
+            nxt = next((x.strip() for x in lines[i + 1:] if x.strip()), "")
+            if nxt and not _ITEM_RE.match(nxt) and not nxt.startswith("【"):
+                flush()
+                title, body = None, []
+                continue
+        if title is not None:
+            body.append(raw)
+    flush()
+    return out
+
+
+def _block_items(body: str) -> list[str]:
+    """分区正文 → 条目：支持 1./-/* 列表与多行续写；无列表标记时按行切。"""
+    items: list[str] = []
+    cur: list[str] = []
+    for raw in str(body or "").splitlines():
+        line = raw.strip()
+        if not line:
+            if cur:
+                items.append(" ".join(cur))
+                cur = []
+            continue
+        m = _ITEM_RE.match(raw)
+        if m:
+            if cur:
+                items.append(" ".join(cur))
+            cur = [m.group(1).strip()]
+        else:
+            cur.append(line)
+    if cur:
+        items.append(" ".join(cur))
+    if not items:
+        items = [ln.strip() for ln in str(body or "").splitlines() if ln.strip()]
+    return [x for x in (_clean(i) for i in items) if x]
+
+
+def _deliverable_name(text: str, idx: int) -> str:
+    """交付物条目第一句作短名（「主成片：…」→「主成片」），限 40 字。"""
+    head = re.split(r"[：:。；;\n，,]|[（(]", text, maxsplit=1)[0].strip()
+    name = head if len(head) >= 2 else text
+    if len(name) > 40:
+        name = name[:39].rstrip() + "…"
+    return name or f"交付物 {idx}"
+
+
+def _explicit_deliverables(blocks: list[tuple[str, str]]) -> list[dict]:
+    """从【交付物…】分区抽取用户显式交付物；未声明则返回空（走类型模板兜底）。"""
+    rows: list[dict] = []
+    for title, body in blocks:
+        if not _DELIVERABLE_BLOCK_RE.search(title):
+            continue
+        for idx, item in enumerate(_block_items(body), len(rows) + 1):
+            text = item[:_MAX_DELIVERABLE_TEXT]
+            rows.append({
+                "id": f"d{len(rows) + 1}",
+                "name": _deliverable_name(text, idx),
+                "required": True,
+                "description": text,
+                "acceptance": "满足本项描述的全部明确要求，并提供可复核证据",
+                "source": "user_goal",
+            })
+            if len(rows) >= 12:
+                return rows
+    return rows
+
+
+def _outer_text(goal: str) -> str:
+    """去掉【…】分区后的普通正文（目标/受众/质量期望句通常在这里）。"""
+    lines = str(goal or "").splitlines()
+    out: list[str] = []
+    title: str | None = None
+    for i, raw in enumerate(lines):
+        stripped = raw.strip()
+        m = _SECTION_RE.search(stripped) if stripped.startswith("【") else None
+        if m and m.start() == 0:
+            title = m.group(1).strip()
+            continue
+        if title is not None and not stripped:
+            nxt = next((x.strip() for x in lines[i + 1:] if x.strip()), "")
+            if nxt and not _ITEM_RE.match(nxt) and not nxt.startswith("【"):
+                title = None
+                continue
+        if title is None and stripped:
+            out.append(stripped)
+    return _clean("\n".join(out))
+
+
+def extract_goal_blocks(goal: str) -> tuple[list[dict], list[str], list[str]]:
+    """把结构化目标拆成 (显式交付物, 事实约束, 用户期望/质量风格要求)。
+
+    只做确定性抽取与去重，不改写用户原话；没有【】分区时取「空/空/空」，
+    由调用方保留模板兜底与 objective 原文。
+    """
+    blocks = _goal_blocks(goal)
+    deliverables = _explicit_deliverables(blocks)
+    facts: list[str] = []
+    expectations: list[str] = []
+    seen_e: set[str] = set()
+    for title, body in blocks:
+        if _DELIVERABLE_BLOCK_RE.search(title):
+            continue
+        items = _block_items(body)
+        if _FACT_BLOCK_RE.search(title):
+            target, cap = facts, _MAX_FACTS
+        elif _REQ_BLOCK_RE.search(title):
+            target, cap = expectations, _MAX_EXPECTATIONS
+        else:
+            target, cap = facts, _MAX_FACTS
+        for item in items:
+            text = item[:500]
+            if text and text not in target and len(target) < cap:
+                target.append(text)
+    outer = _outer_text(goal)
+    for sentence in _CLAUSE_SPLIT.split(outer):
+        s = _clean(sentence)
+        if not s or len(s) > 300 or not _EXPECTATION_RE.search(s):
+            continue
+        if s in seen_e or s in expectations:
+            continue
+        seen_e.add(s)
+        expectations.append(s)
+        if len(expectations) >= _MAX_EXPECTATIONS:
+            break
+    return deliverables, facts, expectations
 
 
 _DELIVERY_META_KEYS = {"intake_cutover", "source_epic", "milestone",
@@ -446,11 +635,16 @@ def build_brief(goal: str, *, delivery=None, task_type: str = "",
     constraints = extract_constraints(raw)
     if not constraints:
         constraints = list(_DEFAULT_CONSTRAINTS)
-    deliverables = [dict(x) for x in _TYPE_DELIVERABLES.get(
+    explicit, facts, expectations = extract_goal_blocks(raw)
+    # 用户显式列出交付物时以用户原话为准；类型模板只在未声明时兜底，
+    # 避免「做视频」被塞进「可运行产物/使用说明」这类无关模板合同。
+    deliverables = explicit or [dict(x) for x in _TYPE_DELIVERABLES.get(
         kind, _TYPE_DELIVERABLES["general"])]
     deliverables = _merge_delivery(deliverables, delivery)
     rubric = [dict(x) for x in _COMMON_RUBRIC] + [
         dict(x) for x in _TYPE_RUBRIC.get(kind, [])]
+    if _EXPERIENCE_RE.search(raw):
+        rubric.append(dict(_EXPERIENCE_RUBRIC))
     clarifications = [dict(x) for x in _DEFAULT_CLARIFICATIONS]
     if isinstance(delivery, dict) and delivery.get("open_ended"):
         clarifications.append({
@@ -474,6 +668,8 @@ def build_brief(goal: str, *, delivery=None, task_type: str = "",
         "clarifications": clarifications,
         "quality_rubric": rubric,
         "definition_of_done": list(_DOD),
+        "facts": facts,
+        "user_expectations": expectations,
         "source": "deterministic+delivery" if (
             isinstance(delivery, dict) and delivery) else "deterministic",
         "created_at": created,
@@ -544,6 +740,9 @@ def validate_brief(brief) -> list[str]:
         bad.append("definition_of_done.empty")
     bad.extend(_list_field_problems(
         brief, ("constraints", "non_goals", "assumptions", "clarifications")))
+    for key in ("facts", "user_expectations"):
+        if key in brief and not isinstance(brief.get(key), list):
+            bad.append(f"{key}.not_list")
     return bad
 
 
@@ -568,6 +767,8 @@ def brief_summary(brief) -> dict:
         ][:12],
         "assumption_count": len(brief.get("assumptions") or []),
         "clarification_count": len(brief.get("clarifications") or []),
+        "facts_count": len(brief.get("facts") or []),
+        "expectation_count": len(brief.get("user_expectations") or []),
     }
 
 
@@ -650,6 +851,14 @@ def brief_to_markdown(brief) -> str:
     lines += _md_deliverable_rows(b)
     lines += _md_bullet_section("约束", b.get("constraints"),
                                 "- （无显式约束）")
+    if b.get("facts"):
+        lines += _md_bullet_section(
+            "用户给定事实（内容必须准确，不得遗漏或编造）", b.get("facts"),
+            "- （无）")
+    if b.get("user_expectations"):
+        lines += _md_bullet_section(
+            "用户期望与风格/质量要求（逐条落实）", b.get("user_expectations"),
+            "- （无）")
     lines += _md_bullet_section("非目标", b.get("non_goals"), "- （无）")
     lines += _md_bullet_section(
         "默认假设（无法实时确认时按此推进）", b.get("assumptions"),
@@ -669,18 +878,29 @@ def _prompt_deliverables_section(brief: dict):
             if isinstance(d, dict)]
     if not dels:
         return None
-    return ("交付物（逐条对齐）", "\n".join(
-        f"- [{_clean(d.get('id'))}] {_clean(d.get('name'))}："
-        f"{_clean(d.get('description'))}；验收：{_clean(d.get('acceptance'))}"
-        for d in dels[:10]), 40)
+    rows = []
+    for d in dels[:10]:
+        name = _clean(d.get("name"))
+        desc = _clean(d.get("description"))
+        acc = _clean(d.get("acceptance"))
+        prefix = name + "："
+        if name and desc.startswith(prefix):
+            desc = desc[len(prefix):].strip()
+        desc = desc.rstrip("。；; ")
+        if len(desc) > 220:
+            desc = desc[:219].rstrip() + "…"
+        tail = "" if not acc or acc == desc else f"；验收：{acc}"
+        rows.append(f"- [{_clean(d.get('id'))}] {name}：{desc}{tail}")
+    return ("交付物（逐条对齐）", "\n".join(rows), 62)
 
 
-def _prompt_list_section(brief: dict, key: str, label: str, weight: int):
+def _prompt_list_section(brief: dict, key: str, label: str, weight: int,
+                         limit: int = 10):
     """约束/非目标/假设/DoD 这类字符串列表节；过滤空白后为空则 None。"""
     rows = [str(x) for x in (brief.get(key) or []) if str(x).strip()]
     if not rows:
         return None
-    return (label, "；".join(_clean(x) for x in rows[:8]), weight)
+    return (label, "；".join(_clean(x) for x in rows[:limit]), weight)
 
 
 def _prompt_rubric_section(brief: dict):
@@ -709,22 +929,39 @@ def _prompt_clarifications_section(brief: dict):
 
 def _fit_prompt_sections(sections: list[tuple[str, str, int]],
                          room: int) -> list[str]:
-    """按权重分配预算并逐节截断；预算不足的小节进入省略清单。"""
-    total_weight = sum(w for _, _, w in sections) or 1
+    """按优先级分配预算：高权章节先保完整，低优先级截断/省略并留痕。"""
+    priced = [(i, label, f"{label}：{body}", weight)
+              for i, (label, body, weight) in enumerate(sections)]
+    if not priced:
+        return []
+    total = sum(len(text) for _, _, text, _ in priced) + len(priced) - 1
+    if total <= room:
+        return [text for _, _, text, _ in priced]
+    # 每节先留最小可见预算（保留行首关键信息），剩余按权重贪心补满。
+    alloc = {i: min(len(text), 56) for i, _, text, _ in priced}
+    remaining = max(0, room - sum(alloc.values()) - len(priced) + 1)
+    order = sorted(priced, key=lambda p: (-p[3], p[0]))
+    for i, _, text, _ in order:
+        if remaining <= 0:
+            break
+        add = min(len(text) - alloc[i], remaining)
+        alloc[i] += add
+        remaining -= add
     parts: list[str] = []
-    omitted: list[str] = []
-    for label, body, weight in sections:
-        budget = max(120, room * weight // total_weight)
-        text = f"{label}：{body}"
-        if len(text) > budget:
-            if budget < 160:
-                omitted.append(label)
-                continue
-            text = text[:budget - 24] + "…[本节截断，完整见 BRIEF.md]"
-        parts.append(text)
-    if omitted:
-        parts.append("省略章节（预算不足）：" + "、".join(omitted)
-                     + "（完整任务书见 BRIEF.md）")
+    for i, label, text, _ in priced:
+        budget = alloc[i]
+        if budget >= len(text):
+            parts.append(text)
+        elif budget < 40:
+            continue
+        else:
+            parts.append(text[:budget - 22] + "…[截断，见 BRIEF.md]")
+    if len(parts) < len(priced):
+        missing = [label for i, label, _, _ in priced
+                   if alloc[i] < 40]
+        if missing:
+            parts.append("省略章节（预算不足）：" + "、".join(missing)
+                         + "（完整任务书见 BRIEF.md）")
     return parts
 
 
@@ -745,26 +982,36 @@ def brief_prompt_text(brief, limit: int = 2200) -> str:
     dels_section = _prompt_deliverables_section(brief)
     if dels_section is not None:
         sections.append(dels_section)
-    for key, label, weight in (
-            ("constraints", "约束", 10), ("non_goals", "不做范围", 10),
-            ("assumptions", "默认假设", 10),
-            ("definition_of_done", "完成定义 DoD", 14)):
-        section = _prompt_list_section(brief, key, label, weight)
+    has_user_specifics = bool(brief.get("facts")
+                              or brief.get("user_expectations"))
+    for key, label, weight, cap in (
+            ("facts", "用户给定事实（逐条核对，不得遗漏或编造）", 58, 12),
+            ("user_expectations", "用户期望与风格/质量要求（逐条落实）", 52, 12),
+            ("constraints", "约束", 36 if not has_user_specifics else 10, 10),
+            ("non_goals", "不做范围", 8, 8),
+            ("assumptions", "默认假设", 8, 8),
+            ("definition_of_done", "完成定义 DoD", 10, 8)):
+        if has_user_specifics and key in ("non_goals", "assumptions",
+                                          "definition_of_done"):
+            continue
+        section = _prompt_list_section(brief, key, label, weight, cap)
         if section is not None:
             sections.append(section)
     rubric_section = _prompt_rubric_section(brief)
     if rubric_section is not None:
-        sections.append(rubric_section)
+        label, body, _w = rubric_section
+        sections.append((label, body, 20 if has_user_specifics else 12))
     clar_section = _prompt_clarifications_section(brief)
-    if clar_section is not None:
+    if clar_section is not None and not has_user_specifics:
         sections.append(clar_section)
     header = f"任务类型：{_clean(brief.get('task_type'))}"
-    # objective 最多占 30% 预算，长目标截断留标记，合同节不陪葬。
-    obj_budget = max(160, limit * 3 // 10)
+    # objective 长目标截断留标记；已抽取用户事实/期望时给合同节留更多预算。
+    obj_budget = max(160, min(limit * 3 // 10, 520)
+                     if has_user_specifics else limit * 3 // 10)
     if len(objective) > obj_budget:
         objective = objective[:obj_budget] + "…[objective 截断，完整见 BRIEF.md]"
     head = f"任务书 objective：{objective}\n{header}"
-    room = limit - len(head) - 120  # 省略说明预留
+    room = max(80, limit - len(head) - 120)  # 省略说明预留
     parts = [head] + _fit_prompt_sections(sections, room)
     text = "\n".join(parts)
     if len(text) > limit:  # 兜底：仍超限只切尾部并留标记

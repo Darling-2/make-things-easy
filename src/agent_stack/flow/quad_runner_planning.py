@@ -778,7 +778,7 @@ def _task_upstream(node: Path, task: dict) -> list[dict]:
 
 def _resolve_brief_path(ctx: QuadContext) -> tuple[str, str]:
     """取任务书文本与已存在 BRIEF.md 的绝对路径（不存在则空串）。"""
-    brief = _brief_text(ctx, limit=900)
+    brief = _brief_text(ctx, limit=1800)
     brief_path = ""
     if brief:
         bp = ctx.topics.dir(ctx.topic) / "BRIEF.md"
@@ -954,11 +954,22 @@ def _verify_section(phase2_text: str) -> str:
         "## Diff", 1)[0].strip()
 
 
-def _manifest_file_lines(manifest: list[dict]) -> str:
-    """产物文件清单 markdown；空清单给占位行。"""
-    return "\n".join(
-        f"- `{x['path']}` · {x['bytes']} bytes · sha256={x['sha256']}"
-        for x in manifest) or "- （无产物文件）"
+def _manifest_file_lines(manifest: list[dict], limit: int = 40) -> str:
+    """产物文件清单 markdown（主产物优先，超过上限只汇总；完整见 manifest.json）。"""
+    rows = [x for x in (manifest or []) if isinstance(x, dict)]
+    if not rows:
+        return "- （无产物文件）"
+    ordered = sorted(rows, key=lambda x: (
+        str(x.get("path") or "").count("/"), -int(x.get("bytes") or 0),
+        str(x.get("path") or "")))
+    lines = [
+        f"- `{x.get('path')}` · {x.get('bytes')} bytes · "
+        f"sha256={str(x.get('sha256') or '')[:16]}…"
+        for x in ordered[:limit]]
+    if len(ordered) > limit:
+        lines.append(f"- …另有 {len(ordered) - limit} 个文件，"
+                     "完整清单见 manifest.json 的 files 节")
+    return "\n".join(lines)
 
 
 def _conclusion_line(goal: str, done: int, total: int, file_count: int,
@@ -985,6 +996,11 @@ def _brief_alignment(brief: dict | None) -> str:
             if isinstance(d, dict)]
     if not rows:
         return ""
+    for key, label in (("facts", "用户给定事实"), ("user_expectations", "用户期望")):
+        items = [str(x).strip() for x in (brief.get(key) or []) if str(x).strip()]
+        if items:
+            rows.append(f"- {label} {len(items)} 条（逐条落实）：" + "；".join(
+                x[:80] for x in items[:4]))
     return ("\n\n### 任务书交付物对齐（Topic 级合同）\n" + "\n".join(rows))
 
 

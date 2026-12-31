@@ -148,6 +148,49 @@ class BriefContractTests(unittest.TestCase):
         self.assertIn("quality_rubric.empty", problems)
         self.assertTrue(validate_brief("not-a-dict"))
 
+    def test_structured_goal_extracts_deliverables_facts_expectations(self) -> None:
+        goal = (
+            "做一支 60 秒中文介绍视频，目标是让人一次看懂项目并愿意深入了解。\n\n"
+            "【项目事实】\n- 项目名：mte；定位：递归多智能体交付系统。\n"
+            "- 核心机制：控制面真跑验收。\n\n"
+            "【硬性交付物】\n"
+            "1. 主成片：intro.mp4，横屏 16:9，时长 50–70 秒，中文音轨与字幕。\n"
+            "2. 发布文案：promo.md，覆盖各平台标题与标签。\n\n"
+            "【过程与质量要求】\n"
+            "- 先调研对标再定内容策略，不要堆功能清单。\n"
+            "- 交付前做可复核的质量自检并写入证据。\n")
+        brief = build_brief(goal, now="2026-12-31 00:00:00")
+        self.assertEqual(validate_brief(brief), [])
+        names = [d["name"] for d in brief["deliverables"]]
+        self.assertEqual(names, ["主成片", "发布文案"])
+        self.assertTrue(all(d.get("source") == "user_goal"
+                            for d in brief["deliverables"]))
+        self.assertNotIn("可运行产物", names)
+        self.assertTrue(any("递归多智能体交付系统" in x for x in brief["facts"]))
+        self.assertTrue(any("不要堆功能清单" in x for x in brief["user_expectations"]))
+        self.assertTrue(any("让人一次看懂" in x for x in brief["user_expectations"]))
+        dims = {r["dimension"] for r in brief["quality_rubric"]}
+        self.assertIn("experience", dims)
+        honesty = next(r for r in brief["quality_rubric"]
+                       if r["dimension"] == "honesty")
+        self.assertIn("交付报告", honesty["bar"])
+        prompt = brief_prompt_text(brief, limit=2600)
+        self.assertLessEqual(len(prompt), 2600)
+        self.assertIn("主成片", prompt)
+        self.assertIn("intro.mp4", prompt)
+        self.assertIn("用户给定事实", prompt)
+        self.assertIn("用户期望", prompt)
+
+    def test_brief_keeps_fact_and_quality_bar_when_objective_truncated(self) -> None:
+        goal = ("目标" * 400 + "\n\n【项目事实】\n- 关键数字：仅 30 秒免密钥 demo。\n\n"
+                "【过程与质量要求】\n- 不要使用版权不明素材。\n")
+        brief = build_brief(goal, now="2026-12-31 00:00:00")
+        text = brief_prompt_text(brief, limit=1400)
+        self.assertLessEqual(len(text), 1400)
+        self.assertIn("objective 截断", text)
+        self.assertIn("30 秒免密钥 demo", text)
+        self.assertIn("不要使用版权不明素材", text)
+
 
 class BriefLifecycleTests(unittest.TestCase):
     def test_ensure_brief_idempotent(self) -> None:

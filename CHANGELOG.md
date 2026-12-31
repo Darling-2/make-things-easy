@@ -6,6 +6,29 @@
 
 格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)。
 
+## [Unreleased] — 2026-12-31（真实任务反馈驱动的通用优化：brief 对齐/质量 rubric、checker 材料保真、交付去噪、收尾去重）
+
+背景：对真实 Topic `mte-intro-video` 的交付反馈（报告乱且不完整/文件多、prompt 过长读不全、成片与音质一般、Unit 树仅 1 层、闸门重复烧 token、内容偏题且 AI 味/防御性重）做根因剖析与泛化修复；完整证据与逐条分析见 `REAL_RUN_INTRO_VIDEO_2026-12-31.md §6`。全部机制通用，不对视频/单任务特判。
+
+### Changed
+- **任务书对齐与质量 rubric**（`contracts/brief.py`）：确定性抽取目标里的 `【…】` 分区——交付物分区生成显式 `deliverables`（取代无 `build_tool` 模板「可运行产物/使用说明」）、事实分区入 `facts`、过程/质量/受众/风格要求入 `user_expectations`；目标含受众/质量/观感/风格信号时追加 `experience` rubric（要求受众/核心信息/对标标准 + 按产物类型的可复核质量自检，不能只靠格式存在证明效果好）；`honesty`/d4/DoD 明确「限制与风险写在交付报告/说明，不塞进面向受众的主交付物正文」；`brief_prompt_text` 高权重保事实/期望/交付物，长 objective 截断不再丢关键约束。
+- **Checker/planner 材料保真、不再腰斩**（`flow/prompt_pack.py`、`flow/quad_checker_material.py`、`flow/quad_plan_views.py`、`flow/quad_runner_micro.py`、`flow/quad_runner_final.py`、`flow/quad_aggregation_flow.py`、`ops/checker.py`）：新增 `compact_json`（结构化优先收缩、永不输出非法 JSON）、`compact_plan_json`（按档位收缩但保留全部 task 的 id/goal/deliverable/verify_commands/rubric，次要字段省略列名）、`compact_document`（标题索引 + 优先章节公平预算，保住「限制/风险」）、`compact_manifest_summary`（浅层交付物优先 + total/omitted）、`_compact_child_deliverables` 摘要化；`_compact_shrink` 改为 manifest→phase2→task_runs.output→verify 顺序且最终仍合法 JSON；C1 材料去掉 Contract/Plan 重复 tasks 并用 `compact_plan_json(9800)`；C4 决策 `_compact_macro_decision` 逐级短摘要保留 children name/契约/aspects，报告走 `compact_document`；Task Specs 改 `compact_json(5200)`；evidence manifest 按路径深度排序（顶层成片先于深目录内部文件）；`recalled_markdown` 原始 JSON 超 1400 字紧凑收缩；`MATERIAL_BUDGET` 12K→14K（去重后真实 C1 材料 12.7K 含全部 6 个 task 无章节截断，旧版 7K 硬切丢 t4–t6）。
+- **收尾不再重复调宏观模型**（`flow/quad_runner_macro.py`）：`_post_execution_finish` 在执行/反向阶段且子节点全终态时把「收尾」当确定性决定，跳过 Macro-Planner 与 C4 checker 并记 `unit.check.skipped`；安全边界保留——上轮 C4 为 reject/revise 或已计失败轮次仍走原复审路径，根最终仍只由 F1 独立终审；direct 快车道不再白付 Macro+C4 两次调用。
+- **递归引导与闸门分工口径**（`flow/quad_runner_micro.py`、`ops/checker_gate_prompts.py`、`flow/quad_runner_macro.py`）：C1 prompt 明确「多独立交付面应给多 task 并选 standard/full；单 task 不是优点」，C1 checker 反向检查「是否把大目标糊成单 task」；C1/E1/F1 增加「逐条对齐用户目标/事实/期望/质量 rubric；偏题或只有格式存在按 major 指出」；macro prompt 说明子目标可按需继续细分（不强制增加树深）。C1/C2 保持分离（执行前计划 vs 探索后证据，且生产判断分离，不合并）。
+- **交付报告去噪与完整性口径**（`flow/deliverables.py`、`flow/delivery_standard.py`、`flow/quad_aggregation_flow.py`、`flow/quad_runner_planning.py`）：`_skipped` 增加 vendor/node_modules/.venv/.cache/`.tmp*`/`.DS_Store`/`Thumbs.db` 等依赖缓存与临时物；`too_large` 与「聚合已确认无缺件时的历史声明残留」记入 `skipped`（披露但不算 missing，completeness 增 `skipped_count/skipped_examples`）；聚合 `changed_files` 只进 files 快照、不再写进 `declared` 缺件清单；README 改「产物总览（分组）+ 主产物前 40（浅层优先）+ 跳过摘要」；RESULT/主要交付物按路径层级/大小排序；canonical report 清单 40 条 + 汇总，assembler prompt 要求按类别汇总不逐行列文件。
+
+### Tests
+- `tests/unit/test_task_brief_delivery.py`：结构化 goal 抽取显式交付物/事实/期望 + experience rubric + 长 objective 截断仍保留事实期望。
+- `tests/unit/test_prompt_pack.py`：plan 全 task/verify 保真、文档限制节保真、浅层 manifest/verify 保真、`compact_json` 合法 JSON。
+- `tests/unit/test_delivery_completeness.py`：too_large 不计 incomplete、vendor/tmp 不进包、历史声明残留 skipped、changed_files 不进 declared、README 摘要体积；既有 symlink fail-closed 保持。
+- `tests/unit/test_quad_unit.py`：direct/常规路径执行后跳过 C4（并断言 direct 不调 Macro-Planner），C4 reject 仍受控失败；复用既有测试文件，未新增/删除跟踪文件，文档计数口径不变。
+- `scripts/arch-map.py`：`flow/quad_aggregation_flow.py` 未用 import 清零后从棘轮基线删除该条目。
+
+### Verification
+- 本机 macOS、Python 3.14.10：`tests/run-local.py` **383 通过 / 0 失败 / 4 跳过（EXIT=0）**；`scripts/lint.py`（525 文件）、`scripts/docscheck.py`、`scripts/arch-map.py --check`（0 失败）、`scripts/entrypoint-check.py`、`tests/test-architecture.py`（64/0）、`tests/test-layering.py`（15/0）、`scripts/privacy-scan.py`（1157 跟踪文件 0 命中）、`hygiene --summary`（死代码 0 / 上帝模块 0 / 复杂度热点 0）全部通过。
+- 运行时验证：用新交付收集逻辑重打包 `mte-intro-video`（备份 `/tmp/mte-intro-video-deliverables-bak`）：`completeness.status=complete`、missing 0、files 617→204、skipped 6（too_large 2 + 历史声明残留 4）、README 137 KB→14.8 KB、manifest 244 KB→86 KB；真实运行产物重算 C1 材料 12,707 字含全部 t1–t6/verify/事实/期望无章节截断，C4 材料 13,261 字含限制节，F1 材料 9,072 字含事实与限制。
+- 诚实边界：本轮未重新生成视频/旁白；目标/质量 rubric/闸门对齐均为通用机制，实际观感与听感改善需下一次真实任务验证；树深不强制增加；C1/C2 不合并；既有 Topic 的 `brief.json` 按不可变合同保持不变（新抽取只对新 Topic 生效）；§3 未解项（strict Seatbelt 对第三方 CLI 足迹、超时丢工作树、单家族 checker 降级）仍未解决。
+
 ## [Unreleased] — 2026-12-31（真实任务试跑修复批：沙箱/恢复/证据视图/终审快照/交付密钥闸）
 
 背景：下发真实 Topic `mte-intro-video` 让系统用真实 doubao CLI 跑完整交付（过程、分解评价与 16 类问题记录见 `docs/REAL_RUN_INTRO_VIDEO_2026-12-31.md`）。过程中暴露的通用缺陷在本批修复（确定性、不调模型）：

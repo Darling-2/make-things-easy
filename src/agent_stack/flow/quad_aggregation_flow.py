@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import hashlib
-import json
 import os
 
 from pathlib import Path
@@ -11,8 +10,7 @@ from agent_stack.contracts import FlowAction
 from agent_stack.contracts.unit import QuadPhase, QuadUnit
 from agent_stack.flow import quad_handoff as QH
 from agent_stack.flow.quad_context import QuadContext, _AGG_RESERVED
-from agent_stack.flow.quad_plan_views import _node_dir, _write_json, _write_text
-from agent_stack.flow.quad_verify_view import _cap
+from agent_stack.flow.quad_plan_views import _write_json, _write_text
 
 
 from agent_stack.flow.quad_flow_bridge import QR
@@ -62,8 +60,9 @@ def _collect_aggregation_manifest(ctx: QuadContext, u: QuadUnit,
     missing_paths: set[str] = set()
     seen_paths: set[str] = set()
 
-    def collect_declaration(declaration: str, *, record_missing: bool) -> None:
-        if declaration not in declared:
+    def collect_declaration(declaration: str, *, record_missing: bool,
+                            declare: bool = True) -> None:
+        if declare and declaration not in declared:
             declared.append(declaration)
         expanded = list(QR._declared_files(wt, declaration))
         collected = [rel for rel in expanded if not DLV._skipped(rel)]
@@ -93,7 +92,9 @@ def _collect_aggregation_manifest(ctx: QuadContext, u: QuadUnit,
                     normalized = WP.normalize_write_path(str(rel))
                 except ValueError:  # noqa: swallow（非法路径不进入交付清单，其余真实改动照收）
                     continue
-                collect_declaration(normalized, record_missing=False)
+                # 软写集真实改动只进 files 快照，不写进 declared 缺件清单：
+                # 后来被清理的临时产物/符号链接不应在交付时被追认为缺件。
+                collect_declaration(normalized, record_missing=False, declare=False)
         _write_json(agg / "manifest.json",
                     {"files": manifest, "declared": declared, "missing": missing})
     return manifest, missing
@@ -161,6 +162,9 @@ def _build_assembler_prompt(agg: Path, u: QuadUnit, *, human: str,
         "为便于下游自动读取，报告保留四个二级标题：## 结论 / ## 交付物 / ## 验证 / ## 限制；"
         "并在结论或限制下用三级标题写 ### 决策 / ### 假设 / ### 风险 / "
         "### 未决问题（没有可写“无”）。「限制」诚实写明未完成项或已知边界；其余组织方式由你判断。\n"
+        "报告要让人快速看懂：按交付物类别汇总，不要逐行复述几百个文件清单（完整清单引用 "
+        "manifest.json）；任务书有用户期望/质量要求时写清如何落实及证据；结论与限制写在报告可见位置，"
+        "不要把关键限制藏在超长清单末尾。\n"
         + ("任务书（汇总必须对齐其交付物与验收标准）：\n" + brief_block + "\n"
            if brief_block else "")
         + ("\n人工指令（必须落实进 report.md；与 evidence.json 冲突时"
@@ -299,7 +303,10 @@ def _verify_aggregation_c3(ctx: QuadContext, u: QuadUnit, agg: Path, wt: Path,
         + "## Human Directives\n" + (QR._cap(human, 1500) or "(none)")
         + "\n\n## 任务书（交付合同，C3 必须核对报告是否对齐）\n"
         + (brief_block or "（无）")
-        + "\n\n## report.md\n" + QR._cap(report_text, 2600)
+        + "\n\n## report.md\n"
+        + PP.compact_document(
+            report_text, 2400,
+            priority_headings=("结论", "限制", "未完成", "风险", "交付物"))
         + "\n\n## evidence.json\n" + compact_evidence
         + "\n\n## Assembler 收尾说明（非权威会话回复，不是交付物；"
           "与 report.md 正文冲突时以 report.md 为准）\n" + QR._cap(draft_text, 600)
@@ -315,9 +322,9 @@ def _verify_aggregation_c3(ctx: QuadContext, u: QuadUnit, agg: Path, wt: Path,
         limit=3200)
     c3_evidence = (
         "## Manifest\n```json\n"
-        + QR._cap(json.dumps(manifest, ensure_ascii=False, sort_keys=True), 2200)
+        + PP.compact_manifest_summary(manifest, 2200)
         + "\n```\n\n## Task Runs\n```json\n"
-        + QR._cap(json.dumps(run_rows, ensure_ascii=False, sort_keys=True), 2400)
+        + PP.compact_json(run_rows, 2400)
         + "\n```\n\n## Phase 2 Verify Output\n"
         + QR._cap(QR._phase2_verify(evidence["phase2"]), 1700)
         + ("\n\n## 交付物累计 Diff（最早基线→HEAD，按文件公平展示）\n```diff\n"

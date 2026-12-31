@@ -1836,8 +1836,9 @@ class QuadStepTests(unittest.TestCase):
         ctx.llm = llm
         result = run_once(name, topics=self.store, ctx=ctx, max_steps=30)
         self.assertEqual(result["outcome"], "COMPLETED", result)
+        # 执行/汇总后的收尾是确定性决定，不再重复调 C4；终审只走唯一一次 F1。
         self.assertEqual(gates, ["plan", "discovery", "macro",
-                                 "execute", "assembly", "macro", "final"])
+                                 "execute", "assembly", "final"])
         root = self.QuadStore(self.store, name).load("root")
         self.assertEqual(set(root.checks), {"C1", "C2", "C3", "C4", "E1", "F1"})
 
@@ -2492,6 +2493,7 @@ class QuadStepTests(unittest.TestCase):
         from agent_stack.flow.quad_runner import QuadContext, run_once
         name = self.topic()
         gates = []
+        macro_prompts = []
 
         def llm(prompt, *, kind="", **kw):
             if kind == "plan":
@@ -2500,6 +2502,7 @@ class QuadStepTests(unittest.TestCase):
                      "goal": "root", "deliverable": "root.txt",
                      "write_set": ["root.txt"],
                      "verify_commands": ["test -s root.txt"]}]}
+            macro_prompts.append(prompt)
             return {"subdivide": False, "reason": "leaf", "children": []}
 
         def session(role, prompt, cwd, **kw):
@@ -2517,7 +2520,10 @@ class QuadStepTests(unittest.TestCase):
                           max_check_rounds=2, max_units=10, max_depth=2)
         result = run_once(name, topics=self.store, ctx=ctx, max_steps=30)
         self.assertEqual(result["outcome"], "COMPLETED", result)
-        self.assertEqual(gates, ["plan", "macro", "final"])
+        # direct 快车道：跳过 C2/C3 与执行后的宏观复审（收尾是确定性决定，
+        # 根终审仍走 F1），只付 C1 计划审查 + F1 终审。
+        self.assertEqual(gates, ["plan", "final"])
+        self.assertEqual(macro_prompts, [], "direct 快车道不该再调 Macro-Planner")
         root = self.QuadStore(self.store, name).load("root")
         self.assertEqual(root.execution_mode, "direct")
         self.assertEqual(root.phase_mode, "REVERSE")

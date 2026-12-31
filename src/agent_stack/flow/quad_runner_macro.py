@@ -56,7 +56,12 @@ def _macro_prompt(ctx: QuadContext, u: QuadUnit, node: Path,
         candidates = _QR._dependency_candidates(ctx, u)
     except Exception:  # noqa: BLE001  # noqa: swallow（候选读不到不挡规划，只是少了跨父级提示）
         candidates = []
-    brief_block = _planner_brief_block(ctx, u, limit=1400)
+    brief_block = _planner_brief_block(ctx, u, limit=2400)
+    from agent_stack.flow import prompt_pack as PP
+    report_excerpt = (PP.compact_document(
+        report.read_text(encoding="utf-8", errors="replace"), 2200,
+        priority_headings=("结论", "限制", "未完成", "风险", "交付物"))
+        if report.exists() else "")
     prompt = (
         "你是 Macro-Planner，也是这棵项目结构树的架构师。"
         + _QR._budget_envelope_text(ctx, u) + _planner_evidence_text(ctx, u)
@@ -68,9 +73,9 @@ def _macro_prompt(ctx: QuadContext, u: QuadUnit, node: Path,
         + ((_governance_text(u) + "\n") if _governance_text(u) else "")
         + "【任务书（Topic 级可验收合同；收尾/拆分/转执行都必须对齐"
         "其交付物与验收标准）】\n" + (brief_block or "（无）") + "\n"
-        f"当前汇总：{report.read_text(encoding='utf-8', errors='replace')[:4000] if report.exists() else ''}\n"
+        f"当前汇总：{report_excerpt}\n"
         f"可依赖的已有 Unit（跨父级；只能引用这些 ID；不能引用祖先/失败/退役；"
-        f"不得成环）：{json.dumps(candidates, ensure_ascii=False, sort_keys=True)}\n"
+        f"不得成环）：{PP.compact_json(candidates, 1800)}\n"
         "【怎么判断】\n"
         "1) 先看汇总证据是否已经覆盖目标：已覆盖就收尾（subdivide:false）；"
         "还缺实现但方向明确就转执行（subdivide:false）；只有存在 2 个以上可独立交付、"
@@ -78,7 +83,9 @@ def _macro_prompt(ctx: QuadContext, u: QuadUnit, node: Path,
         "进入执行阶段后宏观层不再事后改树；执行者在工作中发现可隔离子问题时走动态委派，"
         "父级等待后恢复整合。\n"
         "2) 细分时按可独立交付的产物切分，不要按角色或电线级碎片切；子目标互不重叠、"
-        "合起来覆盖父目标。每个 child 给 name、goal、kind（discover|environment|design|"
+        "合起来覆盖父目标。不要把复杂度过度集中：某个子目标若仍包含多个可独立验收的成果面，"
+        "可在它自己的 C1/C4 继续按需细分（递归按收益，不强制拆到底）。"
+        "每个 child 给 name、goal、kind（discover|environment|design|"
         "build|verify|integrate|deliver）、deliverable（可检查的产物）、acceptance"
         "（可观察的验收）、interface（输入/输出/边界）、independence（为何可独立推进）、"
         "write_set、depends_on（只写真实先后，只能引用已有 Unit ID 或本批子节点 name）；"
@@ -200,7 +207,7 @@ def _macro_review_material(ctx: QuadContext, u: QuadUnit, node: Path,
                    if report.exists() else "")
     evidence_text = (evidence.read_text(encoding="utf-8", errors="replace")
                      if evidence.exists() else "")
-    brief_block = _brief_text(ctx, limit=1400)
+    brief_block = _brief_text(ctx, limit=2400)
     material = _macro_material(decision, brief_block, report_text, evidence_text)
     # report/evidence/任务书已在 material，evidence= 只补合同摘要，
     # 不再整段重复占 checker 预算。
@@ -243,6 +250,43 @@ def _macro_finish_unit(ctx: QuadContext, u: QuadUnit) -> tuple[str, str]:
 
 
 
+def _all_children_terminal(ctx: QuadContext, u: QuadUnit) -> bool:
+    """直接子 Unit 是否全部终态（读不到按未终态处理，不冒险跳过）。"""
+    for cid in u.children_ids or []:
+        try:
+            child = ctx.store.load(cid)
+        except Exception:  # noqa: BLE001 # noqa: swallow（读失败按未终态保守处理）
+            return False
+        if not child.terminal:
+            return False
+    return True
+
+
+def _post_execution_finish(ctx: QuadContext, u: QuadUnit) -> bool:
+    """已进入反向/执行阶段且子节点都已结束：只剩确定性收尾，不需要宏观规划。
+
+    C4 的职责是「继续拆 / 转执行 / 收尾」的决策检查，不是交付终审；
+    执行与汇总已经过 E1/C3（根节点还有 F1）。旧路径在执行完后仍为每个
+    Unit 调一次 Macro-Planner + C4 checker：direct 单任务单元白付 2 次模型
+    调用，根节点在 F1 环境失败重试时还会反复重跑 C4。收尾是执行完成后的
+    唯一合法决定（执行后禁止再拆），因此直接确定性收尾并留事件。
+    安全边界：若上一轮 C4 明确 reject 且尚未被后续 C4 pass 清掉，保留
+    原复审路径（C4 拒绝的返工仍要在收口前复判），不跳过门禁。
+    """
+    executing = (str(u.mode or "") == QuadPhase.EXECUTING.value
+                 or str(u.phase_mode or "").upper() == "REVERSE")
+    if not executing or not _all_children_terminal(ctx, u):
+        return False
+    last = (u.checks or {}).get("C4") or {}
+    verdict = str(last.get("verdict") or "").lower() if isinstance(last, dict) else ""
+    if verdict in {"pass", "accept"}:
+        return True
+    if verdict in {"reject", "revise"} or int((u.rounds or {}).get("C4") or 0) > 0:
+        return False
+    # 没有历史 C4 结论：direct 快车道本就跳过宏观复审；其余模式走原路径。
+    return str(u.execution_mode or "standard") == "direct"
+
+
 def _macro_planning(ctx: QuadContext, u: QuadUnit) -> tuple[str, str]:
     node = _node_dir(ctx, u.unit_id)
     if _QR._process_contract_cr(ctx, u):
@@ -251,6 +295,22 @@ def _macro_planning(ctx: QuadContext, u: QuadUnit) -> tuple[str, str]:
     feedback = _QR._feedback_path(ctx, u, QuadPhase.MACRO_PLANNING.value)
     if u.children_ids and not u.macro_subdivision_used:
         return _QR._macro_recover_children(ctx, u)
+    if _post_execution_finish(ctx, u):
+        decision = {
+            "schema": QD.TREE_SCHEMA, "subdivide": False,
+            "reason": "本 Unit 已完成执行/阶段汇总，收尾是确定性决定；"
+                      "最终交付由根 F1 终审（不再调 Macro-Planner / C4 模型）",
+        }
+        try:
+            _write_json(decision_path, decision)
+        except OSError:  # noqa: swallow（决策落盘失败不阻断收尾）
+            pass
+        _QR._record_decision_shape(ctx, u, decision)
+        ctx.store.append_event(u.unit_id, {
+            "event": "unit.check.skipped", "gate": "C4",
+            "reason": "post_execution_finish_deterministic",
+            "note": "已执行完成；跳过 Macro-Planner 与 C4 模型复审，直接收尾"})
+        return _QR._macro_finish_unit(ctx, ctx.store.load(u.unit_id))
     if u.macro_subdivision_used:
         decision = {"subdivide": False, "reason": "本轮已使用细分预算"}
     else:

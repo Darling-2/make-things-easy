@@ -8,8 +8,6 @@
 
 from __future__ import annotations
 
-import json
-
 from agent_stack.contracts.unit import QuadUnit
 from agent_stack.flow.quad_context import QuadContext
 from agent_stack.flow.quad_human_text import _governance_text, _human_text
@@ -24,6 +22,95 @@ def _compact_unit_spec(u: QuadUnit) -> dict:
         spec.pop("goal", None)
     return {k: v for k, v in spec.items()
             if v not in (None, "", [], {})}
+
+
+def _macro_decision_view(d: dict, child_cap: int, cons_cap: int,
+                         aspect_cap: int, full_tail: bool) -> dict:
+    from agent_stack.flow import prompt_pack as PP
+    view: dict = {}
+    for key in ("schema", "subdivide", "reason"):
+        if key in d:
+            view[key] = (PP.cap_text(d[key], 500) if isinstance(d[key], str)
+                         else d[key])
+    aspects = []
+    for row in d.get("aspects") or []:
+        if not isinstance(row, dict):
+            continue
+        aspects.append({k: (PP.cap_text(v, aspect_cap)
+                            if isinstance(v, str) else v)
+                        for k, v in row.items()})
+    if aspects:
+        view["aspects"] = aspects
+    children = []
+    for child in d.get("children") or []:
+        if not isinstance(child, dict):
+            children.append(PP.cap_text(child, 160))
+            continue
+        item: dict = {}
+        for key in ("name", "kind", "shape", "goal", "deliverable",
+                    "acceptance", "interface", "independence", "depends_on",
+                    "write_set", "estimates", "budget_share"):
+            if key not in child or child[key] in (None, "", [], {}):
+                continue
+            val = child[key]
+            item[key] = (PP.cap_text(val, child_cap)
+                         if isinstance(val, str) else val)
+        cons = child.get("constraints")
+        if isinstance(cons, dict):
+            item["constraints"] = {
+                k: ([PP.cap_text(x, cons_cap) for x in v[:6]]
+                    if isinstance(v, list) else PP.cap_text(v, cons_cap))
+                for k, v in cons.items()
+                if v not in (None, "", [], {})}
+        elif cons:
+            item["constraints"] = PP.cap_text(cons, cons_cap)
+        children.append(item)
+    if children:
+        view["children"] = children
+    econ = d.get("economics")
+    if isinstance(econ, dict):
+        keys = (("shape", "net_value", "costs", "benefits")
+                if full_tail else ("shape", "net_value"))
+        view["economics"] = {
+            k: (PP.cap_text(v, 160) if isinstance(v, str) else v)
+            for k, v in econ.items() if k in keys}
+    score = d.get("plan_score")
+    if isinstance(score, dict):
+        view["plan_score"] = {
+            k: score.get(k) for k in (
+                "score", "eligible", "winner", "best", "candidate_hash")
+            if k in score}
+    ledger = d.get("evidence_ledger")
+    if isinstance(ledger, dict):
+        entries = ledger.get("entries")
+        view["evidence_ledger"] = {
+            "coverage": ledger.get("coverage"),
+            "entries_total": len(entries) if isinstance(entries, list) else None,
+            "note": "证据账本正文省略，关键证据见报告/证据节",
+        }
+    return view
+
+
+def _compact_macro_decision(decision: dict, limit: int = 5200) -> str:
+    """C4 决策的审查视图：保留拆分/收尾/子契约与覆盖矩阵，压缩记账大块。
+
+    手动选字段 + 逐级短摘要，保证 children 的 name/契约与 aspects 不被
+    通用 JSON 收缩当低优先字段丢掉（旧版 _cap 会腰斩 JSON，compact_json
+    的通用优先级曾把 name 省略）。
+    """
+    import json as _json
+    d = decision if isinstance(decision, dict) else {}
+    last = ""
+    for child_cap, cons_cap, aspect_cap, full_tail in (
+            (320, 160, 180, True), (220, 110, 140, True),
+            (160, 80, 100, False), (110, 60, 80, False)):
+        view = _macro_decision_view(d, child_cap, cons_cap, aspect_cap,
+                                    full_tail)
+        last = _json.dumps(view, ensure_ascii=False, sort_keys=True, default=str)
+        if len(last) <= limit:
+            return last
+    from agent_stack.flow import prompt_pack as PP
+    return PP.compact_json(_macro_decision_view(d, 80, 50, 60, False), limit)
 
 
 def _checker_unit_goal(u: QuadUnit, root_id: str) -> str:
@@ -80,11 +167,14 @@ def _weak_acceptance_block(tasks: list[dict] | None) -> str:
 
 def _checker_contract_text(ctx: QuadContext, u: QuadUnit,
                            tasks: list[dict] | None = None, *,
-                           surface: str = "execute") -> str:
+                           surface: str = "execute",
+                           include_tasks: bool = True) -> str:
     """checker 合同摘要（前置材料）：task 契约+child_contract+人工/治理/兄弟。
 
     旧材料把 Task Specs/Inherit 排在 evidence/diff 之后，12K 头部
     截断先切合同。合同摘要有界且排最前，checker 先知道判什么。
+    Task Specs 用结构化优先收缩（verify_commands/rubric 必保、合法 JSON），
+    不再用 ``json.dumps(...)[:3600]`` 腰斩把后几个 task 的验收切掉。
     """
     from agent_stack.flow import prompt_pack as PP
     rows = []
@@ -92,28 +182,25 @@ def _checker_contract_text(ctx: QuadContext, u: QuadUnit,
         if not isinstance(t, dict):
             continue
         rows.append({k: t.get(k) for k in (
-            "id", "kind", "purpose", "goal", "deliverable", "write_set",
-            "read_set", "verify_commands", "rubric", "depends_on",
-            "approval", "requirement_ids") if t.get(k) not in (None, "", [])})
+            "id", "title", "kind", "purpose", "goal", "deliverable",
+            "write_set", "read_set", "verify_commands", "rubric",
+            "depends_on", "approval", "requirement_ids")
+            if t.get(k) not in (None, "", [])})
     inherit = u.inherit_context or {}
     parts = ["## Checker Contract（先核对交付是否对齐合同）"]
-    if rows:
-        parts.append("### Task Specs\n```json\n" + _cap(
-            json.dumps(rows, ensure_ascii=False, sort_keys=True), 3600)
-            + "\n```")
+    if rows and include_tasks:
+        parts.append("### Task Specs\n```json\n"
+                     + PP.compact_json(rows, 5200) + "\n```")
     weak = _weak_acceptance_block(tasks)
     if weak:
         parts.append(weak)
     child = inherit.get("child_contract")
     if child:
-        parts.append("### child_contract\n" + _cap(
-            json.dumps(child, ensure_ascii=False, sort_keys=True,
-                       default=str), 1200))
+        parts.append("### child_contract\n"
+                     + PP.compact_json(child, 1200))
     spec = _compact_unit_spec(u)
     if spec:
-        parts.append("### Unit Spec\n" + _cap(
-            json.dumps(spec, ensure_ascii=False, sort_keys=True,
-                       default=str), 1000))
+        parts.append("### Unit Spec\n" + PP.compact_json(spec, 1000))
     human = _human_text(ctx, surface)
     if human:
         parts.append("### Human Directives\n" + _cap(human, 1000))

@@ -357,27 +357,32 @@ def _final_material(u: QuadUnit, *, human: str, brief_block: str,
                     units: list[dict], PP) -> tuple[str, str]:
     """把 F1 材料压进 gate_prompt 的 12K 截断线；完整值在节点文件与 evidence= 节。"""
     material = (
-        "# Final Delivery Review\n\n## Root Goal\n" + _cap(str(u.goal or ""), 600)
+        "# Final Delivery Review\n\n## Root Goal\n" + _cap(str(u.goal or ""), 900)
         + "\n\n## Human Directives\n" + (_cap(human, 1000) or "(none)")
         + "\n\n## 任务书（用户目标的可验收合同；逐条核对交付物与验收标准）\n"
         + (brief_block or "(none)")
         + "\n\n## 交付标准评分卡（控制面确定性检查）\n" + scorecard_text
         + "\n\n## 干净快照复验（控制面重跑判据）\n" + final_verify_text
-        + "\n\n## 终审判据补充：必须逐条核对任务书的交付物与质量 rubric；"
-          "任一必需交付物无证据、rubric 未达标、或评分卡有必需项未过，"
-          "一律 reject（存疑不放行）。"
-        + "\n\n## Root Report\n" + _cap(report_text, 2600)
+        + "\n\n## 终审判据补充：必须逐条核对任务书的交付物、用户给定事实、"
+          "用户期望与质量 rubric；任一必需交付物无证据、rubric 未达标、"
+          "或评分卡有必需项未过，一律 reject（存疑不放行）。"
+        + "\n\n## Root Report\n"
+        + PP.compact_document(
+            report_text, 2200,
+            priority_headings=("结论", "限制", "未完成", "风险", "交付物"))
         + "\n\n## Root Evidence\n"
-        + PP.compact_evidence_text(evidence_text, limit=3000, phase2_limit=800,
-                                   task_verify_limit=300, task_output_limit=300)
-        + "\n\n## Unit Tree\n" + PP.compact_tree_text(units, limit=1500)
+        + PP.compact_evidence_text(evidence_text, limit=3400, phase2_limit=700,
+                                   task_verify_limit=420, task_output_limit=260)
+        + "\n\n## Unit Tree\n" + PP.compact_tree_text(units, limit=1400)
         + "\n"
     )
     # 任务书/评分卡/复验已在 material 合同节，evidence= 只给更大的 Root
     # Evidence 视图；人工指令（assembly/final 面）仍随证据带上，供终审复核。
     final_evidence = ("## Root Evidence\n"
-                      + PP.compact_evidence_text(evidence_text, limit=5000,
-                                                 phase2_limit=1200)
+                      + PP.compact_evidence_text(evidence_text, limit=5200,
+                                                 phase2_limit=1000,
+                                                 task_verify_limit=500,
+                                                 task_output_limit=300)
                       + "\n\n## Human Directives\n"
                       + (_cap(human, 1500) or "(none)"))
     return material, final_evidence
@@ -687,7 +692,7 @@ def _final_review(ctx: QuadContext, u: QuadUnit) -> tuple[str, str]:
     node, units, changed_files, report_text, evidence_text = _QR._final_collect(ctx, u)
     human = _human_text(ctx, "final")
     _ensure_brief(ctx)
-    brief_block = _brief_text(ctx, limit=1200)
+    brief_block = _brief_text(ctx, limit=2400)
     # 干净快照复验和评分卡必须在 F1 检查前完成并落盘。
     final_verify, final_verify_text = _QR._final_snapshot(ctx, u, FV)
     scorecard, scorecard_text = _QR._final_scorecard(ctx, u, DS)

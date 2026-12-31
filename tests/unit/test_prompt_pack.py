@@ -1017,5 +1017,80 @@ class ConvergenceFingerprintTest(unittest.TestCase):
         self.assertLessEqual(len(out), 2100)
 
 
+class ReviewMaterialCompactionTests(unittest.TestCase):
+    def test_compact_plan_keeps_all_tasks_and_verify_commands(self):
+        tasks = []
+        for i in range(1, 7):
+            tasks.append({
+                "id": f"t{i}", "kind": "executor", "purpose": "build",
+                "title": f"任务 {i}", "goal": f"目标 {i} " + "细节" * 80,
+                "deliverable": f"art{i}.txt",
+                "write_set": [f"art{i}.txt"], "depends_on": [],
+                "verify_commands": [
+                    f"python3 -c \"assert open('art{i}.txt').read()\"",
+                    f"test -s art{i}.txt -- LONG-{i}-" + "x" * 280],
+                "rubric": [f"验收点 {i}-{j} " + "r" * 60 for j in range(6)],
+                "shared_context": "共享约定 " * 60,
+            })
+        plan = {"execution_mode": "full", "tasks": tasks,
+                "unknowns": [{"id": f"u{i}", "question": "未知" * 80}
+                             for i in range(8)]}
+        text = PP.compact_plan_json(plan, 9800)
+        self.assertLessEqual(len(text), 9800)
+        data = json.loads(text)
+        self.assertEqual([t["id"] for t in data["tasks"]],
+                         [f"t{i}" for i in range(1, 7)])
+        for t in data["tasks"]:
+            self.assertEqual(len(t["verify_commands"]), 2, t["id"])
+            self.assertTrue(t["rubric"], t["id"])
+            self.assertIn("goal", t)
+            self.assertIn("deliverable", t)
+
+    def test_compact_document_keeps_limits_section(self):
+        report = ("# 报告\n\n## 结论\n" + "结论内容\n" * 400
+                  + "\n## 交付物\n" + "- f\n" * 500
+                  + "\n## 验证\n" + "ok\n" * 500
+                  + "\n## 限制\n- LIMIT-MARKER 未完成项一条\n")
+        out = PP.compact_document(report, 1800,
+                                  priority_headings=("结论", "限制"))
+        self.assertLessEqual(len(out), 1800)
+        self.assertIn("LIMIT-MARKER", out)
+        self.assertIn("目录", out)
+        self.assertIn("限制", out)
+
+    def test_compact_evidence_shallow_manifest_and_verify_survive(self):
+        video = {"path": "out.mp4", "bytes": 1000, "sha256": "a" * 64}
+        nested = [{"path": f"scripts/render/vendor/p{i}/x.py",
+                   "bytes": 10, "sha256": "b" * 64} for i in range(300)]
+        evidence = {
+            "scope": {"task_count": 1},
+            "manifest": [*nested, video],
+            "task_runs": {"t1": {
+                "status": "completed", "verify_ok": True,
+                "verify": "VERIFY-EVIDENCE " + "v" * 400,
+                "output": "o" * 500}},
+            "phase2": "p" * 3000,
+        }
+        text = PP.compact_evidence_text(
+            json.dumps(evidence), limit=2200, phase2_limit=600,
+            task_verify_limit=400, task_output_limit=200)
+        self.assertLessEqual(len(text), 2200)
+        data = json.loads(text)
+        paths = [x.get("path") for x in data["manifest"]]
+        self.assertIn("out.mp4", paths)
+        self.assertTrue(paths[0] == "out.mp4", paths)
+        verify = data["task_runs"]["t1"]["verify"]
+        self.assertIn("VERIFY-EVIDENCE", verify)
+        self.assertEqual(data.get("manifest_total"), 301)
+
+    def test_compact_json_never_returns_invalid_json(self):
+        value = {"tasks": [{"id": f"t{i}", "goal": "长" * 500,
+                            "verify_commands": ["cmd " + "x" * 300]}
+                           for i in range(5)]}
+        text = PP.compact_json(value, 500)
+        parsed = json.loads(text)
+        self.assertIsInstance(parsed, dict)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -78,6 +78,7 @@ from pathlib import Path
 
 from agent_stack.runtime.paths import home as _home
 
+from . import sandbox_toolchain as _sandbox_toolchain  # noqa: F401
 from .sandbox_toolchain import (  # noqa: F401  再导出保面
     _SYSTEM_RO_PATHS,
     TOOLCHAIN_RO_ENV,  # noqa: F401  再导出保面
@@ -1257,12 +1258,14 @@ def _windows_backend():
     except Exception as exc:  # noqa: BLE001（后端缺失/损坏都要可读原因）
         _WINDOWS_IMPORT_ERROR = f"{type(exc).__name__}: {exc}"
         return None
+    mod._bind_sandbox(sys.modules[__name__])
     _WINDOWS_MODULE = mod
     return mod
 
 
 def _seatbelt_backend():
     from . import sandbox_seatbelt as _SEAT
+    _SEAT._bind_sandbox(sys.modules[__name__])
     return _SEAT
 
 
@@ -1492,3 +1495,5 @@ def wrap_quad(argv: list[str], wd: Path, *, profile: str,
     最终 argv 构造按当前平台委托 bwrap / Seatbelt / Windows。"""
     kw = _quad_path_kwargs(wd, profile, extra_read_only)
     return wrap_argv(argv, wd, env=env, pydeps_key=pydeps_key, **kw)
+
+_sandbox_toolchain._bind_sandbox(sys.modules[__name__])

@@ -2,8 +2,8 @@
 
 从 decision_gate.py 拆出（2026-12-30 结构收敛）：notice 解析、
 gate sink 注入、approve/deny/send 回推收据都在这里；gate 状态机
-本体（create_gate/_mutate/_audit）在 decision_gate.py，本模块
-函数内局部导入它，避免 decision_gate 再导出本模块时成环。
+本体（create_gate/_mutate/_audit）在 decision_gate.py，由后者导入
+本模块后调用 ``_bind_core`` 注入自身，本模块调用时读取，避免成环。
 回推语义与核实结论见下方 pushback 段注释。
 """
 
@@ -16,6 +16,22 @@ from datetime import datetime
 from pathlib import Path
 
 from agent_stack.flow.decision_gate_store import _fmt
+
+_CORE = None
+
+
+def _bind_core(module) -> None:
+    """Bind ``flow.decision_gate`` so this facade can call its state machine."""
+    global _CORE
+    _CORE = module
+
+
+def _core_module():
+    if _CORE is None:
+        raise RuntimeError(
+            "decision_gate_orca 未绑定 decision_gate；请经 decision_gate 导入")
+    return _CORE
+
 
 
 _TRUTHY = ("1", "on", "true", "yes")
@@ -82,8 +98,7 @@ def gate_from_orca_notice(notice: dict, *, topic: str = "",
     # 绑定维度：unit_id 优先，其次 topic，再次 Orca task_id；
     # 已有 topic/unit 绑定时不再用 task_id，避免无主维度歧义。
     bound_task_id = "" if (topic or unit_id) else task_id
-    from agent_stack.flow.decision_gate import create_gate
-    return create_gate(
+    return _core_module().create_gate(
         question, kind=kind, options=options,
         topic=topic, unit_id=unit_id, task_id=bound_task_id,
         asked_by="orca-worker", external=external,
@@ -245,9 +260,9 @@ def pushback_to_orca(gate: dict, option: str, *, by: str = "human",
         g.external = {**g.external, "pushback": receipt}
         return True
 
-    from agent_stack.flow.decision_gate import _audit, _mutate
-    _mutate(life, str(gate.get("gate_id") or ""), apply)
-    _audit(life, who=by, action="gate_orca_pushback",
+    core = _core_module()
+    core._mutate(life, str(gate.get("gate_id") or ""), apply)
+    core._audit(life, who=by, action="gate_orca_pushback",
            target=str(gate.get("gate_id") or ""),
            result=receipt["status"], detail=receipt["detail"], now=now)
     return receipt

@@ -97,6 +97,8 @@ from .decision_gate_approval import (
 )
 # 存储原语与 Orca 接入面拆在 decision_gate_store / decision_gate_orca
 # （2026-12-30 结构收敛三分）；此处再导出保既有导入面逐名不变。
+# Orca 面需要回调查询本模块状态机：导入后注入模块对象，避免反向导入成环。
+from . import decision_gate_orca as _decision_gate_orca  # noqa: F401
 from .decision_gate_orca import (  # noqa: F401
     _PUSHBACK_ENV,
     _TRUTHY,
@@ -112,6 +114,8 @@ from .decision_gate_orca import (  # noqa: F401
     pushback_enabled,
     pushback_to_orca,
 )
+_decision_gate_orca._bind_core(sys.modules[__name__])
+
 from .decision_gate_store import (  # noqa: F401
     GATES_FILE,
     _active_segment_rows,

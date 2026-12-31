@@ -26,47 +26,56 @@ def _compact_unit_spec(u: QuadUnit) -> dict:
             if v not in (None, "", [], {})}
 
 
-def _macro_decision_view(d: dict, child_cap: int, cons_cap: int,
-                         aspect_cap: int, full_tail: bool) -> dict:
-    from agent_stack.flow import prompt_pack as PP
-    view: dict = {}
-    for key in ("schema", "subdivide", "reason"):
-        if key in d:
-            view[key] = (PP.cap_text(d[key], 500) if isinstance(d[key], str)
-                         else d[key])
-    aspects = []
-    for row in d.get("aspects") or []:
-        if not isinstance(row, dict):
-            continue
-        aspects.append({k: (PP.cap_text(v, aspect_cap)
-                            if isinstance(v, str) else v)
-                        for k, v in row.items()})
-    if aspects:
-        view["aspects"] = aspects
+def _cap_field(pp, value, cap: int):
+    return pp.cap_text(value, cap) if isinstance(value, str) else value
+
+
+def _macro_children(pp, d: dict, child_cap: int, cons_cap: int) -> list:
     children = []
+    child_keys = ("name", "kind", "shape", "goal", "deliverable",
+                  "acceptance", "interface", "independence", "depends_on",
+                  "write_set", "estimates", "budget_share")
     for child in d.get("children") or []:
         if not isinstance(child, dict):
-            children.append(PP.cap_text(child, 160))
+            children.append(pp.cap_text(child, 160))
             continue
-        item: dict = {}
-        for key in ("name", "kind", "shape", "goal", "deliverable",
-                    "acceptance", "interface", "independence", "depends_on",
-                    "write_set", "estimates", "budget_share"):
-            if key not in child or child[key] in (None, "", [], {}):
-                continue
-            val = child[key]
-            item[key] = (PP.cap_text(val, child_cap)
-                         if isinstance(val, str) else val)
+        item = {
+            key: _cap_field(pp, child[key], child_cap)
+            for key in child_keys
+            if key in child and child[key] not in (None, "", [], {})
+        }
         cons = child.get("constraints")
         if isinstance(cons, dict):
             item["constraints"] = {
-                k: ([PP.cap_text(x, cons_cap) for x in v[:6]]
-                    if isinstance(v, list) else PP.cap_text(v, cons_cap))
+                k: ([pp.cap_text(x, cons_cap) for x in v[:6]]
+                    if isinstance(v, list) else pp.cap_text(v, cons_cap))
                 for k, v in cons.items()
                 if v not in (None, "", [], {})}
         elif cons:
-            item["constraints"] = PP.cap_text(cons, cons_cap)
+            item["constraints"] = pp.cap_text(cons, cons_cap)
         children.append(item)
+    return children
+
+
+def _macro_aspects(pp, d: dict, aspect_cap: int) -> list:
+    return [
+        {k: _cap_field(pp, v, aspect_cap) for k, v in row.items()}
+        for row in d.get("aspects") or []
+        if isinstance(row, dict)
+    ]
+
+
+def _macro_decision_view(d: dict, child_cap: int, cons_cap: int,
+                         aspect_cap: int, full_tail: bool) -> dict:
+    from agent_stack.flow import prompt_pack as PP
+    view: dict = {
+        key: _cap_field(PP, d[key], 500)
+        for key in ("schema", "subdivide", "reason") if key in d
+    }
+    aspects = _macro_aspects(PP, d, aspect_cap)
+    if aspects:
+        view["aspects"] = aspects
+    children = _macro_children(PP, d, child_cap, cons_cap)
     if children:
         view["children"] = children
     econ = d.get("economics")
@@ -74,7 +83,7 @@ def _macro_decision_view(d: dict, child_cap: int, cons_cap: int,
         keys = (("shape", "net_value", "costs", "benefits")
                 if full_tail else ("shape", "net_value"))
         view["economics"] = {
-            k: (PP.cap_text(v, 160) if isinstance(v, str) else v)
+            k: _cap_field(PP, v, 160)
             for k, v in econ.items() if k in keys}
     score = d.get("plan_score")
     if isinstance(score, dict):

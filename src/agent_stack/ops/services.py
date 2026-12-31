@@ -1250,9 +1250,10 @@ def diagnose() -> dict[str, Any]:
     }
 
 
-# 环依赖说明：Windows 实现位于 services_windows.py（不反向顶层 import 本模块，
-# 用 importlib 取模块对象在调用时读属性）。本模块在文件尾再导出 Windows 面，
-# 保证 services._windows_* 属性面与测试 patch 点不变。
+# 依赖方向：Windows 实现位于 services_windows.py，本模块在文件尾导入它并
+# 调用 _bind_services 注入自身；后者不导入本模块，调用时读属性以保留测试
+# patch 面。本模块再导出 Windows 面，保证 services._windows_* 属性面不变。
+from . import services_windows as _services_windows  # noqa: E402
 from .services_windows import (  # noqa: F401, E402  再导出保面
     _WINDOWS_NS,
     _WINDOWS_TASK_XML_VERSION,
@@ -1273,3 +1274,5 @@ from .services_windows import (  # noqa: F401, E402  再导出保面
     _windows_failed_units,
     _windows_exec_start,
 )
+
+_services_windows._bind_services(sys.modules[__name__])

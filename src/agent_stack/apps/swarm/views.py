@@ -24,6 +24,9 @@ docs/SWARM_ORCA_REUSE_ZH.md 附录（原模块头迁出）。
 契约分别在 views_activity/views_system/views_handoff/
 views_doctor/views_overview/views_contract。
 """
+
+import sys
+
 from agent_stack.apps.swarm.views_common import (
     os,
     Path,
@@ -59,6 +62,7 @@ from agent_stack.apps.swarm.views_doctor import (
     ALERT_ERROR_STREAK_ENV,
     doctor_history_view,
 )
+from agent_stack.apps.swarm import views_overview as _views_overview
 from agent_stack.apps.swarm.views_overview import swarm_overview
 from agent_stack.apps.swarm.views_contract import (
     OVERVIEW_SCHEMA_VERSION,
@@ -407,3 +411,5 @@ def handoff_ledger(store: TopicStore | None = None, name: str = "",
                    "拒绝真账 + 各 topic unit 的 handoff.payload"
                    "（只读汇总，不调模型）"),
     }
+
+_views_overview._bind_views(sys.modules[__name__])

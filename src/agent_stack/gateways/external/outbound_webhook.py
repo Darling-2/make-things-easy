@@ -327,37 +327,33 @@ def _validate_retry(retry: Any, where: str, problems: list[str],
             f"{where}.retry.base_delay_s 不能大于 max_delay_s")
 
 
-def _validate_endpoint(index: int, ep: Any, problems: list[str],
-                       top_ssrf: dict | None = None) -> None:
-    where = f"endpoints[{index}]"
-    if not isinstance(ep, dict):
-        problems.append(f"{where} 必须是对象")
-        return
-    if ep.get("enabled") is not None and not isinstance(ep["enabled"], bool):
-        problems.append(f"{where}.enabled 必须是布尔")
-    if not isinstance(ep.get("name"), str) or not ep["name"].strip():
-        problems.append(f"{where}.name 必须是非空字符串")
+def _validate_ep_url(where: str, ep: dict, top_ssrf: dict | None,
+                    problems: list[str]) -> None:
     url_problem = _url_problem(ep.get("url"))
     if url_problem:
         problems.append(f"{where}.url {url_problem}")
-    else:
-        # 字面 IP 目标的配置期 SSRF 分类（域名留到运行时 DNS 解析）。
-        from urllib.parse import urlparse
-        host = (urlparse(str(ep["url"])).hostname or "").lower()
-        effective_ssrf = _deep_merge(
-            top_ssrf or _DEFAULT_SSRF,
-            ep.get("ssrf") if isinstance(ep.get("ssrf"), dict) else {})
-        ip = _literal_ip(host)
-        if ip is not None and effective_ssrf.get("deny_private", True) \
-                and not _host_allowed(host, effective_ssrf) \
-                and not _cidr_allowed(ip, effective_ssrf) \
-                and not (effective_ssrf.get("allow_loopback")
-                         and ip.is_loopback) \
-                and _ip_blocked(ip):
-            problems.append(
-                f"{where}.url 指向保留/内网地址 {host}，默认拒绝；"
-                "请在该端点 ssrf.allowed_hosts/allowed_cidrs 显式放行，"
-                "或设置 allow_loopback=true（仅本机测试）")
+        return
+    # 字面 IP 目标的配置期 SSRF 分类（域名留到运行时 DNS 解析）。
+    from urllib.parse import urlparse
+    host = (urlparse(str(ep["url"])).hostname or "").lower()
+    effective_ssrf = _deep_merge(
+        top_ssrf or _DEFAULT_SSRF,
+        ep.get("ssrf") if isinstance(ep.get("ssrf"), dict) else {})
+    ip = _literal_ip(host)
+    if ip is None or not effective_ssrf.get("deny_private", True):
+        return
+    if (_host_allowed(host, effective_ssrf)
+            or _cidr_allowed(ip, effective_ssrf)
+            or (effective_ssrf.get("allow_loopback") and ip.is_loopback)
+            or not _ip_blocked(ip)):
+        return
+    problems.append(
+        f"{where}.url 指向保留/内网地址 {host}，默认拒绝；"
+        "请在该端点 ssrf.allowed_hosts/allowed_cidrs 显式放行，"
+        "或设置 allow_loopback=true（仅本机测试）")
+
+
+def _validate_ep_secrets(where: str, ep: dict, problems: list[str]) -> None:
     for field in ("secret_ref", "secret_env", "secret", "token", "key"):
         if field in ep:
             problem = _secret_literal_problem(f"{where}.{field}", ep[field])
@@ -368,24 +364,48 @@ def _validate_endpoint(index: int, ep: Any, problems: list[str],
         problems.append(
             f"{where}.secret_env 必须是大写环境变量名（实际 "
             f"{ep['secret_env']!r}）")
+
+
+def _validate_ep_events(where: str, ep: dict, problems: list[str]) -> None:
     events = ep.get("events")
-    if events is not None:
-        if not isinstance(events, list) or not all(
-                isinstance(e, str) for e in events):
-            problems.append(f"{where}.events 必须是字符串数组")
-        else:
-            for event in events:
-                if event not in KNOWN_EVENTS and event != WILDCARD_EVENT:
-                    problems.append(
-                        f"{where}.events 含未知事件 {event!r}（允许："
-                        f"{sorted(KNOWN_EVENTS)} 或 {WILDCARD_EVENT!r}）")
-    timeout = ep.get("timeout_s")
-    if timeout is not None:
-        if not _is_num(timeout) or not (
-                MIN_TIMEOUT_S <= timeout <= MAX_TIMEOUT_S):
+    if events is None:
+        return
+    if not isinstance(events, list) or not all(
+            isinstance(e, str) for e in events):
+        problems.append(f"{where}.events 必须是字符串数组")
+        return
+    for event in events:
+        if event not in KNOWN_EVENTS and event != WILDCARD_EVENT:
             problems.append(
-                f"{where}.timeout_s 必须在 {MIN_TIMEOUT_S}..{MAX_TIMEOUT_S} "
-                f"秒（实际 {timeout!r}）")
+                f"{where}.events 含未知事件 {event!r}（允许："
+                f"{sorted(KNOWN_EVENTS)} 或 {WILDCARD_EVENT!r}）")
+
+
+def _validate_ep_timeout(where: str, ep: dict, problems: list[str]) -> None:
+    timeout = ep.get("timeout_s")
+    if timeout is None:
+        return
+    if not _is_num(timeout) or not (
+            MIN_TIMEOUT_S <= timeout <= MAX_TIMEOUT_S):
+        problems.append(
+            f"{where}.timeout_s 必须在 {MIN_TIMEOUT_S}..{MAX_TIMEOUT_S} "
+            f"秒（实际 {timeout!r}）")
+
+
+def _validate_endpoint(index: int, ep: Any, problems: list[str],
+                       top_ssrf: dict | None = None) -> None:
+    where = f"endpoints[{index}]"
+    if not isinstance(ep, dict):
+        problems.append(f"{where} 必须是对象")
+        return
+    if ep.get("enabled") is not None and not isinstance(ep["enabled"], bool):
+        problems.append(f"{where}.enabled 必须是布尔")
+    if not isinstance(ep.get("name"), str) or not ep["name"].strip():
+        problems.append(f"{where}.name 必须是非空字符串")
+    _validate_ep_url(where, ep, top_ssrf, problems)
+    _validate_ep_secrets(where, ep, problems)
+    _validate_ep_events(where, ep, problems)
+    _validate_ep_timeout(where, ep, problems)
     _validate_retry(ep.get("retry"), where, problems)
     _validate_ssrf(ep.get("ssrf"), where, problems)
 

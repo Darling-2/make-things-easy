@@ -8,7 +8,27 @@ from __future__ import annotations
 
 import os
 import shutil
+import sys
 from pathlib import Path
+
+
+_SANDBOX_MODULE = None
+
+
+def _bind_sandbox(module) -> None:
+    """Bind ``runtime.sandbox`` (called by sandbox.py to avoid import cycles)."""
+    global _SANDBOX_MODULE
+    _SANDBOX_MODULE = module
+
+
+def _sandbox_module():
+    global _SANDBOX_MODULE
+    if _SANDBOX_MODULE is None:
+        _SANDBOX_MODULE = sys.modules.get("agent_stack.runtime.sandbox")
+    if _SANDBOX_MODULE is None:
+        raise RuntimeError(
+            "sandbox backend loaded before agent_stack.runtime.sandbox")
+    return _SANDBOX_MODULE
 
 
 #: strict 路径额外只读挂载的显式点名清单（os.pathsep 分隔）。
@@ -290,7 +310,7 @@ def probe_quad_profile(profile: str = "worker") -> tuple[bool, str]:
     enabled, required, why = SPOLICY.decision()
     if not enabled and not required:
         return True, why
-    from agent_stack.runtime import sandbox as SB
+    SB = _sandbox_module()
     try:
         SB.require_quad_sandbox()
     except SB.SandboxUnavailable as exc:

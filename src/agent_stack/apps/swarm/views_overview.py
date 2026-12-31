@@ -17,6 +17,22 @@ from agent_stack.apps.swarm.views_contract import (
     OVERVIEW_SCHEMA_VERSION, _FACE_KEYS)
 
 
+_VIEWS = None
+
+
+def _bind_views(module) -> None:
+    """Bind ``apps.swarm.views`` so overview reads patched face functions."""
+    global _VIEWS
+    _VIEWS = module
+
+
+def _views_module():
+    if _VIEWS is None:
+        raise RuntimeError(
+            "views_overview 未绑定 views 模块；请经 agent_stack.apps.swarm.views 调用")
+    return _VIEWS
+
+
 def _run_face(key: str, fn, *, skipped: bool = False) -> tuple:
     """单面计时+隔离：异常降级该面，不拖垮其余面。
 
@@ -257,9 +273,10 @@ def swarm_overview(store: TopicStore | None = None, name: str = "",
     契约版本，同版本只做加法，口径见模块头；消费方校验
     用 validate_overview。
     """
-    # 面函数经 views 模块动态取：测试 monkeypatch SV.panel_summary 等
+    # 面函数经注入的 views 模块动态取：测试 monkeypatch SV.panel_summary 等
     # 改的是 views 命名空间，组装必须看得见，不能绑死本模块导入时的引用。
-    from agent_stack.apps.swarm import views as _V
+    # 绑定由 views.py 在文件尾完成，避免模块级反向导入成环。
+    _V = _views_module()
     store = store or TopicStore()
     dep_env = dict(os.environ) if dependencies_env is None \
         else dict(dependencies_env)

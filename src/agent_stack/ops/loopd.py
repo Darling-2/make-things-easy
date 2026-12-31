@@ -293,6 +293,56 @@ def _service_base(label: str) -> str:
     return name.removesuffix(".service")
 
 
+def _remedy_uid() -> str:
+    uid = os.environ.get("UID")
+    if uid:
+        return uid
+    if hasattr(os, "getuid"):
+        try:
+            return str(os.getuid())
+        except OSError:  # noqa: swallow（非 POSIX：没有 UID）
+            return "$UID"
+    return "$UID"
+
+
+def _remedy_log(backend: str, label: str, base: str) -> str:
+    if backend == "systemd":
+        return f"journalctl --user -u {label or base} -n 120"
+    if backend == "launchd":
+        return f"tail -n 120 ~/Library/Logs/agent-stack/{base}.log"
+    if backend == "taskscheduler":
+        return f"type \"%LOCALAPPDATA%\\agent-stack\\logs\\{base}.log\""
+    return "查看该服务的本机日志"
+
+
+def _remedy_launchd(action: str, verb: str, uid: str, label: str) -> str:
+    target = f"gui/{uid}/{label}" if label else f"gui/{uid}"
+    if verb in ("start", "restart"):
+        return f"launchctl kickstart -k {target}"
+    if verb == "stop":
+        return f"launchctl bootout {target}"
+    if verb == "status":
+        return f"launchctl print {target}"
+    if verb in ("enable", "disable"):
+        return (f"launchctl {'bootstrap' if verb == 'enable' else 'bootout'} "
+                f"gui/{uid} ~/Library/LaunchAgents/{label}.plist")
+    return f"launchctl {action} {target}"
+
+
+def _remedy_taskscheduler(action: str, verb: str, base: str) -> str:
+    task = f"AgentStack\\{base}" if base else ""
+    if verb == "start":
+        return f'schtasks /Run /TN "{task}"'
+    if verb == "stop":
+        return f'schtasks /End /TN "{task}"'
+    if verb == "restart":
+        return (f'schtasks /End /TN "{task}" && '
+                f'schtasks /Run /TN "{task}"')
+    if verb == "status":
+        return f'schtasks /Query /TN "{task}" /FO LIST /V'
+    return f'schtasks /{verb} /TN "{task}"'
+
+
 def service_remedy(action: str, unit: str = "", *, log: bool = False) -> str:
     """平台感知的人工处置命令（remedy 文案）。
 
@@ -308,56 +358,16 @@ def service_remedy(action: str, unit: str = "", *, log: bool = False) -> str:
     except Exception:  # noqa: BLE001  # noqa: swallow（S3a 未落地：退回 Linux 文案）
         backend, label = "systemd", str(unit or "")
     base = _service_base(label)
-    uid = os.environ.get("UID")
-    if not uid and hasattr(os, "getuid"):
-        try:
-            uid = str(os.getuid())
-        except OSError:  # noqa: swallow（非 POSIX：没有 UID）
-            uid = "$UID"
-    else:
-        uid = uid or "$UID"
-
     if log:
-        if backend == "systemd":
-            return f"journalctl --user -u {label or base} -n 120"
-        if backend == "launchd":
-            return f"tail -n 120 ~/Library/Logs/agent-stack/{base}.log"
-        if backend == "taskscheduler":
-            return f"type \"%LOCALAPPDATA%\\agent-stack\\logs\\{base}.log\""
-        return "查看该服务的本机日志"
-
+        return _remedy_log(backend, label, base)
     # action 可能带参数（如 "disable --now"），平台分支只看主动词。
     verb = str(action or "").split()[0] if action else ""
-
     if backend == "launchd":
-        target = f"gui/{uid}/{label}" if label else f"gui/{uid}"
-        if verb in ("start", "restart"):
-            return f"launchctl kickstart -k {target}"
-        if verb == "stop":
-            return f"launchctl bootout {target}"
-        if verb == "status":
-            return f"launchctl print {target}"
-        if verb in ("enable", "disable"):
-            return (f"launchctl {'bootstrap' if verb == 'enable' else 'bootout'} "
-                    f"gui/{uid} ~/Library/LaunchAgents/{label}.plist")
-        return f"launchctl {action} {target}"
-
+        return _remedy_launchd(action, verb, _remedy_uid(), label)
     if backend == "taskscheduler":
-        task = f"AgentStack\\{base}" if base else ""
-        if verb == "start":
-            return f'schtasks /Run /TN "{task}"'
-        if verb == "stop":
-            return f'schtasks /End /TN "{task}"'
-        if verb == "restart":
-            return (f'schtasks /End /TN "{task}" && '
-                    f'schtasks /Run /TN "{task}"')
-        if verb == "status":
-            return f'schtasks /Query /TN "{task}" /FO LIST /V'
-        return f'schtasks /{verb} /TN "{task}"'
-
+        return _remedy_taskscheduler(action, verb, base)
     if backend == "systemd":
         return f"systemctl --user {action} {label}".strip()
-
     return f"请用 {backend} 原生方式{action}服务 {label or base}"
 
 

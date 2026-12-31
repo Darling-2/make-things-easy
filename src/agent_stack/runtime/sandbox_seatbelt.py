@@ -67,6 +67,25 @@ import tempfile
 from pathlib import Path
 
 
+_SANDBOX_MODULE = None
+
+
+def _bind_sandbox(module) -> None:
+    """Bind ``runtime.sandbox`` (called by sandbox.py to avoid import cycles)."""
+    global _SANDBOX_MODULE
+    _SANDBOX_MODULE = module
+
+
+def _sandbox_module():
+    global _SANDBOX_MODULE
+    if _SANDBOX_MODULE is None:
+        _SANDBOX_MODULE = sys.modules.get("agent_stack.runtime.sandbox")
+    if _SANDBOX_MODULE is None:
+        raise RuntimeError(
+            "sandbox backend loaded before agent_stack.runtime.sandbox")
+    return _SANDBOX_MODULE
+
+
 #: macOS 自带的 Seatbelt 执行器（任务环境已确认存在）。
 SANDBOX_EXEC = "/usr/bin/sandbox-exec"
 
@@ -555,8 +574,7 @@ def _ensure_sandbox_exe() -> str:
     exe = shutil.which("sandbox-exec") or (
         SANDBOX_EXEC if os.path.isfile(SANDBOX_EXEC) else None)
     if not exe:
-        from agent_stack.runtime.sandbox import SandboxUnavailable
-        raise SandboxUnavailable(
+        raise _sandbox_module().SandboxUnavailable(
             "macOS Seatbelt 不可用：缺少 sandbox-exec，拒绝返回未隔离 argv")
     return exe
 
@@ -569,8 +587,7 @@ def _ensure_backend() -> str:
     exe = _ensure_sandbox_exe()
     ok, reason = probe()
     if not ok:
-        from agent_stack.runtime.sandbox import SandboxUnavailable
-        raise SandboxUnavailable(
+        raise _sandbox_module().SandboxUnavailable(
             f"macOS Seatbelt 后端不可用，拒绝返回未隔离 argv：{reason}")
     return exe
 
@@ -644,7 +661,7 @@ def wrap_shell(cmd: str, wd: Path, writable_wd: bool = True, *,
                env: dict[str, str] | None = None,
                pydeps_key: str = "") -> tuple[list[str], str]:
     """把一条 shell 命令包成 macOS Seatbelt argv。"""
-    from agent_stack.runtime import sandbox as SB
+    SB = _sandbox_module()
 
     exe = _ensure_backend()
     wd = Path(wd).expanduser().resolve()
@@ -725,7 +742,7 @@ def wrap_argv(argv: list[str], wd: Path, *,
     strict=True（Quad）时先做后端准入；工具链闭包、profile 分区、
     pydeps、网络与 env 口径与 Linux ``wrap_argv_bwrap`` 对齐。
     """
-    from agent_stack.runtime import sandbox as SB
+    SB = _sandbox_module()
 
     if not argv:
         raise ValueError("argv 不能为空")
@@ -842,7 +859,7 @@ def wrap_overlay(argv: list[str], *, wd: Path,
     由 ``writable_paths`` 显式放行；``hide_paths`` 在已放行树内显式 deny。
     显式 ``enabled=False`` 与 Linux 一样原样返回 inner 并留痕。
     """
-    from agent_stack.runtime import sandbox as SB
+    SB = _sandbox_module()
 
     if not argv:
         raise ValueError("argv 不能为空")

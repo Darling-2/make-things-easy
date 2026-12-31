@@ -33,6 +33,25 @@ import uuid
 from pathlib import Path
 from typing import Any
 
+
+_SANDBOX_MODULE = None
+
+
+def _bind_sandbox(module) -> None:
+    """Bind ``runtime.sandbox`` (called by sandbox.py to avoid import cycles)."""
+    global _SANDBOX_MODULE
+    _SANDBOX_MODULE = module
+
+
+def _sandbox_module():
+    global _SANDBOX_MODULE
+    if _SANDBOX_MODULE is None:
+        _SANDBOX_MODULE = sys.modules.get("agent_stack.runtime.sandbox")
+    if _SANDBOX_MODULE is None:
+        raise RuntimeError(
+            "sandbox backend loaded before agent_stack.runtime.sandbox")
+    return _SANDBOX_MODULE
+
 from .sandbox_env import _SAFE_ENV_KEYS
 
 # ---------------------------------------------------------------------------
@@ -157,7 +176,7 @@ _PROFILE_PREFIX = "AgentStackSandbox-"
 class WindowsSandboxError(RuntimeError):
     """Windows 沙箱创建/启动失败。
 
-    与延迟导入的 ``SandboxUnavailable`` 区分：前者是运行期 Win32 错误，
+    与运行期解析的 ``SandboxUnavailable`` 区分：前者是运行期 Win32 错误，
     后者是平台/能力不可用。启动器捕获后以非 0 退出。
     """
 
@@ -876,9 +895,7 @@ def build_spec(
 # ---------------------------------------------------------------------------
 
 def _unavailable(reason: str) -> None:
-    from agent_stack.runtime.sandbox import SandboxUnavailable
-
-    raise SandboxUnavailable(reason)
+    raise _sandbox_module().SandboxUnavailable(reason)
 
 
 _PROBE_CACHE: tuple[bool, str] | None = None

@@ -194,10 +194,47 @@ def _bounded_handoff(row: dict, item_limit: int, item_chars: int,
         out["incomplete_reasons"] = [_clip(str(r), 120) for r in reasons[:6]]
     return out, trace
 
-def _shape(row: dict, goal_max: int, artifacts_max: int | None,
-           files_max: int | None, models_max: int | None,
-           handoff_items: int = 8, handoff_chars: int = 300,
-           verification_max: int = 8) -> dict:
+def _spec_view(row: dict) -> dict:
+    spec = row.get("spec") if isinstance(row.get("spec"), dict) else {}
+    return {
+        k: (_clip(str(spec[k]), 300) if isinstance(spec.get(k), str)
+            else list(spec.get(k) or [])[:16])
+        for k in ("acceptance", "interface", "deliverable",
+                  "write_set", "kind")
+        if spec.get(k)
+    }
+
+
+def _deliverables_view(row: dict) -> list[dict]:
+    handoff_src = row.get("handoff") if isinstance(
+        row.get("handoff"), dict) else {}
+    return [
+        {"path": str(d.get("path") or ""),
+         "sha256": str(d.get("sha256") or "")[:16],
+         "snapshot": bool(d.get("snapshot"))}
+        for d in (handoff_src.get("deliverables") or [])[:8]
+        if isinstance(d, dict) and d.get("path")]
+
+
+def _handoff_truncation_view(handoff_trace: dict) -> dict:
+    # 紧凑留痕（与 truncated 的 s/a/f 同口径）：字段首字母=
+    # dropped 条数，<首字母>c=truncated_chars。详细留痕在
+    # child_deliverables.json 的 handoff.truncation 里；这里
+    # 用长键名会让留痕本身把小预算撑破、把语义字段全挤掉。
+    keys = {"decisions": "d", "risks": "r", "open_questions": "q",
+            "assumptions": "a", "evidence_refs": "e", "verification": "v"}
+    compact = {}
+    for field_name, detail in handoff_trace.items():
+        key = keys.get(field_name, field_name[:1])
+        if detail.get("dropped"):
+            compact[key] = detail["dropped"]
+        if detail.get("truncated_chars"):
+            compact[key + "c"] = detail["truncated_chars"]
+    return compact
+
+
+def _base_shape(row: dict, goal_max: int, artifacts_max: int | None,
+                files_max: int | None, models_max: int | None) -> dict:
     artifacts = list(row.get("artifacts") or [])
     files = list(row.get("deliverable_files") or [])
     models = list(row.get("producer_models") or [])
@@ -206,7 +243,7 @@ def _shape(row: dict, goal_max: int, artifacts_max: int | None,
         # child_deliverables.json 里，父级要校验时按 ref 取。
         artifacts = [{"uri": str(x.get("uri") or "")}
                      for x in artifacts[:artifacts_max]]
-    out = {
+    return {
         "unit_id": str(row.get("unit_id") or ""),
         "goal": _clip(str(row.get("goal") or ""), goal_max),
         "summary": "",
@@ -214,28 +251,24 @@ def _shape(row: dict, goal_max: int, artifacts_max: int | None,
         "producer_models": models if models_max is None else models[:models_max],
         "deliverable_files": files if files_max is None else files[:files_max],
     }
+
+
+def _shape(row: dict, goal_max: int, artifacts_max: int | None,
+           files_max: int | None, models_max: int | None,
+           handoff_items: int = 8, handoff_chars: int = 300,
+           verification_max: int = 8) -> dict:
+    out = _base_shape(
+        row, goal_max, artifacts_max, files_max, models_max)
     # 失败状态是父级决策的第一信息，此前被 shape 整个丢掉：
     # phase/failure_reason 必须进有界摘要（截断但不消失）。
     # spec 关键字段随行：父级整合要核对子 acceptance/interface/
     # write_set，此前有界视图整体丢 spec，只能翻全量文件。
-    spec = row.get("spec") if isinstance(row.get("spec"), dict) else {}
-    spec_view = {k: (_clip(str(spec[k]), 300) if isinstance(spec.get(k), str)
-                     else list(spec.get(k) or [])[:16])
-                 for k in ("acceptance", "interface", "deliverable",
-                           "write_set", "kind")
-                 if spec.get(k)}
+    spec_view = _spec_view(row)
     if spec_view:
         out["spec"] = spec_view
     # handoff.deliverables 指纹随行（path+sha 前缀+snapshot），
     # snapshot 语义不再在有界视图消失。
-    handoff_src = row.get("handoff") if isinstance(
-        row.get("handoff"), dict) else {}
-    deliverables = [
-        {"path": str(d.get("path") or ""),
-         "sha256": str(d.get("sha256") or "")[:16],
-         "snapshot": bool(d.get("snapshot"))}
-        for d in (handoff_src.get("deliverables") or [])[:8]
-        if isinstance(d, dict) and d.get("path")]
+    deliverables = _deliverables_view(row)
     if deliverables:
         out["deliverables"] = deliverables
     if row.get("phase"):
@@ -247,20 +280,7 @@ def _shape(row: dict, goal_max: int, artifacts_max: int | None,
     if handoff:
         out["handoff"] = handoff
     if handoff_trace:
-        # 紧凑留痕（与 truncated 的 s/a/f 同口径）：字段首字母=
-        # dropped 条数，<首字母>c=truncated_chars。详细留痕在
-        # child_deliverables.json 的 handoff.truncation 里；这里
-        # 用长键名会让留痕本身把小预算撑破、把语义字段全挤掉。
-        compact = {}
-        for field_name, detail in handoff_trace.items():
-            key = {"decisions": "d", "risks": "r", "open_questions": "q",
-                   "assumptions": "a", "evidence_refs": "e",
-                   "verification": "v"}.get(field_name, field_name[:1])
-            if detail.get("dropped"):
-                compact[key] = detail["dropped"]
-            if detail.get("truncated_chars"):
-                compact[key + "c"] = detail["truncated_chars"]
-        out["handoff_truncated"] = compact
+        out["handoff_truncated"] = _handoff_truncation_view(handoff_trace)
     return out
 
 

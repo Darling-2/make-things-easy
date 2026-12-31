@@ -203,38 +203,21 @@ def _goal_verb(goal) -> str:
     return best
 
 
-def task_title(task: dict, *, role: str = "") -> str:
-    """任务的清晰短名（会话卡片、任务书标题、子任务简报共用）。
-
-    1. planner 给了 ``title`` 就用它（新计划推荐填）。
-    2. 写集集中在单个模块目录 →「实现 alpha 模块」这类动宾短语。
-    3. 写集里有明确源文件 →「修复 legacy_inventory.py」。
-    4. 按 purpose 给独立动作名（整合核对/验证/交付…）。
-    5. 从目标里提动宾短语；都不行返回空串，由调用方兜底。
-    """
-    if not isinstance(task, dict):
+def _module_title(top: str, purpose: str) -> str:
+    if not top or purpose not in {
+            "build", "verify", "design", "environment", "discover", "reference"}:
         return ""
-    explicit = clip_text(task.get("title") or task.get("short_name") or "", 32)
-    if explicit:
-        return explicit
-    goal = str(task.get("goal") or "")
-    purpose = str(task.get("purpose") or "").strip().lower()
-    kind = str(task.get("kind") or "executor").strip().lower()
-    write_set = [p for p in (task.get("write_set") or []) if isinstance(p, str)]
-    verb = PURPOSE_LABEL.get(purpose) or ("调研" if kind == "explorer" else "")
-    top = _common_top_dir(write_set)
-    if top and purpose in {"build", "verify", "design", "environment", "discover", "reference"}:
-        return {
-            "build": f"实现 {top} 模块",
-            "verify": f"验证 {top} 模块",
-            "design": f"设计 {top} 方案",
-            "environment": f"准备 {top} 环境",
-            "discover": f"调研 {top} 模块",
-            "reference": f"调研 {top} 模块",
-        }[purpose]
-    if purpose in {"integrate", "deliver"}:
-        return {"integrate": "整合核对", "deliver": "交付收尾"}[purpose]
-    subject = _subject_file(write_set)
+    return {
+        "build": f"实现 {top} 模块",
+        "verify": f"验证 {top} 模块",
+        "design": f"设计 {top} 方案",
+        "environment": f"准备 {top} 环境",
+        "discover": f"调研 {top} 模块",
+        "reference": f"调研 {top} 模块",
+    }[purpose]
+
+
+def _subject_title(subject: str, purpose: str, goal: str, verb: str) -> str:
     if subject and purpose != "discover":
         action = _goal_verb(goal) or verb or "实现"
         if action in {"检查", "调查", "调研"}:
@@ -246,9 +229,18 @@ def task_title(task: dict, *, role: str = "") -> str:
         mentioned = _goal_subject_file(goal)
         if mentioned:
             return clip_text(f"调研 {mentioned}", 28)
-    if purpose in {"verify", "environment", "design"}:
-        return {"verify": "验证核对", "environment": "准备环境",
-                "design": "方案设计"}[purpose]
+    return ""
+
+
+def _explicit_title(task: dict) -> str:
+    return clip_text(task.get("title") or task.get("short_name") or "", 32)
+
+
+def _fallback_title(purpose: str, kind: str, verb: str, goal: str) -> str:
+    fixed = {"verify": "验证核对", "environment": "准备环境",
+             "design": "方案设计"}.get(purpose)
+    if fixed:
+        return fixed
     phrase = action_phrase(goal)
     if phrase:
         return phrase
@@ -256,9 +248,38 @@ def task_title(task: dict, *, role: str = "") -> str:
         return PURPOSE_LABEL[purpose]
     if kind == "explorer":
         return "调研"
-    if verb:
-        return verb
-    return ""
+    return verb or ""
+
+
+def task_title(task: dict, *, role: str = "") -> str:
+    """任务的清晰短名（会话卡片、任务书标题、子任务简报共用）。
+
+    1. planner 给了 ``title`` 就用它（新计划推荐填）。
+    2. 写集集中在单个模块目录 →「实现 alpha 模块」这类动宾短语。
+    3. 写集里有明确源文件 →「修复 legacy_inventory.py」。
+    4. 按 purpose 给独立动作名（整合核对/验证/交付…）。
+    5. 从目标里提动宾短语；都不行返回空串，由调用方兜底。
+    """
+    if not isinstance(task, dict):
+        return ""
+    explicit = _explicit_title(task)
+    if explicit:
+        return explicit
+    goal = str(task.get("goal") or "")
+    purpose = str(task.get("purpose") or "").strip().lower()
+    kind = str(task.get("kind") or "executor").strip().lower()
+    write_set = [p for p in (task.get("write_set") or []) if isinstance(p, str)]
+    verb = PURPOSE_LABEL.get(purpose) or ("调研" if kind == "explorer" else "")
+    title = _module_title(_common_top_dir(write_set), purpose)
+    if title:
+        return title
+    closed = {"integrate": "整合核对", "deliver": "交付收尾"}.get(purpose)
+    if closed:
+        return closed
+    title = _subject_title(_subject_file(write_set), purpose, goal, verb)
+    if title:
+        return title
+    return _fallback_title(purpose, kind, verb, goal)
 
 
 # ── 契约 / 交接 / 检索的人话渲染 ──────────────────────────────────

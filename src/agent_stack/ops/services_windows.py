@@ -8,15 +8,15 @@
 依赖方向说明（避免顶层 import 环）：本模块的共享 helper（``_base`` /
 ``_exec2`` / ``_fail`` / ``_argv_sidecar`` / ``_pid_file`` 等）来自
 ``ops.services``。services 在文件尾才导入本模块，届时共享面已全部定义；
-本模块经 ``_S = importlib.import_module(...)`` 取模块对象并在调用时读属性，
-这样测试在 services 模块上做的 monkeypatch 依然生效，也无需顶层反向 import。
+本模块不导入 ``ops.services``：services 在文件尾导入本模块后调用
+``_bind_services`` 注入自身模块对象，本模块在调用时读属性，因此测试在
+services 模块上做的 monkeypatch 依然生效，依赖方向只有 services → 本模块。
 """
 
 from __future__ import annotations
 
 import csv
 import getpass
-import importlib
 import io
 import json
 import os
@@ -28,7 +28,14 @@ from typing import Any
 
 import ctypes
 
-_S = importlib.import_module("agent_stack.ops.services")
+_S: Any = None
+
+
+def _bind_services(module: Any) -> None:
+    """Bind the ``ops.services`` module for patch-visible attribute reads."""
+    global _S
+    _S = module
+
 
 _WINDOWS_NS = "http://schemas.microsoft.com/windows/2004/02/mit/task"
 _WINDOWS_TASK_XML_VERSION = "1.4"

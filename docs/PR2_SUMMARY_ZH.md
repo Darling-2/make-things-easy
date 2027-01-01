@@ -118,7 +118,7 @@ Quad 唯一引擎、默认拒绝沙箱、探索者向外/管理者向内自进�
    路径之外且未用 `AGENT_STACK_SANDBOX_RO_PATHS` 点名，agent 会
    起不来——失败显式（降级事件），但部署时需按本机布局点名。
 4. **旧路径隔离较弱**：ApiAgent shell 模式未沙箱包裹；
-   `scripts/life.py`、`manager.py`、`topic.py` 的 overlay 会话
+   旧 life 进化环脚本 life.py（原位于 scripts/ 目录，已退役删除）、`manager.py`、`topic.py` 的 overlay 会话
    仍是全盘只读 + secret mask，未迁最小可见。
 5. **CI workflow 未升级**：改进版 workflow 因集成权限推不上
    （patch 已导出），远端仍是旧版三平台 Python 3.12。

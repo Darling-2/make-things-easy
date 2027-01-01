@@ -1,13 +1,5 @@
 #!/usr/bin/env python3
-"""`agent_stack.ops.verdicts` 抽取等价性测试（life.py 巨石拆分第一步）。
-
-锁两件事：
-1. **转发同一性**：`life.judge_lost_input` 等名字仍可用，且就是
-   ops.verdicts 里的同一对象（不是复制一份、不是包装壳）——
-   复制会让两份判据各自漂移，包装壳会改签名/异常面。
-2. **行为不变**：三件纯函数在代表性输入（含空输入、边界措辞）上的
-   输出与搬迁前口径一致。更细的判据回归在 test-checker / test-gate。
-"""
+"""agent_stack.ops.verdicts 纯函数行为与签名契约（更细回归在 test-checker/test-gate）。"""
 from __future__ import annotations
 
 import inspect
@@ -16,7 +8,6 @@ from pathlib import Path
 
 STACK = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(STACK / "src"))
-sys.path.insert(0, str(STACK / "scripts"))
 
 P = F = 0
 FAILED: list[str] = []
@@ -35,15 +26,9 @@ def check(name: str, cond: bool, detail: str = "") -> None:
 
 from _fixtures import offline_model_config  # noqa: E402
 offline_model_config()
-import life as L  # noqa: E402
 from agent_stack.ops import verdicts as V  # noqa: E402
 
-print("\n[V1] 转发同一性：life.<名字> is ops.verdicts.<名字>")
-for _name in ("judge_lost_input", "manual_verdict", "merge_audit_rounds",
-              "_INPUT_MISSING_RE", "_EXCUSE_RE", "_SKILL_PUNT_RE",
-              "_REAL_HUMAN_RE"):
-    check(f"life.{_name} 同一对象",
-          getattr(L, _name, None) is getattr(V, _name, None))
+print("\n[V1] 判据函数签名与依赖边界")
 _sig = inspect.signature(V.manual_verdict)
 check("签名不变（manual_verdict 参数与默认参）",
       list(_sig.parameters) == ["prop", "skills_text"]

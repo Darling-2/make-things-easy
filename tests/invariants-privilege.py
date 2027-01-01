@@ -116,11 +116,10 @@ else:
         check("P2 未装 bwrap 时明确降级（不静默）", "未隔离" in _note, _note)
 
 
-# ── P3 workspace.verify 与 life.run_checks 都经过沙箱 ───────────
+# ── P3 workspace.verify 经过沙箱 ───────────────────────────────
 # `verify()` 的实现在 `src/agent_stack/flow/workspace.py`（经典
 # pipeline 已删除）。**不变量不变**（模型命令必须进沙箱），
 # 检查点跟着代码走。
-src_life = (STACK / "scripts" / "life.py").read_text(encoding="utf-8")
 _ws_path = STACK / "src" / "agent_stack" / "flow" / "workspace.py"
 src_ws = _ws_path.read_text(encoding="utf-8") if _ws_path.exists() else ""
 check("P3 verify 实现文件存在", bool(src_ws), str(_ws_path))
@@ -128,8 +127,6 @@ check("P3 verify 用 SANDBOX.wrap", "SANDBOX.wrap(" in src_ws)
 check("P3 verify 先过 refuse_reason", "SANDBOX.refuse_reason(" in src_ws)
 check("P3 pipeline.py 已删除（无第二份 verify 执行体）",
       not (STACK / "scripts" / "pipeline.py").exists())
-check("P3 life.run_checks 用 SANDBOX.wrap", "SANDBOX.wrap(" in src_life)
-check("P3 life.run_checks 先过 refuse_reason", "SANDBOX.refuse_reason(" in src_life)
 
 
 def shell_true_calls(path: Path, func: str) -> list[int]:
@@ -156,9 +153,7 @@ def shell_true_calls(path: Path, func: str) -> list[int]:
 
 
 h1 = shell_true_calls(_ws_path, "verify")
-h2 = shell_true_calls(STACK / "scripts" / "life.py", "run_checks")
 check("P3 verify 里没有 shell=True 直跑模型命令", h1 == [], f"行 {h1}")
-check("P3 run_checks 里没有 shell=True 直跑模型命令", h2 == [], f"行 {h2}")
 
 
 # ── P4 没有绕过 priv 的 docker 直连 ────────────────────────────
@@ -283,7 +278,7 @@ for _rel in ("scripts/sandbox.py", "scripts/priv.py", "bin/agent-stack"):
 # 2026-10-30 的教训：先修了任务线 verify，漏了 agent-bridge 的预验证
 # 和 handoff 的包校验——同一个模式，两处漏网。**边界只挡住一半的路等于没挡**。
 # 所以这里不逐个函数断言，而是按"文件里不许有裸 shell"来扫。
-MODEL_CMD_FILES = ["life.py", "agent-bridge.py", "handoff.py"]
+MODEL_CMD_FILES = ["agent-bridge.py", "handoff.py"]
 for _name in MODEL_CMD_FILES:
     _p = STACK / "scripts" / _name
     _src = _p.read_text(encoding="utf-8")
@@ -314,7 +309,7 @@ for _fn in _bridge_tree.body:
 
 check("P9 bridge 无执行入口检查覆盖完整", _checked == {"run_agent", "_pass", "_pass_topics", "_run_verifies"})
 
-for _name in ("life.py", "handoff.py"):
+for _name in ("handoff.py",):
     _src = (STACK / "scripts" / _name).read_text(encoding="utf-8")
     check(f"P9 {_name} 走 SANDBOX.wrap", "SANDBOX.wrap(" in _src)
     check(f"P9 {_name} 先过 refuse_reason", "SANDBOX.refuse_reason(" in _src)

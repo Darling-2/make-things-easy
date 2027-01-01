@@ -43,6 +43,8 @@ def check(name: str, cond: bool, detail: str = "") -> None:
 from _fixtures import offline_model_config
 offline_model_config()
 from agent_stack.ops import checker as CK  # noqa: E402
+from agent_stack.ops import verdicts as V  # noqa: E402
+import agent_stack.core.outcome as OUT  # noqa: E402
 
 print("\n[A] 家族：rank 表优先，别名必须同族")
 # 这一条是整套"跨家族盲审"的地基。providers.family() 对未登记的模型
@@ -253,50 +255,6 @@ check("不同方向 → 不判重",
       CK.looks_duplicate("给 memory 加一个 30 天蒸馏脚本", hist) == "",
       CK.looks_duplicate("给 memory 加一个 30 天蒸馏脚本", hist))
 check("空历史不判重", CK.looks_duplicate("任意", []) == "")
-
-print("\n[H] life.audit()：失败要打 infra 标记并落盘")
-import life as L  # noqa: E402
-import agent_stack.core.outcome as OUT  # noqa: E402
-
-with tempfile.TemporaryDirectory() as td:
-    root = Path(td)
-    L.ATTEMPTS = root / "attempts"
-    aid = "20261101-999999"
-    d = L.ATTEMPTS / aid
-    (d / "artifact").mkdir(parents=True)
-    (d / "artifact" / "a.md").write_text("# 产物\n内容\n", encoding="utf-8")
-    (d / "proposal.json").write_text(json.dumps({
-        "problem": "补一份说明", "kind": "code",
-        "targets": [{"artifact": "a.md", "dest": "docs/TEST-C.md"}],
-        "acceptance": ["文件存在"], "verify_commands": [],
-    }, ensure_ascii=False), encoding="utf-8")
-    (d / "model.txt").write_text("openai/gpt-oss-120b", encoding="utf-8")
-
-    L.ground_truth = lambda: "（测试用事实基线）"   # 不真的去跑 life.py --help
-    # 审计现在优先走带工具的会话（role_json），失败才回落到 complete_json。
-    # "上游全挂"必须两条路都挂；只 mock 后者会让测试真的去问一次模型，
-    # 结果拿到 pass，测的就不再是故障归类了。
-    L.role_json = lambda *a, **k: {}
-    _orig_audit_cj = L.LLM.complete_json
-    L.LLM.complete_json = lambda *a, **k: {         # 模拟上游全挂
-        "verdict": "error", "reasons": ["__ERROR__ HTTP 502"]}
-
-    try:
-        v = L.audit(aid)
-    finally:
-        L.LLM.complete_json = _orig_audit_cj
-    check("审计故障 → infra=True", v.get("infra") is True, str(v)[:160])
-    check("审计故障 → classify=infra", CK.classify(v) == "infra")
-    check("失败也写 verdict.json", (d / "verdict.json").is_file())
-    saved = json.loads((d / "verdict.json").read_text(encoding="utf-8"))
-    check("落盘的裁决也带 infra", saved.get("infra") is True)
-    check("落盘记录了证据强度（空声明 = none）",
-          saved.get("evidence_strength") == "none", str(saved.get("evidence_strength")))
-    check("落盘的证据描述说明了'未声明'",
-          "未声明" in str(saved.get("evidence")), str(saved.get("evidence"))[:80])
-    check("落盘记录了闸门", saved.get("gate") == "life")
-    check("infra 走 outcome 的让路分支（不计三振）",
-          OUT.is_noop(OUT.make("infra")) and not OUT.is_failure(OUT.make("infra")))
 
 print("\n[I] 与 outcome 的口径一致")
 check("infra 在 NOT_FAILURE 里（不计三振）", "infra" in OUT.NOT_FAILURE)
@@ -548,39 +506,24 @@ print("\n[裁判没看到产物 ≠ 产物不行]")
 _PART_OK = ["### 产物 x.py\n```\nprint(1)\n```"]
 _PART_MISSING = ["### 产物 x.py\n（缺失）"]
 check("输入缺产物 + 产物其实在 → 判「裁判没干活」",
-      L.judge_lost_input({"verdict": "reject",
+      V.judge_lost_input({"verdict": "reject",
                           "reasons": ["本次输入仅含 1、2，缺 3"]}, _PART_OK) is True)
 check("输入缺产物 + 产物真的缺 → 裁判说得对，不算裁判失职",
-      L.judge_lost_input({"verdict": "reject",
+      V.judge_lost_input({"verdict": "reject",
                           "reasons": ["本次输入仅含 1、2，缺 3"]},
                          _PART_MISSING) is False)
 check("宽泛的「产物未提供…」不算（那是对范围理解错了，另一类问题）",
-      L.judge_lost_input({"verdict": "reject",
+      V.judge_lost_input({"verdict": "reject",
                           "defects": ["产物未提供被测试的实现代码"]},
                          _PART_OK) is False)
 check("pass 不在此列",
-      L.judge_lost_input({"verdict": "pass"}, _PART_OK) is False)
+      V.judge_lost_input({"verdict": "pass"}, _PART_OK) is False)
 check("普通驳回理由不在此列",
-      L.judge_lost_input({"verdict": "reject",
+      V.judge_lost_input({"verdict": "reject",
                           "reasons": ["验收标准未满足"]}, _PART_OK) is False)
-check("空输入不崩", L.judge_lost_input({}, []) is False)
+check("空输入不崩", V.judge_lost_input({}, []) is False)
 
-print("\n[改门控本体：双盲 + 高 rank 终审]")
-# 用户 2026-11-02：「允许他修改 life.py，但要跟 topic 的最终检查一样，
-# 双重盲审，最后用高 rank 模型审查」。
-# life.py 是审计器+落地器，改它等于"被审计者改审计标准"（I5 的洞）。
-# 原来靠冻结挡住，代价是它也修不了自己的主循环。现在换重闸而不是拆闸。
-check("scripts/life.py 是关键目标",
-      L.is_critical({"targets": [{"dest": "scripts/life.py"}]}) is True)
-check("带仓库名前缀也认（agent-stack/scripts/life.py）",
-      L.is_critical({"targets": [{"dest": "agent-stack/scripts/life.py"}]}) is True)
-check("src/agent_stack/ops/checker.py 也是（改它就能给自己挑软裁判）",
-      L.is_critical({"targets": [{"dest": "src/agent_stack/ops/checker.py"}]}) is True)
-check("src/agent_stack/flow/plan_check.py 也是（任务线的闸门）",
-      L.is_critical({"targets": [{"dest": "src/agent_stack/flow/plan_check.py"}]}) is True)
-check("tests/x.py 不是", L.is_critical({"targets": [{"dest": "tests/x.py"}]}) is False)
-check("空 targets 不崩", L.is_critical({}) is False)
-
+print("\n[双盲 + 高 rank 终审：三个裁判不同家族]")
 # 三个裁判必须来自三个不同家族：否则"双重盲审"就是同一双眼睛看两遍。
 _A = CK.choose_auditor("ddgw/tinfoil/gpt-oss-120b", gate="life")
 _B = CK.choose_auditor("ddgw/tinfoil/gpt-oss-120b", gate="life",
@@ -608,27 +551,27 @@ _Q = {"tag": "第二盲审", "model": "m2", "verdict": "pass"}
 _R = {"tag": "高rank终审", "model": "m3", "verdict": "pass"}
 _last = {"verdict": "pass", "auditor_model": "m3", "auditor_family": "glm",
          "reasons": [], "defects": []}
-_m = L.merge_audit_rounds([_P, _Q, _R], _last, "m3")
+_m = V.merge_audit_rounds([_P, _Q, _R], _last, "m3")
 check("三道全 pass → pass", _m["verdict"] == "pass")
 check("三道全 pass → 不标 infra", not _m.get("infra"))
 
-_m2 = L.merge_audit_rounds([_P, {**_Q, "verdict": "reject"}, _R],
+_m2 = V.merge_audit_rounds([_P, {**_Q, "verdict": "reject"}, _R],
                            {**_last, "reasons": ["x"]}, "m3")
 check("2 pass 1 reject → reject（不搞多数通过）", _m2["verdict"] == "reject")
 check("驳回理由里点名是哪一道、哪个模型",
       any("第二盲审" in x and "m2" in x for x in _m2["reasons"]), str(_m2["reasons"]))
 
-_m3 = L.merge_audit_rounds([_P, {**_Q, "verdict": "error"}, _R], _last, "m3")
+_m3 = V.merge_audit_rounds([_P, {**_Q, "verdict": "error"}, _R], _last, "m3")
 check("有 error → error 且 infra=True（'没判出来'不等于'通过了'）",
       _m3["verdict"] == "error" and _m3.get("infra") is True)
 
-_m4 = L.merge_audit_rounds([_P, _Q, {**_R, "verdict": "reject"},
+_m4 = V.merge_audit_rounds([_P, _Q, {**_R, "verdict": "reject"},
                             {**_Q, "verdict": "error"}], _last, "m3")
 check("reject 和 error 同时出现 → error 优先", _m4["verdict"] == "error")
 
-_m5 = L.merge_audit_rounds([], _last, "m3")
+_m5 = V.merge_audit_rounds([], _last, "m3")
 check("没有轮次 → 用传入的结论（不凭空造一个 reject）", _m5["verdict"] == "pass")
-check("空输入不崩", L.merge_audit_rounds([], {}, "x") == {})
+check("空输入不崩", V.merge_audit_rounds([], {}, "x") == {})
 
 print("\n" + "=" * 50)
 print(f"通过 {P} / 失败 {F}")

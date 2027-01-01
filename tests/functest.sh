@@ -36,8 +36,6 @@ run "report 1"   ./bin/agent-stack report 1
 run "inbox human" ./bin/agent-stack inbox human
 
 echo "════ 脚本 ════"
-run "life status"        python3 scripts/life.py status
-run "life observe"       python3 scripts/life.py observe
 run "metrics --json"     python3 scripts/metrics.py --json
 run "health --sample"    python3 scripts/health.py --sample --json
 run "allocator status"   python3 scripts/model-allocator.py status

@@ -81,18 +81,6 @@ for name, raw in [
     except Exception as exc:  # noqa: BLE001
         check(f"{name} 不抛异常", False, f"{type(exc).__name__}: {exc}")
 
-print("\n[B5] 与 life 的旧接口保持一致")
-# life.extract_json 现在是同一对象的再导出。老调用点（含测试）
-# 必须继续可用，否则这次重构就是"改完还得改一圈调用方"。
-try:
-    sys.path.insert(0, str(STACK / "scripts"))
-    import life  # noqa: E402
-    same = getattr(life, "extract_json", None) is extract_json
-    check("life.extract_json 就是 core 里的同一个对象", same,
-          f"life 上是 {getattr(life, 'extract_json', None)}")
-except Exception as exc:  # noqa: BLE001
-    check("life 可导入", False, f"{type(exc).__name__}: {exc}")
-
 print("\n" + "=" * 50)
 print(f"通过 {P} / 失败 {F}")
 if F:

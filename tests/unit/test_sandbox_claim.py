@@ -764,9 +764,8 @@ class OverlaySessionTests(unittest.TestCase):
             _argv, _note = self._wrap(allow_network=False)
 
     def test_scripts_overlay_sessions_not_full_host(self):
-        """life/manager/topic 三处会话 argv 都不再全盘只读。"""
+        """manager/topic 会话 argv 都不再全盘只读。"""
         sys.path.insert(0, str(ROOT / "scripts"))
-        import life as LIFE_MOD
         import manager as MGR_MOD
         import topic as TOPIC_MOD
         base = self._root
@@ -776,12 +775,9 @@ class OverlaySessionTests(unittest.TestCase):
         exe.write_text("#!/bin/sh\n", encoding="utf-8")
         exe.chmod(0o755)
         hermes = home / ".hermes"
-        for name in ("life", "worker", "manager"):
-            (hermes / "profiles" / name).mkdir(parents=True)
+        (hermes / "profiles" / "manager").mkdir(parents=True)
         stack = base / "stack"
         (stack / "config" / "private").mkdir(parents=True)
-        attempt = base / "attempt"
-        (attempt / "artifact").mkdir(parents=True)
         topics = base / "topics"
         (topics / "A" / "workspace").mkdir(parents=True)
         (topics / "A" / "ledger.json").write_text("{}", encoding="utf-8")
@@ -791,66 +787,46 @@ class OverlaySessionTests(unittest.TestCase):
             saved.append((mod, name, getattr(mod, name)))
             setattr(mod, name, value)
         try:
-            for mod in (LIFE_MOD, MGR_MOD):
-                _set(mod, "HOME", home)
-                _set(mod, "HERMES", hermes)
-                _set(mod, "STACK", stack)
-            _set(LIFE_MOD, "LIFE", base / "life")
-            _set(LIFE_MOD, "cfg", lambda: {
-                "sandbox": True, "implementer_profile": "life",
-                "implement_toolsets": ""})
+            _set(MGR_MOD, "HOME", home)
+            _set(MGR_MOD, "HERMES", hermes)
+            _set(MGR_MOD, "STACK", stack)
             _set(TOPIC_MOD, "ROOT", topics)
             with patch.object(SB, "BWRAP", "/usr/bin/bwrap"), \
                     patch.object(SB, "_overlay_ok", return_value=True), \
                     patch.dict(os.environ, {SB.TOOLCHAIN_RO_ENV: ""}):
-                life_argv = LIFE_MOD.sandboxed_cmd(
-                    "life", "p", "m", attempt)
                 mgr_argv = MGR_MOD._sandbox(
                     hermes / "profiles" / "manager",
                     [str(exe), "--profile", "manager", "-z", "p"])
                 topic_argv = TOPIC_MOD.sandbox_cmd(
                     "A", ["/bin/true"])
-                seen = []
-                _set(LIFE_MOD.LIVE, "wait_session",
-                     lambda argv, *a, **k: (seen.append(list(argv))
-                                            or (0, "{}")))
-                LIFE_MOD.agent_session("x", role="audit", model="m")
-                audit_argv = seen[0]
         finally:
             for mod, name, value in reversed(saved):
                 setattr(mod, name, value)
-        for argv in (life_argv, mgr_argv, topic_argv, audit_argv):
+        for argv in (mgr_argv, topic_argv):
             self._assert_no_full_host(argv)
             self.assertEqual(argv[0], "/usr/bin/bwrap")
-        for argv in (life_argv, mgr_argv, audit_argv):
-            overlays = [argv[i + 1] for i, a in enumerate(argv)
-                        if a == "--tmp-overlay"]
-            self.assertIn(str(stack), overlays)
-            self.assertIn(str(hermes), overlays)
-            tmpfs = [argv[i + 1] for i, a in enumerate(argv)
-                     if a == "--tmpfs"]
-            self.assertIn(str(stack / "config" / "private"), tmpfs)
-        # 审计看不到实现者 profile；topic 只读账本目录 + 可写 workspace
-        audit_tmpfs = [audit_argv[i + 1] for i, a in enumerate(audit_argv)
-                       if a == "--tmpfs"]
-        self.assertIn(str(hermes / "profiles" / "life"), audit_tmpfs)
+        overlays = [mgr_argv[i + 1] for i, a in enumerate(mgr_argv)
+                    if a == "--tmp-overlay"]
+        self.assertIn(str(stack), overlays)
+        self.assertIn(str(hermes), overlays)
+        tmpfs = [mgr_argv[i + 1] for i, a in enumerate(mgr_argv)
+                 if a == "--tmpfs"]
+        self.assertIn(str(stack / "config" / "private"), tmpfs)
         self.assertIn((str(topics / "A"), str(topics / "A")),
                       _mounts(topic_argv, "--ro-bind"))
         self.assertIn((str(topics / "A" / "workspace"),
                        str(topics / "A" / "workspace")),
                       _mounts(topic_argv, "--bind"))
-        # pydeps 隔离：四处会话都不挂旧共享根，PIP_TARGET 各指
-        # 自己的隔离目录（topic A 与 pydeps_key=A 同键）。
         shared = str(Path(os.environ["AGENT_STACK_LIFE_DIR"]) / "pydeps")
         targets = []
-        for argv in (life_argv, mgr_argv, topic_argv, audit_argv):
+        for argv in (mgr_argv, topic_argv):
             for flag in ("--bind", "--ro-bind", "--ro-bind-try"):
                 self.assertNotIn(shared,
                                  [dst for _src, dst in _mounts(argv, flag)])
             targets.append(_setenvs(argv).get("PIP_TARGET"))
         self.assertTrue(all(targets), targets)
-        self.assertEqual(len(set(targets)), 4, targets)
-        self.assertEqual(targets[2],
+        self.assertEqual(len(set(targets)), 2, targets)
+        self.assertEqual(targets[1],
                          str(SB.pydeps_dir(topics / "A" / "workspace", "A")))
 
 if __name__ == "__main__":

@@ -108,53 +108,7 @@ def t_llm() -> None:
         probe("跨家族排除", "exclude_family", f"异常 {e}", False)
 
 
-# ── 2. 生命周期 ────────────────────────────────────────────────
-def t_life() -> None:
-    sec("life — 生命周期", "run() 六道闸门；observe() 采事实；cfg() 读配置")
-    import life
-
-    try:
-        c = life.cfg()
-        probe("cfg() → 配置字典",
-              "无",
-              f"上限 {c.get('max_attempts_per_day')} 次/天，"
-              f"冷却 {c.get('retry_after_hours')}h",
-              isinstance(c, dict) and "max_attempts_per_day" in c)
-    except Exception as e:
-        probe("cfg()", "无", f"异常 {e}", False)
-
-    try:
-        f = life.observe()
-        keys = sorted(f.keys())
-        probe("observe() → 事实快照", "无",
-              f"{len(keys)} 个字段：{', '.join(keys[:8])}…",
-              "mem" in f and "services" in f)
-    except Exception as e:
-        probe("observe()", "无", f"异常 {e}", False)
-
-    try:
-        busy, why = life.user_busy()
-        probe("user_busy() → 用户是否在用", "无", f"{busy}（{why}）",
-              isinstance(busy, bool))
-    except Exception as e:
-        probe("user_busy()", "无", f"异常 {e}", False)
-
-    # stage 出口清单：conductor 靠这些分支决定"算不算失败"
-    try:
-        stages = {"untested", "partial", "manual", "idle", "budget",
-                  "deferred", "infra", "project", "curiosity", "hypothesis",
-                  "propose", "done", "implement"}
-        src = (STACK / "scripts" / "life.py").read_text(encoding="utf-8")
-        missing = [s for s in ("partial", "infra", "manual") if f'"{s}"' not in src]
-        probe("stage 出口齐全（conductor 依赖）",
-              "扫描 life.py 的 stage 字面量",
-              f"缺 {missing}" if missing else f"{len(stages)} 种出口都在",
-              not missing)
-    except Exception as e:
-        probe("stage 出口", "扫描 life.py", f"异常 {e}", False)
-
-
-# ── 3. 调度 ───────────────────────────────────────────────────
+# ── 2. 调度 ───────────────────────────────────────────────────
 def t_scheduler() -> None:
     sec("scheduler — 调度", "admit() 判提案能否准入；task_budget() 给预算")
     import scheduler as SCHED
@@ -182,7 +136,7 @@ def t_scheduler() -> None:
         probe("p0_pending()", "无", f"异常 {e}", False)
 
 
-# ── 4. 账本 ───────────────────────────────────────────────────
+# ── 3. 账本 ───────────────────────────────────────────────────
 def t_topic() -> None:
     sec("topic — 账本", "add_task → set_state → ledger_load；冲突不覆盖")
     import topic as TP
@@ -230,7 +184,7 @@ def t_topic() -> None:
         shutil.rmtree(d, ignore_errors=True)
 
 
-# ── 5. 沙箱与特权 ──────────────────────────────────────────────
+# ── 4. 沙箱与特权 ──────────────────────────────────────────────
 def t_sandbox() -> None:
     sec("sandbox / priv — 执行边界",
         "模型命令进平台原生沙箱（Linux bwrap / macOS Seatbelt / "
@@ -299,7 +253,7 @@ def t_sandbox() -> None:
           f"rc={r3.returncode}", r3.returncode != 0, host_baseline=True)
 
 
-# ── 6. 恢复与金丝雀 ────────────────────────────────────────────
+# ── 5. 恢复与金丝雀 ────────────────────────────────────────────
 def t_recover() -> None:
     sec("recover / canary — 守护", "recover 只读自检；canary 8 项端到端")
     t0 = time.time()
@@ -319,7 +273,7 @@ def t_recover() -> None:
           f"rc={r2.returncode} | {tail2}", r2.returncode == 0)
 
 
-# ── 7. 消息桥 ─────────────────────────────────────────────────
+# ── 6. 消息桥 ─────────────────────────────────────────────────
 def t_bridge() -> None:
     sec("bridge — 消息桥", "dispatch 消费队列；depth 闸门防递归")
     import importlib.util
@@ -349,7 +303,7 @@ def main() -> int:
     print("=" * 66)
     print("核心模块逐个实测（不调模型，只验接口）")
     print("=" * 66)
-    for fn in (t_llm, t_life, t_scheduler, t_topic, t_sandbox, t_recover, t_bridge):
+    for fn in (t_llm, t_scheduler, t_topic, t_sandbox, t_recover, t_bridge):
         try:
             fn()
         except Exception as e:

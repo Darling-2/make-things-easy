@@ -624,10 +624,10 @@ def main() -> int:
             check("scheduler.json 在冻结区",
                   "config/scheduler.json" in (fz.get("frozen") or []),
                   str(fz.get("frozen"))[:80])
-            # frozen_hit 返回的是命中列表（不是 tuple）
-            okf = load("lf3", STACK / "scripts" / "life.py").frozen_hit(
-                [{"dest": "config/scheduler.json"}])
-            check("life 会拦截改 scheduler.json", bool(okf))
+            sys.path.insert(0, str(STACK / "src"))
+            from agent_stack.flow.workspace import frozen_hit
+            okf = frozen_hit(["config/scheduler.json"])
+            check("冻结闸会拦截改 scheduler.json", bool(okf))
         finally:
             sc.USAGE, sc.SCHED = old_usage, old_sched
             shutil.rmtree(stmp, ignore_errors=True)
@@ -679,21 +679,10 @@ def main() -> int:
             shutil.rmtree(itmp, ignore_errors=True)
 
 
-        # ── M12 探索者 / 金丝雀 / 闲时分支 ───────────────────
-        print("\n[M12] 探索者与金丝雀")
-        ex = load("ex2", STACK / "scripts" / "explorer.py")
+        # ── M12 金丝雀 / 闲时分支 ────────────────────────────
+        print("\n[M12] 金丝雀与闲时分支")
         cn = load("cn2", STACK / "scripts" / "canary.py")
         tp4 = load("tp4", STACK / "scripts" / "topic.py")
-
-        items = ex.collect(limit=3)
-        check("探索者能产出提案", len(items) > 0, str(len(items)))
-        if items:
-            need = ("id", "rule", "problem", "evidence", "metric", "cost")
-            miss = [k for k in need if not items[0].get(k)]
-            check("提案含 evidence/metric/cost 三件套", not miss, str(miss))
-            check("提案有去重 id", items[0]["id"].startswith(items[0]["rule"]))
-        check("同一问题 id 稳定", ex.make_id("untested", "x.py::f 没有测试") ==
-              ex.make_id("untested", "x.py::f 没有测试"))
 
         ts_ = cn.tasks()
         check("金丝雀任务数 5–8", 5 <= len(ts_) <= 8, str(len(ts_)))

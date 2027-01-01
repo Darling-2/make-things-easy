@@ -51,8 +51,6 @@ MIGRATED_FILES = [
     "src/agent_stack/apps/console_core.py",
     "src/agent_stack/apps/diagnostics_checks.py",
     "src/agent_stack/apps/console_insights.py",
-    "src/agent_stack/apps/life_observe.py",
-    "src/agent_stack/apps/life_apply.py",
     "src/agent_stack/flow/autonomy_roles.py",
     "src/agent_stack/gateways/external/api.py",
     "scripts/health.py",
@@ -77,8 +75,6 @@ REQUIRED_USAGE = {
                                                   "backend_name"),
     "src/agent_stack/apps/console_insights.py": ("agent_stack_service_up",
                                                   "unknown"),
-    "src/agent_stack/apps/life_observe.py": ("services.status",),
-    "src/agent_stack/apps/life_apply.py": ("services.reload",),
     "src/agent_stack/flow/autonomy_roles.py": ("services.status",),
     "src/agent_stack/gateways/external/api.py": (
         "agent_stack.ops.services", "failed_units", "has_bus",

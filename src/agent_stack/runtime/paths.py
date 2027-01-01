@@ -93,6 +93,11 @@ def hermes_dir() -> Path:
     return home() / ".hermes"
 
 
+def autonomous_dir() -> Path:
+    """自治运行时根（消息队列、state、logs），自包含在 AGENT_STACK_HOME 下。"""
+    return hermes_dir() / "autonomous"
+
+
 def topics_dir() -> Path:
     """topics 根 <home>/topics（同上，调用时求值）。"""
     return home() / "topics"

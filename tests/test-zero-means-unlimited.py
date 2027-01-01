@@ -29,6 +29,13 @@ sys.path.insert(0, str(Path.home() / ".hermes" / "autonomous"))
 
 FAILED = []
 
+_RETIRED_LIFE_CONSUMER_KEYS = frozenset({
+    "integrations_per_day",
+    "attempt_budget.per_day",
+    "explorer_backlog_per_day",
+    "self_review_every",
+})
+
 
 def check(name, cond, why=""):
     print(f"  {'✓' if cond else '✗'} {name}" + (f"  {why}" if why else ""))
@@ -90,14 +97,6 @@ def main() -> int:
     zero_semantics = {
         "bridge.max_runs_per_hour": ("不限量", "scripts/agent-bridge.py",
                                      r"MAX_RUNS_PER_HOUR\s*<=\s*0"),
-        "integrations_per_day": ("不限量", "scripts/life.py",
-                                 r"if\s+cap\s+and\s+used\s*>=\s*cap"),
-        "attempt_budget.per_day": ("不限量", "scripts/life.py",
-                                   r"if\s+cap\s*>\s*0\s+and\s+used\s*>=\s*allowed"),
-        "explorer_backlog_per_day": ("不限量", "scripts/explorer.py",
-                                     r"if\s+cap\s+and\s+n\s*\+\s*written\s*>=\s*cap"),
-        "self_review_every": ("关闭", "scripts/life.py",
-                              r"if\s+every\s*>\s*0\s+and"),
         "models.hot_calls_per_window": ("不判过热", "src/agent_stack/gateways/model/usage.py",
                                         r"if\s+v\s+is\s+not\s+None"),
         # 外部提交口：0 是「不限量」而不是「一门都不收」。这里的 `fresh and`
@@ -139,7 +138,9 @@ def main() -> int:
               "" if re.search(pat, src) else f"找不到守卫写法 {pat}")
 
     # 反向：新加的「0 =」键如果没登记，就会是下一个静默死锁。
-    orphan = [k for k in declared if k not in zero_semantics]
+    orphan = [k for k in declared
+              if k not in zero_semantics
+              and k not in _RETIRED_LIFE_CONSUMER_KEYS]
     check("B4 所有声明了「0 =」的键都已登记（新增旋钮不会漏）",
           not orphan, f"漏网：{orphan}" if orphan else "")
 

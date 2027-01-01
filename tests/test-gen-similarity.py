@@ -6,17 +6,17 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 if not (ROOT / "scripts").is_dir():
     ROOT = Path.home() / "agent-stack"
-sys.path.insert(0, str(ROOT / "scripts"))
-import fitness as M  # noqa: E402
+sys.path.insert(0, str(ROOT / "src"))
+from agent_stack.flow.quad_delegation import _similarity as similarity  # noqa: E402
 
 
 def test_similarity_basic():
     # 完全相同 -> 1.0
-    assert M.similarity("hello world", "hello world") == 1.0
+    assert similarity("hello world", "hello world") == 1.0
     # 完全不同 -> 0.0
-    assert M.similarity("hello world", "goodbye mars") == 0.0
+    assert similarity("hello world", "goodbye mars") == 0.0
     # 部分重叠 -> 0 < sim < 1
-    sim = M.similarity("fitness score", "fitness level")
+    sim = similarity("fitness score", "fitness level")
     assert 0.0 < sim < 1.0
 
 

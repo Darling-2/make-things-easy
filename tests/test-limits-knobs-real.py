@@ -25,8 +25,6 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 sys.path.insert(0, str(ROOT / "scripts"))
-# agent_bridge 要 import 真正的发信库（它在 hermes 那边，不在本仓库）
-sys.path.insert(0, str(Path.home() / ".hermes" / "autonomous"))
 
 FAILS: list[str] = []
 
@@ -109,6 +107,9 @@ def main() -> int:
         fake.write_text(json.dumps(node, ensure_ascii=False), encoding="utf-8")
         L.__dict__.pop("_memo", None)
 
+    def life_cfg() -> dict:
+        return L.overlay_life()
+
     import handoff as HD
     import due as DUE
     import supervisor as SUP
@@ -119,9 +120,9 @@ def main() -> int:
     # （手抄清单正是两个坏旋钮溜过去的原因）。
     probed: set[str] = set()
 
-    # pipeline.* 旋钮消费者：life 抢救（max_rework）、escalation
-    # （max_replan）、handoff（max_handoffs）；其余经典 pipeline 旋钮
-    # 已随 pipeline 删除。探针读 overlay（调用时读面板，不固化）。
+    # pipeline.* 旋钮消费者：返工上限（max_rework）、重规划
+    # （max_replan）、交接（max_handoffs）。探针读 overlay（调用时读面板，
+    # 不固化）。
     for path, name, probe in (
         ("pipeline.max_rework", "max_rework",
          lambda: L.overlay_pipeline()["max_rework"]),
@@ -136,14 +137,6 @@ def main() -> int:
     probed.add("pipeline.max_handoffs")
     check("max_handoffs 跟着面板走", HD._max_handoffs() == 17, str(HD._max_handoffs()))
 
-    # life 自己的零产物抢救次数也归面板管（硬顶 2 次，见 _salvage_cap 的说明）
-    import life as LF
-    for _mr, _want in ((8, 2), (2, 1), (1, 0)):
-        put("pipeline.max_rework", _mr)
-        check(f"max_rework={_mr} → 零产物抢救 {_want} 次",
-              LF._salvage_cap() == _want, str(LF._salvage_cap()))
-    check("抢救循环确实接在 implement 里",
-          "_salvage_cap" in LF.implement.__code__.co_names, "")
     put("models.affinity_max_wait_s", 240)
     probed.add("models.affinity_max_wait_s")
     check("affinity 等待跟着面板走", P._affinity_wait() == 240, str(P._affinity_wait()))
@@ -171,22 +164,24 @@ def main() -> int:
     _spec = importlib.util.spec_from_file_location("agent_bridge", ROOT / "scripts" / "agent-bridge.py")
     BR = importlib.util.module_from_spec(_spec)
     _spec.loader.exec_module(BR)
-    import explorer as EX
     from agent_stack.llm import usage as US
     from agent_stack.llm import rateplan as RP
 
     # (面板路径, 消费者里的读法, 写进去的值, 期望读到的值)
     quota = [
-        ("attempt_budget.per_day", lambda: LF.cfg()["max_attempts_per_day"], 33, 33),
-        ("attempt_budget.pacing", lambda: LF.cfg()["budget_pacing"], True, True),
-        ("attempt_budget.min_burst", lambda: LF.cfg()["budget_min_burst"], 5, 5),
-        ("integrations_per_day", lambda: LF.cfg()["max_integrations_per_day"], 7, 7),
-        ("self_review_every", lambda: LF.cfg()["self_review_every"], 9, 9),
-        ("defer_when_user_busy", lambda: LF.cfg()["defer_when_user_busy"], True, True),
-        ("user_busy_grace_s", lambda: LF.cfg()["user_busy_grace_s"], 300, 300),
-        ("explorer_backlog_per_day", lambda: EX.max_per_day(), 21, 21),
-        ("explorer.promote_per_round", lambda: EX._caps()[0], 6, 6),
-        ("explorer.collect_per_round", lambda: EX._caps()[1], 12, 12),
+        ("attempt_budget.per_day", lambda: life_cfg()["max_attempts_per_day"], 33, 33),
+        ("attempt_budget.pacing", lambda: life_cfg()["budget_pacing"], True, True),
+        ("attempt_budget.min_burst", lambda: life_cfg()["budget_min_burst"], 5, 5),
+        ("integrations_per_day", lambda: life_cfg()["max_integrations_per_day"], 7, 7),
+        ("self_review_every", lambda: life_cfg()["self_review_every"], 9, 9),
+        ("defer_when_user_busy", lambda: life_cfg()["defer_when_user_busy"], True, True),
+        ("user_busy_grace_s", lambda: life_cfg()["user_busy_grace_s"], 300, 300),
+        ("explorer_backlog_per_day",
+         lambda: L.overlay_idle()["explorer_backlog_per_day"], 21, 21),
+        ("explorer.promote_per_round",
+         lambda: L.overlay_explorer()["promote_per_round"], 6, 6),
+        ("explorer.collect_per_round",
+         lambda: L.overlay_explorer()["collect_per_round"], 12, 12),
         ("bridge.max_runs_per_hour", lambda: BR._bridge_max_runs(), 19, 19),
         ("models.hot_calls_per_window", lambda: US.hot_cap(), 5, 5),
         # 限速计划闸的两个旋钮：总开关必须真能关掉闸（SAFE_FALLBACK 默认
@@ -313,13 +308,19 @@ def main() -> int:
             "HERMES_WORKER": "profiles/worker/config.yaml",
             "HERMES_MANAGER": "profiles/manager/config.yaml"}
     real_home = Path(L.HERMES_CFG).parent
+    _hermes_template = (
+        "agent:\n  max_turns: 40\n"
+        "code_execution:\n  max_tool_calls: 100\n"
+        "delegation:\n  max_iterations: 20\n"
+        "  max_concurrent_children: 3\n"
+    )
     for attr, rel in cfgs.items():
         src = real_home / rel
         dst = tmp / attr
         if src.is_file():
             dst.write_bytes(src.read_bytes())
         else:
-            dst.write_text("agent:\n  max_turns: 40\n", encoding="utf-8")
+            dst.write_text(_hermes_template, encoding="utf-8")
         setattr(L, attr, dst)
     check("四份 hermes 配置都被临时副本顶替（写入不会落到线上）",
           all(Path(getattr(L, a)).is_relative_to(tmp) for a in cfgs),
@@ -423,6 +424,8 @@ def main() -> int:
     from agent_stack.flow import autonomy as AU
     for key, val in (("enabled", False), ("interval_s", 1800),
                      ("manager_every_s", 7200), ("max_per_day", 7),
+                     ("explorer_every_s", 2400), ("explorer_fetch_budget", 9),
+                     ("explorer_max_per_day", 15), ("manager_max_per_day", 6),
                      ("idle_grace_s", 300), ("discovery_rounds", 4),
                      ("auto_retry", False), ("auto_retry_max", 3),
                      ("auto_retry_cooldown_s", 2400), ("lessons", False)):
@@ -445,8 +448,13 @@ def main() -> int:
     # 只测"overlay 读得到"证明不了副本也跟着变，所以这里真的调一次写路径。
     _snap = fake.read_text(encoding="utf-8")
     life_copy = tmp / "life.json"
-    life_copy.write_text((ROOT / "config" / "life.json").read_text(encoding="utf-8"),
-                         encoding="utf-8")
+    _life_src = ROOT / "config" / "life.json"
+    if not _life_src.is_file():
+        _life_src = ROOT / "config" / "life.example.json"
+    if _life_src.is_file():
+        life_copy.write_text(_life_src.read_text(encoding="utf-8"), encoding="utf-8")
+    else:
+        life_copy.write_text("{}", encoding="utf-8")
     _real_life = L.LIFE_CFG
     L.LIFE_CFG = life_copy
     try:
@@ -472,19 +480,6 @@ def main() -> int:
               (tmp / "life.json.bak.limits").exists(), "")
         again = L.apply_life()
         check("同步是幂等的（没有漂移就不重写）", again.get("keys") == 0, str(again))
-
-        # 兜底路径：面板整个读不到时（overlay 抛异常），life.py 退回这份副本。
-        # 副本没跟着刷的话，被解除的限制就是从最里这一层自己长回来的。
-        _real_overlay, _real_cfg = L.overlay_life, LF.CONFIG
-        L.overlay_life = lambda: (_ for _ in ()).throw(RuntimeError("面板读不到"))
-        LF.CONFIG = life_copy
-        try:
-            fb = LF.cfg()
-            check("面板读不到时，兜底副本里也已经是面板最后写进去的那个数",
-                  int(fb.get("max_attempts_per_day") or 0) == 7,
-                  str(fb.get("max_attempts_per_day")))
-        finally:
-            L.overlay_life, LF.CONFIG = _real_overlay, _real_cfg
     finally:
         L.LIFE_CFG = _real_life
         fake.write_text(_snap, encoding="utf-8")
@@ -513,27 +508,26 @@ def main() -> int:
           LOOPD.tick_interval() == 91, str(LOOPD.tick_interval()))
     os.environ.pop("FLOW_TICK_S", None)
 
-    import idle as IDLE
     # (面板路径, 读它的地方, 写入值, 期望读到)
-    # 冷却在面板上按"小时"给，idle.py 的键却按天/小时各自不同——
+    # 冷却在面板上按"小时"给，life.json idle 段的键却按天/小时各自不同——
     # 换算只发生在 overlay_idle 一处，所以这里必须按换算后的值断言。
     rest = [
-        ("cooldowns.project_h", lambda: IDLE._cfg()["project_cooldown_hours"], 5.0, 5.0),
-        ("cooldowns.capability_h", lambda: IDLE._cfg()["capability_cooldown_hours"], 4.0, 4.0),
-        ("cooldowns.curiosity_h", lambda: IDLE._cfg()["curiosity_cooldown_hours"], 3.0, 3.0),
-        ("cooldowns.meta_h", lambda: IDLE._cfg()["meta_cooldown_days"], 12.0, 0.5),
-        ("cooldowns.curiosity_revisit_h", lambda: IDLE._cfg()["curiosity_revisit_days"], 48.0, 2.0),
-        ("cooldowns.retry_after_h", lambda: LF.cfg()["retry_after_hours"], 2.0, 2.0),
-        ("gating.mute_after_manual", lambda: LF.cfg()["mute_after_manual"], 4, 4),
-        ("gating.muted_ttl_hours", lambda: LF.cfg()["muted_ttl_hours"], 30, 30),
-        ("gating.starvation_after_rounds", lambda: IDLE._cfg()["starvation_after_rounds"], 9, 9),
-        ("gating.starvation_after_hours", lambda: IDLE._cfg()["starvation_after_hours"], 8, 8),
-        ("timeout_budget.implement_s", lambda: LF.cfg()["implement_timeout"], 1500, 1500),
-        ("timeout_budget.propose_s", lambda: LF.cfg()["propose_timeout"], 610, 610),
-        ("timeout_budget.audit_s", lambda: LF.cfg()["audit_timeout"], 301, 301),
-        ("timeout_budget.explore_note_s", lambda: LF.cfg()["explore_note_timeout"], 901, 901),
+        ("cooldowns.project_h", lambda: L.overlay_idle()["project_cooldown_hours"], 5.0, 5.0),
+        ("cooldowns.capability_h", lambda: L.overlay_idle()["capability_cooldown_hours"], 4.0, 4.0),
+        ("cooldowns.curiosity_h", lambda: L.overlay_idle()["curiosity_cooldown_hours"], 3.0, 3.0),
+        ("cooldowns.meta_h", lambda: L.overlay_idle()["meta_cooldown_days"], 12.0, 0.5),
+        ("cooldowns.curiosity_revisit_h", lambda: L.overlay_idle()["curiosity_revisit_days"], 48.0, 2.0),
+        ("cooldowns.retry_after_h", lambda: life_cfg()["retry_after_hours"], 2.0, 2.0),
+        ("gating.mute_after_manual", lambda: life_cfg()["mute_after_manual"], 4, 4),
+        ("gating.muted_ttl_hours", lambda: life_cfg()["muted_ttl_hours"], 30, 30),
+        ("gating.starvation_after_rounds", lambda: L.overlay_idle()["starvation_after_rounds"], 9, 9),
+        ("gating.starvation_after_hours", lambda: L.overlay_idle()["starvation_after_hours"], 8, 8),
+        ("timeout_budget.implement_s", lambda: life_cfg()["implement_timeout"], 1500, 1500),
+        ("timeout_budget.propose_s", lambda: life_cfg()["propose_timeout"], 610, 610),
+        ("timeout_budget.audit_s", lambda: life_cfg()["audit_timeout"], 301, 301),
+        ("timeout_budget.explore_note_s", lambda: life_cfg()["explore_note_timeout"], 901, 901),
         ("timeout_budget.explore_note_min_interval_s",
-         lambda: LF.cfg()["explore_note_hours"], 3600, 1.0),
+         lambda: life_cfg()["explore_note_hours"], 3600, 1.0),
         ("models.window_s", lambda: US._window_default(), 1234.0, 1234.0),
         ("models.free_only", lambda: P.free_only(), True, True),
         ("models.paid_allow", lambda: P._limits_policy({})["paid_allow"],
@@ -597,11 +591,6 @@ def main() -> int:
           not missed_all, ",".join(missed_all[:12]) + ("" if len(missed_all) <= 12 else "…"))
 
     # ── 3. 面板不可用 → 退回旧常量，不是退回 0/崩溃 ──
-    real = L.overlay_pipeline
-    L.overlay_pipeline = lambda: (_ for _ in ()).throw(RuntimeError("面板坏了"))
-    check("pipeline 面板坏了仍有退路（life 抢救退回 1 次）",
-          LF._salvage_cap() == 1, str(LF._salvage_cap()))
-    L.overlay_pipeline = real
     L.overlay_due = lambda: (_ for _ in ()).throw(RuntimeError("面板坏了"))
     check("due 面板坏了退回 1.0", DUE._scale() == 1.0, str(DUE._scale()))
 

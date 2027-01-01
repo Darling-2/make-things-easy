@@ -80,7 +80,7 @@ flowchart TB
 - **安全纵深**：沙箱 `--clearenv` + 路径规范化 + 预算租约 + 哈希链审计 + `privacy-scan.py` CI 门禁；历史 P0 见 `docs/RELIABILITY_SECURITY_ZH.md`。
 
 **架构异味（量化）**
-- **上帝模块**（`scripts/hygiene.py` 新增侦察面，≥3000 行）：`apps/swarm/doctor.py` 7026 行、`flow/quad_runner.py` 5922 行、`scripts/life.py` 4646 行、`apps/swarm/views.py` 4109 行、`apps/console.py` 3767 行、`scripts/eval_paper.py` 3601 行。
+- **上帝模块**（`scripts/hygiene.py` 新增侦察面，≥3000 行）：`apps/swarm/doctor.py` 7026 行、`flow/quad_runner.py` 5922 行、旧 life 进化环脚本 `life.py`（原在 scripts/ 下，已退役删除，当时 4646 行）、`apps/swarm/views.py` 4109 行、`apps/console.py` 3767 行、`scripts/eval_paper.py` 3601 行。
 - **上帝函数**（圈复杂度 ≥40 或 ≥250 行）：139 处；Top 3 为 `agents/session.py:702 _run_inner`（复杂度 253 / 728 行）、`apps/console.py:1150 project_tree`（200 / 431 行）、`flow/deliverables.py:275 collect`（196 / 508 行）。
 - **决策集中在巨型条件链**：`quad_runner.py` 同时承载调度、闸门、返工、委派与交付，是后续演进的最大单点。
 

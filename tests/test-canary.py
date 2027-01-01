@@ -108,29 +108,6 @@ finally:
     import shutil
     shutil.rmtree(tmp, ignore_errors=True)
 
-print("\n[3] 退化 = 改动前通过、改动后失败（不是和旧基线比）")
-# 实测 2026-11-02 06:17：一次 `verdict=pass conf=0.95` 的改动被判
-# 「金丝雀退化：invariants（rc=1）」回滚，而同一个文件放回去跑
-# `canary check` 是 8/8 全过。`invariants` 依赖运行时状态，并发时会抖。
-import life as L  # noqa: E402
-
-_PRE_OK = {"core": True, "invariants": True}
-check("前后都过 → 不算退化", L.canary_regression(_PRE_OK, dict(_PRE_OK)) == [])
-check("改动前过、改动后失败 → 退化",
-      L.canary_regression(_PRE_OK, {"core": True, "invariants": False})
-      == ["invariants"])
-check("改动前就不稳、改动后仍不稳 → **不算**这次的退化",
-      L.canary_regression({"core": True, "invariants": False},
-                          {"core": True, "invariants": False}) == [],
-      "这是关键：否则一条本来就坏的检查会永久挡住所有落地")
-check("改动前不稳、改动后反而过了 → 不算退化（还该算好事）",
-      L.canary_regression({"core": True, "invariants": False},
-                          {"core": True, "invariants": True}) == [])
-check("新增项失败 → 不算退化（基线里没有它）",
-      L.canary_regression(_PRE_OK, {"core": True, "invariants": True,
-                                    "brand-new": False}) == [])
-check("空快照不崩", L.canary_regression({}, {}) == [])
-
 print("\n" + "=" * 50)
 print(f"通过 {P} / 失败 {F}")
 if F:

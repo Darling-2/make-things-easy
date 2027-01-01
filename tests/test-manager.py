@@ -33,14 +33,14 @@ def check(name: str, cond: bool, detail: str = "") -> None:
 
 
 print("\n[1] 路径归一化与共享路径判定")
-check("去掉 ./ 前缀", MGR.norm_path("./scripts/life.py") == "scripts/life.py")
+check("去掉 ./ 前缀", MGR.norm_path("./scripts/manager.py") == "scripts/manager.py")
 check("去掉绝对安装路径",
       MGR.norm_path("~/agent-stack/roles/planner.md") == "roles/planner.md")
 check("docs/ 不算共享路径", MGR.shared_hits(["docs/X.md"]) == [])
 check("tests/ 不算共享路径（不触发全局审查）",
       MGR.shared_hits(["tests/test-x.py"]) == [])
-check("scripts/life.py 是共享路径",
-      MGR.shared_hits(["scripts/life.py"]) == ["scripts/life.py"])
+check("scripts/manager.py 是共享路径",
+      MGR.shared_hits(["scripts/manager.py"]) == ["scripts/manager.py"])
 check("普通新脚本不算共享路径（不靠关键词扩大影响面）",
       MGR.shared_hits(["scripts/new-tool.py"]) == [])
 check("src/agent_stack 是共享路径",
@@ -60,12 +60,12 @@ check("同一任务写两次不算冲突", MGR.same_plan_conflicts(
 print("\n[3] 跨 topic 在飞冲突")
 _snap = {"topics": [
     {"name": "other", "in_flight": [
-        {"id": "t9", "state": "running", "write_set": ["scripts/life.py"]}]},
+        {"id": "t9", "state": "running", "write_set": ["scripts/manager.py"]}]},
     {"name": "self", "in_flight": [
-        {"id": "t1", "state": "running", "write_set": ["scripts/life.py"]}]},
+        {"id": "t1", "state": "running", "write_set": ["scripts/manager.py"]}]},
 ]}
 _c = MGR.cross_topic_conflicts(
-    "task", {"write_set": ["scripts/life.py"]}, _snap, "self")
+    "task", {"write_set": ["scripts/manager.py"]}, _snap, "self")
 check("只报别的 topic，不报自己", len(_c) == 1 and _c[0]["topic"] == "other",
       str(_c))
 check("不同文件不算冲突", MGR.cross_topic_conflicts(
@@ -78,7 +78,7 @@ _docs_plan = {"tasks": [
 ]}
 check("纯文档计划不触发", MGR.triggers("plan", _docs_plan, {}, "t") == [],
       str(MGR.triggers("plan", _docs_plan, {}, "t")))
-_shared_plan = {"tasks": [{"id": "t1", "write_set": ["scripts/life.py"]}]}
+_shared_plan = {"tasks": [{"id": "t1", "write_set": ["scripts/manager.py"]}]}
 check("共享路径触发", any("共享路径" in x for x in
                         MGR.triggers("plan", _shared_plan, {}, "t")))
 _dup_plan = {"tasks": [
@@ -95,7 +95,7 @@ check("proposal(risk=guarded) 触发", any("guarded" in x for x in MGR.triggers(
 check("proposal 的 targets 直接写字符串也不崩", any(
     "共享路径" in x for x in MGR.triggers(
         "proposal", {"kind": "code", "risk": "low",
-                     "targets": ["scripts/life.py"]}, {}, "")))
+                     "targets": ["scripts/manager.py"]}, {}, "")))
 check("proposal 的字面量文档路径不触发", MGR.triggers(
     "proposal", {"kind": "code", "risk": "low",
                  "targets": ["docs/x.md"]}, {}, "") == [])
@@ -122,8 +122,8 @@ check("标量字段被归一成数组", isinstance(_v["required_changes"], list)
 
 print("\n[6] 提示词带全局快照与只读边界")
 _p = MGR.build_prompt("plan", {"tasks": []}, {"git": {"head": "abc"}},
-                      ["改动落在共享路径：scripts/life.py"], topic="t")
-check("含触发原因", "scripts/life.py" in _p)
+                      ["改动落在共享路径：scripts/manager.py"], topic="t")
+check("含触发原因", "scripts/manager.py" in _p)
 check("含全局快照", '"head": "abc"' in _p)
 check("要求只读", "只能读" in _p and "不能改" in _p)
 check("裁决 schema 完整", all(k in _p for k in

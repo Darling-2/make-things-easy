@@ -28,7 +28,7 @@
    最大文件 >3000 行每轮必提。无 agent 设备上管理者工具会话
    两次撞满 900s 超时（life/manager 会话没在无 Hermes 环境真跑过
    的根源之一）。
-8. **life.py 死环**：`scripts/life.py` 的 observe→propose→
+8. **life.py 死环**：旧 life 进化环脚本（原 scripts/ 下的 life.py，已退役删除）的 observe→propose→
    implement→audit→integrate→archive 无任何调度者（无 systemd
    单元/调度器入口），且深度绑定 Hermes profile。活着的自主线
    只有 `agent-autonomy.service → flow/autonomy.tick()`。life 环

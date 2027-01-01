@@ -143,14 +143,12 @@ check("探活只有一处实现（allocator 走 LLM.health）", "LLM.health(" in
 print("\n[A2] 应用层不再互相依赖拿模型能力")
 check("经典 pipeline.py 已删除（自治落地改走 Quad intake）",
       not (SCRIPTS / "pipeline.py").exists())
-_life_src = (SCRIPTS / "life.py").read_text(encoding="utf-8")
-check("life 不再 import pipeline",
-      not re.search(r"^\s*(import pipeline|from pipeline)", _life_src, re.M))
-check("life 自治落地经 intake.submit + quad_runner",
-      "intake.submit(" in _life_src and "quad_runner.run_once(" in _life_src)
-
-life = (SCRIPTS / "life.py").read_text(encoding="utf-8")
-check("life.chat 是薄壳（委托 LLM.chat_as）", "LLM.chat_as(" in life)
+check("旧 life 进化环已退役（scripts/life.py 与 apps/life_*.py 移除）",
+      not (SCRIPTS / "life.py").exists()
+      and not list((SRC / "apps").glob("life_*.py")))
+_auto_src = (SRC / "flow" / "autonomy.py").read_text(encoding="utf-8")
+check("现役自主循环 autonomy 经 intake.submit 落地",
+      "intake.submit(" in _auto_src)
 
 print("\n[A3] 兼容壳必须薄")
 for name in ("sandbox.py", "priv.py", "msgtypes.py"):
@@ -240,19 +238,35 @@ if ok_import:
           LLM.family(LLM.pick("review", "gpt-oss")) != "gpt-oss",
           LLM.pick("review", "gpt-oss"))
 
-print("\n[A8] 依赖图无环（阶段模块不许反向 import life）")
-# 为什么要测环：curiosity / idle / hypotheses 曾经各自写一句
-# `import life as _life` 只为了拿 `extract_json`，而 life 又要 import
-# 这三个模块做阶段调度——6 个导入环。环当时靠「函数内延迟 import」遮住，
-# 运行时不出错，所以**没有任何行为测试会变红**。
-#
-# 这正是这次重构要守住的东西：`extract_json` 迁到 core 层之后，
-# 依赖方向必须变成单向 life → 阶段模块 → core。谁再为了图方便
-# 写一句 `import life`，这里立刻红。
-_STAGE_MODULES = ("curiosity.py", "idle.py", "hypotheses.py")
-for name in _STAGE_MODULES:
-    mods = imports_of(SCRIPTS / name)
-    check(f"{name} 不再 import life", "life" not in mods, str(sorted(mods)))
+print("\n[A8] 旧 life 进化环退役，src/scripts 无残留 import")
+# curiosity/idle/hypotheses 曾与 life 构成导入环；旧环已由 flow/autonomy
+# 取代并整体删除。这里守住退役事实：脚本与 apps/life_* 不在磁盘上，
+# 且任何现役模块不得再 import 它们（导入图无环由下方 _cycles 继续兜）。
+_RETIRED_STAGE = ("life.py", "idle.py", "curiosity.py", "hypotheses.py",
+                  "explorer.py", "fitness.py")
+check("旧 life 进化环脚本均已删除",
+      all(not (SCRIPTS / n).exists() for n in _RETIRED_STAGE))
+_life_imports: list[str] = []
+for _p in py_files(SCRIPTS) + py_files(SRC):
+    try:
+        _tree = ast.parse(_p.read_text(encoding="utf-8", errors="replace"))
+    except SyntaxError:
+        continue
+    for _node in ast.walk(_tree):
+        _mods: list[str] = []
+        if isinstance(_node, ast.Import):
+            _mods = [a.name for a in _node.names]
+        elif isinstance(_node, ast.ImportFrom) and _node.module:
+            _mods = [_node.module]
+        for _m in _mods:
+            if (_m.split(".")[0] in
+                    {"life", "idle", "curiosity", "hypotheses",
+                     "explorer", "fitness"}
+                    or _m.startswith("agent_stack.apps.life_")):
+                _life_imports.append(
+                    f"{_p.relative_to(STACK)}:{_m}")
+check("src/scripts 不再 import 已退役 life 环模块",
+      not _life_imports, "; ".join(_life_imports[:6]))
 
 _GRAPH: dict[str, set[str]] = {}
 _KNOWN = {p.stem for p in py_files(SCRIPTS)} | {p.stem for p in py_files(SRC)}

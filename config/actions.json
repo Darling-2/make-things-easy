@@ -55,7 +55,6 @@
       ],
       "slots": {
         "unit": [
-          "agent-life-loop.timer",
           "agent-model-refresh.timer"
         ]
       },

@@ -44,15 +44,11 @@
 - [外部项目对照：缺点、优点与复用决策](EXTERNAL_REUSE_ZH.md)
 - [Alma 与成熟程序复用对照：ACP/herdr/magpie adopt/adapt/reject](ALMA_REUSE_ZH.md)
 - [自主进化闭环：设计记录与历史断点（feat/self-evolution）](SELF_EVOLUTION_ZH.md)
+- [已归档的一次性研究快照（pstack-fit、多智能体实践、可靠性、提示词评测、基准、集成、架构优化）](archive/research/README.md)
 
 ## 研究
 
 - [paper-2027 预注册协议（2026-12-22 历史协议重建：R2/R3/R4/R5/R6/R8.3 代码已实现口径）](research/paper-2027/PREREGISTRATION.md)
-- [外部多智能体协作实践对照（土豆姐 / Cognition / Anthropic / Cursor，2026-12-31）](research/multi-agent-practices-20261231/REPORT.md)
-- [第二轮深度研究：上下文压缩 / 裁判 / 路由 / 奖励黑客 / 技能 / 人机监督（2026-12-31）](research/multi-agent-practices-20261231/ROUND2.md)
-- [第三轮深度研究：验证独立性 / 交接失败模式 / 提示注入 / 工具契约（2026-12-31）](research/multi-agent-practices-20261231/ROUND3.md)
-- [第四轮深度优化：断点续做 / 终审判据自改披露 / 生产可靠性（2026-12-31）](research/multi-agent-practices-20261231/ROUND4.md)
-- [Agent-facing 文本审计（规则增殖治理，2026-12-31）](research/multi-agent-practices-20261231/RULE_AUDIT.md)
 
 ## 测试、发布与仓库
 
@@ -60,6 +56,7 @@
 - [产品与交互：任务驾驶舱契约](PRODUCT_UX_ZH.md)
 - [桌面端（Electron 原生控制台）：使用、架构与边界](../desktop/README.md)
 - [测试清单与验证边界](TESTING-INVENTORY.md)
+- [真实任务试跑记录：mte 60 秒中文介绍视频（2026-12-31）](REAL_RUN_INTRO_VIDEO_2026-12-31.md)
 - [仓库地图：哪份是源码，哪份是历史](PROJECT-MAP.md)
 - [安全配置与公开发布](SECURITY_AND_GITHUB_ZH.md)
 - [本发布包清单](PUBLICATION_MANIFEST.md)

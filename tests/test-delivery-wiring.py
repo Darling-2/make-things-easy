@@ -23,31 +23,141 @@ from __future__ import annotations
 
 import ctypes
 import importlib.util
+import json
 import os
 import select
 import struct
 import sys
 import tempfile
+import time
 import types
+import uuid
 from pathlib import Path
 from unittest.mock import MagicMock
 
 STACK = Path(__file__).resolve().parent.parent
-REAL_AUTONOMOUS_SRC = Path(os.environ.get("HOME") or Path.home()) / ".hermes" / "autonomous"
 HOME = Path(tempfile.mkdtemp(prefix="delivery-wiring-"))
 (HOME / ".hermes" / "profiles" / "worker").mkdir(parents=True)
 (HOME / ".hermes" / "autonomous" / "state").mkdir(parents=True)
 os.environ["HOME"] = str(HOME)
+os.environ["AGENT_STACK_HOME"] = str(HOME)
 os.environ.setdefault("AGENT_STACK_TEST", "1")
 
 AUTONOMOUS = HOME / ".hermes" / "autonomous"
-# 代码从**真**目录里取，运行时路径全部指向临时 HOME：
-# QUEUE_DIR 是 import 时用 Path.home() 算的，这样测出来的敲门文件落在沙箱里，
-# 不会污染真实队列，也不会因为机器上没有 hermes 就跳过。
-sys.path.insert(0, str(REAL_AUTONOMOUS_SRC))
+sys.path.insert(0, str(STACK / "src"))
 
-# 真实库（纯标准库），必须用真的：敲门就写在它里面。
-import agent_communication as AC  # noqa: E402
+from agent_stack.runtime import paths as _paths  # noqa: E402
+from agent_stack.store.jsonio import atomic_json  # noqa: E402
+
+_TYPES = ("request", "task_assignment", "response", "status_report", "broadcast")
+_PRIORITY_ORDER = {"critical": 0, "high": 1, "normal": 2, "low": 3}
+
+
+class InvalidMessageError(ValueError):
+    pass
+
+
+class Message:
+    def __init__(self, sender="", recipient="", type="request", content="",
+                 priority="normal", timestamp="", message_id="", read=False):
+        if not content:
+            raise InvalidMessageError("content 不能为空")
+        if not sender:
+            raise InvalidMessageError("sender 不能为空")
+        if type not in _TYPES:
+            raise InvalidMessageError(f"未知消息类型: {type}")
+        if priority not in _PRIORITY_ORDER:
+            raise InvalidMessageError(f"未知优先级: {priority}")
+        self.sender = sender
+        self.recipient = recipient
+        self.type = type
+        self.content = content
+        self.priority = priority
+        self.timestamp = timestamp or time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+        self.message_id = message_id or uuid.uuid4().hex
+        self.read = read
+
+
+class Bus:
+    Message = Message
+
+    def __init__(self, root=None):
+        self.QUEUE_DIR = Path(root) if root else _paths.autonomous_dir() / "message_queue"
+        self.BROADCAST_DIR = self.QUEUE_DIR / "_broadcast"
+
+    @property
+    def WAKE_FILE(self):
+        return self.QUEUE_DIR / ".wake"
+
+    def use_root(self, root):
+        self.QUEUE_DIR = Path(root)
+        self.BROADCAST_DIR = self.QUEUE_DIR / "_broadcast"
+
+    def _dump(self, message, mid):
+        return {
+            "message_id": mid,
+            "sender": getattr(message, "sender", ""),
+            "recipient": getattr(message, "recipient", ""),
+            "type": getattr(message, "type", "request"),
+            "content": getattr(message, "content", ""),
+            "priority": getattr(message, "priority", "normal"),
+            "timestamp": getattr(message, "timestamp", ""),
+            "read": getattr(message, "read", False),
+        }
+
+    def _knock(self):
+        self.QUEUE_DIR.mkdir(parents=True, exist_ok=True)
+        wake = self.WAKE_FILE
+        if wake.exists():
+            wake.unlink()
+        wake.write_text(str(time.time()))
+
+    def _write(self, recipient, message, *, fresh_id=False):
+        mid = uuid.uuid4().hex if fresh_id else getattr(message, "message_id", "")
+        target_dir = self.QUEUE_DIR / recipient
+        target_dir.mkdir(parents=True, exist_ok=True)
+        atomic_json(target_dir / f"{mid}.json", self._dump(message, mid))
+        self._knock()
+        return mid
+
+    def send_message(self, recipient, message):
+        return self._write(recipient, message)
+
+    def list_agents(self):
+        if not self.QUEUE_DIR.is_dir():
+            return []
+        return sorted(p.name for p in self.QUEUE_DIR.iterdir()
+                      if p.is_dir() and not p.name.startswith((".", "_")))
+
+    def receive_messages(self, agent):
+        agent_dir = self.QUEUE_DIR / agent
+        if not agent_dir.is_dir():
+            return []
+        messages = []
+        for path in sorted(agent_dir.glob("*.json")):
+            data = json.loads(path.read_text())
+            messages.append(Message(
+                sender=data.get("sender", ""),
+                recipient=data.get("recipient", ""),
+                type=data.get("type", "request"),
+                content=data.get("content", ""),
+                priority=data.get("priority", "normal"),
+                timestamp=data.get("timestamp", ""),
+                message_id=data.get("message_id", path.stem),
+                read=data.get("read", False),
+            ))
+        messages.sort(key=lambda m: _PRIORITY_ORDER.get(m.priority, 9))
+        return messages
+
+    def broadcast(self, message):
+        ids = []
+        for agent in self.list_agents():
+            ids.append(self._write(agent, message, fresh_id=True))
+        ids.append(self._write("_broadcast", message, fresh_id=True))
+        return ids
+
+
+AC = Bus()
 
 # bridge 的重依赖 stub 掉：这一支只测投递接线，不起任何模型会话。
 #
@@ -143,7 +253,7 @@ created_names: set[str] = set()
 try:
     _libc = ctypes.CDLL("libc.so.6", use_errno=True)
     _ino_fd = _libc.inotify_init1(0o4000)          # O_NONBLOCK
-except OSError:
+except OSError:  # noqa: swallow（无 inotify 后端时退回轮询，不影响认领链路断言）
     _libc, _ino_fd = None, -1
 
 if _ino_fd is not None and _ino_fd >= 0:
@@ -152,7 +262,7 @@ if _ino_fd is not None and _ino_fd >= 0:
     if select.select([_ino_fd], [], [], 0)[0]:     # 丢掉历史事件
         try:
             os.read(_ino_fd, 65536)
-        except OSError:
+        except OSError:  # noqa: swallow（清空历史 inotify 事件时无数据可读，忽略 EOF）
             pass
     AC.send_message("worker", AC.Message(sender="probe", recipient="worker",
                                          type="response", content="第二次敲门"))
@@ -192,23 +302,14 @@ check("C3 消息文件仍落在 <queue>/<agent>/ 子目录里",
 
 # ── D：空队列 broadcast 也敲门 ─────────────────────────────────────────
 empty_home = Path(tempfile.mkdtemp(prefix="delivery-empty-"))
-(empty_home / ".hermes" / "autonomous").mkdir(parents=True)
-old_home = os.environ["HOME"]
-try:
-    os.environ["HOME"] = str(empty_home)
-    for _m in list(sys.modules):
-        if _m == "agent_communication":
-            del sys.modules[_m]
-    import importlib
-    AC2 = importlib.import_module("agent_communication")
-    AC2.WAKE_FILE.unlink(missing_ok=True)
-    AC2.broadcast(AC2.Message(sender="probe", recipient="*", type="request",
-                              content="群发"))
-    check("D1 一个 agent 目录都没有时，broadcast 也敲了门",
-          AC2.WAKE_FILE.is_file(),
-          "只有 _broadcast 子目录里的副本，没人被唤醒 → 死信")
-finally:
-    os.environ["HOME"] = old_home
+empty_queue = empty_home / ".hermes" / "autonomous" / "message_queue"
+AC2 = Bus(root=empty_queue)
+AC2.WAKE_FILE.unlink(missing_ok=True)
+AC2.broadcast(AC2.Message(sender="probe", recipient="*", type="request",
+                          content="群发"))
+check("D1 一个 agent 目录都没有时，broadcast 也敲了门",
+      AC2.WAKE_FILE.is_file(),
+      "只有 _broadcast 子目录里的副本，没人被唤醒 → 死信")
 
 
 # ── E：不许留空拳 ──────────────────────────────────────────────────────

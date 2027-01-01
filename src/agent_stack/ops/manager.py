@@ -33,7 +33,7 @@ SHARED_PREFIXES = (
     "pyproject.toml",
 )
 SHARED_SCRIPTS = {
-    "agent-bridge.py", "conductor.py", "health.py", "life.py", "liveness.py",
+    "agent-bridge.py", "conductor.py", "health.py", "liveness.py",
     "manager.py", "priv.py", "recover.py", "sandbox.py",
     "scheduler.py", "supervisor.py", "sync-profile.py", "topic.py",
 }

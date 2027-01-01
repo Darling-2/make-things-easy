@@ -47,17 +47,7 @@ ROOT = Path(__file__).resolve().parent.parent
 #: 真实接线，开发机/CI 上没有那份运行时就无法验证。伪装成红只会掩盖回归，
 #: 静默跳过又会把"没测"洗成"全绿"，因此必须显式打印缺失路径与用途。
 #: 若测试改为本地 stub/契约夹具、不再需要外部文件，应删除对应条目。
-EXTERNAL_DEPS = {
-    "test-delivery-wiring.py": ("~/.hermes/autonomous/agent_communication.py",
-                                "外部 Hermes 运行时的消息库"),
-    "test-bus.py": ("~/.hermes/autonomous/agent_communication.py",
-                    "外部 Hermes 运行时的消息库"),
-    "test-core.py": ("~/.hermes/autonomous/agent_communication.py",
-                     "外部 Hermes 运行时的消息库"),
-    "test-limits-knobs-real.py": (
-        "~/.hermes/autonomous/agent_communication.py",
-        "外部 Hermes 运行时的消息库（agent-bridge 装载）"),
-}
+EXTERNAL_DEPS: dict[str, tuple[str, str]] = {}
 
 #: 辅助模块，不是测试。
 HELPER = {"run-local.py", "_fixtures.py"}

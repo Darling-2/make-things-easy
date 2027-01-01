@@ -91,7 +91,7 @@ contracts → ports → runtime → gateways → agents → flow → apps
 | `core/` + `llm/` + `config.py` + `limits.py` | 执行模板、配置、限额合法域（`config/limits.json` 为值） |
 
 入口面：`bin/agent-stack`（主 CLI）、`scripts/flow.py`（推进器）、
-`scripts/autonomy.py` / `manager.py` / `life.py`（自治）、
+`scripts/autonomy.py` / `manager.py`（自治与巡检；旧 life 进化环已由 autonomy 取代并退役）、
 `scripts/agent-dashboard.py`（控制台，统一入口 `/console`，
 `/flow`、`/obs` 为命名子视图）、`scripts/agent-gateway.py`（HTTP :9300）、
 `scripts/agent-bridge.py`、`scripts/agent-inbox.py`、

@@ -325,7 +325,7 @@ class ProductSurfaceTests(unittest.TestCase):
                 CFG._read_json(bad, {})
 
     def test_paths_derived_not_hardcoded(self):
-        for rel in ("scripts/life.py", "scripts/manager.py",
+        for rel in ("scripts/manager.py",
                     "scripts/scheduler.py", "scripts/topic.py",
                     "src/agent_stack/flow/strategy.py"):
             text = (ROOT / rel).read_text(encoding="utf-8")

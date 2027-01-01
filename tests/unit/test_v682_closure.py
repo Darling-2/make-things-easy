@@ -294,20 +294,18 @@ class V682Closure(unittest.TestCase):
             "    spec = importlib.util.spec_from_file_location(name, path)\n"
             "    m = importlib.util.module_from_spec(spec)\n"
             "    spec.loader.exec_module(m); return m\n"
-            f"fit = load('fitness', {str(ROOT / 'scripts' / 'fitness.py')!r})\n"
             f"wake = load('wake', {str(ROOT / 'scripts' / 'wake.py')!r})\n"
             f"ua = load('ua', {str(ROOT / 'scripts' / 'user-activity.py')!r})\n"
-            "print(fit.HOME); print(wake.FIFO); print(ua.MARKER)\n")
+            "print(wake.FIFO); print(ua.MARKER)\n")
         env = {**os.environ, "AGENT_STACK_HOME": str(self.home)}
         env.pop("AGENT_STACK_LIFE_DIR", None)
         out = subprocess.run([sys.executable, "-c", code], env=env,
                              capture_output=True, text=True, timeout=60)
         self.assertEqual(out.returncode, 0, out.stderr)
         lines = out.stdout.strip().splitlines()
-        self.assertEqual(lines[0], str(self.home))
-        self.assertEqual(lines[1], str(self.home / "life" / "wake"))
+        self.assertEqual(lines[0], str(self.home / "life" / "wake"))
         self.assertEqual(
-            lines[2],
+            lines[1],
             str(self.home / ".hermes" / "state" / "user-active.json"))
 
     # [H] PREREGISTRATION 豁免处置：历史协议按代码已实现口径重建落仓

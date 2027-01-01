@@ -406,12 +406,6 @@ print(" ".join(u.removesuffix(".service") for u in EN.LOOP_UNITS))')"
   # 回答不了"它最近做的事质量如何"——而那才是用户真正关心的。
   hdr "自主循环"
   python3 "$STACK/scripts/autonomy.py" --status 2>/dev/null | head -12
-  if [ -f "$HOME/life/fitness.jsonl" ]; then
-    hdr "落地评分"
-    python3 "$STACK/scripts/fitness.py" show 2>/dev/null | head -5
-  else
-    echo "  还没有落地评分记录（下一次落地后开始累积）"
-  fi
   local _nh=0
   if [ -f "$HOME/life/needs-human.jsonl" ]; then
     _nh="$(python3 - "$HOME/life/needs-human.jsonl" <<'PYNH'
@@ -794,12 +788,7 @@ PY
     bad "这些 profile 缺 reuse-first skill:$skill_missing → agent-stack install"; fail=1
   fi
 
-  # 3d. 自主循环（观察→提议→实现→盲审→集成）
-  if [ -f "$STACK/scripts/life.py" ] && [ -f "$STACK/config/life.json" ]; then
-    ok "life loop 脚本与配置在位"
-  else
-    bad "life loop 缺失 → agent-stack install"; fail=1
-  fi
+  # 3d. 自主推进器（会话常驻；旧 life 进化环已由 flow/autonomy 取代）
   if [ -d "$HERMES_HOME/profiles/life" ]; then
     ok "life profile 在位（实现者身份独立）"
   else

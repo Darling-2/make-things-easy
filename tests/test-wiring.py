@@ -38,77 +38,6 @@ def load(name: str, path: Path):
 
 def main() -> int:
     print("=" * 60)
-    print("[接线] life 自治落地 → Quad intake")
-    life_src = (STACK / "scripts" / "life.py").read_text(encoding="utf-8")
-    check("life 不再 import pipeline",
-          "import pipeline" not in life_src, "经典 pipeline 已删除")
-    check("run_project 经 intake.submit 立项",
-          "intake.submit(" in life_src and 'origin="autonomous"' in life_src)
-    check("提交后经 quad_runner.run_once 推进",
-          "quad_runner.run_once(" in life_src)
-    check("分级走 flow/tier.decide_tier",
-          "from agent_stack.flow.tier import decide_tier" in life_src)
-    check("_toothless 直用 plan_check",
-          "from agent_stack.flow import plan_check as PC" in life_src
-          and "PC.toothless_verify(cmd)" in life_src)
-    check("pipeline.py 文件已删除",
-          not (STACK / "scripts" / "pipeline.py").exists())
-
-    print("\n[行为] _quad_rc：Quad 状态 → 旧 rc 语义")
-    life = load("life_wiring", STACK / "scripts" / "life.py")
-    cases = [
-        ({"phase": "closed", "terminal_outcome": "succeeded"}, 0, "closed 完整交付"),
-        ({"phase": "closed", "terminal_outcome": ""}, 0, "closed 无 outcome"),
-        ({"phase": "closed", "terminal_outcome": "partial"}, 2, "closed 部分交付"),
-        ({"phase": "quarantined", "terminal_outcome": "partial"}, 2,
-         "预算隔离 partial"),
-        ({"phase": "running", "terminal_outcome": ""}, 2, "仍在推进未收口"),
-        ({"phase": "received", "terminal_outcome": ""}, 2, "已提交待推进"),
-        ({"phase": "paused", "paused_by": "flow:budget"}, 2, "预算暂停"),
-        ({"phase": "paused", "paused_by": "flow:fair"}, 2, "让位暂停"),
-        ({"phase": "paused", "paused_by": "flow:manual"}, 2, "人工暂停"),
-        ({"phase": "paused", "paused_by": "flow:upstream"}, 4, "上游不可用"),
-        ({"phase": "paused", "paused_by": "flow:infra"}, 4, "后端基础设施故障"),
-        ({"phase": "failed", "terminal_outcome": "failed"}, 1, "failed"),
-        ({"phase": "quarantined", "terminal_outcome": ""}, 1, "隔离非 partial"),
-        ({"phase": "failed", "terminal_outcome": "cancelled"}, 1, "cancelled"),
-    ]
-    for topic, want, why in cases:
-        got = life._quad_rc(topic)
-        check(f"{why} → rc={want}", got == want, f"got {got} {topic}")
-
-    print("\n[行为] _quad_topic_name：复用项目名 / 撞账派生稳定名")
-
-    class _T:
-        def __init__(self, goal="", unit_id=""):
-            self.goal, self.unit_id = goal, unit_id
-
-    class _Store:
-        def __init__(self, topics):
-            self.topics = topics
-
-        def exists(self, name):
-            return name in self.topics
-
-        def load(self, name):
-            return self.topics[name]
-
-    check("项目名未被占用 → 直接用",
-          life._quad_topic_name("proj", "改进目标", _Store({})) == "proj")
-    check("同名同目标且是 Quad 容器 → 复用（幂等续提）",
-          life._quad_topic_name(
-              "proj", "改进目标",
-              _Store({"proj": _T("改进目标", "u1")})) == "proj")
-    derived = life._quad_topic_name(
-        "proj", "改进目标", _Store({"proj": _T("项目原目标", "")}))
-    check("撞旧账/不同目标 → 派生名", derived.startswith("proj-auto-"), derived)
-    check("派生名稳定（同目标重提同名）",
-          derived == life._quad_topic_name(
-              "proj", "改进目标", _Store({"proj": _T("项目原目标", "")})))
-    check("不同目标派生名不同",
-          derived != life._quad_topic_name(
-              "proj", "另一个改进", _Store({"proj": _T("项目原目标", "")})))
-
     print("\n[行为] decide_tier 迁移后语义不变")
     from agent_stack.flow.tier import decide_tier
     check("显式优先", decide_tier("改一行", "T2")[0] == "T2")
@@ -128,8 +57,8 @@ def main() -> int:
     check("write_set 内的文件不算越界",
           WS.stray_files(["docs/SELF-REVIEW.md"], ["docs/SELF-REVIEW.md"]) == [])
     check("改 write_set 之外的文件仍算越界",
-          WS.stray_files(["scripts/life.py"], ["docs/SELF-REVIEW.md"])
-          == ["scripts/life.py"])
+          WS.stray_files(["scripts/manager.py"], ["docs/SELF-REVIEW.md"])
+          == ["scripts/manager.py"])
     check(".git 内部变动不算越界",
           WS.stray_files([".git/index"], ["docs/X.md"]) == [])
 

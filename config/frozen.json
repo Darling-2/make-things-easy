@@ -10,8 +10,6 @@
     "scripts/sandbox.py",
     "scripts/priv.py",
     "bin/agent-stack",
-    "scripts/idle.py",
-    "scripts/curiosity.py",
     "src/agent_stack/llm/**",
     "src/agent_stack/gateways/model/**",
     "src/agent_stack/runtime/**",
@@ -43,7 +41,6 @@
     "scripts/priv-exec",
     "scripts/action-exec.py",
     "src/agent_stack/gateways/mcp*.py",
-    "scripts/life.py",
     "scripts/manager.py",
     "scripts/topic.py"
   ]

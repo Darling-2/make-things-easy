@@ -52,11 +52,9 @@ is_file、`bin/agent-stack` 与 `launchd/` plist、`systemd/` 单元的反向引
 | `scripts/demo.py` | 30 秒零密钥演示：真实 Quad 控制面跑完整交付链 |
 | `scripts/docscheck.py` | 文档↔CLI/计数一致性闸（薄壳，核心在 ops.docscheck） |
 | `scripts/due.py` | 到期任务条件触发调度 |
-| `scripts/fitness.py` | 尝试打分与最佳尝试判定 |
 | `scripts/health.py` | 长期健康档案（只记录不动作） |
 | `scripts/hygiene.py` | 长期卫生周检 + 上帝文件增长闸 |
 | `scripts/intake.py` | 请求分诊：该不该进系统、属于哪个项目 |
-| `scripts/life.py` | 自主循环：观察→提议→实现→盲审→集成→归档 |
 | `scripts/lint.py` | 无依赖静态检查（未定义名/吞异常/语法/重复函数） |
 | `scripts/maintenance.py` | 每周维护（Hermes 未用能力盘点） |
 | `scripts/mcp-tools.py` | `agent-stack mcp tools|call` 入口 |

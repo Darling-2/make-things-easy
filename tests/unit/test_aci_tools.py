@@ -11,7 +11,7 @@ from agent_stack.agents.drivers.base import RunRequest
 def write_file(root, name, content):
     path = Path(root) / name
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(content, encoding="utf-8")
+    path.write_bytes(content.encode("utf-8"))
     return path
 
 

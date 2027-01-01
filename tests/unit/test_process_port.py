@@ -40,6 +40,11 @@ class ProcessPortTests(unittest.TestCase):
                 child.kill()
                 child.wait(timeout=10)
 
+    def test_parent_pid_self_and_invalid(self):
+        self.assertEqual(PPROC.parent_pid(os.getpid()), os.getppid())
+        for bad in (0, -1, 2**31 - 1):
+            self.assertEqual(PPROC.parent_pid(bad), 0, bad)
+
     def test_loadavg_shape(self):
         la = PPROC.loadavg()
         if os.name == "nt":

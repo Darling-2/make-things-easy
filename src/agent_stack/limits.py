@@ -513,6 +513,8 @@ def _atomic_write(data: dict, dest: Path | None = None) -> None:
     data.setdefault("_saved_at", "")
     data["_saved_at"] = time.strftime("%Y-%m-%d %H:%M:%S")
     atomic_json(dest, data, indent=2, trailing_newline=True)
+    filecache.forget(dest)
+    _MERGED.clear()
 
 
 def _audit(path: str, val, who: str) -> None:

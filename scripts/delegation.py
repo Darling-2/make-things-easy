@@ -49,16 +49,11 @@ TASK_TTL = 6 * 3600
 
 
 def _read_ppid(pid: int) -> int:
-    """/proc/<pid>/stat 的第 4 个字段是 ppid。注意 comm 里可能有空格/括号，
-    所以要按最后一个 ')' 之后再切。"""
+    """跨平台读取父 PID（Linux/macOS/Windows 原生通道）。"""
     try:
-        raw = Path(f"/proc/{pid}/stat").read_text()
-    except OSError:
-        return 0
-    try:
-        tail = raw[raw.rindex(")") + 2:]
-        return int(tail.split()[1])
-    except (ValueError, IndexError):
+        from agent_stack.ports import process as PPROC
+        return PPROC.parent_pid(pid)
+    except Exception:  # noqa: swallow（端口异常时祖先链读不到按 0，深度回退 env 兜底）
         return 0
 
 

@@ -83,24 +83,29 @@ def _sha(p: Path) -> str:
     return h.hexdigest()
 
 
-def _collect() -> list[tuple[Path, Path]]:
+def _norm_rel(value: str | Path) -> str:
+    """tar 与清单共用的相对路径：统一正斜杠、去前导斜杠。"""
+    return str(value).replace("\\", "/").lstrip("/")
+
+
+def _collect() -> list[tuple[Path, str]]:
     """返回 [(绝对路径, 相对路径)]，相对路径用于 tar 内布局。"""
-    items: list[tuple[Path, Path]] = []
+    items: list[tuple[Path, str]] = []
     for t in TARGETS:
         if t.is_file():
-            items.append((t, Path(str(t).lstrip("/"))))
+            items.append((t, _norm_rel(t)))
         elif t.is_dir():
             for p in t.rglob("*"):
                 if not p.is_file():
                     continue
                 if _excluded(p):
                     continue
-                items.append((p, Path(str(p).lstrip("/"))))
+                items.append((p, _norm_rel(p)))
     for prof in (HERMES / "profiles").glob("*/"):
         for name in ("config.yaml", "SOUL.md"):
             f = prof / name
             if f.is_file():
-                items.append((f, Path(str(f).lstrip("/"))))
+                items.append((f, _norm_rel(f)))
     return items
 
 
@@ -136,7 +141,7 @@ def create(label: str = "") -> str:
 
     with tarfile.open(d / "files.tar.gz", "w:gz") as tar:
         for src, rel in items:
-            tar.add(src, arcname=str(rel))
+            tar.add(src, arcname=rel)
             manifest["files"].append({"path": str(src), "sha256": _sha(src), "size": src.stat().st_size})
 
     manifest["git"] = {
@@ -210,7 +215,7 @@ def verify(cid: str) -> bool:
     d, m = _load(cid)
     want: dict[str, str] = {}
     for f in m["files"]:
-        want[str(f["path"]).lstrip("/")] = f.get("sha256") or ""
+        want[_norm_rel(f["path"])] = f.get("sha256") or ""
 
     bad: list[str] = []
     checked = 0
@@ -219,7 +224,7 @@ def verify(cid: str) -> bool:
     try:
         with tarfile.open(d / "files.tar.gz") as tar:
             for mem in tar:
-                rel = mem.name.lstrip("./").lstrip("/")
+                rel = _norm_rel(mem.name)
                 names.add(rel)
                 if not mem.isfile():
                     links += 1

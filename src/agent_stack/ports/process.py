@@ -18,7 +18,7 @@ import shutil
 import signal
 import sys
 
-__all__ = ["alive", "terminate", "identity", "loadavg", "disk_free_mb"]
+__all__ = ["alive", "terminate", "identity", "loadavg", "disk_free_mb", "parent_pid"]
 
 _WIN_API = None
 _DARWIN_LIBPROC = None
@@ -269,6 +269,93 @@ def _ps_identity(pid: int) -> str | None:
     if not result.ok or not text or not any(c.isdigit() for c in text):
         return None
     return f"ps-lstart:{text}"
+
+
+def _win_parent_pid(pid: int) -> int:
+    """Windows 进程父 PID：Toolhelp32 快照遍历 PROCESSENTRY32W。"""
+    import ctypes
+    from ctypes import wintypes
+
+    class _PROCESSENTRY32W(ctypes.Structure):
+        _fields_ = [
+            ("dwSize", wintypes.DWORD),
+            ("cntUsage", wintypes.DWORD),
+            ("th32ProcessID", wintypes.DWORD),
+            ("th32DefaultHeapID", ctypes.c_size_t),
+            ("th32ModuleID", wintypes.DWORD),
+            ("cntThreads", wintypes.DWORD),
+            ("th32ParentProcessID", wintypes.DWORD),
+            ("pcPriClassBase", ctypes.c_long),
+            ("dwFlags", wintypes.DWORD),
+            ("szExeFile", wintypes.WCHAR * 260),
+        ]
+
+    try:
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        k32.CreateToolhelp32Snapshot.argtypes = [wintypes.DWORD, wintypes.DWORD]
+        k32.CreateToolhelp32Snapshot.restype = wintypes.HANDLE
+        k32.Process32FirstW.argtypes = [wintypes.HANDLE,
+                                        ctypes.POINTER(_PROCESSENTRY32W)]
+        k32.Process32FirstW.restype = wintypes.BOOL
+        k32.Process32NextW.argtypes = [wintypes.HANDLE,
+                                       ctypes.POINTER(_PROCESSENTRY32W)]
+        k32.Process32NextW.restype = wintypes.BOOL
+        k32.CloseHandle.argtypes = [wintypes.HANDLE]
+        k32.CloseHandle.restype = wintypes.BOOL
+        snap = k32.CreateToolhelp32Snapshot(0x2, 0)
+    except (OSError, AttributeError):  # noqa: swallow（kernel32 不可用时读不到父 PID，按 0 处理）
+        return 0
+    if not snap or snap == ctypes.c_void_p(-1).value:
+        return 0
+    try:
+        entry = _PROCESSENTRY32W()
+        entry.dwSize = ctypes.sizeof(_PROCESSENTRY32W)
+        ok = k32.Process32FirstW(snap, ctypes.byref(entry))
+        while ok:
+            if int(entry.th32ProcessID) == pid:
+                return int(entry.th32ParentProcessID)
+            ok = k32.Process32NextW(snap, ctypes.byref(entry))
+        return 0
+    finally:
+        k32.CloseHandle(snap)
+
+
+def _linux_parent_pid(pid: int) -> int:
+    """Linux /proc/<pid>/stat 第 4 字段（ppid）；读不到返回 0。"""
+    try:
+        with open(f"/proc/{pid}/stat", encoding="utf-8", errors="replace") as fh:
+            raw = fh.read()
+        tail = raw[raw.rindex(")") + 2:]
+        return int(tail.split()[1])
+    except (OSError, ValueError, IndexError):  # noqa: swallow（进程退出/无权读 /proc 时按 0 处理）
+        return 0
+
+
+def parent_pid(pid: int) -> int:
+    """跨平台读取指定进程的父 PID；读不到或非法 pid 返回 0。"""
+    try:
+        pid = int(pid)
+    except (TypeError, ValueError):  # noqa: swallow（非法 pid 按 0 处理）
+        return 0
+    if pid <= 0:
+        return 0
+    if os.name == "nt":
+        return _win_parent_pid(pid)
+    if sys.platform.startswith("linux"):
+        ppid = _linux_parent_pid(pid)
+        if ppid:
+            return ppid
+    if sys.platform == "darwin":
+        info = _darwin_bsdinfo(pid)
+        if info is not None and info.pbi_pid == pid:
+            return int(info.pbi_ppid)
+    try:
+        from . import exec as _PEXEC
+        result = _PEXEC.run(["ps", "-o", "ppid=", "-p", str(pid)], timeout=5)
+        text = (result.out or "").strip()
+        return int(text.splitlines()[0]) if text else 0
+    except (OSError, TypeError, ValueError, IndexError):  # noqa: swallow（ps 不可用或输出异常时按无父进程返回 0）
+        return 0
 
 
 def identity(pid: int) -> str | None:

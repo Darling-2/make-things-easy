@@ -282,6 +282,18 @@ if _ino_fd is not None and _ino_fd >= 0:
     os.close(_ino_fd)
     _c2_ok = ".wake" in created_names
     _c2_detail = f"inotify 听到的 IN_CREATE：{sorted(created_names) or '（空）'}"
+elif os.name == "nt":
+    # Windows 无 inotify 且打开中的文件不能被 unlink（WinError 32）；
+    # 改为核对文件索引/内容确实被替换（NTFS 新文件拿到新 FileIndex）。
+    _before = os.stat(AC.WAKE_FILE)
+    _old_body = AC.WAKE_FILE.read_bytes()
+    AC.send_message("worker", AC.Message(sender="probe", recipient="worker",
+                                         type="response", content="第二次敲门"))
+    _after = os.stat(AC.WAKE_FILE)
+    _c2_ok = (AC.WAKE_FILE.is_file()
+              and (_after.st_ino != _before.st_ino
+                   or AC.WAKE_FILE.read_bytes() != _old_body))
+    _c2_detail = "inotify 不可用（Windows），改用文件索引/内容变化证明敲门文件被重建"
 else:
     # inotify 不可用（极少见）：退而证明"先删后建"——握着旧 inode 的 fd，
     # unlink 之后它的 st_nlink 归零，即便新文件复用了同一个 inode 号。

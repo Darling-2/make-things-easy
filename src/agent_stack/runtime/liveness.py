@@ -226,7 +226,11 @@ def _proc_stat(pid: int) -> tuple[str, int]:
         rest = data[data.rindex(")") + 2:].split()
         return str(rest[0]), int(rest[1])
     except (OSError, ValueError, IndexError):
-        return "", 0
+        try:
+            from agent_stack.ports import process as PPROC
+            return "", PPROC.parent_pid(pid)
+        except Exception:  # noqa: swallow（端口异常时按无父进程，is_descendant 返回 False）
+            return "", 0
 
 
 def pid_alive(pid: int) -> bool:

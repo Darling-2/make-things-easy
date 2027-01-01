@@ -104,7 +104,9 @@ def main() -> int:
             cur = cur.setdefault(p, {})
         cur[path.split(".")[-1]] = value
         fake.write_text(json.dumps(node, ensure_ascii=False), encoding="utf-8")
-        L.__dict__.pop("_memo", None)
+        from agent_stack.core import filecache
+        filecache.forget(fake)
+        L._MERGED.clear()
 
     import handoff as HD
     import due as DUE

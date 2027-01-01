@@ -18,7 +18,7 @@ from agent_stack.flow import planner_evidence as PE  # noqa: E402
 def write_file(ws: Path, rel: str, text: str) -> Path:
     path = ws / rel
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(text, encoding="utf-8")
+    path.write_bytes(text.encode("utf-8"))
     return path
 
 

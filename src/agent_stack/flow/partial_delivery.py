@@ -27,6 +27,26 @@ from agent_stack.flow.delivery_standard import PARTIAL_DISPOSITIONS
 from agent_stack.store.jsonio import atomic_json, read_json
 
 MARKER = "PARTIAL_DISPOSITION_JSON"
+REQUEST_NAME = "partial_disposition.json"
+
+
+def parse_disposition_data(data) -> tuple[list[dict] | None, list[str]]:
+    """校验已解码的处置对象（内联文本与受控文件通道共用）。"""
+    if not isinstance(data, dict):
+        return None, ["PARTIAL_DISPOSITION_JSON 必须是对象"]
+    items = data.get("failed")
+    if not isinstance(items, list) or not items:
+        return None, ["PARTIAL_DISPOSITION_JSON.failed 必须是非空数组"]
+    out: list[dict] = []
+    problems: list[str] = []
+    for i, item in enumerate(items):
+        row, item_problems = _parse_failed_item(i, item)
+        problems.extend(item_problems)
+        if row is not None:
+            out.append(row)
+    if problems:
+        return None, problems
+    return out, []
 
 
 def _extract_disposition_json(text) -> tuple[object, str | None, bool]:
@@ -88,21 +108,7 @@ def parse_disposition_request(text) -> tuple[list[dict] | None, list[str]]:
         return None, []
     if error is not None:
         return None, [error]
-    if not isinstance(data, dict):
-        return None, ["PARTIAL_DISPOSITION_JSON 必须是对象"]
-    items = data.get("failed")
-    if not isinstance(items, list) or not items:
-        return None, ["PARTIAL_DISPOSITION_JSON.failed 必须是非空数组"]
-    out: list[dict] = []
-    problems: list[str] = []
-    for i, item in enumerate(items):
-        row, item_problems = _parse_failed_item(i, item)
-        problems.extend(item_problems)
-        if row is not None:
-            out.append(row)
-    if problems:
-        return None, problems
-    return out, []
+    return parse_disposition_data(data)
 
 
 def _load_partial_file(path):
@@ -275,8 +281,34 @@ def _legal_dispositions(store, topic: str) -> dict:
         return {}
 
 
-def _collect_declarations(tasks: list, runs: dict):
-    """从已完成 executor 子任务输出里收集处置条目与解析问题。"""
+def _collect_file_declarations(topic: str):
+    """从受控请求文件读部分交付处置；无 topic 或文件不存在返回 None。"""
+    if not str(topic or "").strip():
+        return None
+    from agent_stack.flow import quad_delegation as QDL
+    from agent_stack.flow import workspace as WS
+    path = QDL.request_path(WS.topic_workspace(str(topic)), REQUEST_NAME)
+    raw, read_err = QDL.consume_request_file(
+        path, tag="partial-disposition")
+    if read_err:
+        return [], [read_err]
+    if raw is None:
+        return None
+    try:
+        data = json.loads(raw)
+    except (TypeError, ValueError) as exc:
+        return [], [f"处置请求文件不是合法 JSON：{exc}"]
+    entries, problems = parse_disposition_data(data)
+    if problems:
+        return [], [f"处置请求文件无效：{p}" for p in problems]
+    return entries or [], []
+
+
+def _collect_declarations(tasks: list, runs: dict, topic: str = ""):
+    """从受控文件优先、内联输出兜底收集处置条目与解析问题。"""
+    from_file = _collect_file_declarations(topic)
+    if from_file is not None:
+        return from_file
     entries: list[dict] = []
     problems: list[str] = []
     for task in tasks or []:
@@ -323,7 +355,7 @@ def apply_from_outputs(store, topic: str, parent_id: str, role: str,
                   if str(r.get("unit_id") or "").strip()]
     if failed_ids and all(uid in legal for uid in failed_ids):
         return 0
-    entries, problems = _collect_declarations(tasks, runs)
+    entries, problems = _collect_declarations(tasks, runs, topic)
     if problems:
         _append_rejection_event(store, topic, parent_id, problems)
         return 0
@@ -385,5 +417,6 @@ if __name__ == "__main__":  # pragma: no cover
     raise SystemExit(_main())
 
 
-__all__ = ["MARKER", "parse_disposition_request", "apply_entries",
+__all__ = ["MARKER", "REQUEST_NAME", "parse_disposition_data",
+           "parse_disposition_request", "apply_entries",
            "apply_from_outputs", "apply_from_outputs_safe"]

@@ -276,6 +276,78 @@ class PartialDeliveryTests(unittest.TestCase):
                   / "events.jsonl").read_text(encoding="utf-8")
         self.assertIn('"event": "unit.partial.disposition_rejected"', events)
 
+    def test_disposition_request_file_preferred_and_archived(self):
+        from agent_stack.flow import delivery_standard as DS
+        from agent_stack.flow import partial_delivery as PD
+        self._write_partial({"unit_id": "c-bad", "disposition": "",
+                             "unmet_acceptance": ["验收 X"]})
+        req_dir = self.store.dir("t1") / "workspace" / ".agent-stack/requests"
+        req_dir.mkdir(parents=True, exist_ok=True)
+        req = req_dir / "partial_disposition.json"
+        req.write_text(json.dumps({"failed": [{
+            "unit_id": "c-bad", "disposition": "degraded",
+            "unmet_acceptance": ["验收 X 未达成"]}]}, ensure_ascii=False),
+            encoding="utf-8")
+        tasks = [{"id": "t1", "kind": "executor"}]
+        conflicting = ('整合完成\nPARTIAL_DISPOSITION_JSON: {"failed":['
+                       '{"unit_id":"ghost","disposition":"degraded",'
+                       '"unmet_acceptance":["x"]}]}')
+        n = PD.apply_from_outputs_safe(
+            self.store, "t1", "root", "executor", tasks,
+            {"t1": {"status": "completed", "output": conflicting}})
+        self.assertEqual(n, 1)
+        self.assertFalse(req.exists())
+        archived = list((req_dir / "archive").glob(
+            "partial_disposition-*.json"))
+        self.assertTrue(archived)
+        rec = json.loads((self.store.dir("t1") / "nodes" / "root"
+                          / "partial_delivery.json").read_text(encoding="utf-8"))
+        self.assertEqual(rec["failed"][0]["disposition"], "degraded")
+        card = DS.evaluate(self.store, "t1", unit_id="root")
+        self.assertNotIn("tree", card["failures"])
+
+    def test_disposition_invalid_request_file_rejected_and_archived(self):
+        from agent_stack.flow import partial_delivery as PD
+        self._write_partial({"unit_id": "c-bad", "disposition": "",
+                             "unmet_acceptance": ["验收 X"]})
+        req_dir = self.store.dir("t1") / "workspace" / ".agent-stack/requests"
+        req_dir.mkdir(parents=True, exist_ok=True)
+        req = req_dir / "partial_disposition.json"
+        req.write_text('{"failed":[{"unit_id":"ghost",'
+                       '"disposition":"degraded"}]}', encoding="utf-8")
+        tasks = [{"id": "t1", "kind": "executor"}]
+        n = PD.apply_from_outputs_safe(
+            self.store, "t1", "root", "executor", tasks,
+            {"t1": {"status": "completed", "output": "整合完成"}})
+        self.assertEqual(n, 0)
+        self.assertFalse(req.exists())
+        self.assertTrue(list((req_dir / "archive").glob(
+            "partial_disposition-*.json")))
+        rec = json.loads((self.store.dir("t1") / "nodes" / "root"
+                          / "partial_delivery.json").read_text(encoding="utf-8"))
+        self.assertEqual(rec["failed"][0]["disposition"], "")
+        events = (self.store.dir("t1") / "nodes" / "root"
+                  / "events.jsonl").read_text(encoding="utf-8")
+        self.assertIn('"event": "unit.partial.disposition_rejected"', events)
+
+    def test_disposition_bad_json_request_file_rejected(self):
+        from agent_stack.flow import partial_delivery as PD
+        self._write_partial({"unit_id": "c-bad", "disposition": "",
+                             "unmet_acceptance": ["验收 X"]})
+        req_dir = self.store.dir("t1") / "workspace" / ".agent-stack/requests"
+        req_dir.mkdir(parents=True, exist_ok=True)
+        req = req_dir / "partial_disposition.json"
+        req.write_text("{not-json", encoding="utf-8")
+        tasks = [{"id": "t1", "kind": "executor"}]
+        n = PD.apply_from_outputs_safe(
+            self.store, "t1", "root", "executor", tasks,
+            {"t1": {"status": "completed", "output": "整合完成"}})
+        self.assertEqual(n, 0)
+        self.assertFalse(req.exists())
+        rec = json.loads((self.store.dir("t1") / "nodes" / "root"
+                          / "partial_delivery.json").read_text(encoding="utf-8"))
+        self.assertEqual(rec["failed"][0]["disposition"], "")
+
     def test_final_verify_env_failure_overwrites_stale_record(self):
         from agent_stack.flow import delivery_standard as DS
         from agent_stack.flow import final_verify as FV

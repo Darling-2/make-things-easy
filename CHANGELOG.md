@@ -7,6 +7,16 @@
 格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)。
 
 
+## [Unreleased] — v7.0.2 通信与协议现代化（2027-01-01）
+
+- **A2A 三元 Part 与结构化 Artifact**：`a2a_wire.py` 新增 `TextPart` / `DataPart` / `FilePart` 编解码（兼容 v1 与 v0.2）；`A2AResult` / `A2AStreamEvent` 收集 `data_parts` / `file_parts`，`send_task` / `send_task_stream` 支持显式 `data=`；服务端解析入站 DataPart 并双轨输出 TextPart 报告 + DataPart 元数据；`a2a_delegate.py` 用 `build_contract_data()` 走 DataPart 发送契约、`build_prompt()` 改为纯人话列表。
+- **pstack 风格指针简报**：`can_read_files()` 解锁内置 API 驱动文件模式；`agent_brief.py` 新增路径反引号与结构化字段人话渲染，`TASK.md` 去除裸 JSON 倾倒；`RECALLED.md` 移除原始 JSON 代码块；取消要求模型回显 `pack_sha` 的指令；角色模板统一 `[实测]/[推断]/[假设]` 证据标注与五段回报结构。
+- **受控控制文件信道**：动态委派、缺陷申辩与失败处置分别优先读取 `<workspace>/.agent-stack/requests/{delegation,rebuttal,partial_disposition}.json`，读后归档；文件缺失时回退兼容原有回复内联 JSON 标记。
+- **原生 JSON 约束**：`complete_json` 附带 `response_format={"type":"json_object"}`，上游返回相关 400 时自动去参数重试一次，兼容旧签名桩。
+- **结构化交付 Artifact**：`a2a_endpoint._topic_view` 在终态产物中携带交付清单（`files`）与状态/完整性/验证元数据，由 A2A 服务端渲染为 TextPart + DataPart。
+- **测试与文档**：新增 `tests/unit/test_a2a_structured_parts.py`，补齐文件通道、结构化 Part、端点交付元数据与 `complete_json` 回退回归；同步 `TESTING-INVENTORY.md`、`ARCHITECTURE_ZH.md` §14.1、`PUBLICATION_MANIFEST.md` 与 `comment-baseline.json`。
+
+
 ## [Unreleased] — 桌面端（desktop/）
 
 ### 层级小窗口（通用交互模式）

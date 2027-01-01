@@ -658,4 +658,37 @@ try:
 finally:
     delegate_server.shutdown()
 
+print("\n[E] a2a_endpoint：终态 Topic 交付清单进入结构化 Artifact")
+from agent_stack.apps import a2a_endpoint as AE                   # noqa: E402
+from agent_stack.contracts import TopicPhase                      # noqa: E402
+_topic = SimpleNamespace(name="t-demo", phase=TopicPhase.CLOSED.value,
+                         terminal_outcome="succeeded", closed_reason="")
+_payload = {
+    "outcome": "succeeded", "goal": "交付综合报告",
+    "summary": "## 结论\n完成交付",
+    "completeness": {"status": "complete", "complete": True},
+    "verify": {"ok": True, "detail": "验收通过"},
+    "artifacts": [{"path": "report.md", "bytes": 12,
+                   "sha256": "abc", "source": "report"}],
+}
+with patch.object(AE, "_delivery_payload", return_value=_payload):
+    _view = AE._topic_view(_topic, store=None)
+_art = (_view.get("artifacts") or [{}])[0]
+check("终态视图 artifact 携带结构化 data 与 files",
+      _art.get("data", {}).get("outcome") == "succeeded"
+      and _art.get("data", {}).get("completeness", {}).get("status")
+      == "complete"
+      and _art.get("files", [{}])[0].get("path") == "report.md"
+      and _art.get("summary") == "## 结论\n完成交付", str(_art))
+_task = SRV.build_task(_view, v1=True, include_artifacts=True)
+_parts = _task["artifacts"][0]["parts"]
+_bundle = W.extract_parts(_parts)
+check("服务端把端点交付清单渲染为 TextPart + DataPart",
+      len(_bundle["texts"]) == 1
+      and "report.md" in _bundle["texts"][0]
+      and len(_bundle["data"]) == 1
+      and _bundle["data"][0].get("files", [{}])[0].get("sha256") == "abc"
+      and _bundle["data"][0].get("artifactCount") == 1,
+      str(_bundle)[:400])
+
 print(f"\n全部通过（{_ok} 项）")

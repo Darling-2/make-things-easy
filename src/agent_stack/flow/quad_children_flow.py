@@ -207,9 +207,11 @@ def _record_partial_delivery(ctx: QuadContext, u: QuadUnit,
         "parent_decision_required": (
             "父级必须显式选择并落 disposition：degraded（降级交付）"
             "/pruned（剪枝）/replaced_by（替代者已完成），且列未满足"
-            "验收清单；父级 executor 可在最终回复末尾写 PARTIAL_DISPOSITION_JSON"
-            "（见 DELEGATION.md），或由人工写入本节点 partial_delivery.json；"
-            "无结构化处置 scorecard 硬拦，不得当作已完成或原样转发部分结果。"),
+            "验收清单；父级 executor 首选把处置 JSON 写到工作区 "
+            "`.agent-stack/requests/partial_disposition.json`（缺省回退兼容最终回复末尾 "
+            "PARTIAL_DISPOSITION_JSON，见 DELEGATION.md），或由人工写入本节点 "
+            "partial_delivery.json；无结构化处置 scorecard 硬拦，不得当作已完成或"
+            "原样转发部分结果。"),
     }
     context["partial_delivery"] = partial
     _write_json(_node_dir(ctx, u.unit_id) / "partial_delivery.json", partial)

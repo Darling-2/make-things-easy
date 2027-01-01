@@ -276,7 +276,8 @@ def _task_artifacts(raw: Any, *, v1: bool, task_id: str = "",
         if files:
             listing = ["交付清单："]
             for f in files:
-                label = str(f.get("name") or f.get("uri") or "未命名文件")
+                label = str(f.get("name") or f.get("path")
+                            or f.get("uri") or "未命名文件")
                 listing.append(f"- {label}")
             segments.append("\n".join(listing))
         human = "\n\n".join(segments).strip()

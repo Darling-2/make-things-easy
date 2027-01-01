@@ -59,13 +59,13 @@ def submit(goal: str, message_id: str, context_id: str = "",
                 "error": f"{type(exc).__name__}: {exc}"}
 
 
-def _delivery_summary(store, topic: str) -> str:
+def _delivery_payload(store, topic: str) -> dict:
     from agent_stack.flow import delivery_dispatch as DD
     try:
         payload = DD.build_payload(store, topic)
-        return str(payload.get("summary") or "").strip()
+        return dict(payload) if isinstance(payload, dict) else {}
     except Exception:  # noqa: BLE001  # noqa: swallow（摘要产物只是 GetTask 的附加信息：manifest/摘要文件缺失或损坏不应让任务查询整体失败）
-        return ""
+        return {}
 
 
 def _topic_view(topic, store) -> dict:
@@ -78,10 +78,25 @@ def _topic_view(topic, store) -> dict:
         parts.append(f"reason={reason[:200]}")
     artifacts: list[dict] = []
     if topic.phase in (TopicPhase.CLOSED.value, TopicPhase.FAILED.value):
-        summary = _delivery_summary(store, topic.name)
+        payload = _delivery_payload(store, topic.name)
+        summary = str(payload.get("summary") or "").strip()
         if summary:
-            artifacts.append({"artifactId": "result", "name": "result",
-                              "text": summary})
+            files = [dict(f) for f in (payload.get("artifacts") or [])
+                     if isinstance(f, dict)]
+            artifacts.append({
+                "artifactId": "result", "name": "result",
+                "text": summary, "summary": summary, "files": files,
+                "data": {
+                    "topic": topic.name,
+                    "phase": str(topic.phase or ""),
+                    "outcome": str(payload.get("outcome")
+                                   or topic.terminal_outcome or ""),
+                    "goal": str(payload.get("goal") or ""),
+                    "completeness": payload.get("completeness") or {},
+                    "verify": payload.get("verify") or {},
+                    "artifactCount": len(files),
+                },
+            })
     return {"id": topic.name, "context_id": topic.name, "state": state,
             "message": "; ".join(parts), "artifacts": artifacts}
 

@@ -43,14 +43,20 @@ def escalation_stage_allowed(stage: str, *, same_error_streak: int = 0) -> bool:
 
 
 def resolve_escalation(stage: str, *, topic: str = "",
-                       same_error_streak: int = 0) -> dict:
+                       same_error_streak: int = 0,
+                       observed_calls: int = 0) -> dict:
     """Claim a stage escalation slot and resolve the configured high-tier model."""
     st = str(stage or "").strip().lower()
     try:
         streak = int(same_error_streak or 0)
     except (TypeError, ValueError):  # noqa: swallow（坏同错计数按未达标处理）
         streak = 0
+    try:
+        observed = max(0, int(observed_calls or 0))
+    except (TypeError, ValueError):  # noqa: swallow（坏观测调用数按 0 处理）
+        observed = 0
     out = {"stage": st, "topic": str(topic or ""), "same_error_streak": streak,
+           "observed_calls": observed,
            "eligible": False, "allowed": False, "model": "",
            "configured_model": "", "claim": {}}
     if not escalation_stage_allowed(st, same_error_streak=streak):
@@ -64,7 +70,8 @@ def resolve_escalation(stage: str, *, topic: str = "",
     from agent_stack.gateways.model import policy as _policy
     try:
         claim = _policy.claim_escalation(topic, st,
-                                         same_error_streak=streak)
+                                         same_error_streak=streak,
+                                         observed_calls=observed)
     except Exception as exc:  # noqa: swallow（配额账本异常按拒绝提权处理）
         claim = {"allowed": False,
                  "why": f"{type(exc).__name__}: {exc}"[:160]}

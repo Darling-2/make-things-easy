@@ -571,6 +571,9 @@ _ANALYZER_SCHEMA = """只输出一个 JSON 数组（不要解释文字），每�
  "expected_benefit": "预期收益（尽量量化）",
  "cost": "small|medium|large",
  "risks": ["许可证/依赖/锁死/维护风险"],
+ "package": "可选：需离线实测的 PyPI 包规格如 pkg==1.0",
+ "snippet": "可选：最小离线冒烟 Python 代码",
+ "source_url": "可选：白名单来源 URL",
  "experiment": {"hypothesis": "可证伪假设：落地后哪个指标应如何变",
    "metric": "success_rate|tokens_per_attempt|checker_disagreement_rate|failure_mode_rate",
    "window_days": 7}}
@@ -692,6 +695,9 @@ def _model_item_proposal(item: dict, bounded: list[dict], task: dict):
         "risks": [str(r) for r in (item.get("risks") or [])][:6],
         "theme": task["theme"],
         "analyzer": "model",
+        "package": _pstr(item, "package", cap=200),
+        "snippet": _pstr(item, "snippet", cap=4000),
+        "source_url": _pstr(item, "source_url", cap=600),
     }
 
 

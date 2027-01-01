@@ -75,18 +75,20 @@ def _panel_needed(*, unit_count: int, changed_files: int,
 
 
 def _panel_run(ctx: QuadContext, u: QuadUnit, producer_models: list[str],
-               report: str, merged: list[str], human: str):
+               report: str, merged: list[str], human: str,
+               escalation_model: str = ""):
     """调用双裁判终审；infra 异常转 crash 文本，控制信号原样上抛。"""
     from agent_stack.flow import final_review as FR
     from agent_stack.flow import workspace as WS
     try:
+        fr_kw = {"escalation_model": escalation_model} if escalation_model else {}
         result = FR.run(
             topic=ctx.topic, goal=str(u.goal or ""),
             workspace=WS.topic_workspace(ctx.topic), report=report,
             merged=merged, store=ctx.topics,
             producer_model=_Q_quad_runner_check._primary_producer(producer_models),
             producer_models=producer_models, human_note=human,
-            panel=True)
+            panel=True, **fr_kw)
     except (QuadPauseRequested, QuadBudgetExceeded):
         raise
     except Exception as exc:  # noqa: BLE001  # noqa: swallow（panel 崩=infra 不冒充产物失败）
@@ -217,7 +219,8 @@ def _panel_final_check(ctx: QuadContext, u: QuadUnit, *,
     与 attempt 账本，与单裁判同账。预算/暂停控制信号原样上抛。
     """
     _ensure_running(ctx, u)
-    _apply_stage_escalation(ctx, "f1_final", 0, unit_id=u.unit_id)
+    esc = _apply_stage_escalation(ctx, "f1_final", 0, unit_id=u.unit_id)
+    panel_model = str(esc.get("model") or "")
     reservation = _reserve_call(
         ctx, u, "final_panel", est_tokens=2 * _EST_SESSION_TOKENS,
         est_wall_s=2 * _EST_SESSION_WALL_S)
@@ -227,8 +230,10 @@ def _panel_final_check(ctx: QuadContext, u: QuadUnit, *,
     crash = ""
     try:
         with _metered() as meter:
+            panel_kw = ({"escalation_model": panel_model}
+                        if panel_model else {})
             result, crash = _panel_run(ctx, u, producer_models, report,
-                                       merged, human)
+                                       merged, human, **panel_kw)
     finally:
         _settle_reservation(ctx, u, reservation,
                             active_s=time.monotonic() - started,

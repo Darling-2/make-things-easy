@@ -300,6 +300,162 @@ class MainlineWiringAuditTests(unittest.TestCase):
         self.assertEqual(props[0]["name"], "young-skill")
         self.assertIn("zero-hit", props[0]["reason"])
 
+    def test_root_observed_calls_unlocks_escalation_slot_and_model(self):
+        from agent_stack.agents import drivers as DRV
+        store, qs, name = self._topic("esc19")
+        captured = []
+
+        def llm(prompt, **kw):
+            captured.append(dict(kw))
+            return {"subdivide": False, "reason": "leaf"}
+
+        def checker(material, **kw):
+            captured.append(dict(kw))
+            return {"verdict": "pass", "reasons": [],
+                    "confidence": 0.95, "evidence_coverage": 0.95}
+
+        cfg_path = self.home / "agents-escalation.json"
+        cfg_path.write_text(
+            json.dumps({"escalation": {"model": "strong-escalated"}}),
+            encoding="utf-8")
+        root = qs.load("root")
+        usage = dict(root.usage or {})
+        usage["calls"] = 19
+        qs.update("root", expected_rev=root.rev, usage=usage)
+        ctx = QuadContext(store, name, "root", llm,
+                          lambda *a, **k: None, checker,
+                          max_check_rounds=2, max_units=10)
+        with mock.patch.object(DRV, "_config_path", lambda: cfg_path), \
+                mock.patch.object(DRV, "_CACHE", None):
+            verdict, passed, infra = QF._final_run_check(
+                ctx, qs.load("root"), producer_models=[], material="m",
+                final_evidence="e", scorecard={}, units=[],
+                changed_files=[], report_text="", brief_block="",
+                scorecard_text="", final_verify_text="", human="",
+                final_verify={"ok": True})
+        self.assertTrue(passed and not infra, verdict)
+        self.assertTrue(captured)
+        self.assertEqual(captured[-1].get("escalation_model"),
+                         "strong-escalated")
+        events_path = store.dir(name) / "nodes" / "root" / "events.jsonl"
+        events = [json.loads(line) for line in
+                  events_path.read_text(encoding="utf-8").splitlines()
+                  if line.strip()]
+        esc_events = [e for e in events
+                      if e.get("event") == "topic.model.escalation"]
+        self.assertTrue(esc_events, events)
+        self.assertIs(esc_events[-1].get("allowed"), True)
+        self.assertEqual(esc_events[-1].get("model"), "strong-escalated")
+
+        store2, qs2, name2 = self._topic("esc19m")
+        captured.clear()
+
+        def checker2(material, **kw):
+            return {"verdict": "pass", "reasons": [],
+                    "confidence": 0.95, "evidence_coverage": 0.95}
+
+        root2 = qs2.load("root")
+        usage2 = dict(root2.usage or {})
+        usage2["calls"] = 19
+        qs2.update("root", expected_rev=root2.rev, usage=usage2)
+        ctx2 = QuadContext(store2, name2, "root", llm,
+                           lambda *a, **k: None, checker2,
+                           max_check_rounds=2, max_units=10)
+        node = _node_dir(ctx2, "root")
+        node.mkdir(parents=True, exist_ok=True)
+        with mock.patch.object(DRV, "_config_path", lambda: cfg_path), \
+                mock.patch.object(DRV, "_CACHE", None):
+            decision = QM._macro_decide(
+                ctx2, qs2.load("root"), node,
+                node / "phase4_subdivision.json",
+                node / "macro_feedback.txt")
+        self.assertFalse(decision["subdivide"])
+        self.assertTrue(captured)
+        self.assertEqual(captured[-1].get("model"), "strong-escalated")
+
+    def test_explorer_tick_model_proposal_reaches_spike_verify(self):
+        from agent_stack.store.topic import TopicStore
+        store = TopicStore()
+
+        class FakeFetcher:
+            def fetch(self, kind, query):
+                return [{"kind": kind,
+                         "url": f"https://example.org/{kind}/doc",
+                         "title": "demo package",
+                         "summary": "offline testable demo",
+                         "fetched_at": "2027-01-01T00:00:00Z"}]
+
+        payload = json.dumps([{
+            "problem": "缺少可离线实测的外部工具样例",
+            "proposal": "引入 demo-pkg 的最小离线冒烟样例",
+            "reuse_mode": "adapt",
+            "diff_vs_self": "外部提供现成包规格与冒烟代码",
+            "evidence": ["[1] MIT 许可证与最小示例"],
+            "source_indexes": [1],
+            "expected_benefit": "可离线验证外部包用法",
+            "cost": "small",
+            "risks": ["依赖规模"],
+            "package": "demo-pkg==1.2.3",
+            "snippet": "import demo_pkg\nassert demo_pkg",
+            "source_url": "https://pypi.org/project/demo-pkg/",
+            "experiment": {"hypothesis": "降低工具接入失败率",
+                           "metric": "success_rate", "window_days": 7},
+        }], ensure_ascii=False)
+
+        def fake_runner(prompt):
+            return payload
+
+        analyzer = AR.make_model_analyzer(
+            runner=fake_runner, log=lambda m: None)
+        calls = []
+
+        def fake_spike(candidate, **kw):
+            calls.append((candidate, kw))
+            return {"ok": True, "status": "verified"}
+
+        with mock.patch.object(SP, "run_spike", side_effect=fake_spike):
+            res = AU.explorer_tick(store, fetcher=FakeFetcher(),
+                                   analyzer=analyzer, log=lambda m: None)
+        self.assertEqual(res.get("dom_drafts"), 1, res)
+        self.assertTrue(calls, res)
+        candidate, kw = calls[0]
+        self.assertEqual(kw.get("checker"), "autonomy-gate")
+        self.assertEqual(candidate.get("package"), "demo-pkg==1.2.3")
+        self.assertIn("demo_pkg", candidate.get("snippet"))
+        self.assertTrue(any(p.get("package") == "demo-pkg==1.2.3"
+                            for p in (res.get("proposals") or [])))
+
+    def test_distill_rejects_lint_candidate_with_live_false_positive(self):
+        from agent_stack.flow import gate_candidates as GC
+        from agent_stack.flow import lessons as LS
+        from agent_stack.store.topic import TopicStore, tag_for
+        store = TopicStore()
+        name = "lint-reject"
+        store.create(name, "g", tag_for("human"))
+        life = self.home / "life-lint-reject"
+        payload = json.dumps({
+            "category": "verification",
+            "action": "check",
+            "principle": "验收命令必须能失败且不得误报现役代码",
+            "why": "误报现役源码的静态规则会制造噪声",
+            "compare": "旧做法只看规则能命中；新做法先扫存量确认零误报",
+            "applies": ["新增静态检查规则时"],
+            "avoid": ["一次性排查脚本"],
+            "evidence": ["存量代码中存在同名模式"],
+            "same_as": "",
+            "check": {"kind": "lint", "target": "def ",
+                      "description": "校验 lint 规则对存量源码零误报"},
+        }, ensure_ascii=False)
+
+        def llm(prompt, **kw):
+            return payload
+
+        res = LS.distill(store, name, kind="landed", life_dir=life, llm=llm)
+        self.assertFalse(res.get("ok"), res)
+        self.assertEqual(res.get("why"), "lint 候选误报存量源码，已拒止")
+        self.assertTrue((res.get("verified") or {}).get("false_positives"))
+        self.assertFalse(GC.queue_path(life).exists())
+
     def test_bin_agent_stack_rsi_status_exits_zero_without_legacy_loop(self):
         env = dict(os.environ)
         env["AGENT_STACK_HOME"] = str(self.home)

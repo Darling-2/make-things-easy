@@ -239,7 +239,8 @@ def _excluded_families(models: list[str], exclude_auditor: str,
 
 
 def _final_auditor(*, producer_model: str, producer_models: list[str] | None,
-                   exclude_auditor: str, log) -> tuple[str, list[str], dict | None, int]:
+                   exclude_auditor: str, log,
+                   escalation_model: str = "") -> tuple[str, list[str], dict | None, int]:
     """选 final 档终审裁判并排除生产者/坏裁判家族。
 
     返回 (代表生产者, 排除家族列表, 选中的 pick 或 None, rank 下限)。
@@ -251,6 +252,15 @@ def _final_auditor(*, producer_model: str, producer_models: list[str] | None,
                                exclude_family_extra=",".join(sorted(fams)),
                                require_independent=True)
     floor = GATE.GATE_POLICY[ReviewGate.FINAL.value]["min"]
+    if escalation_model and pick["model"]:
+        e_fam = GATE.model_family(escalation_model)
+        e_score = GATE.model_score(escalation_model)
+        if (pick["model"] != escalation_model and e_fam
+                and e_fam not in fams and e_score >= floor):
+            pick = {**pick, "model": escalation_model,
+                    "provider": GATE.model_provider(escalation_model),
+                    "family": e_fam, "score": e_score}
+            log(f"  · 阶段提权裁判={escalation_model}（提权槽生效）")
     if not rep or not pick["model"] or pick["family"] in fams \
             or pick["score"] < floor:
         log("  终审拒绝：生产者未知或没有独立高 rank 候选")
@@ -420,7 +430,8 @@ def run(*, topic: str, goal: str, workspace: Path, report: str = "",
         producer_model: str = "", producer_models: list[str] | None = None,
         fresh_reason: str = "", exclude_auditor: str = "",
         human_note: str = "", delivery: dict | None = None,
-        panel: bool = False, features: str = "", log=None) -> FinalResult:
+        panel: bool = False, features: str = "", log=None,
+        escalation_model: str = "") -> FinalResult:
     """跑终审。`checker` 需要支持 `inspect()`（带只读工具）。
 
     `fresh_reason` 非空 = 这一轮**不续**上一条终审会话（见 `Checker.inspect`）。
@@ -459,7 +470,8 @@ def run(*, topic: str, goal: str, workspace: Path, report: str = "",
     # 它不知道生产者是谁，于是"高 rank 的检查者"这句话里只有前半句成立。
     _rep, _fams, pick, floor = _final_auditor(
         producer_model=producer_model, producer_models=producer_models,
-        exclude_auditor=exclude_auditor, log=log)
+        exclude_auditor=exclude_auditor, log=log,
+        escalation_model=escalation_model)
     if pick is None:
         # unparseable=True：infra 一律走 FinalRetry——"候选不足未起会话"与"跑了但没跑成"是同一种"没有可续的评审记忆"，
         # 漏标会让 resume 周期空转（沙箱下供给表读不到时本分支必经，test-audit-recovery [A] 全量红）。

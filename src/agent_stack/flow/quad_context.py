@@ -548,10 +548,17 @@ def _apply_stage_escalation(ctx: QuadContext, stage: str,
     if not st:
         return {}
     from agent_stack.agents import model_tier as MT
+    root_calls = 0
+    try:
+        root_row = ctx.store.load(ctx.root_id)
+        root_calls = max(0, int((root_row.usage or {}).get("calls") or 0))
+    except Exception:  # noqa: BLE001  # noqa: swallow（根用量读不到按 0 常规调用处理，不挡主调用）
+        root_calls = 0
     try:
         result = MT.resolve_escalation(
             st, topic=str(ctx.topic or ""),
-            same_error_streak=same_error_streak)
+            same_error_streak=same_error_streak,
+            observed_calls=root_calls)
     except Exception as exc:  # noqa: BLE001  # noqa: swallow（提权解析异常按未获批处理，不挡主调用）
         result = {"stage": st, "eligible": False, "allowed": False,
                   "model": "", "claim": {},
@@ -565,6 +572,7 @@ def _apply_stage_escalation(ctx: QuadContext, stage: str,
                 "model": str(result.get("model") or ""),
                 "configured_model": str(result.get("configured_model") or ""),
                 "same_error_streak": int(result.get("same_error_streak") or 0),
+                "observed_calls": root_calls,
                 "slot": str(claim.get("slot") or "economy"),
                 "topic_calls": claim.get("topic_calls"),
                 "escalated_calls": claim.get("escalated_calls"),

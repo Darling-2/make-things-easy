@@ -1022,7 +1022,8 @@ escalation_allowed = _ESC.escalation_allowed
 
 
 def claim_escalation(topic: str, stage: str, *,
-                     same_error_streak: int = 0) -> dict:
+                     same_error_streak: int = 0,
+                     observed_calls: int = 0) -> dict:
     """Record one topic call and grant/deny the escalation slot atomically."""
     key = str(topic or "").strip() or "unknown"
     with _Locked():
@@ -1035,6 +1036,11 @@ def claim_escalation(topic: str, stage: str, *,
             escalated = int(row.get("escalated") or 0)
         except (TypeError, ValueError):  # noqa: swallow（坏历史计数从零重计，不放开配额）
             calls, escalated = 0, 0
+        try:
+            observed = max(0, int(observed_calls or 0))
+        except (TypeError, ValueError):  # noqa: swallow（坏观测调用数忽略，不放开配额）
+            observed = 0
+        calls = max(calls, observed)
         allowed = escalation_allowed(calls, escalated, stage=stage,
                                      same_error_streak=same_error_streak)
         calls += 1

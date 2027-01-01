@@ -51,7 +51,7 @@ from pathlib import Path
 REQUIRED_RESOURCES = (
     "config/actions.json", "config/agents.example.json",
     "config/capabilities.example.json",
-    "config/frozen.json", "config/life.example.json",
+    "config/frozen.json",
     "config/limits.json", "config/model-limits.json",
     "config/model-provenance.json", "config/model-rank-kind.json",
     "config/model-rank.json", "config/models.json",

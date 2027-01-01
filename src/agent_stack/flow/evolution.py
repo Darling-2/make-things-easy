@@ -109,13 +109,15 @@ def kernel_path_hits(text: str = "", touched_paths=None) -> list[str]:
 
 
 def _benchmark_ids() -> set[str]:
-    """Load benchmark task/case IDs dynamically from eval/ JSON files."""
+    """Load benchmark task/case IDs from non-frozen developer eval sets only."""
     from agent_stack.runtime.paths import stack_root
     root = stack_root() / "eval"
     ids: set[str] = set()
     if not root.is_dir():
         return ids
     for path in sorted(root.rglob("*.json")):
+        if path.name.replace("-", "_") == "equal_budget_pilot.json":
+            continue
         try:
             if path.is_symlink() or path.stat().st_size > 2_000_000:
                 continue

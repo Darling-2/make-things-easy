@@ -29,7 +29,7 @@
 
 ## [Unreleased] — v7 收尾清理（2027-01-01）
 
-- **旧 life 环限额退役**：删除 22 个无运行时消费者的面板旋钮（`integrations_per_day`、`attempt_budget.*`、`explorer_backlog_per_day`、`self_review_every`、`cooldowns.*`、`gating.*`、`explorer.promote_per_round`/`collect_per_round`、`timeout_budget.propose_s`/`explore_note_min_interval_s`、`defer_when_user_busy`、`user_busy_grace_s`）及 `overlay_life`/`overlay_idle`/`overlay_explorer`/`apply_life` 影子同步链；`config/life.example.json` 收敛为 `gateway_url` 覆盖示例，doctor 删除旧 life 配置检查；`config/limits.json` 面板 7 组 64 键。
+- **旧 life 环限额退役**：删除 22 个无运行时消费者的旧 life/idle 面板旋钮（每日额度/自动落地上限/候选写入上限/自审间隔/冷却与门控/用户忙让路等）及整条 life/idle 影子同步链；旧 life 示例配置收敛为 `gateway_url` 覆盖示例（v7 校准已物理删除，可选本机 `config/life.json` 直接覆盖），doctor 删除旧 life 配置检查；`config/limits.json` 面板 7 组 64 键。
 - **旧 life 残留清扫**：清理源码注释/docstring、测试夹具与现役文档中已删除的 `scripts/life.py`、`life_archive` 等入口；保留合法的 `life` 角色/profile/数据根与带日期历史快照。
 - **测试与文档**：`tests/unit/test_demo.py` 的验收摘录改为首尾保留，避免超长沙箱解释器路径把末尾 `OK` 截掉；README/STATUS/PROJECT-MAP/TESTING-INVENTORY/运行手册计数与 2027-01-01 全量实跑（390 通过 / 0 失败 / 0 跳过）对齐；`.gitignore` 补 `.dev_handoff/`。
 
@@ -1060,7 +1060,7 @@ interface_refining 挂 2 天+，`contract.evidence_missing` 每 tick 一条刷�
 - **迭代次数上限 max_replan=2~3**——"好多次"的直接上限。四表+live 同步提升：unrestricted 3→6 / balanced 2→4 / quiet 1→2 / SAFE_FALLBACK 2→4 / live 3→4（RANGE 0-10 不变）。每轮仍被新颖闸（防 A→B→A）+unit_cap 预算闸+escalation 计数约束——多轮但有界，不是 95 子容器那种失控。
 - **质量驱动的迭代入口缺失**——replan 只由失败驱动：全部成功但人要求"再改一轮做得更好"时无路。新增：tail_planning 相位的 pending 人工介入（scope=topic/plan）= 迭代指令——消费（applied_at/applied_phase 落账）→ 触发 replan（预算内）→ 人工意见进 replan 提示词（"人工要求再调一轮（必须遵照）"块）。正向"反复调整直到最好"的入口打通。
 - **存量处置**：GitProfile 子树 75 个深度越限（depth>2 违反 max_depth=2 拍板）容器批量隔离（quarantined+reason+事件；可 resume 恢复）——code 闸（v6.43.0）停增量孵化后的存量清偿。
-- **澄清（不删）**：attempt_budget 经 overlay_life→life.json 影子键被自治线每日额度消费——不是死旋钮（旧审计记忆过时已纠正）。
+- **澄清（不删）**：旧每日尝试额度曾经 life 影子键被自治线消费——当时不是死旋钮（旧审计记忆过时已纠正；该键已在 v7 收尾随旧 life 环物理移除）。
 - 新套件 tests/unit/test_iteration_matrix.py（16 断言：退役三态/多轮计数/新颖闸/质量驱动四件套/预算档位）。
 
 ## [6.47.0] — 2026-11-21

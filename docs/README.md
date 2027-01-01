@@ -37,14 +37,14 @@
 
 ## 历史归档（只读，结论以 STATUS_ZH.md 为准）
 
-- [路线图历史更新记录（6.54.0–6.71.0）](archive/ROADMAP_UPDATE_LOG_ZH.md)
+> 历史过程草稿与一次性研究快照已从工作树物理清除，只在 Git 历史中保存（`git log --diff-filter=D`）；下列为仍保留在树内的带日期快照。
+
 - [PR #2 合并材料：v6.75–v6.80 整系统升级](PR2_SUMMARY_ZH.md)
 - [系统审计发现：能力、缺陷与限制（6.62 时期快照）](AUDIT_FINDINGS_ZH.md)
 - [Swarm / Orca 复用对照表：adopt/adapt/reject 与功能面映射](SWARM_ORCA_REUSE_ZH.md)
 - [外部项目对照：缺点、优点与复用决策](EXTERNAL_REUSE_ZH.md)
 - [Alma 与成熟程序复用对照：ACP/herdr/magpie adopt/adapt/reject](ALMA_REUSE_ZH.md)
 - [自主进化闭环：设计记录与历史断点（feat/self-evolution）](SELF_EVOLUTION_ZH.md)
-- [已归档的一次性研究快照（32 份文件；pstack-fit、多智能体实践、可靠性、提示词评测、基准、集成、架构优化）](archive/research/README.md)
 
 ## 研究
 

@@ -93,7 +93,7 @@ def _record_wave_task_result(ctx: QuadContext, u: QuadUnit, wt: Path,
         pass
     verify_text = str(result.get("verify") or "")
     if len(verify_text) > 240:
-        verify_text = verify_text[:160] + "…" + verify_text[-79:]
+        verify_text = verify_text[:100] + " ... " + verify_text[-120:]
     ctx.store.append_event(u.unit_id, {
         "event": event, "task_id": task_id, "kind": role,
         "capacity": capacity_reason,

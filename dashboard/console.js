@@ -7474,8 +7474,8 @@ Object.assign(I18N_EN, {
   "术语表": "Glossary",
   "一个被受理的目标，从提交到交付的完整账本；由根 Unit 递归拆分和执行。":
     "An accepted goal and its full ledger from submission to delivery; split and executed recursively by a root unit.",
-  "递归单元式执行者：每个 Unit 有自己的契约、预算与检查，可拆子 Unit 再汇合；九态 INIT → MICRO_PLANNING → EXPLORING → AGGREGATING → MACRO_PLANNING → EXECUTING → WAITING_CHILDREN → COMPLETED / FAILED。":
-    "A recursive unit of execution: each unit has its own contract, budget and checks, and may split into child units and converge again. Nine states: INIT → MICRO_PLANNING → EXPLORING → AGGREGATING → MACRO_PLANNING → EXECUTING → WAITING_CHILDREN → COMPLETED / FAILED.",
+  "递归单元式执行者：每个 Unit 有自己的契约、预算与检查，可拆子 Unit 再汇合；状态机以 contracts/unit.py 为唯一真源（九态三轴：QuadPhase 9 值 × ScheduleState 4 值 × ControlState 6 值，74 个合法状态）。":
+    "A recursive unit of execution: each unit has its own contract, budget and checks, and may split into child units and converge again. The state machine has one truth in contracts/unit.py (nine-state three-axis: QuadPhase 9 × ScheduleState 4 × ControlState 6, 74 legal states).",
   "C1 微观计划（只规划 explorer）；C2 只判前期探索；E1 判执行产物；C3 聚合；C4 只判继续拆/转执行/收尾。检查者由控制面调用，生产者不能给自己派审查。":
     "C1 micro planning (plans only explorer); C2 judges early exploration only; E1 judges execution output; C3 judges aggregation; C4 judges only split more / move to execution / wrap up. Checkers are invoked by the control plane; producers never assign their own reviews.",
   "根节点在交付前唯一一次独立终审：复核工作区、报告与 diff；通过才收口交付。":

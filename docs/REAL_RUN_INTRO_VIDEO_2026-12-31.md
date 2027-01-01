@@ -25,7 +25,7 @@
    - 本机 `say` 可用中文音色仅 Tingting/Meijia/Sinji，且标注了 Apple TTS 公共分发许可风险（建议 Kokoro Apache-2.0 备选）；
    - Homebrew ffmpeg 无 `subtitles` 滤镜；采用 Pillow 渲染 + 烧字幕；
    - 产出 `research.md`（306 行）与 `build/probe/*` + `pipeline_test.mp4` 原型。
-5. **C2 审查通过**后进入 MACRO_PLANNING：C4 决定**递归拆出 3 个子 Unit**（发布契约 v1、预算份额 0.25/0.35/0.20，合计 ≤0.85、串行依赖）：
+5. **C2 审查通过、聚合后进入 Macro 决策（C4）**：C4 决定**递归拆出 3 个子 Unit**（发布契约 v1、预算份额 0.25/0.35/0.20，合计 ≤0.85、串行依赖）：
    - `script-audio`（分镜 + 旁白 WAV + SRT + timeline）
    - `render`（渲染脚本 + 主成片 + 竖屏 + 封面）
    - `verify-docs`（README/promo/evidence/验收脚本）

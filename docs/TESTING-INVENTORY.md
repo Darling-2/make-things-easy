@@ -1,6 +1,6 @@
 # 测试清单与验证边界
 
-版本：agent-stack 6.88.0（2027-01-01 **v7 收尾后全量实跑**：本地 macOS `tests/run-local.py -j 8` **390 通过 / 0 失败 / 0 跳过（EXIT=0）**，跟踪文件 1179、`tests/unit/` 320、顶层 66、lint 525；此前 Batch 5 历史记录为 391 通过 / 0 失败 / 4 跳过（EXIT=0），当时 4 个跳过来自已清空的 `EXTERNAL_DEPS`；Batch 4 历史基线 390/0/4 与真实本地端到端验收：多文件任务 10/10 判据、多子 Unit 拆分/根整合任务 21/21 判据（3 子 Unit + 根整合）均 `closed/succeeded`、scorecard 100、F1 pass；历史基线：2026-12-28 325 通过 / 0 失败 / 31 跳过、2026-12-27 第二轮 314/0/40、首轮 313/0/40、2026-12-26 292 通过 / 1 失败 / 44 跳过）
+版本：agent-stack 6.88.0（2027-01-01 **v7 校准后全量实跑**：本地 macOS `tests/run-local.py -j 8` **390 通过 / 0 失败 / 0 跳过（EXIT=0）**，跟踪文件 1144、`tests/unit/` 320、顶层 66、lint 525；此前 Batch 5 历史记录为 391 通过 / 0 失败 / 4 跳过（EXIT=0），当时 4 个跳过来自已清空的 `EXTERNAL_DEPS`；Batch 4 历史基线 390/0/4 与真实本地端到端验收：多文件任务 10/10 判据、多子 Unit 拆分/根整合任务 21/21 判据（3 子 Unit + 根整合）均 `closed/succeeded`、scorecard 100、F1 pass；历史基线：2026-12-28 325 通过 / 0 失败 / 31 跳过、2026-12-27 第二轮 314/0/40、首轮 313/0/40、2026-12-26 292 通过 / 1 失败 / 44 跳过）
 
 ## 规模
 
@@ -20,9 +20,7 @@
 - 假定"出厂默认 agents 配置"的用例显式用 `tests/_fixtures.py::isolated_agents_config()` 隔离本机
   `config/agents.json`（同一用例带/不带本地配置结果一致）。
 - 跨进程租约测试用 `AGENT_STACK_CAPACITY_LEASE_DIR` 指临时目录，不读真实 `~/life/capacity-leases`。
-- 仅依赖仓库外 Hermes 运行时（`~/.hermes/autonomous/agent_communication.py`）的用例在 run-local
-  的 EXTERNAL_DEPS 中带缺失路径如实跳过；平台能力（沙箱/服务/锁/进程/资源/入口）不再有平台跳过，
-  测试内部的 `skipUnless` 只用于验证"另一平台专属机制"的段落（由该平台 CI 真机执行）。
+- v7 起测试自包含：`EXTERNAL_DEPS` 已清空（历史 `~/.hermes/autonomous/agent_communication.py` 依赖已移除），run-local 不再因外部 Hermes 缺失跳过；平台能力（沙箱/服务/锁/进程/资源/入口）不再有平台跳过，测试内部的 `skipUnless` 只用于验证"另一平台专属机制"的段落（由该平台 CI 真机执行）。
 
 ## 分组（按主要钉住的对象）
 

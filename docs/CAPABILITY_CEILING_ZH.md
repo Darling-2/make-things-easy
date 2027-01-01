@@ -16,7 +16,7 @@
    上游不回 usage 按预留估算收费并标注 estimated——未知用量按估算计费。此前规划与审查恒记 0，硬预算闸只约束会话 token，
    equal-budget 在计量层就不成立。
 2. **接地信号**：`planner_evidence` 升级为相关性排名索引 +
-   Python 导入耦合图（hub = 共享状态热点）；`grounded_signals`
+   耦合图（Python import 边 + 多语言 RepoMap：`core/repomap.py` 覆盖 TS/JS/Go/Rust/C/C++ 的导入边与符号骨架，hub = 共享状态热点）；`grounded_signals`
    从耦合图/契约完整度/写集重叠/工作区规模算客观信号，
    `blend_signals` 以 0.7 权重压过 planner 自报。证据包永不
    硬截断 JSON。
@@ -43,7 +43,7 @@
    置换 p，escaped 降为过程次指标。`quad_bench` 同步预算硬
    执法、用量未知标注、per-family 配对差与 capability_claim
    门槛（真实模式/用量全已知/模型-供给一致/≥10 题）。
-7. **真任务集**：`eval/equal-budget-pilot.json` 20 题十 family
+7. **真任务集（100% 冻结终极盲测考卷，严禁接入自动 RSI 晋升/超参搜索/策略筛选）**：`eval/equal-budget-pilot.json` 20 题十 family
    各 2（并行广度/强耦合负对照/接口演化/故障注入/长上下文/
    重构/调试/长程/集成/性能），难度分层 easy6/medium9/hard5，
    预算帽 200k/300k/500k（单臂合计 6.4M）；初始隐藏验收
@@ -75,6 +75,8 @@ python3 scripts/eval_paper.py pilot --executor fake --k 1 --out /tmp/smoke.jsonl
 python3 scripts/eval_paper.py collect --runs ~/life/eval/pilot.jsonl \
   --base S1 --md ~/life/eval/pilot.report.md
 ```
+
+> 注：这里的 `k=3` 只指离线 equal-budget pilot 的同题重复测量次数（统计功效用），与生产主路 Arena 硬锁 `k=1` 无关；它不是生产交付策略，也严禁接入自动 RSI 晋升/筛选。
 
 供给配置：`config/providers.json` 的 egress 指向可用 provider，
 密钥通过环境变量或 `config/private/secrets.env` 提供（模板
@@ -110,7 +112,7 @@ python3 scripts/eval_paper.py collect --runs ~/life/eval/pilot.jsonl \
   修通接线 ≠ 已证明：优于单 agent 仍未证明，等真实供给跑完判读。
 - S1 会话用量累计/delta 语义按保守口径取增量，未知用量行
   `capability_claim=false`；CLI agent 无用量回报时成本不可比。
-- 接地耦合只覆盖 Python 导入图；其他语言回落自报信号。
+- 多语言仓库映射已随规划证据包提供给 planner（TS/JS/Go/Rust/C/C++ 导入边与骨架）；`grounded_signals` 的确定性耦合数值目前仍只由 Python import 边计算，非 Python 项目回落默认/自报信号。
 - 多候选分解、树手术一等化、F1 干净快照重跑 verify 仍是
   下一批（见审计结论），不在本批冒充完成。
 

@@ -133,9 +133,9 @@
   入账，估算精度未证明。
 - 哈希链防事后悄悄改账，防不住同 uid 整表重算（需外部锚定，
   docstring 明示）。
-- `scripts/` 下 git 裸跑残余：life/manager/checkpoint/self_evolve
-  等（life/manager 在 agent 可写仓库里跑 git，优先级最高），
-  后续改走 `ports.gitcmd`。
+- `scripts/` 下 git 裸跑残余：manager/checkpoint/self_evolve 等
+  （旧 life 环脚本已退役删除）；manager 仍在 agent 可写仓库里跑 git，
+  优先级最高，后续改走 `ports.gitcmd`。
 - 并发/崩溃测试为同进程多线程 + journal 状态模拟，未做多进程
   并发与真实 kill -9 中途注入；Pi 实机未验证。
 - CI 三平台结果以 PR #5 为准；本地 VM 有已知 bwrap proc 环境

@@ -433,7 +433,7 @@
     </div>
     <dl class="glossary-list">
       <dt>主题 <i>topic</i></dt><dd>一个被受理的目标，从提交到交付的完整账本；由根 Unit 递归拆分和执行。</dd>
-      <dt>Unit <i>quad unit</i></dt><dd>递归单元式执行者：每个 Unit 有自己的契约、预算与检查，可拆子 Unit 再汇合；九态 INIT → MICRO_PLANNING → EXPLORING → AGGREGATING → MACRO_PLANNING → EXECUTING → WAITING_CHILDREN → COMPLETED / FAILED。</dd>
+      <dt>Unit <i>quad unit</i></dt><dd>递归单元式执行者：每个 Unit 有自己的契约、预算与检查，可拆子 Unit 再汇合；状态机以 contracts/unit.py 为唯一真源（九态三轴：QuadPhase 9 值 × ScheduleState 4 值 × ControlState 6 值，74 个合法状态）。</dd>
       <dt>阶段检查 <i>C1/C2/E1/C3/C4</i></dt><dd>C1 微观计划（只规划 explorer）；C2 只判前期探索；E1 判执行产物；C3 聚合；C4 只判继续拆/转执行/收尾。检查者由控制面调用，生产者不能给自己派审查。</dd>
       <dt>终审 <i>F1</i></dt><dd>根节点在交付前唯一一次独立终审：复核工作区、报告与 diff；通过才收口交付。</dd>
       <dt>执行模式 <i>execution_mode</i></dt><dd>direct（单会话探+写+自测，跳过 C2/C3，必须有可执行 verify_commands）/ standard / full；默认 solo，只有并行、上下文隔离或风险隔离收益超过协调成本才拆。</dd>

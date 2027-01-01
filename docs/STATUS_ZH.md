@@ -9,6 +9,14 @@
 
 **定位**：确定性控制面 + 任意 agent 执行的自托管多智能体交付系统；Quad 是唯一交付引擎。模型产出内容，程序决定状态、验证、合并与交付。
 
+**校准红线（2027-01-01，代码与文档冲突时以代码为准）**
+- **生产主路硬锁 k=1**：`flow/arena.py::requested_k()` 默认恒返 1；仅当显式设置 `AGENT_STACK_ARENA_ALLOW_EXPERIMENT=1`（且 executor 任务带非空洞 verify 命令与 `AGENT_STACK_ARENA_K=2..5`）才允许实验性多候选；生产交付不靠 Best-of-N 抽奖。
+- **双低价异构家族互审 + ≤5% 高阶提权槽**：常规生产与跨家族盲审优先使用两个独立低价模型家族，避免 `family_degraded`；高阶旗舰模型仅限 `c4_decompose`（C4 架构拆解）、`f1_final`（F1 终审）、`same_error_diag`（同指纹连败 ≥2 诊断），由 `gateways/model/policy_scoring/escalation.py::claim_escalation()` 在 Topic 级硬帽 `<= 5%` 调用占比（`ESCALATION_MAX_SHARE = 0.05`）；不得把常规 planner/checker 全量绑定到高价推理模型。
+- **冻结考卷绝对隔离**：`eval/equal-budget-pilot.json`（20 题）是 100% 冻结的终极盲测考卷，物理严禁接入任何自动 RSI 晋升环、超参搜索或策略筛选门；`flow/evolution.py::leakage_critic` 运行时阻断评测路径/题 ID 泄漏，`scripts/lint.py::check_benchmark_leakage` 作静态铁幕，`_benchmark_ids()` 明确跳过该冻结考卷不在自动进化中读取。自动化策略演进只用 Dream-RSI 本地历史轨迹池（World Pool）0-Token 反事实重放、物理隔离的内部开发校准集、线上观察窗（`L0 <= 2` / `L2 CoP` 购买力锁）。
+- **Harness² 双轨物理边界**：Manager（`INV` 内治轨）以只读/离线 file 工具巡检，产出 0-Token 静态规则候选（须经故障样本正例必拦 + 全仓 0 误报双盲验真后入 `config/learned-gates.json`）或签发 ResearchBounty；Explorer（`DOM` 外拓轨）按 70% 响应悬赏 / 30% 自由巡航，经断网沙箱实测（`flow/spike_verify.py`）后只写领域胶囊，`flow/evolution.py::kernel_path_hits` 物理禁止触碰 `src/agent_stack/` 内核源码。
+- **状态机唯一真源**：九态三轴（`QuadPhase` × `ScheduleState` × `ControlState`，74 个 `LEGAL_STATES`）只在 `contracts/unit.py` 定义，下文 §3 给出精确枚举与转移表。
+- **工程硬护栏**：100% Python 标准库；`scripts/arch-map.py --check` 单向分层（Rank 0 = `contracts/ports/core/runtime`）；所有文件 `< 1500` 行且 `config/god-file-exemptions.json == {}`；新建代码 0 普通注释、docstring 严格单行；零本机真实隐私路径。
+
 **引擎与协议**
 - 递归 Quad Unit 树：Unit 九态状态机、C1/C2/E1/C3/C4 闸门与根节点唯一一次 F1 终审；direct / standard / full 三种执行模式；typed spec/handoff/port；子树预算信封；合并前验绿与失败局部化。
 - 交互协议（v6.87.0 起）：`QUESTION:` 建 decision gate、裁决答案回注；返工指纹用缺陷内容键、checker 跨轮缺陷记忆与 convergence 指标；子 Unit 层级状态不下沉；`compact_context` 字段级装配。
@@ -26,14 +34,14 @@
 **安全、外部接入与平台**
 - 三平台原生沙箱（Linux bwrap / macOS Seatbelt / Windows AppContainer + Job Object；`sandbox: auto` 缺后端 fail-closed）、原生用户服务（systemd / launchd / Task Scheduler）、原生锁与进程/资源能力、`bin/agent-stack.{py,cmd,ps1}`；CI 三平台矩阵 + `cross-platform-smoke`。
 - 信任边界：冻结区 fail-closed、工具执行审批、决策闸门、护栏裁决、账本轮转、verify 硬黑名单 + env 白名单、交付包密钥闸（凭据形状判定，重打包 80 个误拒→0）、出站 webhook（默认关闭，HMAC 签名 / 幂等 / 退避 / SSRF 分类 / 连接层 IP 钉扎）、A2A 客户端/服务端与 Agent Card、A2A OAuth2 `client_secret_basic`/`client_secret_post` + RFC 8414 metadata 发现、MCP client、GitHub/Slack/Linear 触发源。
-- 工程：路径隔离 AST 白名单闸、版本单一事实源（README 中英 / AGENTS / desktop 包清单）、Python CLI 第一批 `apps/stack_cli.py`、配置校验 26 个顶层 JSON、`scripts/live-proof.py` 复杂度热点归零。
+- 工程：路径隔离 AST 白名单闸、版本单一事实源（README 中英 / AGENTS / desktop 包清单）、Python CLI 第一批 `apps/stack_cli.py`、配置校验全部顶层 JSON、`scripts/live-proof.py` 复杂度热点归零。
 
 **真实试跑（2026-12-31，Topic `mte-intro-video`）**：真实 doubao CLI 跑完 60 秒中文介绍视频交付并 `closed/succeeded`（scorecard 100，F1 干净快照复验 14/14）。过程中修复：严格沙箱预检与最小 profile 补建、Node 工具链闭包、人工 resume 清熔断计数、大 manifest 截断 verify 证据、F1 快照 symlink/overlay、交付密钥闸误拒。遗留：strict Seatbelt 对第三方 Node CLI 运行期足迹不兼容、会话超时丢工作树、父级拆分后原 executor 任务重复、单家族 checker 全程降级；16 项问题与证据见 `docs/REAL_RUN_INTRO_VIDEO_2026-12-31.md`。
 
 **文件计数（v6.88.0，2027-01-01 v7 收尾）**
-- `tests/unit/` **320** 个 `test_*.py`、`tests/` **66** 个顶层 `test*.py`；lint 覆盖 **525** 个 Python 文件；`git ls-files` **1179** 个跟踪文件。口径与 [TESTING-INVENTORY.md](TESTING-INVENTORY.md)、[PUBLICATION_MANIFEST.md](PUBLICATION_MANIFEST.md)、[ARCHITECTURE_ZH.md](ARCHITECTURE_ZH.md) §14.1 一致，由 docscheck 计数闸核对。
-- v7 Wave1 落地 `agents/drivers/aci_tools.py`、`flow/worktree_checkpoint.py`、`runtime/sandbox_profile.py`、`core/repomap.py`、`ops/learned_gates.py` 及配套测试；Wave2 删除旧 life 自动整合环的生产文件及 9 个旧 life 专属顶层测试；v7 收尾移除 22 个旧 life/idle 死旋钮与整条 `overlay_life/overlay_idle/overlay_explorer/apply_life` 影子同步链，`config/life.json` 仅保留 `gateway_url` 覆盖。
-- 2027-01-01 v7 收尾实跑（当前提交树）：`tests/run-local.py -j 8` **390 通过 / 0 失败 / 0 跳过（EXIT=0）**；`lint`（525 文件）、`test-lint-gate` 48/0、`arch-map --check` 0 失败、`entrypoint-check`、`docscheck`、`privacy-scan`（1179 跟踪文件 0 命中）、`hygiene --summary`（报告型：死代码候选 1 / 复杂度热点 4 / 上帝模块 0）、`test-architecture` 62/0、4 个 v7 单测（47/12/17/33）全绿。
+- `tests/unit/` **320** 个 `test_*.py`、`tests/` **66** 个顶层 `test*.py`；lint 覆盖 **525** 个 Python 文件；`git ls-files` **1144** 个跟踪文件。口径与 [TESTING-INVENTORY.md](TESTING-INVENTORY.md)、[PUBLICATION_MANIFEST.md](PUBLICATION_MANIFEST.md)、[ARCHITECTURE_ZH.md](ARCHITECTURE_ZH.md) §14.1 一致，由 docscheck 计数闸核对。
+- v7 Wave1 落地 `agents/drivers/aci_tools.py`、`flow/worktree_checkpoint.py`、`runtime/sandbox_profile.py`、`core/repomap.py`、`ops/learned_gates.py` 及配套测试；Wave2 删除旧 life 自动整合环的生产文件及 9 个旧 life 专属顶层测试；v7 收尾移除 22 个旧 life/idle 死旋钮与整条旧 life/idle 影子同步链；可选本机 life 配置仅保留 `gateway_url` 覆盖（仓库不再附带 life 示例文件）。
+- 2027-01-01 v7 收尾实跑（当前提交树）：`tests/run-local.py -j 8` **390 通过 / 0 失败 / 0 跳过（EXIT=0）**；`lint`（525 文件）、`test-lint-gate` 48/0、`arch-map --check` 0 失败、`entrypoint-check`、`docscheck`、`privacy-scan`（1144 跟踪文件 0 命中）、`hygiene --summary`（报告型：死代码候选 1 / 复杂度热点 4 / 上帝模块 0）、`test-architecture` 62/0、4 个 v7 单测（47/12/17/33）全绿。
 - 2027-01-01 Batch 4 历史复验为 `tests/run-local.py -j 8` **390 通过 / 0 失败 / 4 跳过（EXIT=0）**，当时 lint 539 文件、跟踪文件 1195。
 - CI：Linux / macOS / Windows 三平台矩阵与 `cross-platform-smoke` 由 GitHub Actions 执行。
 
@@ -117,10 +125,12 @@ contracts → ports → runtime → gateways → agents → flow → apps
   → 聚合 → F1 单根终审 → 交付 ~/deliverables/<topic>/ + outbox 回执
 ```
 
-Unit 九态（`contracts/unit.py` 的 `QuadPhase`，合法转移表锁死）：
+Unit 九态三轴（唯一真源 `contracts/unit.py`，合法转移与三轴矩阵锁死）：
 
-`INIT → MICRO_PLANNING → EXPLORING → AGGREGATING → MACRO_PLANNING →
-EXECUTING → WAITING_CHILDREN → COMPLETED / FAILED`
+- `QuadPhase`（9 值）：`INIT / MICRO_PLANNING / EXPLORING / EXECUTING / AGGREGATING / MACRO_PLANNING / WAITING_CHILDREN / COMPLETED / FAILED`
+- `ScheduleState`（4 值）：`ready / blocked / running / done`
+- `ControlState`（6 值）：`running / requested / pausing / paused / replanning / retired`
+- 合法 phase 转移（`ALLOWED_TRANSITIONS`）：`INIT → MICRO_PLANNING`；`MICRO_PLANNING → EXPLORING | EXECUTING`；`EXPLORING → AGGREGATING`；`EXECUTING → AGGREGATING | WAITING_CHILDREN`；`AGGREGATING → MACRO_PLANNING`；`MACRO_PLANNING → WAITING_CHILDREN | EXECUTING | COMPLETED`；`WAITING_CHILDREN → EXECUTING`；任何非终态可转 `FAILED`。`validate_state()` 对 9×4×6=216 组合逐项校验，`LEGAL_STATES` 为 74 个合法三元组；文档不得自造其它状态名。
 
 闸门：C1 微计划、C2 仅探索、E1 工件、C3 聚合、C4 拆分/执行/收尾、
 F1 单根终审。执行模式 direct / standard / full；rubric-only 任务自动
@@ -487,10 +497,8 @@ driver/extras，缺失明确失败不伪造、不静默回退）。逐项：
   合并后 HEAD 全部存在（逐文件核对，缺失 0）；合并
   `3f576f2` 相对七线 `2035948` 为 152 文件 +51159/−365，
   删除量是共享文件机制合并的旧形状替换，不是功能删除。
-- 唯一相对 Swarm 线头 `3977714` 被删的文件是
-  scripts/build_graph.py——它在 main 侧已被
-  `c66f0a1` 删除，
-  属死代码，合并保留删除，不复活。
+- 唯一相对 Swarm 线头 `3977714` 被删的文件是旧的图构建脚本——
+  它在 main 侧已被 `c66f0a1` 删除，属死代码，合并保留删除，不复活。
 - 共享文件冲突取更先进实现：dashboard Swarm 页移植到
   console.html/css/js 拆分结构（Swarm 测试的接线断言改读
   三件套拼接，断言内容不变）；结算/校准/capability_claim
@@ -504,7 +512,7 @@ driver/extras，缺失明确失败不伪造、不静默回退）。逐项：
 
 ## 7. 验证证据
 
-- 当前计数（2027-01-01 v7 收尾）：`tests/unit/` **320** 个 `test_*.py`、`tests/` **66** 个顶层 `test*.py`、lint **525** 个文件、跟踪文件 **1179** 个，与 [TESTING-INVENTORY.md](TESTING-INVENTORY.md)、[PUBLICATION_MANIFEST.md](PUBLICATION_MANIFEST.md) 及 docscheck 计数闸一致。
+- 当前计数（2027-01-01 v7 校准）：`tests/unit/` **320** 个 `test_*.py`、`tests/` **66** 个顶层 `test*.py`、lint **525** 个文件、跟踪文件 **1144** 个，与 [TESTING-INVENTORY.md](TESTING-INVENTORY.md)、[PUBLICATION_MANIFEST.md](PUBLICATION_MANIFEST.md) 及 docscheck 计数闸一致。
 - 2027-01-01 v7 收尾全量证明：`tests/run-local.py -j 8` **390 通过 / 0 失败 / 0 跳过（EXIT=0）**；`lint`、`test-lint-gate`、`arch-map --check`、`entrypoint-check`、`docscheck`、`privacy-scan`、`hygiene --summary`、`test-architecture` 与 4 个 v7 新单测全部通过，`config/god-file-exemptions.json` 仍为 `{}`。
 - 2026-12-30 五批整合后的历史计数：`tests/unit/` **307** 个 `test_*.py` + `tests/` **75** 个顶层 `test*.py`（当时与 TESTING-INVENTORY 及 docscheck 计数闸一致）。
 - 2026-12-30 出站 webhook 连接层 IP 钉扎（branch `feat/webhook-ip-pinning`，基线 `935289c`）：`outbound_webhook.py` 把「解析时刻校验」升级为「解析一次 + 连接层钉扎」——每端点整轮投递仅一次 DNS 解析，对全部结果地址套用既有 SSRF 策略，随后经自定义 `http.client` 连接（HTTP/HTTPS handler + 钉扎建连工厂）直连本次校验过的具体 IP，`Host` 头与 HTTPS 的 SNI/证书主机名校验仍用原始 hostname，多已校验地址按解析顺序尝试、传输失败可故障转移；`ports/httpguard.no_redirect_opener` 增加可选 `extra_handlers`（禁重定向/禁环境代理语义不变）；`test_outbound_webhook.py` 由 14 组扩到 20 组，新增单次解析、TCP 目标为已校验 IP、解析后 DNS 变化不改变钉扎、被拒/DNS 失败零连接、Host/SNI 用原域名、地址故障转移、IPv6 字面量与 `allowed_hosts` 共存等离线确定性断言。定向测试 `test_outbound_webhook.py`、`test_delivery_dispatch/outbox/completeness`、`test_config_cli_upgrade`、`test_live_proof_webhook_proxy` 全绿；`lint`（525 文件）、`docscheck`、`arch-map --check`、`entrypoint-check`、`test-architecture`（64/0）、`test-layering`（15/0）、`privacy-scan`（1156 文件 0 命中）、`hygiene --summary`（复杂度热点 0）通过。未新增/删除跟踪文件，计数不变（unit 307、lint 525、跟踪 1156）。未做真实公网端点/TLS 联调；钉扎以解析时刻的权威 DNS 结果为准，未做证书钉扎/DoH（见 [OUTBOUND_WEBHOOK_ZH.md](OUTBOUND_WEBHOOK_ZH.md) §7）。
@@ -798,4 +806,4 @@ driver/extras，缺失明确失败不伪造、不静默回退）。逐项：
 5. **真实运行数据积累后**：复核校准阈值、探索者/管理者提议质量与
    拒绝趋势等观测阈值标定。
 6. **文档维护**：深度文档仍以中文为主，补齐英文文档；新变更同步
-   `docs/STATUS_ZH.md` / `CHANGELOG.md`，历史流水进 `docs/archive/`。
+   `docs/STATUS_ZH.md` / `CHANGELOG.md`，历史流水交给 Git 历史保存（工作树不留过程草稿）。

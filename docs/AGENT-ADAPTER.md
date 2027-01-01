@@ -49,7 +49,7 @@ assembler`（`flow/roles.py::_RUNNABLE`），`checker` 由控制面调用，`man
 
 - `roles.<role>.driver` 按角色覆盖；未覆盖的角色用 `default`。
 - 角色条目里的其他键会覆盖对应驱动条目（例如单独给 checker 换 `model`）。
-- `roles.<role>.model` 也可在会话层直接固定该角色模型（如 executor 用便宜档、planner/checker/F1 用强档）；未配置时仍走模型策略（difficulty / supply pool / 模型档位）。
+- `roles.<role>.model` 可在会话层直接固定该角色模型；常规生产建议 planner/executor/常规 checker 使用低价模型，并保持两个独立低价模型家族互审（避免 `family_degraded`）；高阶旗舰模型只走 C4 拆解 / F1 终审 / 同指纹连败 ≥2 诊断的提权槽（Topic 级调用 ≤5%，见 `agents/model_tier.py`），不要把常规 planner/checker 全量绑定到高价推理模型。未配置时仍走模型策略（difficulty / supply pool / 模型档位）。
 - `type` 缺省时取驱动实例名；实例名 `cli / hermes / command` 都表示本机 CLI。
 - 壳规则很短：有 `agent` 用 agent（`agent: "cli"` 也合法，走本机 CLI）；
   没有 agent、只有 `api` 用默认 agent 包住 API；两者都没有或壳里再套壳
@@ -316,7 +316,7 @@ function schema；Anthropic 模式自动转 `tool_use`），由模型自己决�
 | `tools` | 能力 |
 |---|---|
 | `none` | 纯模型调用（规划 / 审查 / 汇总等不需要动手的角色） |
-| `files` | `read_file` / `write_file` / `list_dir`，路径限制在 cwd 内 |
+| `files` | `read_file`（支持 start_line/end_line 分页带行号）/ `write_file` / `list_dir` / `edit_file`（唯一命中精确替换，.py/.json 落盘前语法预检）/ `outline_file` / `search_code`，路径限制在 cwd 内；ACI 工具带 depth_tier 步数预算与连续 3 次相同失败纠偏 |
 | `full` | `files` + `run_command`（60 秒超时，输出截断） |
 
 工具协议：模型需要动作时只输出一个 JSON 对象

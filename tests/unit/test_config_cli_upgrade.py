@@ -126,7 +126,6 @@ class ConfigCoverageTests(unittest.TestCase):
                 "model-rank-kind.json",
                 "god-file-exemptions.json",
                 "agents.example.json",
-                "life.example.json",
                 "triggers.example.json",
                 "tool-approval.example.json",
                 "a2a-delegates.example.json"):

@@ -17,12 +17,21 @@
 2. **程序负责落权**：验收命令、状态转移、提交/合并、交付收口由控制面执行；模型自报“完成”不算证据。
 3. **失败如实记录**：降级、部分交付、未验证都显式标注；读不到的数写 `null`。
 
+## 校准红线（最高宪章；与文档冲突时以代码为准）
+
+1. **生产主路硬锁 k=1**：`flow/arena.py::requested_k()` 默认恒返 1；只有显式设 `AGENT_STACK_ARENA_ALLOW_EXPERIMENT=1` 才允许 executor 按 `AGENT_STACK_ARENA_K=2..5` 做显式实验，生产交付不靠 Best-of-N 抽奖。
+2. **双低价异构家族互审 + ≤5% 高阶提权槽**：常规生产与跨家族盲审优先用两个独立低价模型家族（避免 `family_degraded`）；高阶旗舰模型只限 `c4_decompose` / `f1_final` / `same_error_diag`（同指纹连败 ≥2），由 `gateways/model/policy_scoring/escalation.py::claim_escalation()` 硬帽 Topic 级调用 `<= 5%`。不得把常规 planner/checker 全量绑定到高价模型。
+3. **冻结考卷绝对隔离**：`eval/equal-budget-pilot.json`（20 题）是 100% 冻结终极盲测考卷，严禁接入任何自动 RSI 晋升环、超参搜索或策略筛选门；`flow/evolution.py::leakage_critic` 运行时拦截评测泄漏，`scripts/lint.py::check_benchmark_leakage` 静态铁幕，`_benchmark_ids()` 不读取该冻结考卷。自动化演进只用 Dream-RSI 本地历史轨迹池（World Pool）0-Token 反事实重放、隔离内部开发校准集与线上观察窗（`L0 <= 2` / `L2 CoP`）。
+4. **Harness² 双轨物理边界**：Manager（`INV` 内治轨，只读/离线 file 工具）只产 0-Token 静态规则候选（故障样本正例必拦 + 全仓 0 误报双盲验真后入 `config/learned-gates.json`）或签发 ResearchBounty；Explorer（`DOM` 外拓轨，70% 响应悬赏 / 30% 自由巡航）经断网沙箱实测后只写领域胶囊，物理禁止改动 `src/agent_stack/` 内核源码。
+5. **状态机唯一真源**：`contracts/unit.py` 定义九态三轴（`QuadPhase` 9 × `ScheduleState` 4 × `ControlState` 6 → 74 个 `LEGAL_STATES`），文档不得自造状态名。
+6. **工程硬护栏**：Python 标准库 only；`scripts/arch-map.py --check` 单向分层（Rank 0 = `contracts/ports/core/runtime`）；文件 `< 1500` 行且 `config/god-file-exemptions.json == {}`；新建代码 0 普通注释、docstring 单行；零本机真实隐私路径。
+
 ## 2. 心智模型
 
 - **分层**：`contracts/ → ports/ → runtime/ → gateways/ · agents/ → flow/ → apps/ · ops/ · store/`，依赖只能向下，AST 锁死（`scripts/arch-map.py --check`）；模块归属见 [docs/ARCHITECTURE-MAP.md](docs/ARCHITECTURE-MAP.md)。
 - **角色**：可派工作流角色只有 `explorer / planner / executor / assembler`（以 `flow/roles.py` 为准）；`checker` 由控制面调用，`manager` 巡检/提议，`handoff` 是程序化交接机制，`scribe` 并入 `assembler`。流程代码里不出现 `if role == ...`，谁来做是数据字段。
 - **Topic**：`received → tagged → running → closed / failed`（+ paused / quarantined）；字段与约束见 `contracts/topic.py`。
-- **Unit**：九态状态机（合法转移表在 `contracts/unit.py::QuadPhase`）。C1 微观计划；C2 判前期探索；E1 判执行产物；C3 聚合；C4 判继续拆/转执行/收尾；F1 是根节点交付前唯一一次独立终审。`QuadUnit.execution_mode` 支持 `direct`（单会话探+写+自测，跳过 C2/C3 冗余审查，必须有可执行 `verify_commands`；rubric-only 自动升 `standard`）/ `standard` / `full`。默认 solo：只有并行、上下文隔离或风险隔离收益超过协调成本才拆。执行期 lead executor 可用 `DELEGATION_JSON` 动态追加子 Unit（波次与数量上限见 `flow/quad_delegation.py`）；探索声明 `unknowns` 或输出 `PLAN_CHANGE:` 时，executor 计划先经证据 confirm/revise。
+- **Unit**：九态三轴状态机（唯一真源 `contracts/unit.py`：`QuadPhase` = INIT / MICRO_PLANNING / EXPLORING / EXECUTING / AGGREGATING / MACRO_PLANNING / WAITING_CHILDREN / COMPLETED / FAILED；`ScheduleState` = ready / blocked / running / done；`ControlState` = running / requested / pausing / paused / replanning / retired；合法转移 `ALLOWED_TRANSITIONS` 与 74 个 `LEGAL_STATES` 由 `validate_state()` 校验）。C1 微观计划；C2 判前期探索；E1 判执行产物；C3 聚合；C4 判继续拆/转执行/收尾；F1 是根节点交付前唯一一次独立终审。`QuadUnit.execution_mode` 支持 `direct`（单会话探+写+自测，跳过 C2/C3 冗余审查，必须有可执行 `verify_commands`；rubric-only 自动升 `standard`）/ `standard` / `full`。默认 solo：只有并行、上下文隔离或风险隔离收益超过协调成本才拆。执行期 lead executor 可用 `DELEGATION_JSON` 动态追加子 Unit（波次与数量上限见 `flow/quad_delegation.py`）；探索声明 `unknowns` 或输出 `PLAN_CHANGE:` 时，executor 计划先经证据 confirm/revise。
 - **契约与交接**：`QuadUnit.spec/handoff` 是一等工作契约与交接（`contracts/unit_spec.py`、`contracts/port.py`、`flow/quad_handoff.py`）；任意层父级通过 `quad_rework.reject_child` 严格逐层打回**直接子节点**。同一 `error_fingerprint` 连续两次触发时软挂起分支并唤醒树外 Topic Manager。
 - **隔离与并行**：一个 Topic 一个项目级工作区（`<topics>/<topic>/workspace`）。同阶段无依赖 task 默认并行（真实并发度由 `runtime/capacity.py` 准入）；`write_set` 是提交/合并的软分工建议，并行波内每个 task 使用轻量临时 worktree/分支，验绿才合入共享主线。子 Unit 失败先局部隔离，父级拿到 `partial_delivery` 后换策略重试或显式降级。
 - **可见性与契约**：Unit 目录分 `private/`（永不对外）、`forward_out/`、`reverse_out/`，父节点持有 `contracts/` 兄弟接口契约；上下文按模型窗口三层递进装配（`flow/context_budget.py`：常驻摘要/契约 → 强相关文件清单 → 全树只读可寻址 + 全局 FTS5 `search_archive` 与带审计的 `inspect_artifact`）。契约协商轮次与跨深度依赖的提前发布见 `flow/quad_handoff.py`。
@@ -63,7 +72,8 @@
 | 同错成闸 / 闸门候选（人工审批） | `flow/gate_candidates.py`、`flow/lessons.py`、`scripts/flow.py gates` |
 | 决策账本（show-me-your-work） | `flow/decision_journal.py`、`scripts/flow.py decisions` |
 | 项目级验证技能（小 CLI + Feature Map） | `flow/verify_skill.py`、`scripts/flow.py verify-skill`、`skills/verified-work/` |
-| Arena / Best-of-N 执行期选择 | `flow/arena.py`；`AGENTS_STACK_ARENA_K=2..5`（默认关，仅 executor 且有非空洞验证命令时生效）；`AGENTS_STACK_ARENA_JUDGE=1` 开匿名盲测裁判 |
+| Arena 实验（非生产主路） | `flow/arena.py`；生产主路硬锁 `k=1`（No Best-of-N）；仅显式 `AGENT_STACK_ARENA_ALLOW_EXPERIMENT=1` 才允许 executor 按 `AGENT_STACK_ARENA_K=2..5` 实验（需非空洞 verify 命令）；`AGENT_STACK_ARENA_JUDGE=1` 仅匿名盲测实验 |
+| 声明式学习闸门 / 脏工作区检查点 / ACI 工具 / 多语言 RepoMap | `ops/learned_gates.py` + `config/learned-gates.json`（0-Token 规则须双盲验真后挂载）；`flow/worktree_checkpoint.py`（超时快照 `refs/quad/checkpoints`）；`agents/drivers/aci_tools.py`（edit_file 唯一命中/分页 read_file/outline_file/search_code，步数预算）；`core/repomap.py`（Python + TS/JS/Go/Rust/C/C++ 导入边与符号骨架） |
 | 当前测试清单 / 验证边界 | `docs/TESTING-INVENTORY.md`、[docs/ARCHITECTURE_ZH.md](docs/ARCHITECTURE_ZH.md) §14.1 |
 
 ## 5. 现役 vs 历史（最容易误判的地方）
@@ -76,7 +86,7 @@
 ## 6. 运行时事实
 
 - 用户服务由 `ops/services.py` 统一管理：Linux `systemd --user`（`agent-flow` 唯一推进器、`agent-autonomy`、`agent-supervisor`、`agent-dashboard`、`agent-bridge` 等）、macOS launchd LaunchAgent、Windows Task Scheduler 用户任务。服务状态读各平台真实结果，查询失败记 unknown；“谁是司机”的判定在 `ops/engine.py`。
-- 数据根：`~/topics/`（项目，内含 `transcripts/`、`captures/`）、`~/life/`（探索者/管理者状态、校准与评测结果）、`~/builder/worktrees/`、`~/deliverables/`、`~/delivery-outbox/`、`~/agent-stack-mailbox/`、`~/epics/`。**仓库里不存运行状态。**
+- 数据根：`~/topics/`（项目，内含 `transcripts/`、`captures/`）、`~/life/`（仅自主巡检/进化账本/评测输出数据目录；旧 life 自动整合守护循环已退役删除）、`~/builder/worktrees/`、`~/deliverables/`、`~/delivery-outbox/`、`~/agent-stack-mailbox/`、`~/epics/`。**仓库里不存运行状态。**
 - 外部接口：`python3 scripts/agent-gateway.py --port 9300 --token <T>`（默认只绑回环）。沙箱策略 `config/runtime.json::sandbox`（auto/required/off）：`auto` 要求三平台各自原生沙箱，后端不可用或构造失败即 fail-closed；`off` 显式关闭并留痕。macOS overlay 会话在无原生 overlay 挂载时显式只读降级并记事件；`priv-exec` 仅 Linux 可用，macOS/Windows fail-closed。
 - **部署 ≠ 生效**：服务 active 时新代码未必在跑；核对 `agent-stack doctor` 的 `running_stale` 与重启后的源码哈希。
 
@@ -87,7 +97,7 @@
 3. **冻结区**（`config/frozen.json`）是自证与自保支点：评判标准、恢复路径、模型层、runtime、invariants 测试等，自主循环不自动落地它们。
 4. 测试不测替身（`tests/test-architecture.py` A13）；单测清单 == 磁盘（A14）；新闸门配**负向测试**（故意破坏证明它真的红）。
 5. 交付纪律：一批次一个增量提交、**不 push**（人审后放行）；报告区分“已实现/已验证”，用 file:line 或命令输出作证。
-6. 仓库卫生：实体一个文件夹、周边不留垃圾；废弃文件进归档。
+6. 仓库卫生：实体一个文件夹、周边不留垃圾；废弃文件交给 Git 历史，过程草稿不留在工作树。
 7. 发布卫生：提交前清理 `__pycache__`/`.pyc`/`.localtest`，不带入运行数据、个人配置、聊天记录、密钥。
 
 ## 8. 验证闸门（改完必跑）
@@ -105,7 +115,7 @@ python3 scripts/hygiene.py --summary  # 长期卫生周检（报告型，不拦�
 cd desktop && node scripts/smoke.mjs  # 桌面 Electron 冒烟（写 desktop/.smoke/ 截图）
 ```
 
-`run-local.py` 支持 `-j N` 并行；三平台能力均为原生实现，仅依赖仓库外 Hermes 运行时的测试带明确缺失路径跳过。CI（`.github/workflows/ci.yml`）在 Linux/macOS/Windows 跑同一套回归与跨平台冒烟。闸门通过只说明它声明检查的项目通过，引用结论前先看清检查内容。
+`run-local.py` 支持 `-j N` 并行；三平台能力均为原生实现，v7 起 `EXTERNAL_DEPS` 为空（测试自包含、不依赖仓库外 Hermes 运行时），当前本地全量 0 跳过。CI（`.github/workflows/ci.yml`）在 Linux/macOS/Windows 跑同一套回归与跨平台冒烟。闸门通过只说明它声明检查的项目通过，引用结论前先看清检查内容。
 
 ## 9. 当前主要缺口（最新口径见 [docs/STATUS_ZH.md](docs/STATUS_ZH.md)）
 

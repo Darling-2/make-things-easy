@@ -1,7 +1,9 @@
 # 自主进化闭环（SELF_EVOLUTION）
 
 > 分支 `feat/self-evolution`（基线 main `bfa1b38` v6.80.1）；**已并入七线整合 v6.84.0 并随 v6.85.0 合入 main**。
-> 本文保留该线的设计记录与审计证据；其中"分支状态/未合并"等表述为当时快照，当前实现以 [STATUS_ZH.md](STATUS_ZH.md) 为准（核对：2026-12-26）。
+> 本文保留该线的设计记录与审计证据；其中"分支状态/未合并"等表述为当时快照，当前实现以 [STATUS_ZH.md](STATUS_ZH.md) 为准（核对：2027-01-01）。
+>
+> **当前校准（2027-01-01）**：自动演化闭环现役实现为 `flow/evolution.py`、`flow/autonomy.py`、`flow/evolution_experiment.py`、`flow/calibration.py`、`flow/lessons.py`、`flow/skill_curator.py`。双轨 Harness²：Manager（INV 内治轨，离线 file 工具）只产 0-Token 静态规则候选（故障样本正例必拦 + 全仓 0 误报双盲验真后进 `config/learned-gates.json`）或 ResearchBounty；Explorer（DOM 外拓轨，70% 响应悬赏 / 30% 自由巡航）经断网沙箱实测后只写领域胶囊，物理禁止修改 `src/agent_stack/`。`eval/equal-budget-pilot.json` 为 100% 冻结盲测考卷，严禁接入自动进化/超参/筛选；策略演进只用 World Pool 0-Token 重放、隔离开发校准集与线上观察窗（`L0 <= 2` / `L2 CoP`）。
 > 双角色定义不变：**explorer 向外**（高强度联网研究同类项目/GitHub/
 > 论文，与自身对比产 adopt/adapt/reject）、**manager 向内**（监控
 > 自身指标与运行历史，从内部证据提改进）。本页记录闭环如何真正
@@ -33,7 +35,7 @@
    单元/调度器入口），且深度绑定 Hermes profile。活着的自主线
    只有 `agent-autonomy.service → flow/autonomy.tick()`。life 环
    的盲审/checkpoint 思想已由 Quad checker + 冻结区 + 本账本
-   承接；life.py 本体的删除/退役等用户决策（不在本分支擅自删）。
+   承接；`life.py` 已在 v7 退役删除，当前自主线只有 `agent-autonomy.service → flow/autonomy.tick()`。
 
 ## 2. 闭环形状（本分支落地）
 

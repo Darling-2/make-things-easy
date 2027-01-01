@@ -113,7 +113,7 @@ flowchart TB
 | 🟡 需缓解 | **零覆盖率统计**：324 条测试全绿也无法回答「核心链路覆盖多少」 | 回归保护强度不可量化，删代码无门禁 | 在单一 CI 矩阵腿引入 `coverage` + 子进程采集，设保守棘轮阈值 |
 | 🟡 需缓解 | **6 个上帝模块 + 139 处复杂度热点** | 修改 `quad_runner.py` / `doctor.py` 的风险与认知成本持续上升 | 已在 `hygiene.py` 增加复杂度侦察；按 Top 3 函数逐步拆分，新增函数设复杂度棘轮 |
 | 🟡 需缓解 | **巴士系数 1**：`Darling-2` 占 69.2% 提交，`TRAE` 38.5%（含跨分支），外部贡献者 0 | 单人精力变化即停滞 | 补齐 GOVERNANCE / CODEOWNERS、good first issue、可复现的本地开发一键脚本 |
-| 🟡 需缓解 | **默认配置 `mode: unrestricted`**（`config/limits.json`）：`attempt_budget.per_day=0`、`external.submit_per_day=0`、独立检查器配置关闭 | 自托管研究合适，生产部署若无外部限额会烧额度 | 在生产部署使用 `config/limits.json` 预设（如 `cautious`）并显式配置日预算；文档标明出厂口径是「研究 unrestricted」 |
+| 🟡 需缓解 | **默认配置 `mode: unrestricted`**（`config/limits.json`）：`external.submit_per_day=0` 等（旧版 life 每日额度旋钮已在 v7 移除） | 自托管研究合适，生产部署若无外部限额会烧额度 | 在生产部署使用 `config/limits.json` 预设（如 `cautious`）并显式配置日预算；文档标明出厂口径是「研究 unrestricted」 |
 | 🟢 可观察 | 10 组小重复、12 个跨 ≥3 文件魔法数字、9 篇文档过期候选、`FUNDING.yml` 占位模板 | 维护摩擦缓慢累积 | 周检报告持续跟踪；文档过期候选按版本发布节奏回填 |
 | 🟢 可观察 | `sha1` 用于 dedup / ETag 等非安全用途（约 15 处） | 无已知碰撞利用路径 | 无需改动；若用于防篡改签名则改 SHA-256 |
 

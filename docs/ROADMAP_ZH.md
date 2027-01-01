@@ -2,7 +2,7 @@
 
 > 更新：2026-12-30 · 对应版本 **6.88.0**（`pyproject.toml`）。
 > 本文件是当前路线口径；现状细节见 [STATUS_ZH.md](STATUS_ZH.md)，版本历史见 [CHANGELOG.md](../CHANGELOG.md)。
-> 6.54–6.71 的历史更新记录已归档到 [archive/ROADMAP_UPDATE_LOG_ZH.md](archive/ROADMAP_UPDATE_LOG_ZH.md)；阶段定义与验收标准保留在文末供追溯。
+> 6.54–6.71 的历史更新记录只保留在 Git 历史中（工作树不保留过程归档）；阶段定义与验收标准保留在文末供追溯。
 
 ## 阶段落地状态（以代码与闸门为准）
 
@@ -22,7 +22,7 @@
 3. **CI 与平台**：三平台原生能力已落地（Linux bwrap/systemd、macOS Seatbelt/launchd、Windows AppContainer+Job Object/Task Scheduler），以 GitHub Actions 三平台矩阵 + `cross-platform-smoke` 实跑结果为准；补 Pi 真机联调；覆盖率报告与只增不减棘轮已接入（`scripts/coverage-gate.py`、`tests/coverage-baseline.json`、CI `coverage-ratchet` job，本机 macOS 实测 80.42% / 基线 80.0%）。
 4. **产品面收敛**：Python CLI 替代 bash、dashboard 大文件收敛、配置合并/校验深化、生成数据出 git。
 5. **真实运行数据积累后**：复核校准阈值、探索者/管理者提议质量与观测阈值标定。
-6. **文档持续维护**：深度文档补齐英文；新状态同步 `STATUS_ZH.md` / `CHANGELOG.md`，历史流水归档到 `docs/archive/`。
+6. **文档持续维护**：深度文档补齐英文；新状态同步 `STATUS_ZH.md` / `CHANGELOG.md`，历史流水交给 Git 历史保存（工作树不留过程草稿）。
 
 ---
 

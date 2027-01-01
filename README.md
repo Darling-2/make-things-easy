@@ -80,7 +80,7 @@ flowchart TD
   F --> O["Deliverables + idempotent outbox receipt"]
 ```
 
-Unit phases: `INIT → MICRO_PLANNING → EXPLORING → AGGREGATING → MACRO_PLANNING → EXECUTING → WAITING_CHILDREN → COMPLETED / FAILED`. Gates: C1 plan, C2 exploration, E1 execution, C3 aggregation, C4 split/execute decision, F1 root final review. Direct mode skips redundant review but still requires executable verification; rubric-only direct work is promoted to standard review.
+The state machine is a single truth in `contracts/unit.py` (`QuadUnit`): **nine `QuadPhase` values** (`INIT / MICRO_PLANNING / EXPLORING / EXECUTING / AGGREGATING / MACRO_PLANNING / WAITING_CHILDREN / COMPLETED / FAILED`) × **four `ScheduleState` values** (`ready / blocked / running / done`) × **six `ControlState` values** (`running / requested / pausing / paused / replanning / retired`), with `ALLOWED_TRANSITIONS` and 74 legal `LEGAL_STATES` checked by `validate_state()`. The demo output above prints only the four phases that run visits. Gates: C1 plan, C2 exploration, E1 execution, C3 aggregation, C4 split/execute decision, F1 root final review. Direct mode skips redundant review but still requires executable verification; rubric-only direct work is promoted to standard review.
 
 ## Design principles
 
@@ -92,6 +92,15 @@ Unit phases: `INIT → MICRO_PLANNING → EXPLORING → AGGREGATING → MACRO_PL
 6. **Failure is localized.** Failed children are quarantined for parent decision, replacement or explicit degradation; partial delivery is labelled before final review.
 7. **Calibrate by measurement.** Attempt ledger, checker confidence and an equal-budget benchmark harness calibrate strategy claims.
 
+## Constitutional guardrails
+
+1. **Production path locked to k=1 (no Best-of-N).** `flow/arena.py::requested_k()` returns 1 by default; multi-candidate Arena is reachable only with an explicit `AGENT_STACK_ARENA_ALLOW_EXPERIMENT=1` experiment flag (executor task with non-hollow verify commands, `AGENT_STACK_ARENA_K=2..5`). Production delivery never buys pass rate by parallel sampling.
+2. **Dual low-cost model families + ≤5% high-tier escalation slots.** Routine generation and cross-family review prefer two independent low-cost model families (avoiding `family_degraded`); flagship models are limited to C4 decomposition, F1 final review and same-fingerprint 2-fail diagnosis (`c4_decompose` / `f1_final` / `same_error_diag`), hard-capped at ≤5% of topic calls by `gateways/model/policy_scoring/escalation.py::claim_escalation()`. Never bind routine planner/checker roles wholesale to expensive reasoning models.
+3. **Frozen blind exam is isolated.** `eval/equal-budget-pilot.json` (20 tasks) is a 100% frozen final blind exam and must never be wired into automatic RSI promotion loops, hyperparameter search or policy screening gates; `flow/evolution.py::leakage_critic` blocks eval leakage at runtime, `scripts/lint.py::check_benchmark_leakage` is the static iron curtain, and `_benchmark_ids()` skips this frozen file. Automated strategy evolution only uses the local historical World Pool (0-token counterfactual replay), an isolated internal dev calibration set, and online observation windows (`L0 <= 2` / `L2 CoP` purchasing-power lock).
+4. **Harness² dual-track boundary.** Manager (`INV` internal track, offline file-only tools) only proposes 0-token static rules — accepted into `config/learned-gates.json` after fault-sample positive blocks plus repo-wide zero-false-positive blind verification — or issues a ResearchBounty; Explorer (`DOM` external track, 70% bounty / 30% free exploration) runs through offline-sandbox spike verification and may write domain capsules only, physically prohibited from modifying `src/agent_stack/` kernel source (`kernel_path_hits`).
+5. **State machine truth.** `contracts/unit.py` is the single source (see the nine-state three-axis paragraph above).
+6. **Engineering guardrails.** Python stdlib only; one-way layering enforced by `scripts/arch-map.py --check` (Rank 0 = `contracts/ports/core/runtime`); every file <1500 lines and `config/god-file-exemptions.json == {}`; new code has 0 plain comments and single-line docstrings; no real local private paths.
+
 ## Core mechanisms
 
 ### Adaptive unit tree
@@ -101,7 +110,7 @@ Unit phases: `INIT → MICRO_PLANNING → EXPLORING → AGGREGATING → MACRO_PL
 - **Typed ports:** JSON schema subset, Python symbol/parameter checks, file artifacts and CLI/HTTP declarations are validated before an export may publish READY. A changed port fingerprint bumps the export version and supersedes the old shape; consumers may pin `expected_port_sha256`.
 
 ### Planning with evidence
-- Deterministic planner evidence pack: bounded workspace index, tests, sibling state/handoff decisions and failures — never file bodies, never head-clipped JSON.
+- Deterministic planner evidence pack: bounded workspace index, tests, sibling state/handoff decisions and failures — never file bodies, never head-clipped JSON — plus a coupling map: Python import edges and a multilingual RepoMap (TS/JS/Go/Rust/C/C++ import edges and symbol skeletons, `core/repomap.py`).
 - **Investigation loop:** Micro/Macro planners may first answer `{"investigate": [...]}`; the control plane returns bounded read-only excerpts/search hits from inside the workspace (sensitive paths and escapes refused, total capped, max 2 rounds), then the planner commits to a decomposition.
 
 ### Budget as allocation and circuit breaker
@@ -121,10 +130,10 @@ Unit phases: `INIT → MICRO_PLANNING → EXPLORING → AGGREGATING → MACRO_PL
 ### Measurement
 - Append-only attempt ledger (locked, bounded fields, spec hashed) plus `recommend()` calibration by success rate and tokens per success; insufficient samples produce no recommendation.
 - `scripts/quad-bench.py` compares `single_lead`, `quad_direct`, `quad_adaptive`, `flat_fanout` and `Q1` arms under equal budgets with hidden acceptance the adapter never sees. Fake mode validates harness shape; pilot tasks are calibration placeholders.
-- `scripts/eval_paper.py --arms Q1` is the current Quad benchmark arm: it submits a Quad topic in a temporary store, drives it, runs hidden acceptance afterwards, and ledgers `tokens`/`wall_s`/`tool_calls` against the same-budget fields. Fake rows are labeled `mode=fake`, `capability_claim=false` (harness evidence). Hard token/wall budgets are enforced by pre-dispatch reservation: parallel dispatches reserve estimated tokens/wall atomically and are refused fail-closed past the cap, then settle against actuals.
+- `scripts/eval_paper.py run-matrix --task <tasks.json> --arms Q1` is the current Quad benchmark arm (`pilot` wraps the frozen equal-budget exam; `run`/`run-matrix` take any tasks file): it submits a Quad topic in a temporary store, drives it, runs hidden acceptance afterwards, and ledgers `tokens`/`wall_s`/`tool_calls` against the same-budget fields. Fake rows are labeled `mode=fake`, `capability_claim=false` (harness evidence). Hard token/wall budgets are enforced by pre-dispatch reservation: parallel dispatches reserve estimated tokens/wall atomically and are refused fail-closed past the cap, then settle against actuals. The 20-task `eval/equal-budget-pilot.json` is a 100% frozen final blind exam — run manually only, never as automatic RSI input.
 
 ### Pluggable execution shell
-- Any CLI agent (argv template), HTTP agent, file mailbox, or built-in OpenAI-compatible API agent can back a role — swap the shell without changing the workflow. Every prompt, output, usage record and artifact is written to `store/transcripts/`.
+- Any CLI agent (argv template), HTTP agent, file mailbox, or built-in OpenAI-compatible API agent can back a role — swap the shell without changing the workflow. Every prompt, output, usage record and artifact is written to `store/transcripts/`. The built-in API agent exposes an ACI tool engine (`edit_file` unique-hit edits, paged `read_file`, `outline_file`, `search_code`) with depth-tier step budgets and repeated-failure correction, so edits no longer require whole-file rewrites. Dirty worktrees are snapshotted to `refs/quad/checkpoints` on timeout and restored deterministically on retry (`flow/worktree_checkpoint.py`).
 
 ## Safety boundaries
 
@@ -155,7 +164,7 @@ python3 scripts/arch-map.py --check
 python3 tests/test-architecture.py
 ```
 
-> On Windows use `python` instead of `python3`. Platform capabilities are native on all three OSes: bubblewrap / systemd --user on Linux, Seatbelt / launchd LaunchAgent on macOS, AppContainer+Job Object / Task Scheduler on Windows; the external-dependency skip mechanism is retained with an explicit missing-path reason, and the current local run has 0 skips. CI runs the same suite on Linux, macOS and Windows.
+> On Windows use `python` instead of `python3`. Platform capabilities are native on all three OSes: bubblewrap / systemd --user on Linux, Seatbelt / launchd LaunchAgent on macOS, AppContainer+Job Object / Task Scheduler on Windows; v7 tests are self-contained (the external-dependency skip list is empty) and the current local run has 0 skips. CI runs the same suite on Linux, macOS and Windows.
 > The `bin/agent-stack` wrapper exposes the same entry points (`demo`, `setup`, `submit`, `brief`, `result`, `doctor`). Use `bin/agent-stack` (bash) on Linux/macOS, and the native `bin\agent-stack.cmd` or `bin\agent-stack.ps1` (backed by `bin/agent-stack.py`) on Windows; the Windows entry delegates to the same Python CLIs and preserves arguments/exit codes.
 
 ```bash
@@ -195,7 +204,7 @@ See [config/README.md](config/README.md). Optional role backends: `config/agents
 | **macOS** | Full capability with native mechanisms: Seatbelt `sandbox-exec` sandbox (default deny, read-only allowlist, writes only to workspace/explicit paths, real `deny network*`, cleared env, fail-closed; overlay sessions explicitly log read-only fallback and can be made hard-fail with `AGENT_STACK_REQUIRE_OVERLAY_DISCARD=1`), launchd LaunchAgent services (auto-generated plist, `launchctl bootstrap/bootout/kickstart`, real status/MainPID via `services`), native liveness/process tokens, `LockFileEx`-equivalent POSIX `flock` shared/exclusive locks, real resource metrics (`proc_pid_rusage`/host_statistics), `bin/agent-stack`. Privileged `priv-exec` helper is explicitly unavailable (fail-closed) on macOS without a separately installed admin helper. |
 | **Windows** | Full capability with native mechanisms: AppContainer + Job Object sandbox via pure-ctypes (`CreateAppContainerProfile`, per-SID ACL grants, no network capability unless `allow_network`, `KILL_ON_JOB_CLOSE`, fail-closed), Task Scheduler user-task services (`schtasks` + generated XML + `service_runner` PID/log wrapper), `LockFileEx`/`UnlockFileEx` true shared/exclusive file locks, `GetProcessTimes` start tokens and process-tree termination, GlobalMemoryStatusEx/GetSystemTimes metrics with honest `None` where no native equivalent exists, native entry `bin\agent-stack.cmd` / `.ps1` / `bin/agent-stack.py`. Privileged `priv-exec` helper is explicitly unavailable (fail-closed) on Windows. |
 
-The shared service abstraction (`agent_stack.ops.services`) exposes `install/uninstall/start/stop/restart/status/is_active/is_enabled/main_pid/list_installed/failed_units/diagnose` on all three platforms; `bin/agent-stack`, `doctor`, diagnostics and console use it instead of calling `systemctl` directly. Tests run natively on all three platforms; the external-dependency skip mechanism retains explicit reasons while the current local run has 0 skips. Detailed runtime contracts are in [docs/RUNTIME-ADAPTER.md](docs/RUNTIME-ADAPTER.md) and [docs/ARCHITECTURE_ZH.md](docs/ARCHITECTURE_ZH.md).
+The shared service abstraction (`agent_stack.ops.services`) exposes `install/uninstall/start/stop/restart/status/is_active/is_enabled/main_pid/list_installed/failed_units/diagnose` on all three platforms; `bin/agent-stack`, `doctor`, diagnostics and console use it instead of calling `systemctl` directly. Tests run natively on all three platforms; `EXTERNAL_DEPS` is empty (no external Hermes runtime needed) and the current local run has 0 skips. Detailed runtime contracts are in [docs/RUNTIME-ADAPTER.md](docs/RUNTIME-ADAPTER.md) and [docs/ARCHITECTURE_ZH.md](docs/ARCHITECTURE_ZH.md).
 
 ## Repository map
 
@@ -217,7 +226,7 @@ The shared service abstraction (`agent_stack.ops.services`) exposes `install/uni
 ## Current status (2027-01-01)
 
 - Version **6.88.0**; core runtime stays **stdlib-only**.
-- Current tracked inventory: **1179** files, **320** `tests/unit` test files, **66** top-level test scripts and **525** Python files covered by `scripts/lint.py`. Latest local macOS run: **390 passed / 0 failed / 0 skipped** (`tests/run-local.py -j 8`, 2027-01-01); lint, lint-gate, docscheck, privacy-scan, arch-map, entrypoint-check, hygiene and test-architecture green. Details: [docs/TESTING-INVENTORY.md](docs/TESTING-INVENTORY.md); [docs/STATUS_ZH.md](docs/STATUS_ZH.md) keeps dated batch evidence.
+- Current tracked inventory: **1144** files, **320** `tests/unit` test files, **66** top-level test scripts and **525** Python files covered by `scripts/lint.py`. Latest local macOS run: **390 passed / 0 failed / 0 skipped** (`tests/run-local.py -j 8`, 2027-01-01); lint, lint-gate, docscheck, privacy-scan, arch-map, entrypoint-check, hygiene and test-architecture green. Details: [docs/TESTING-INVENTORY.md](docs/TESTING-INVENTORY.md); [docs/STATUS_ZH.md](docs/STATUS_ZH.md) keeps dated batch evidence.
 - v7 added the ACI tool engine, worktree checkpoints, sandbox profiles, multilingual repository mapping and learned gates. The old automatic life-integration production files and the removed legacy-life top-level tests are gone.
 - Recent releases: v6.87 deepened the interaction protocol (QUESTION creates a decision gate, rework convergence and defect memory); v6.86 tightened agent-to-agent feedback/handoff fidelity, closed approval-bypass and A2A outbound security holes, and removed six retired legacy modules; v6.85 added A2A client/server, multi-source triggers, decision gates, guardrail adjudication and OTel metrics. Full history: [CHANGELOG.md](CHANGELOG.md).
 

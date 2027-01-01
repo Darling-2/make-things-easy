@@ -68,10 +68,10 @@ def test_gates() -> None:
 
     check("恒真命令被识别为无效验证", bool(PC.toothless_verify("true")))
     check("真实可失败的 shell 校验不算恒真",
-          not PC.toothless_verify("test -f config/life.example.json"))
+          not PC.toothless_verify("test -f config/frozen.json"))
     ok, _ = run_rc([])
     check("没有验证命令时不拦（空列表）", ok)
-    ok, det = run_rc(["test -f config/life.example.json"])
+    ok, det = run_rc(["test -f config/frozen.json"])
     check("能失败且通过的验证命令放行", ok, det)
     ok, det = run_rc(["false"])
     check("验证命令 rc!=0 拦住", not ok, det)

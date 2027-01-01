@@ -80,7 +80,7 @@ flowchart TD
   F --> O["交付物 + 幂等 outbox 回执"]
 ```
 
-Unit 阶段：`INIT → MICRO_PLANNING → EXPLORING → AGGREGATING → MACRO_PLANNING → EXECUTING → WAITING_CHILDREN → COMPLETED / FAILED`。闸门：C1 计划、C2 探索、E1 执行、C3 聚合、C4 拆分/执行决策、F1 根终审。Direct 模式跳过冗余审查但必须有可执行验证；只有 rubric 的 direct 会被升为 standard。
+状态机唯一真源是 `contracts/unit.py`（`QuadUnit`）：**九态 `QuadPhase`**（`INIT / MICRO_PLANNING / EXPLORING / EXECUTING / AGGREGATING / MACRO_PLANNING / WAITING_CHILDREN / COMPLETED / FAILED`）× **四态 `ScheduleState`**（`ready / blocked / running / done`）× **六态 `ControlState`**（`running / requested / pausing / paused / replanning / retired`），由 `ALLOWED_TRANSITIONS` 与 `validate_state()` 校验 9×4×6=216 组合中的 74 个 `LEGAL_STATES`。上方演示输出只列出本次运行经过的 4 个 phase。闸门：C1 计划、C2 探索、E1 执行、C3 聚合、C4 拆分/执行决策、F1 根终审。Direct 模式跳过冗余审查但必须有可执行验证；只有 rubric 的 direct 会被升为 standard。
 
 ## 设计哲学
 
@@ -92,6 +92,15 @@ Unit 阶段：`INIT → MICRO_PLANNING → EXPLORING → AGGREGATING → MACRO_P
 6. **失败局部化。** 失败子 Unit 被隔离，交给父级决策、替换或显式降级；部分交付在终审前如实标注。
 7. **校准靠测量。** attempt 账本、checker 置信与同预算基准用于校准策略。
 
+## 最高宪章（校准红线）
+
+1. **生产主路硬锁 k=1（No Best-of-N）**：`flow/arena.py::requested_k()` 默认恒返 1；多候选 Arena 只在显式 `AGENT_STACK_ARENA_ALLOW_EXPERIMENT=1` 实验开关下（executor 任务带非空洞 verify 命令、`AGENT_STACK_ARENA_K=2..5`）才可达；生产交付不靠多候选并行抽奖刷通过率。
+2. **双低价异构家族互审 + ≤5% 高阶提权槽**：常规生产与跨家族盲审优先使用两个独立低价模型家族（避免 `family_degraded`）；高阶旗舰模型仅限 C4 拆解、F1 终审与同指纹连败 ≥2 诊断（`c4_decompose` / `f1_final` / `same_error_diag`），由 `gateways/model/policy_scoring/escalation.py::claim_escalation()` 硬帽 Topic 级调用 `<= 5%`。严禁把常规 planner/checker 全量绑定到高价推理模型。
+3. **冻结考卷绝对隔离**：`eval/equal-budget-pilot.json`（20 题）是 100% 冻结终极盲测考卷，物理严禁接入任何自动 RSI 晋升环、超参搜索或策略筛选门；`flow/evolution.py::leakage_critic` 运行时阻断评测泄漏，`scripts/lint.py::check_benchmark_leakage` 是静态铁幕，`_benchmark_ids()` 跳过该冻结考卷不读。自动化策略演进只用本地历史轨迹池（World Pool）0-Token 反事实重放、物理隔离的内部开发校准集与线上观察窗（`L0 <= 2` / `L2 CoP` 购买力锁）。
+4. **Harness² 双轨物理边界**：Manager（`INV` 内治轨，只读/离线 file 工具）只产 0-Token 静态规则候选（故障样本正例必拦 + 全仓 0 误报双盲验真后入 `config/learned-gates.json`）或签发 ResearchBounty；Explorer（`DOM` 外拓轨，70% 响应悬赏 / 30% 自由巡航）经断网沙箱实测（`flow/spike_verify.py`）后只写领域胶囊，`kernel_path_hits` 物理禁止修改 `src/agent_stack/` 内核源码。
+5. **状态机唯一真源**：`contracts/unit.py`（见上方九态三轴定义），文档不得自造状态名。
+6. **工程硬护栏**：100% Python 标准库；`scripts/arch-map.py --check` 单向分层（Rank 0 = `contracts/ports/core/runtime`）；所有文件 `< 1500` 行且 `config/god-file-exemptions.json == {}`；新建代码 0 普通注释、docstring 单行；零本机真实隐私路径。
+
 ## 核心机制
 
 ### 自适应 Unit 树
@@ -101,7 +110,7 @@ Unit 阶段：`INIT → MICRO_PLANNING → EXPLORING → AGGREGATING → MACRO_P
 - **类型化端口：** JSON schema 子集、Python 符号/参数、文件产物、CLI/HTTP 声明校验通过才可发布 READY；端口指纹变化使版本递增并 supersede 旧形状，消费者可钉 `expected_port_sha256`。
 
 ### 带证据规划
-- 确定性规划证据包：有界工作区索引、测试、兄弟状态/handoff 决策与失败记录——不读文件正文，不头截 JSON。
+- 确定性规划证据包：有界工作区索引、测试、兄弟状态/handoff 决策与失败记录——不读文件正文，不头截 JSON——并附耦合图：Python import 边 + 多语言 RepoMap（`core/repomap.py`：TS/JS/Go/Rust/C/C++ 导入边与符号骨架）。
 - **调查回路：** Micro/Macro 规划者可先答 `{"investigate": [...]}`，控制面回读工作区内有界只读摘录/搜索命中（敏感路径与逃逸拒绝、总量封顶、最多 2 轮），再正式分解。
 
 ### 预算是分配，不只是熔断器
@@ -121,10 +130,10 @@ Unit 阶段：`INIT → MICRO_PLANNING → EXPLORING → AGGREGATING → MACRO_P
 ### 测量
 - Append-only attempt 账本（跨进程锁、字段有界、spec 哈希）+ `recommend()` 按成功率与单位成功成本校准；样本不足不下结论。
 - `scripts/quad-bench.py` 在同预算下比较 `single_lead` / `quad_direct` / `quad_adaptive` / `flat_fanout` / `Q1` 臂，hidden acceptance 对 adapter 不可见。Fake 模式验证 harness 形状；pilot 任务是校准占位。
-- `scripts/eval_paper.py --arms Q1` 是当前 Quad 基准臂：在临时 store 提交 Quad topic、驱动执行、事后跑 hidden acceptance，并把 `tokens`/`wall_s`/`tool_calls` 记入同预算账本。Fake 行标记 `mode=fake`、`capability_claim=false`，属 harness 证据。硬 token/wall 预算在派发前原子预留，超限 fail-closed，事后按实际结算。
+- `scripts/eval_paper.py run-matrix --task <tasks.json> --arms Q1` 是当前 Quad 基准臂（`pilot` 包装冻结的 equal-budget 考卷；`run`/`run-matrix` 接受任意任务文件）：在临时 store 提交 Quad topic、驱动执行、事后跑 hidden acceptance，并把 `tokens`/`wall_s`/`tool_calls` 记入同预算账本。Fake 行标记 `mode=fake`、`capability_claim=false`，属 harness 证据。硬 token/wall 预算在派发前原子预留，超限 fail-closed，事后按实际结算。`eval/equal-budget-pilot.json` 20 题为 100% 冻结终极盲测考卷，只手动运行，绝不作为自动 RSI 输入。
 
 ### 可插拔执行壳
-- 任意 CLI agent（argv 模板）、HTTP agent、文件 mailbox、内置 OpenAI 兼容 API agent 都可作为角色后端——换壳不改流程。每轮提示词、输出、用量与产物都会写入 `store/transcripts/`。
+- 任意 CLI agent（argv 模板）、HTTP agent、文件 mailbox、内置 OpenAI 兼容 API agent 都可作为角色后端——换壳不改流程。每轮提示词、输出、用量与产物都会写入 `store/transcripts/`。内置 API agent 提供 ACI 工具引擎（`edit_file` 唯一命中精确编辑、分页 `read_file`、`outline_file`、`search_code`）与按深度分档的步数预算、连续失败纠偏，修改文件不再只能整文件覆写；超时脏工作区快照到 `refs/quad/checkpoints` 并在重试时确定性恢复（`flow/worktree_checkpoint.py`）。
 
 ## 安全边界
 
@@ -155,7 +164,7 @@ python3 scripts/arch-map.py --check
 python3 tests/test-architecture.py
 ```
 
-> Windows 用 `python` 代替 `python3`。平台能力在三平台均为原生实现：Linux bubblewrap / systemd `--user`，macOS Seatbelt / launchd LaunchAgent，Windows AppContainer+Job Object / Task Scheduler；外部依赖跳过机制保留并会打印缺失路径，当前本机全量实跑为 0 跳过。CI 在 Linux/macOS/Windows 跑同一套。
+> Windows 用 `python` 代替 `python3`。平台能力在三平台均为原生实现：Linux bubblewrap / systemd `--user`，macOS Seatbelt / launchd LaunchAgent，Windows AppContainer+Job Object / Task Scheduler；v7 测试自包含（外部依赖跳过清单为空），当前本机全量实跑为 0 跳过。CI 在 Linux/macOS/Windows 跑同一套。
 > `bin/agent-stack` 是同一组入口（`demo`/`setup`/`submit`/`brief`/`result`/`doctor`）的包装：Linux/macOS 用 `bin/agent-stack`（bash），Windows 用原生 `bin\agent-stack.cmd` 或 `bin\agent-stack.ps1`（由 `bin/agent-stack.py` 承载），委托同一批 Python CLI 并保留参数与退出码。
 
 ```bash
@@ -195,7 +204,7 @@ chmod 600 config/private/secrets.env
 | **macOS** | 全能力，全部用原生机制：Seatbelt `sandbox-exec` 沙箱（默认 deny、只读白名单、只写工作区/显式路径、真实 `deny network*`、清环境、fail-closed；overlay 会话显式记录只读降级，可设 `AGENT_STACK_REQUIRE_OVERLAY_DISCARD=1` 硬失败）、launchd LaunchAgent 服务（自动生成 plist、`launchctl bootstrap/bootout/kickstart`、经 `services` 读真实状态/MainPID）、原生判活/进程令牌、POSIX `flock` 共享/独占锁、真实资源指标（`proc_pid_rusage`/host_statistics）、`bin/agent-stack`。`priv-exec` 特权 helper 在未单独安装管理员 helper 时显式不可用（fail-closed）。 |
 | **Windows** | 全能力，全部用原生机制：纯 ctypes AppContainer + Job Object 沙箱（`CreateAppContainerProfile`、按 SID 精确 ACL 授权、默认无网络 capability、`KILL_ON_JOB_CLOSE`、fail-closed）、Task Scheduler 用户任务服务（`schtasks` + 生成 XML + `service_runner` PID/日志包装）、`LockFileEx`/`UnlockFileEx` 真共享/独占文件锁、`GetProcessTimes` 启动令牌与进程树终止、GlobalMemoryStatusEx/GetSystemTimes 指标（无原生等价物如实返回 `None`）、Windows 原生入口 `bin\agent-stack.cmd` / `.ps1` / `bin/agent-stack.py`。`priv-exec` 特权 helper 在 Windows 上显式不可用（fail-closed）。 |
 
-服务抽象层 `agent_stack.ops.services` 在三平台统一提供 `install/uninstall/start/stop/restart/status/is_active/is_enabled/main_pid/list_installed/failed_units/diagnose`；`bin/agent-stack`、`doctor`、诊断与控制台都走它，不再直调 `systemctl`。测试在三平台原生运行，外部依赖跳过机制保留明确原因，当前本机全量实跑为 0 跳过。详细运行时契约见 [docs/RUNTIME-ADAPTER.md](docs/RUNTIME-ADAPTER.md) 与 [docs/ARCHITECTURE_ZH.md](docs/ARCHITECTURE_ZH.md)。
+服务抽象层 `agent_stack.ops.services` 在三平台统一提供 `install/uninstall/start/stop/restart/status/is_active/is_enabled/main_pid/list_installed/failed_units/diagnose`；`bin/agent-stack`、`doctor`、诊断与控制台都走它，不再直调 `systemctl`。测试在三平台原生运行，`EXTERNAL_DEPS` 已清空（不依赖仓库外 Hermes 运行时），当前本机全量实跑为 0 跳过。详细运行时契约见 [docs/RUNTIME-ADAPTER.md](docs/RUNTIME-ADAPTER.md) 与 [docs/ARCHITECTURE_ZH.md](docs/ARCHITECTURE_ZH.md)。
 
 ## 仓库地图
 
@@ -217,7 +226,7 @@ chmod 600 config/private/secrets.env
 ## 当前状态（2027-01-01）
 
 - 版本 **6.88.0**；核心运行期保持 **零第三方依赖**。
-- 当前跟踪文件 **1179** 个、`tests/unit` 测试文件 **320** 个、顶层测试脚本 **66** 个、`scripts/lint.py` 覆盖 Python 文件 **525** 个。最新本地 macOS 实跑 **390 通过 / 0 失败 / 0 跳过**（`tests/run-local.py -j 8`，2027-01-01）；lint、lint-gate、docscheck、privacy-scan、arch-map、entrypoint-check、hygiene 与 test-architecture 全绿。详情见 [docs/TESTING-INVENTORY.md](docs/TESTING-INVENTORY.md)；[docs/STATUS_ZH.md](docs/STATUS_ZH.md) 保留分批次历史证据。
+- 当前跟踪文件 **1144** 个、`tests/unit` 测试文件 **320** 个、顶层测试脚本 **66** 个、`scripts/lint.py` 覆盖 Python 文件 **525** 个。最新本地 macOS 实跑 **390 通过 / 0 失败 / 0 跳过**（`tests/run-local.py -j 8`，2027-01-01）；lint、lint-gate、docscheck、privacy-scan、arch-map、entrypoint-check、hygiene 与 test-architecture 全绿。详情见 [docs/TESTING-INVENTORY.md](docs/TESTING-INVENTORY.md)；[docs/STATUS_ZH.md](docs/STATUS_ZH.md) 保留分批次历史证据。
 - v7 落地 ACI 工具引擎、工作区检查点、沙箱 profile、多语言仓库映射与学习闸门；旧 life 自动整合环的生产文件及已删除的旧 life 专属顶层测试已清理。
 - 近期版本：v6.87 深化交互协议（QUESTION 建决策门、返工收敛与缺陷记忆）；v6.86 收紧 agent 间反馈/交接保真、堵住工具审批绕过与 A2A 外发安全漏洞、物理删除 6 个 legacy 退役模块；v6.85 引入 A2A 客户端/服务端、多触发源、decision gate、护栏裁决与 OTel metrics。完整历史见 [CHANGELOG.md](CHANGELOG.md)。
 

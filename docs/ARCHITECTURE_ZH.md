@@ -532,7 +532,7 @@ preload 窄 IPC 代理调用同一组 `/api/console/*` 只读数据层与既有�
 
 ## 附：独立测试与拼接
 
-### 14.1 单测清单（321 个，[A14] 会核对这张表）
+### 14.1 单测清单（324 个，[A14] 会核对这张表）
 
 | 文件 | 钉住什么 |
 |---|---|
@@ -858,3 +858,6 @@ preload 窄 IPC 代理调用同一组 `/api/console/*` 只读数据层与既有�
 | `test_checkpoint_and_profile.py` | 长任务检查点与沙箱足迹：超时脏工作区快照到 refs/quad/checkpoints 与过滤垃圾/悬空软链（无软链权限平台优雅降级断言）、重试挂载恢复与第 3 次方向性放弃拒挂、latest 软链失败降级文本指针与 Windows 盘符路径还原、DriverSandboxProfile 校验 read_only_libexec/动态库闭包/scoped_cache_dirs 可写缓存挂载与 driver profile 只读预检并拒绝敏感凭据目录 |
 | `test_multilang_repomap.py` | 多语言 RepoMap：Python ast 与 TS/JS/Go/Rust/C/C++ 词法剥离后导入边与符号骨架、按入度 Top-K、planner_evidence 混合栈接线（多语言 links/hubs 接入 grounded_signals 耦合/shared_state）与纯 Python 输出逐字向后兼容、共享工作区写集受限断点恢复与 [CHECKPOINT_RESUMED] 续做摘要/超时收敛提醒 |
 | `test_learned_gates.py` | 声明式学习闸门：四算子 forbid_ast_call/forbid_import_prefix/forbid_token_regex/require_ast_call_with 无 eval/exec、规则校验、候选双盲验真与批准幂等挂载、入队自动双盲验真（故障正例推导 + 现役源码 0 误报，误报硬拒）、rule_spec 模式提炼与 lessons 透传、lint 加载与修复指引输出 |
+| `test_two_phase_brief.py` | 两阶段根级合同：needs_root_recon 重型模糊判据、build_brief 默认 committed 向后兼容、commit_recon_brief 保真与强校验、freeze_provisional_brief 唯一一次单向升格与 topic.brief.committed 审计、根级 holdout 暂缓与 direct→standard 升级 |
+| `test_verify_rebind.py` | 探索后验证命令确定性重绑：env 前缀跳过与首可执行 token 替换、workspace/tool_hints/shutil.which 可达性、参数与管道断言 100% 保真、幂等与 unit.verify.rebound 事件、根级合同固化与 holdout 补调接线 |
+| `test_ring1_policy_rsi.py` | Ring 0 / Ring 1 权限圈与 Dream-RSI 0-Token 重放晋升门：冻结区与外拓轨物理拒止、旋钮合法域与 L0 ≤3 键稀疏槽位及归一化守恒、replay_world_pool 拒止/放行与 ring1_guarded 风险等级、缺省权重逐位一致 |

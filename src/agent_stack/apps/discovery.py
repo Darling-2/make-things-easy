@@ -55,7 +55,7 @@ REQUIRED_RESOURCES = (
     "config/limits.json", "config/model-limits.json",
     "config/model-provenance.json", "config/model-rank-kind.json",
     "config/model-rank.json", "config/models.json",
-    "config/providers.json", "config/rateplan.json",
+    "config/policy-knobs.json", "config/providers.json", "config/rateplan.json",
     "config/runtime.json", "config/scheduler.json",
     "config/comment-baseline.json", "config/learned-gates.json",
     "config/selfheal.json", "config/stack.env.example",

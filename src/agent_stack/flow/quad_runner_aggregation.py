@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import json
+import re
 from pathlib import Path
 
 from agent_stack.contracts import FlowAction
@@ -403,7 +404,100 @@ def _maybe_replan_after_exploration(ctx: QuadContext, u: QuadUnit) -> bool:
         "event": "unit.exploration_replan", "action": action,
         "reason": reason[:300],
         "trigger": "plan_change" if plan_change else "unknowns"})
+    _rebind_unit_plan(ctx, ctx.store.load(u.unit_id))
     return True
+
+
+_RECON_DELIVERABLE_KEYS = ("交付物", "交付清单", "产出物", "deliverable")
+_RECON_CONSTRAINT_KEYS = ("约束", "边界", "constraint")
+_RECON_METRIC_KEYS = ("成功指标", "验收指标", "验收标准", "成功标准", "验证")
+_RECON_EMPTY_ITEMS = {"无", "（无）", "(无)", "(none)", "none", "n/a", "-"}
+
+
+def _report_items(body: str, *, limit: int = 8) -> list[str]:
+    """从报告小节正文确定性提取非空条目（去重、有界、不改写语义）。"""
+    out: list[str] = []
+    for raw in str(body or "").splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#") or line.startswith("```"):
+            continue
+        clean = re.sub(r"^\s*(?:[-*•]|\d+[.、)）])\s*", "", line).strip()
+        if not clean or clean.lower() in _RECON_EMPTY_ITEMS:
+            continue
+        if clean not in out:
+            out.append(clean[:300])
+        if len(out) >= limit:
+            break
+    return out
+
+
+def _recon_findings_from_aggregation(agg: Path) -> dict:
+    """从根级探索聚合报告与 handoff 提取已确认交付边界。"""
+    if not isinstance(agg, Path) or not agg.is_dir():
+        return {}
+    report_path = agg / "report.md"
+    report = (report_path.read_text(encoding="utf-8", errors="replace")
+              if report_path.is_file() else "")
+    handoff = _read_json(agg / "handoff.json", {})
+    sections = QH._sections(report)
+
+    def pick(keys) -> list[str]:
+        for title, body in sections.items():
+            if any(k in title for k in keys):
+                return _report_items(body)
+        return []
+
+    deliverables = pick(_RECON_DELIVERABLE_KEYS)
+    if not deliverables and isinstance(handoff, dict):
+        deliverables = [str(x).strip()[:300]
+                        for x in (handoff.get("decisions") or [])
+                        if str(x).strip()][:8]
+    constraints = pick(_RECON_CONSTRAINT_KEYS)
+    metrics = pick(_RECON_METRIC_KEYS)
+    findings: dict = {}
+    if deliverables:
+        findings["deliverables"] = deliverables
+    if constraints:
+        findings["constraints"] = constraints
+    if metrics:
+        findings["success_metrics"] = metrics
+    return findings
+
+
+def _rebind_unit_plan(ctx: QuadContext, u: QuadUnit) -> list[dict]:
+    """转入执行前幂等预检并原子重绑 phase1_plan.json 的不可达验证命令。"""
+    from agent_stack.flow import workspace as WS
+    from agent_stack.flow.verify_rebind import (
+        extract_tool_hints, probe_and_rebind_plan)
+    node = _node_dir(ctx, u.unit_id)
+    plan_path = node / "phase1_plan.json"
+    if not plan_path.is_file():
+        return []
+    plan = _read_json(plan_path, {})
+    if not isinstance(plan, dict):
+        return []
+    probe = dict(plan)
+    try:
+        probe["task_runs"] = _Q_quad_runner_planning._load_task_runs(
+            ctx, u).get("tasks") or {}
+    except Exception:  # noqa: swallow（任务运行账本读不到时仅按计划内状态预检，不阻断执行推进）
+        pass
+    worktree = str(u.worktree or "")
+    ws = Path(worktree) if worktree and Path(worktree).is_dir() else \
+        WS.topic_workspace(ctx.topic)
+    hints = extract_tool_hints(node / "phase3_aggregated", ws)
+    new_plan, rebinds = probe_and_rebind_plan(probe, ws, tool_hints=hints)
+    new_plan.pop("task_runs", None)
+    if not rebinds:
+        return []
+    _write_json(plan_path, new_plan)
+    ctx.store.append_event(u.unit_id, {
+        "event": "unit.verify.rebound",
+        "count": len(rebinds),
+        "tasks": sorted({r["task_id"] for r in rebinds}),
+        "reasons": sorted({r["reason"] for r in rebinds}),
+        "rebinds": rebinds})
+    return rebinds
 
 
 

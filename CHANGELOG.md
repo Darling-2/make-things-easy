@@ -7,6 +7,14 @@
 格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)。
 
 
+## [Unreleased] — v7.1 核心智能与受控自进化（2027-01-01）
+
+- **两阶段根级合同（Provisional → Committed）**：`contracts/brief.py` 新增 `CONTRACT_STATES`、`TaskBrief.contract_state`、`needs_root_recon` 与 `commit_recon_brief`；对已明确交付物/外部 requirements/成功指标的目标及 `lite`/`medium` 任务仍默认 `committed`，存量确定性单测零回归。`flow/task_brief.py::freeze_provisional_brief` 实现生命周期唯一一次单向升格，原子写回 `brief.json`/`BRIEF.md` 并记 `topic.brief.committed` 审计；`flow/quad_runner_micro.py` 在 provisional 根单元暂缓生成式 holdout 并强制 `direct→standard` 保证必经探索阶段。
+- **探索后合同固化与验证命令确定性重绑**：`flow/quad_runner_macro.py` 在根级正向探索聚合后从 `report.md`/`handoff.json` 提取交付边界调用 `freeze_provisional_brief` 并补调根级 `_maybe_generate_holdout`；新增零 Token 模块 `flow/verify_rebind.py::probe_and_rebind_plan`，仅在工作区相对路径/`tool_hints`/`shutil.which` 中重绑不可达首可执行 token，100% 原样保留 env 前缀、参数、管道与 `assert` 断言，转入 `EXECUTING` 前幂等写回 `phase1_plan.json` 并记 `unit.verify.rebound`。
+- **Ring 0 / Ring 1 权限圈与 Dream-RSI 0-Token 晋升门**：新增出厂配置 `config/policy-knobs.json`（`schema=policy_knobs_v1`，纯数值旋钮＋逐键 `[min, max]` 合法域，`plan_weights` 归一化守恒，缺省值与现役常量逐位一致）与 `flow/policy_ring.py`；`flow/evolution.py` 对 `TRACK_INV` 且仅声明 Ring 1 的提案先校验域与 `L0 ≤3` 稀疏槽位，再调用 `calibration.replay_world_pool(None, candidate_knobs)` 做历史 Unit 树反事实重放，拒止即 `eligible=False, score=-999.0`，通过则赋 `risk_grade="ring1_guarded"` 进入 7 天观察窗回滚闭环；Ring 0 冻结区与 `TRACK_DOM` 物理边界不变。`flow/plan_weights.py` 与 `flow/context_allocation.py` 安全读取生效覆盖值，缺省 100% 逐位一致。
+- **配置资产登记与测试文档**：`apps/config_cli.py` 接入 `policy-knobs.json` 领域合法域校验，`pyproject.toml` 与 `apps/discovery.py` 纳入出厂资产清单；新增 3 个单测 `test_two_phase_brief.py`、`test_verify_rebind.py`、`test_ring1_policy_rsi.py`，同步 `PUBLICATION_MANIFEST.md`、`TESTING-INVENTORY.md` 与 `ARCHITECTURE_ZH.md` §14.1 计数。
+
+
 ## [Unreleased] — v7.0.2 通信与协议现代化（2027-01-01）
 
 - **A2A 三元 Part 与结构化 Artifact**：`a2a_wire.py` 新增 `TextPart` / `DataPart` / `FilePart` 编解码（兼容 v1 与 v0.2）；`A2AResult` / `A2AStreamEvent` 收集 `data_parts` / `file_parts`，`send_task` / `send_task_stream` 支持显式 `data=`；服务端解析入站 DataPart 并双轨输出 TextPart 报告 + DataPart 元数据；`a2a_delegate.py` 用 `build_contract_data()` 走 DataPart 发送契约、`build_prompt()` 改为纯人话列表。

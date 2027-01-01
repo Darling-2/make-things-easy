@@ -335,6 +335,7 @@ def _macro_finish_unit(ctx: QuadContext, u: QuadUnit) -> tuple[str, str]:
             ctx.store.append_event(done.unit_id, {"event": "unit.completed"})
             return FlowAction.DONE.value, "调研/设计叶子交付完成，Unit 完成"
         _Q_quad_runner_aggregation._maybe_replan_after_exploration(ctx, ctx.store.load(u.unit_id))
+        _Q_quad_runner_aggregation._rebind_unit_plan(ctx, ctx.store.load(u.unit_id))
         _ensure_running(ctx, u)
         u = ctx.store.transition(u.unit_id, QuadPhase.EXECUTING.value,
                                  mode=QuadPhase.EXECUTING.value,
@@ -401,7 +402,31 @@ def _post_execution_finish(ctx: QuadContext, u: QuadUnit) -> bool:
     return str(u.execution_mode or "standard") == "direct"
 
 
+def _maybe_freeze_root_brief(ctx: QuadContext, u: QuadUnit) -> dict:
+    """根单元正向探索聚合后唯一一次固化临时合同，并补调根级 holdout。"""
+    if u.unit_id != ctx.root_id:
+        return {}
+    from agent_stack.flow import quad_runner as QR
+    from agent_stack.flow import task_brief as TB
+    brief = TB.load_brief(ctx.topics, ctx.topic)
+    if str(brief.get("contract_state") or "committed") != "provisional":
+        return {}
+    agg = _node_dir(ctx, u.unit_id) / "phase3_aggregated"
+    findings = _Q_quad_runner_aggregation._recon_findings_from_aggregation(agg)
+    try:
+        committed = TB.freeze_provisional_brief(
+            ctx.topics, ctx.topic, findings)
+    except Exception as exc:  # noqa: swallow（勘探边界提取异常不阻断宏观决策，保留临时合同待下拍重试）
+        ctx.store.append_event(u.unit_id, {
+            "event": "topic.brief.freeze_error",
+            "why": f"{type(exc).__name__}: {exc}"[:200]})
+        return {}
+    QR._maybe_generate_holdout(ctx, ctx.store.load(u.unit_id))
+    return committed
+
+
 def _macro_planning(ctx: QuadContext, u: QuadUnit) -> tuple[str, str]:
+    _maybe_freeze_root_brief(ctx, u)
     node = _node_dir(ctx, u.unit_id)
     if _Q_quad_runner_planning._process_contract_cr(ctx, u):
         return FlowAction.STAY.value, "兄弟契约已升级，本分支已按新版本刷新，重新规划"

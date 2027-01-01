@@ -18,10 +18,15 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
+
 from agent_stack.contracts.brief import (
     brief_prompt_text,
     brief_summary,
+    brief_to_markdown,
     build_brief,
+    commit_recon_brief,
     validate_brief,
 )
 from agent_stack.store.jsonio import atomic_json, atomic_text, read_json
@@ -350,6 +355,44 @@ def ensure_brief(store, topic: str, *, goal: str = "", delivery=None,
     return brief
 
 
+def _brief_sha256(brief: dict) -> str:
+    """任务书规范化 JSON 的 sha256（审计承诺指纹，不含命令原文）。"""
+    payload = json.dumps(brief, ensure_ascii=False, sort_keys=True,
+                         separators=(",", ":"))
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+
+def freeze_provisional_brief(store, topic: str, recon_findings: dict | None = None,
+                             *, log=None) -> dict:
+    """把 provisional 任务书单向固化为 committed；已 committed 幂等返回。"""
+    brief = load_brief(store, topic)
+    if not brief:
+        brief = ensure_brief(store, topic, log=log)
+    if str(brief.get("contract_state") or "committed") == "committed":
+        return brief
+    committed = commit_recon_brief(brief, recon_findings or {})
+    target = store.dir(topic)
+    target.mkdir(parents=True, exist_ok=True)
+    atomic_json(target / BRIEF_JSON, committed, indent=2, sort_keys=True,
+                trailing_newline=True)
+    atomic_text(target / BRIEF_MD, brief_to_markdown(committed))
+    digest = _brief_sha256(committed)
+    if store.exists(topic):
+        store.append_event(topic, {
+            "event": "topic.brief.committed",
+            "contract_state": "committed",
+            "deliverables": len(committed.get("deliverables") or []),
+            "success_metrics": len(committed.get("success_metrics") or []),
+            "sha256": digest,
+        })
+    if log:
+        log(f"  ⬡ 任务书固化：{topic} 交付物="
+            f"{len(committed.get('deliverables') or [])} "
+            f"指标={len(committed.get('success_metrics') or [])} "
+            f"sha256={digest[:12]}…")
+    return committed
+
+
 def brief_text(store, topic: str, *, limit: int = 2200) -> str:
     """任务书提示词文本；没有任务书返回空串（读不到不编造）。"""
     brief = load_brief(store, topic)
@@ -367,7 +410,8 @@ def summary(store, topic: str) -> dict:
 
 __all__ = [
     "BRIEF_JSON", "BRIEF_MD", "HOLDOUT_JSON", "HOLDOUT_SCHEMA",
-    "brief_path", "load_brief", "ensure_brief", "brief_text", "summary",
+    "brief_path", "load_brief", "ensure_brief", "freeze_provisional_brief",
+    "brief_text", "summary",
     "holdout_path", "load_holdout", "ensure_holdout",
     "commit_generated_holdout", "mark_holdout_degraded",
     "amend_generated_holdout",

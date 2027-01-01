@@ -36,9 +36,12 @@ __all__ = [
     "TASK_TYPES",
     "DEPTH_TIERS",
     "RUBRIC_DIMENSIONS",
+    "CONTRACT_STATES",
     "TaskBrief",
     "derive_depth_tier",
+    "needs_root_recon",
     "build_brief",
+    "commit_recon_brief",
     "validate_brief",
     "brief_to_markdown",
     "brief_prompt_text",
@@ -47,6 +50,7 @@ __all__ = [
 
 BRIEF_SCHEMA = "task_brief_v1"
 DEPTH_TIERS = ("lite", "medium", "heavy")
+CONTRACT_STATES = ("provisional", "committed")
 _HEAVY_WORDS = (
     "架构", "重构", "迁移", "平台", "系统", "多模块", "跨平台", "端到端",
     "全量", "部署", "集成", "发布", "升级", "批量", "流水线",
@@ -387,6 +391,7 @@ class TaskBrief(Contract):
     created_at: str = ""
     source_policy: str = "internal_only"
     depth_tier: str = "medium"
+    contract_state: str = "committed"
 
 
 def _clean(text) -> str:
@@ -429,6 +434,27 @@ def derive_depth_tier(goal: str, *, task_type: str = "general",
     if str(task_type or "") == "code_change" and 0 < len(text) <= 36:
         return "lite"
     return "medium"
+
+
+def needs_root_recon(goal, delivery=None, *, depth_tier="",
+                     explicit_deliverables=None,
+                     success_metrics=None) -> bool:
+    """Heavy 且缺少显式交付/验收指标时，需先做根级勘探再锁合同。"""
+    if str(depth_tier or "") != "heavy":
+        return False
+    open_ended = isinstance(delivery, dict) and delivery.get("open_ended") is True
+    explicit = (explicit_deliverables if explicit_deliverables is not None
+                else _explicit_deliverables(goal))
+    if explicit:
+        return False
+    reqs = delivery.get("requirements") if isinstance(delivery, dict) else None
+    if isinstance(reqs, list) and _requirement_rows(reqs):
+        return False
+    metrics = (success_metrics if success_metrics is not None
+               else _extract_block_items(goal, _METRIC_BLOCK_KEYS))
+    if metrics and not open_ended:
+        return False
+    return True
 
 
 def extract_constraints(goal: str) -> list[str]:
@@ -641,8 +667,14 @@ def build_brief(goal: str, *, delivery=None, task_type: str = "",
     decision_priority = _extract_block_items(raw, _PRIORITY_BLOCK_KEYS)
     if not decision_priority:
         decision_priority = list(_DEFAULT_DECISION_PRIORITY)
+    external_rows = _merge_delivery([], delivery)
     depth_tier = derive_depth_tier(raw, task_type=kind,
-                                   deliverables=deliverables)
+                                   deliverables=explicit + external_rows)
+    contract_state = (
+        "provisional" if needs_root_recon(
+            raw, delivery=delivery, depth_tier=depth_tier,
+            explicit_deliverables=explicit,
+            success_metrics=success_metrics) else "committed")
     created = now or datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     return {
         "schema": BRIEF_SCHEMA,
@@ -650,6 +682,7 @@ def build_brief(goal: str, *, delivery=None, task_type: str = "",
         "objective": raw,
         "task_type": kind,
         "depth_tier": depth_tier,
+        "contract_state": contract_state,
         "deliverables": deliverables,
         "constraints": constraints,
         "non_goals": [
@@ -667,6 +700,105 @@ def build_brief(goal: str, *, delivery=None, task_type: str = "",
             isinstance(delivery, dict) and delivery) else "deterministic",
         "created_at": created,
     }
+
+
+def _recon_deliverable_rows(items) -> list[dict]:
+    """把勘探发现的交付细化项规范成带 id/name/acceptance 的交付物行。"""
+    out: list[dict] = []
+    for item in items or []:
+        if isinstance(item, dict):
+            text = (_clean(item.get("description")) or _clean(item.get("text"))
+                    or _clean(item.get("name")))
+            if not text:
+                continue
+            rid = _clean(item.get("id")) or f"r{len(out) + 1}"
+            name = _clean(item.get("name")) or _deliverable_name(
+                text, len(out) + 1)
+            acc = (_clean(item.get("acceptance")) or _clean(item.get("verify"))
+                   or "满足本项描述的全部明确要求，并提供可复核证据")
+        else:
+            text = _clean(item)
+            if not text:
+                continue
+            rid = f"r{len(out) + 1}"
+            name = _deliverable_name(text, len(out) + 1)
+            acc = "满足本项描述的全部明确要求，并提供可复核证据"
+        out.append({"id": rid, "name": name[:80], "required": True,
+                    "description": text[:_MAX_DELIVERABLE_TEXT],
+                    "acceptance": acc, "source": "recon"})
+    return out
+
+
+def _string_items(items) -> list[str]:
+    """把字符串或 dict 列表归一化成去重后的非空字符串列表。"""
+    out: list[str] = []
+    for item in items or []:
+        if isinstance(item, dict):
+            text = (_clean(item.get("text")) or _clean(item.get("metric"))
+                    or _clean(item.get("criterion"))
+                    or _clean(item.get("name")))
+        else:
+            text = _clean(item)
+        if text and text not in out:
+            out.append(text)
+    return out
+
+
+def commit_recon_brief(provisional_brief: dict, recon_findings: dict,
+                       *, now: str = "") -> dict:
+    """把根级勘探发现合并进临时任务书并固化为 committed 正式合同。"""
+    if not isinstance(provisional_brief, dict) or not provisional_brief:
+        raise ValueError("provisional_brief.invalid")
+    findings = recon_findings if isinstance(recon_findings, dict) else {}
+    out = dict(provisional_brief)
+    out["objective"] = str(provisional_brief.get("objective") or "")
+    out["contract_state"] = "committed"
+    base = [dict(d) for d in (out.get("deliverables") or [])
+            if isinstance(d, dict)]
+    kept = [d for d in base if d.get("source") == "user_goal"
+            or d.get("external")
+            or str(d.get("id") or "").startswith("ext:")]
+    raw_deliverables = (findings.get("deliverables")
+                        if findings.get("deliverables") is not None
+                        else findings.get("requirements"))
+    seen = {str(d.get("id") or "") for d in kept}
+    for row in _recon_deliverable_rows(raw_deliverables):
+        if str(row.get("id") or "") in seen:
+            row["id"] = f"recon-{len(kept) + 1}"
+        if row["id"] in seen:
+            continue
+        seen.add(row["id"])
+        kept.append(row)
+    out["deliverables"] = kept or base
+    constraints = [str(x) for x in (out.get("constraints") or [])
+                   if str(x).strip()]
+    extra_constraints = (findings.get("constraints")
+                         if findings.get("constraints") is not None
+                         else findings.get("additional_constraints"))
+    for text in _string_items(extra_constraints):
+        if text not in constraints:
+            constraints.append(text)
+    out["constraints"] = constraints
+    metrics = [str(x) for x in (out.get("success_metrics") or [])
+               if str(x).strip()]
+    raw_metrics = (findings.get("success_metrics")
+                   if findings.get("success_metrics") is not None
+                   else findings.get("acceptance_criteria")
+                   or findings.get("metrics"))
+    for text in _string_items(raw_metrics):
+        if text not in metrics:
+            metrics.append(text)
+    out["success_metrics"] = metrics
+    out["created_at"] = (now or _clean(out.get("created_at"))
+                         or datetime.now().strftime("%Y-%m-%d %H:%M:%S"))
+    if findings:
+        src = _clean(out.get("source")) or "deterministic"
+        if "recon" not in src:
+            out["source"] = f"{src}+recon"
+    problems = validate_brief(out)
+    if problems:
+        raise ValueError(f"committed brief invalid: {'; '.join(problems[:6])}")
+    return out
 
 
 def _deliverable_problems(deliverables) -> list[str]:
@@ -731,6 +863,9 @@ def validate_brief(brief) -> list[str]:
         bad.append("source_policy.invalid")
     if "depth_tier" in brief and brief.get("depth_tier") not in DEPTH_TIERS:
         bad.append("depth_tier.invalid")
+    if ("contract_state" in brief
+            and brief.get("contract_state") not in CONTRACT_STATES):
+        bad.append("contract_state.invalid")
     bad.extend(_deliverable_problems(brief.get("deliverables")))
     bad.extend(_rubric_problems(brief.get("quality_rubric")))
     dod = brief.get("definition_of_done")
@@ -755,6 +890,7 @@ def brief_summary(brief) -> dict:
         "title": _clean(brief.get("title"))[:120],
         "task_type": _clean(brief.get("task_type")),
         "depth_tier": _clean(brief.get("depth_tier") or "medium"),
+        "contract_state": _clean(brief.get("contract_state") or "committed"),
         "source_policy": _clean(brief.get("source_policy") or "internal_only"),
         "source": _clean(brief.get("source")),
         "deliverable_count": len(brief.get("deliverables") or []),
@@ -838,15 +974,23 @@ def _md_rubric(b: dict) -> list[str]:
 def brief_to_markdown(brief) -> str:
     """人读任务书（落盘 BRIEF.md / 交付包 BRIEF.md）。"""
     b = brief if isinstance(brief, dict) else {}
+    state = _clean(b.get("contract_state") or "committed")
+    if state not in CONTRACT_STATES:
+        state = "committed"
     lines = [
         f"# 任务书 · {_clean(b.get('title')) or '未命名目标'}",
         "",
-        f"> 类型：`{_clean(b.get('task_type')) or 'general'}` ｜ "
+        f"> 合同状态：`{state}` ｜ "
+        f"类型：`{_clean(b.get('task_type')) or 'general'}` ｜ "
         f"深度档：`{_clean(b.get('depth_tier') or 'medium')}` ｜ "
         f"来源策略：`{_clean(b.get('source_policy') or 'internal_only')}` ｜ "
         f"来源：{_clean(b.get('source')) or 'deterministic'} ｜ "
         f"生成：{_clean(b.get('created_at'))}",
         "",
+    ]
+    if state == "provisional":
+        lines += ["> 临时任务书：根级勘探后固化为正式合同，生成式判据暂缓承诺。", ""]
+    lines += [
         "## 目标",
         "",
         _clean(b.get("objective")) or "（空）",
@@ -1015,8 +1159,13 @@ def brief_prompt_text(brief, limit: int = 2200) -> str:
     clar_section = _prompt_clarifications_section(brief)
     if clar_section is not None:
         sections.append(clar_section)
+    state = _clean(brief.get("contract_state") or "committed")
+    if state not in CONTRACT_STATES:
+        state = "committed"
+    state_note = "（临时合同：待根级勘探后固化）" if state == "provisional" else ""
     header = (f"任务类型：{_clean(brief.get('task_type'))} ｜ "
-              f"深度档：{_clean(brief.get('depth_tier') or 'medium')}")
+              f"深度档：{_clean(brief.get('depth_tier') or 'medium')} ｜ "
+              f"合同状态：{state}{state_note}")
     # objective 最多占 30% 预算，长目标截断留标记，合同节不陪葬。
     obj_budget = max(160, limit * 3 // 10)
     if len(objective) > obj_budget:

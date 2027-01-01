@@ -53,7 +53,7 @@ _JSON_CONFIGS = ("limits.json", "agents.json", "frozen.json",
                  "runtime.json", "life.json", "models.json",
                  "providers.json", "scheduler.json", "selfheal.json",
                  "actions.json", "model-limits.json", "rateplan.json",
-                 "webhooks.json")
+                 "webhooks.json", "policy-knobs.json")
 
 
 def _config_dir(root: Path | None = None) -> Path:
@@ -635,6 +635,41 @@ def _validate_secret_permissions(root: Path | None,
         problems.append(f"secrets 权限体检不可用：{exc}")
 
 
+def _validate_policy_knobs(raw, problems: list[str]) -> None:
+    """Ring 1 纯数值策略旋钮：schema、合法域、归一化守恒逐条校验。"""
+    where = "config/policy-knobs.json"
+    if raw.get("schema") != "policy_knobs_v1":
+        problems.append(f"{where}: schema 必须是 policy_knobs_v1")
+    sections = ("plan_weights", "context_allocation", "delegation_thresholds")
+    plan_sum = 0.0
+    for section in sections:
+        table = raw.get(section)
+        if not isinstance(table, dict) or not table:
+            problems.append(f"{where}: {section} 必须是非空对象")
+            continue
+        for key, entry in table.items():
+            spot = f"{where}: {section}.{key}"
+            if not isinstance(entry, dict):
+                problems.append(f"{spot}: 必须是含 value/domain 的对象")
+                continue
+            value, domain = entry.get("value"), entry.get("domain")
+            if not _is_num(value):
+                problems.append(f"{spot}: value 必须是有限数值")
+                continue
+            if (not isinstance(domain, (list, tuple)) or len(domain) != 2
+                    or not _is_num(domain[0]) or not _is_num(domain[1])
+                    or domain[0] > domain[1]):
+                problems.append(f"{spot}: domain 必须是 [min, max] 且 min <= max")
+                continue
+            if not domain[0] <= value <= domain[1]:
+                problems.append(f"{spot}: value 越出合法域 {domain}")
+            if section == "plan_weights":
+                plan_sum += float(value)
+    if isinstance(raw.get("plan_weights"), dict) and raw["plan_weights"]:
+        if abs(plan_sum - 1.0) > 1e-9:
+            problems.append(f"{where}: plan_weights 归一化守恒被破坏（sum={plan_sum}）")
+
+
 def validate(root: Path | None = None) -> list[str]:
     """返回问题列表（空 = 通过）。每条点名文件与原因。
 
@@ -666,6 +701,8 @@ def validate(root: Path | None = None) -> list[str]:
             _validate_life(data, problems)
         elif canonical == "webhooks.json":
             _validate_webhooks(data, problems)
+        elif canonical == "policy-knobs.json":
+            _validate_policy_knobs(data, problems)
 
     manifest_exists = (cfg_dir / MP.MANIFEST_NAME).is_file()
     generated_exists = any((cfg_dir / name).is_file() for name in MP.FILES)

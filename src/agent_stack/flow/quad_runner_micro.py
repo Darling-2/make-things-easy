@@ -313,6 +313,25 @@ def _commit_and_emit_holdout(ctx: QuadContext, u: QuadUnit, kept: list,
     return committed
 
 
+def _defer_provisional_holdout(ctx: QuadContext, u: QuadUnit) -> bool:
+    """根级临时合同期间暂缓生成式 holdout，并留一次审计事件。"""
+    from agent_stack.flow import task_brief as TB
+    brief = TB.load_brief(ctx.topics, ctx.topic)
+    if str(brief.get("contract_state") or "committed") != "provisional":
+        return False
+    events = _node_dir(ctx, u.unit_id) / "events.jsonl"
+    seen = False
+    if events.is_file():
+        seen = any('"unit.holdout.deferred"' in line
+                   for line in events.read_text(
+                       encoding="utf-8", errors="replace").splitlines())
+    if not seen:
+        ctx.store.append_event(u.unit_id, {
+            "event": "unit.holdout.deferred",
+            "reason": "provisional_contract"})
+    return True
+
+
 def _maybe_generate_holdout(ctx: QuadContext, u: QuadUnit) -> dict:
     """C1 规划时生成 holdout：无用户判据 + build 类才生成，一次承诺。
 
@@ -328,6 +347,8 @@ def _maybe_generate_holdout(ctx: QuadContext, u: QuadUnit) -> dict:
     early, _brief = _holdout_precheck(ctx, u)
     if early is not None:
         return early
+    if u.unit_id == ctx.root_id and _defer_provisional_holdout(ctx, u):
+        return {}
     brief_text = _brief_text(ctx, limit=2600) or "（无）"
     prompt = _build_holdout_prompt(ctx, u, brief_text)
     excluded = _producer_families([ctx.planner_model])
@@ -708,6 +729,16 @@ def _micro_planning(ctx: QuadContext, u: QuadUnit) -> tuple[str, str]:
                 "event": "unit.mode.grounded_required",
                 "from": "direct", "to": "standard",
                 "note": "生产型领域分支不能跳过本地调研/设计走单会话快车道"})
+    if (u.unit_id == ctx.root_id
+            and str((_brief or {}).get("contract_state") or "committed")
+            == "provisional"
+            and execution_mode == "direct"
+            and not any(str(t.get("kind") or "") == "explorer"
+                        for t in tasks)):
+        execution_mode = "standard"
+        ctx.store.append_event(u.unit_id, {
+            "event": "unit.mode.provisional_recon_required",
+            "from": "direct", "to": "standard"})
     u = _micro_apply_mode(ctx, u, execution_mode)
     from agent_stack.flow.unit_tasks import plan_parallelism
     parallel_enabled, max_parallel = plan_parallelism(plan)

@@ -47,6 +47,7 @@ import re
 import time
 from pathlib import Path
 
+from agent_stack.flow import policy_ring as PR
 from agent_stack.flow.progress_ledger import novelty
 from agent_stack.ports import filelock as FILELOCK
 from agent_stack.ports.clock import now_ts as _now_ts
@@ -59,7 +60,7 @@ __all__ = [
     "select_next", "track_record", "summary", "reconcile",
     "research_memory", "record_verification", "verification_due",
     "verify_landed", "TRACK_DOM", "TRACK_INV", "leakage_critic",
-    "kernel_path_hits", "track_for",
+    "kernel_path_hits", "track_for", "RING1_GRADE",
 ]
 
 STATES = ("proposed", "selected", "landed", "failed",
@@ -75,6 +76,7 @@ REVISIT_COOLDOWN_S = 30 * 86400
 PENDING_TTL_S = 90 * 86400
 TRACK_DOM = "DOM"
 TRACK_INV = "INV"
+RING1_GRADE = "ring1_guarded"
 _EVAL_DIR_RE = re.compile(r"(?:^|[\s\"'`(\[=:,])\.?/?eval/")
 _KERNEL_PATH_RE = re.compile(r"src/agent_stack(?:/[A-Za-z0-9_./-]*)?")
 
@@ -88,10 +90,7 @@ def track_for(prop: dict) -> str:
 
 
 def _clean_path(raw) -> str:
-    text = str(raw or "").replace("\\", "/").strip()
-    while text.startswith("./"):
-        text = text[2:]
-    return text.strip(".,;:()[]{}'\"`")
+    return PR.clean_path(raw)
 
 
 def kernel_path_hits(text: str = "", touched_paths=None) -> list[str]:
@@ -178,6 +177,25 @@ def _proposal_text(prop: dict) -> str:
         elif val:
             parts.append(str(val))
     return "\n".join(parts)
+
+
+def _ring1_gate(prop: dict) -> tuple[bool, str, dict | None]:
+    """Ring 1 受控策略层闸门：旋钮域/稀疏槽位校验与历史 Unit 树 0-Token 重放。"""
+    if not PR.is_ring1_candidate(prop):
+        return True, "", None
+    if kernel_path_hits(_proposal_text(prop), prop.get("touched_paths")):
+        return True, "", None
+    ok, why, info = PR.validate_candidate_knobs(prop["candidate_knobs"])
+    if not ok:
+        return False, why, None
+    from agent_stack.flow import calibration
+    candidate_knobs = info["flat"]
+    replay = calibration.replay_world_pool(None, candidate_knobs)
+    if replay.get("ok") is False:
+        reasons = "；".join(str(x) for x in (replay.get("rejected") or [])[:3])
+        return False, (f"Dream-RSI 世界池重放拒止："
+                       f"{reasons or '反事实校验未通过'}"), replay
+    return True, "", replay
 
 
 def ledger_path() -> Path:
@@ -374,7 +392,7 @@ def risk_grade(prop: dict, frozen: list[str] | None = None) -> str:
     guarded 触及 src/scripts/config 或路径不明——可自动立项，
             但评分扣分且种子要求更强验证（改坏了要能自恢复）。
     """
-    if _frozen_touch(prop, frozen):
+    if _frozen_touch(prop, frozen) or _frozen_touch(prop, PR.ring0_patterns()):
         return "defer"
     text = " ".join(str(prop.get(k) or "") for k in
                     ("problem", "proposal", "diff_vs_self", "root_cause"))
@@ -499,6 +517,13 @@ def score_proposal(prop: dict, *, record: dict | None = None,
     战绩、弱主题加成、等待老化。reject 与冻结触碰直接不合格——
     前者是负知识，后者要人批，都不该被自动选走。
     """
+    hits = sorted(set(_frozen_touch(prop, frozen)
+                      + _frozen_touch(prop, PR.ring0_patterns())))
+    if hits:
+        return {"score": -999.0, "parts": {"frozen": -999.0},
+                "eligible": False, "needs_human": True,
+                "risk_grade": "defer",
+                "why": f"点名冻结区 {hits[:3]}：需人批，不自动选择"}
     ok_leak, leak_why = leakage_critic(_proposal_text(prop),
                                        prop.get("touched_paths"))
     if not ok_leak:
@@ -508,23 +533,25 @@ def score_proposal(prop: dict, *, record: dict | None = None,
                 "why": f"leakage_critic 拦截：{leak_why}"}
     if track_for(prop) == TRACK_DOM:
         hits = kernel_path_hits(_proposal_text(prop), prop.get("touched_paths"))
+        hits += PR.ring1_path_hits(_proposal_text(prop),
+                                   prop.get("touched_paths"))
         if hits:
             return {"score": -999.0, "parts": {"track_lock": -999.0},
                     "eligible": False, "needs_human": False,
                     "risk_grade": "defer",
-                    "why": f"DOM 轨禁止触碰内核路径：{hits[:3]}"}
+                    "why": f"DOM 轨禁止触碰内核与 Ring 1 策略旋钮：{hits[:3]}"}
     if prop.get("reuse_mode") == "reject":
         return {"score": -999.0, "parts": {"reject": -999.0},
                 "eligible": False, "needs_human": False,
                 "risk_grade": "defer",
                 "why": "reuse_mode=reject：负知识，不立项"}
-    hits = _frozen_touch(prop, frozen)
-    if hits:
-        return {"score": -999.0, "parts": {"frozen": -999.0},
-                "eligible": False, "needs_human": True,
-                "risk_grade": "defer",
-                "why": f"点名冻结区 {hits[:3]}：需人批，不自动选择"}
-    grade = risk_grade(prop, frozen=frozen)
+    ok_ring1, ring1_why, replay = _ring1_gate(prop)
+    if not ok_ring1:
+        return {"score": -999.0, "parts": {"ring1_gate": -999.0},
+                "eligible": False, "needs_human": False,
+                "risk_grade": "defer", "why": ring1_why}
+    grade = (RING1_GRADE if replay is not None
+             else risk_grade(prop, frozen=frozen))
     parts = _score_static_parts(prop, grade, weak_themes)
     _score_history_parts(prop, record or {}, parts, now)
     if parent_fitness is not None and prop.get("parent_id"):
@@ -532,9 +559,13 @@ def score_proposal(prop: dict, *, record: dict | None = None,
             0.15 if parent_fitness > 0.6 else
             0.05 if parent_fitness < 0 else 0.0, 3)
     score = round(sum(parts.values()), 3)
-    return {"score": score, "parts": parts, "eligible": True,
-            "needs_human": False, "risk_grade": grade,
-            "why": "；".join(f"{k}={v:+.2f}" for k, v in parts.items())}
+    result = {"score": score, "parts": parts, "eligible": True,
+              "needs_human": False, "risk_grade": grade,
+              "why": "；".join(f"{k}={v:+.2f}" for k, v in parts.items())}
+    if replay is not None:
+        result["ring1_replay"] = {"ok": replay.get("ok"),
+                                  "rejected": replay.get("rejected") or []}
+    return result
 
 def select_next(*, weak_themes: set | None = None,
                 frozen: list[str] | None = None,
@@ -669,10 +700,19 @@ def record_proposals(new: list[dict], *, now: float | None = None,
             if track_for(raw) == TRACK_DOM:
                 hits = kernel_path_hits(_proposal_text(raw),
                                         raw.get("touched_paths"))
+                hits += PR.ring1_path_hits(_proposal_text(raw),
+                                           raw.get("touched_paths"))
                 if hits:
                     suppressed.append({
                         "id": str(raw.get("id") or ""),
-                        "reason": f"DOM 轨物理禁止触碰内核路径：{hits[:3]}"})
+                        "reason": ("DOM 轨物理禁止触碰内核与 Ring 1 策略旋钮："
+                                   f"{hits[:3]}")})
+                    continue
+            if PR.is_ring1_candidate(raw):
+                ok_ring1, ring1_why, _ = _ring1_gate(raw)
+                if not ok_ring1:
+                    suppressed.append({"id": str(raw.get("id") or ""),
+                                       "reason": ring1_why})
                     continue
         action, payload = _evaluate_new_proposal(
             raw, existing, history_problems, ts)
@@ -686,6 +726,8 @@ def record_proposals(new: list[dict], *, now: float | None = None,
         prop = {k: raw.get(k) for k in PROPOSAL_FIELDS
                 if raw.get(k) not in (None, "")}
         prop["track"] = track_for(prop)
+        if isinstance(raw.get("candidate_knobs"), dict):
+            prop["candidate_knobs"] = dict(raw["candidate_knobs"])
         events.append({"event": "proposed", "id": pid, "ts": ts,
                        "at": _fmt(ts), "proposal": prop})
         added.append({**prop, "state": ("rejected_knowledge"

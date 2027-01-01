@@ -1,0 +1,32 @@
+{
+  "schema": "policy_knobs_v1",
+  "plan_weights": {
+    "economics": {"value": 0.30, "domain": [0.0, 1.0]},
+    "coverage": {"value": 0.20, "domain": [0.0, 1.0]},
+    "write_disjoint": {"value": 0.15, "domain": [0.0, 1.0]},
+    "critical_path": {"value": 0.10, "domain": [0.0, 1.0]},
+    "estimate_fit": {"value": 0.10, "domain": [0.0, 1.0]},
+    "contract_completeness": {"value": 0.05, "domain": [0.0, 1.0]},
+    "evidence_coverage": {"value": 0.10, "domain": [0.0, 1.0]}
+  },
+  "context_allocation": {
+    "floor_failed": {"value": 240, "domain": [0, 1000]},
+    "floor_critical": {"value": 200, "domain": [0, 1000]},
+    "floor_normal": {"value": 80, "domain": [0, 1000]},
+    "floor_leaf": {"value": 40, "domain": [0, 1000]},
+    "base_weight": {"value": 1.0, "domain": [0.1, 2.0]},
+    "failed_bonus": {"value": 3.0, "domain": [0.0, 6.0]},
+    "dependents_factor": {"value": 0.5, "domain": [0.0, 1.0]},
+    "dependents_cap": {"value": 2.0, "domain": [0.0, 4.0]},
+    "critical_cap": {"value": 2.0, "domain": [0.0, 4.0]},
+    "evidence_factor": {"value": 0.5, "domain": [0.0, 1.0]},
+    "budget_share_cap": {"value": 1.0, "domain": [0.0, 2.0]},
+    "critical_dependents_threshold": {"value": 2, "domain": [1, 10]},
+    "critical_weight_threshold": {"value": 1.0, "domain": [0.0, 4.0]}
+  },
+  "delegation_thresholds": {
+    "delegation_net_threshold": {"value": 0.02, "domain": [0.0, 0.10]},
+    "fanout_min_slices": {"value": 0.65, "domain": [0.50, 0.85]},
+    "scheduling_downstream_weight": {"value": 10.0, "domain": [5.0, 20.0]}
+  }
+}

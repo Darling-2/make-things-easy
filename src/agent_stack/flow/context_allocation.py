@@ -9,10 +9,33 @@ critical_weight）/ 证据覆盖 / 预算份额定权重，失败与关键路径
 """
 from __future__ import annotations
 
+from agent_stack.flow.policy_ring import section_values
+
 FLOOR_FAILED = 240
 FLOOR_CRITICAL = 200
 FLOOR_NORMAL = 80
 FLOOR_LEAF = 40
+
+CONTEXT_DEFAULTS = {
+    "floor_failed": FLOOR_FAILED,
+    "floor_critical": FLOOR_CRITICAL,
+    "floor_normal": FLOOR_NORMAL,
+    "floor_leaf": FLOOR_LEAF,
+    "base_weight": 1.0,
+    "failed_bonus": 3.0,
+    "dependents_factor": 0.5,
+    "dependents_cap": 2.0,
+    "critical_cap": 2.0,
+    "evidence_factor": 0.5,
+    "budget_share_cap": 1.0,
+    "critical_dependents_threshold": 2,
+    "critical_weight_threshold": 1.0,
+}
+
+
+def effective_context_weights() -> dict:
+    """安全读取 Ring 1 生效的父级上下文分配权重，缺省逐位一致回落常量。"""
+    return section_values("context_allocation", CONTEXT_DEFAULTS)
 
 
 def _num(value, default=0.0):
@@ -42,22 +65,23 @@ def _evidence_coverage(row: dict, spec: dict):
 def _accumulate_weight(*, failed: bool, dependents: float, critical: float,
                        coverage, share: float) -> tuple[float, list[str]]:
     """按失败/依赖/关键路径/证据/份额逐项加分并记录命中信号。"""
-    weight = 1.0
+    w = effective_context_weights()
+    weight = w["base_weight"]
     signals: list[str] = []
     if failed:
-        weight += 3.0
+        weight += w["failed_bonus"]
         signals.append("failed")
     if dependents:
-        weight += min(2.0, dependents * 0.5)
+        weight += min(w["dependents_cap"], dependents * w["dependents_factor"])
         signals.append(f"dependents={int(dependents)}")
     if critical:
-        weight += min(2.0, critical)
+        weight += min(w["critical_cap"], critical)
         signals.append("critical_path")
     if coverage is not None:
-        weight += max(0.0, min(1.0, _num(coverage))) * 0.5
+        weight += max(0.0, min(1.0, _num(coverage))) * w["evidence_factor"]
         signals.append("evidence")
     if share:
-        weight += min(1.0, share)
+        weight += min(w["budget_share_cap"], share)
         signals.append("budget_share")
     return weight, signals
 
@@ -65,13 +89,15 @@ def _accumulate_weight(*, failed: bool, dependents: float, critical: float,
 def _tier_floor(*, failed: bool, dependents: float, critical: float,
                 signals: list[str]) -> tuple[str, int]:
     """失败 > 关键路径 > 有信号普通 > 无信号叶子，返回分级与保底字符。"""
+    w = effective_context_weights()
     if failed:
-        return "failed", FLOOR_FAILED
-    if dependents >= 2 or critical >= 1.0:
-        return "critical", FLOOR_CRITICAL
+        return "failed", w["floor_failed"]
+    if (dependents >= w["critical_dependents_threshold"]
+            or critical >= w["critical_weight_threshold"]):
+        return "critical", w["floor_critical"]
     if signals:
-        return "normal", FLOOR_NORMAL
-    return "leaf", FLOOR_LEAF
+        return "normal", w["floor_normal"]
+    return "leaf", w["floor_leaf"]
 
 
 def row_weight(row: dict) -> dict:
@@ -153,4 +179,5 @@ def allocate(rows: list[dict], total_chars: int, *,
 
 
 __all__ = ["allocate", "row_weight", "FLOOR_FAILED", "FLOOR_CRITICAL",
-           "FLOOR_NORMAL", "FLOOR_LEAF"]
+           "FLOOR_NORMAL", "FLOOR_LEAF", "CONTEXT_DEFAULTS",
+           "effective_context_weights"]

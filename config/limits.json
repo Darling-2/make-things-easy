@@ -3,16 +3,6 @@
   "flow": {
     "wave_concurrency": 64
   },
-  "attempt_budget": {
-    "per_day": 0,
-    "pacing": false,
-    "min_burst": 0
-  },
-  "integrations_per_day": 0,
-  "explorer_backlog_per_day": 0,
-  "defer_when_user_busy": true,
-  "user_busy_grace_s": 120,
-  "self_review_every": 0,
   "due": {
     "scale": 0.75
   },
@@ -21,10 +11,8 @@
   },
   "timeout_budget": {
     "implement_s": 7200,
-    "propose_s": 1800,
     "audit_s": 1800,
-    "explore_note_s": 1800,
-    "explore_note_min_interval_s": 300
+    "explore_note_s": 1800
   },
   "models": {
     "respect_provider_quota": true,
@@ -71,16 +59,6 @@
   },
   "bridge": {
     "max_runs_per_hour": 0
-  },
-  "explorer": {
-    "promote_per_round": 4,
-    "collect_per_round": 24
-  },
-  "gating": {
-    "mute_after_manual": 4,
-    "muted_ttl_hours": 1,
-    "starvation_after_rounds": 4,
-    "starvation_after_hours": 3
   },
   "pipeline": {
     "max_rework": 8,

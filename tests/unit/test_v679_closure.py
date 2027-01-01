@@ -296,9 +296,9 @@ class ProductSurfaceTests(unittest.TestCase):
         self.assertTrue(any("endpoint" in p for p in probs), probs)
         self.assertTrue(any("headers" in p for p in probs), probs)
         self.assertTrue(any("mcp_servers.fs.env" in p for p in probs), probs)
-        # life 开关类型错误拒绝
-        probs = problems_for({"life.json": {"auto_integrate": "yes"}})
-        self.assertTrue(any("auto_integrate" in p for p in probs), probs)
+        # life gateway_url 非法 scheme 拒绝
+        probs = problems_for({"life.json": {"gateway_url": "file:///etc/passwd"}})
+        self.assertTrue(any("gateway_url" in p for p in probs), probs)
         # 合法最小配置通过
         probs = problems_for({
             "frozen.json": {"frozen": ["config/frozen.json"]},

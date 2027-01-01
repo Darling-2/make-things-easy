@@ -27,6 +27,12 @@
 - 事件文案：`dom.js` 补 `intervention.*` 中文映射；`eventRail` 对未登记事件名做通用词素降级翻译。
 
 
+## [Unreleased] — v7 收尾清理（2027-01-01）
+
+- **旧 life 环限额退役**：删除 22 个无运行时消费者的面板旋钮（`integrations_per_day`、`attempt_budget.*`、`explorer_backlog_per_day`、`self_review_every`、`cooldowns.*`、`gating.*`、`explorer.promote_per_round`/`collect_per_round`、`timeout_budget.propose_s`/`explore_note_min_interval_s`、`defer_when_user_busy`、`user_busy_grace_s`）及 `overlay_life`/`overlay_idle`/`overlay_explorer`/`apply_life` 影子同步链；`config/life.example.json` 收敛为 `gateway_url` 覆盖示例，doctor 删除旧 life 配置检查；`config/limits.json` 面板 7 组 64 键。
+- **旧 life 残留清扫**：清理源码注释/docstring、测试夹具与现役文档中已删除的 `scripts/life.py`、`life_archive` 等入口；保留合法的 `life` 角色/profile/数据根与带日期历史快照。
+- **测试与文档**：`tests/unit/test_demo.py` 的验收摘录改为首尾保留，避免超长沙箱解释器路径把末尾 `OK` 截掉；README/STATUS/PROJECT-MAP/TESTING-INVENTORY/运行手册计数与 2027-01-01 全量实跑（390 通过 / 0 失败 / 0 跳过）对齐；`.gitignore` 补 `.dev_handoff/`。
+
 ## [6.88.0] — 2026-12-31（整合发布：多智能体研究落地 / 真实试跑修复 / 交付与平台收口）
 
 自 6.87.0 起的累积改动；原 26 个 `[Unreleased]` 分批次条目合并为本条目。完整过程与证据见 `docs/STATUS_ZH.md`、`docs/REAL_RUN_INTRO_VIDEO_2026-12-31.md` 与 `docs/research/multi-agent-practices-20261231/`。

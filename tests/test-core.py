@@ -31,7 +31,7 @@ sys.path.insert(0, str(STACK / "src"))
 #
 # 只重定向**写**的根，不动 HOME：agent-bridge 等模块要从 ~/.hermes 读东西，
 # HOME 一改它们直接起不来（实测 sys.exit(1)）。
-# 读 scripts/life.py 的 AGENT_STACK_LIFE_DIR。
+# 状态根解析认 AGENT_STACK_LIFE_DIR（runtime.paths）。
 os.environ.setdefault("AGENT_STACK_LIFE_DIR", tempfile.mkdtemp(prefix="test-life-"))
 
 PASS, FAIL = [], []
@@ -212,7 +212,7 @@ def test_frozen() -> None:
     check("actions.json 被拦（白名单=扩权面）", hit("config/actions.json"))
     check("frozen.json 被拦（清单自身）", hit("config/frozen.json"))
     check("test-core.py 被拦（回归基线本体）", hit("tests/test-core.py"))
-    check("tests/invariants-*.py 通配生效", hit("tests/invariants-life.py"))
+    check("tests/invariants-*.py 通配生效", hit("tests/invariants-multiagent.py"))
     check("带 ./ 前缀也拦得住", hit("./scripts/recover.py"))
     check(".git/hooks/* 被拦（点开头不能丢）", hit(".git/hooks/pre-commit"))
     check("./.git/hooks/* 也被拦", hit("./.git/hooks/pre-commit"))

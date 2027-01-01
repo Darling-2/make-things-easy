@@ -16,7 +16,7 @@
 
 全程临时目录：面板写到临时 limits.json（要测的就是"面板改一下闸门跟着变"），
 topic 落到临时根，服务查询走 `agent_stack.ops.services` 的桩——不碰生产配置、不真查服务。
-`set_value` 的下游（life.json 兜底副本、Hermes 四份 config.yaml）也一起指走：
+`set_value` 的下游（Hermes 四份 config.yaml）也一起指走：
 少拦一个就是在生产系统里做了一次真调参。
 """
 
@@ -650,7 +650,7 @@ try:
           EXT.submit(GOAL_B, store=st).ok is False, "")
     check("set_value 的返回值里看得见下游同步（external 不牵连别的文件也要有反馈）",
           set(LIM.set_value("external.submit_per_day", 4, who="test")) >=
-          {"ok", "path", "value", "hermes", "life"}, "")
+          {"ok", "path", "value", "hermes"}, "")
 
     # ── [G] 与 flow 入口同锁/journal/磁盘闸（可靠性收编）────────────
     print("\n[G] 外部受理收编：候选锁、journal、磁盘水位闸")

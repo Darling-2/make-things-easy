@@ -65,8 +65,6 @@ run "refresh-models 只读" python3 scripts/refresh-models.py --show
 # 多智能体不变量（隔离/无环/空验证/事件重建）。文件在冻结区，自主循环改不动。
 run "invariants-multiagent" python3 tests/invariants-multiagent.py
 run "invariants-privilege" python3 tests/invariants-privilege.py
-run "test-idle" python3 tests/test-idle.py
-run "test-curiosity" python3 tests/test-curiosity.py
 run "test-architecture" python3 tests/test-architecture.py
 run "test-providers" python3 tests/test-providers.py
 run "test-policy" python3 tests/test-policy.py

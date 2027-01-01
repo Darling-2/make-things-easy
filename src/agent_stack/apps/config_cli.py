@@ -357,51 +357,6 @@ def _validate_providers(providers, problems: list[str]) -> None:
         _validate_provider_spec(name, spec, problems)
 
 
-def _validate_life_bool_fields(life: dict, problems: list[str]) -> None:
-    for key in ("auto_integrate", "sandbox", "smoke_hermes"):
-        if key in life and not isinstance(life[key], bool):
-            problems.append(f"config/life.json: {key} 必须是布尔")
-
-
-def _validate_life_string_list_fields(life: dict,
-                                      problems: list[str]) -> None:
-    for key in ("allowed_paths", "allowed_absolute", "implement_toolsets",
-                "muted_findings"):
-        if key in life and not (
-                isinstance(life[key], list)
-                and all(isinstance(x, str) for x in life[key])):
-            problems.append(f"config/life.json: {key} 必须是字符串数组")
-
-
-def _validate_life_nonneg_fields(life: dict, problems: list[str]) -> None:
-    for key in ("max_integrations_per_day", "implement_timeout",
-                "implement_operator_timeout", "audit_timeout",
-                "max_attempts_per_day", "retry_after_hours",
-                "muted_ttl_hours"):
-        if key in life and (not _is_num(life[key]) or life[key] < 0):
-            problems.append(f"config/life.json: {key} 必须是非负数")
-
-
-def _validate_life_risk_policy(life: dict, problems: list[str]) -> None:
-    risk = life.get("risk_policy")
-    if risk is None:
-        return
-    if not isinstance(risk, dict):
-        problems.append("config/life.json: risk_policy 必须是对象")
-        return
-    for key, value in risk.items():
-        if key == "checkpoint_keep":
-            if not _is_num(value) or value < 0:
-                problems.append(
-                    "config/life.json: risk_policy.checkpoint_keep "
-                    "必须是非负数")
-        elif not (isinstance(value, list)
-                  and all(isinstance(x, str) for x in value)):
-            problems.append(
-                f"config/life.json: risk_policy.{key} "
-                "必须是字符串数组")
-
-
 def _validate_life(life, problems: list[str]) -> None:
     if not isinstance(life, dict):
         problems.append("config/life.json: 顶层必须是对象")
@@ -410,10 +365,6 @@ def _validate_life(life, problems: list[str]) -> None:
         why = _url_problem(life["gateway_url"])
         if why:
             problems.append(f"config/life.json: gateway_url {why}")
-    _validate_life_bool_fields(life, problems)
-    _validate_life_string_list_fields(life, problems)
-    _validate_life_nonneg_fields(life, problems)
-    _validate_life_risk_policy(life, problems)
 
 
 def _validate_webhooks(raw, problems: list[str]) -> None:
@@ -1031,10 +982,6 @@ _KNOBS: dict[str, tuple[str, str, str, dict[str, object]]] = {
                          "只选免费模型；复杂任务要更强模型时关掉并配好密钥",
                          {"starter": True, "balanced": False,
                           "research": False}),
-    "attempt_budget.pacing": ("预算节奏", "attempt 账本调度",
-                              "按预算余量调节尝试节奏，防前期烧光额度",
-                              {"starter": False, "balanced": True,
-                               "research": True}),
     "unit.dynamic_budget": ("动态预算", "Unit 树规划",
                             "由真实 calls/tokens/时长推导上限，0=不设固定树深",
                             {"starter": True, "balanced": True,
@@ -1059,10 +1006,6 @@ _KNOBS: dict[str, tuple[str, str, str, dict[str, object]]] = {
                          "开关为 True ≠ 服务已启动；服务启停另看 systemd",
                          {"starter": False, "balanced": False,
                           "research": True}),
-    "defer_when_user_busy": ("用户活跃时推迟", "调度优先级",
-                             "检测到用户活动时把重活让位",
-                             {"starter": True, "balanced": True,
-                              "research": True}),
 }
 PROFILES: dict[str, str] = {
     "starter": "零成本上手：免费模型、保守预算、不启自主提案",

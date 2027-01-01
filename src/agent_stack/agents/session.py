@@ -12,14 +12,14 @@ v6.55 起，会话后端是可插拔的（`agents/drivers/`）：
 来历
 ----
 v2 里这段逻辑在 `scripts/pipeline.py::run_role`（约 140 行），
-`life.py` 与 `agent-bridge.py` 各自又写了一份近似的启动代码。
+旧自主循环与 `agent-bridge.py` 各自又写了一份近似的启动代码。
 三份的差别不是有意的：
   · `pipeline` 带 `--provider`，`bridge` 早期不带（模型名发错供应商，先失败再回退）；
   · `life` 不记会话 id，于是每轮都开新会话，"接着上次干"从未生效；
   · `bridge` 不注入 `AGENT_STACK_DEPTH`，深度闸门在它这条路上失效。
 一份逻辑写三遍，三份就会分叉，而分叉只在故障时才暴露。
 
-这里收成一份，`pipeline.run_role` / `life` / `bridge` 后续都改为调用它。
+这里收成一份，`pipeline.run_role` / 旧自主循环 / `bridge` 后续都改为调用它。
 
 设计要点
 --------

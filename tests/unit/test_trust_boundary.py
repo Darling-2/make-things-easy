@@ -246,8 +246,6 @@ with tempfile.TemporaryDirectory() as _td:
           _cfg["autonomy"]["enabled"] is False)
     check("corrupt limits external off",
           _cfg["external"]["submit_enabled"] is False)
-    check("corrupt limits budget finite",
-          0 < _cfg["attempt_budget"]["per_day"] < 1000)
     check("corrupt limits marked", _cfg.get("_fallback_restrictive") is True)
 
 # ── G verify 硬黑名单 + env ───────────────────────────────────

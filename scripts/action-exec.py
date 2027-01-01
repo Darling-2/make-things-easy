@@ -9,7 +9,7 @@
 四件套 + 断言
 --------------
 1. **命令白名单**（config/actions.json）：token 级匹配，`{slot}` 的值必须在枚举里
-2. **检查点**：执行前由调用方（life.py）建好，失败可整体回滚
+2. **检查点**：执行前由调用方预先建好，失败可整体回滚
 3. **验证命令**：执行后必须跑，全过才算成功
 4. **回滚命令**：验证失败时执行
 5. **数值断言**（`asserts`，2026-11-01 新增）：读一条白名单命令的 JSON 输出，
@@ -250,7 +250,7 @@ def _run_rollback(rollbacks: list[str], rules: dict) -> list[dict]:
 def _rollback_ok(rb: list[dict]) -> bool:
     # rolled_back 必须反映**回滚是否成功**，不是"有没有回滚命令"。
     # 原来写 bool(rb)：回滚命令 rc=1/超时也返回 true，调用方
-    # （life.py）就以为系统已回到安全状态，实际停在改了一半的配置上。
+    # 就以为系统已回到安全状态，实际停在改了一半的配置上。
     # 这是自主执行路径，没有人会去复核，所以这里必须说真话。
     return bool(rb) and all(x.get("rc") == 0 for x in rb)
 

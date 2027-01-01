@@ -504,7 +504,7 @@ def report_failure(model: str, provider: str = "", reason: str = "") -> int:
     llm 这一层看不到它失败，必须由调用方回报。返回冷却秒数。
 
     **收工期间一个字都不写。** 这条链上有多处 `if rc != 0: report_failure(...)`
-    （`scripts/pipeline.py:1005`、`scripts/life.py:2021`、
+    （`scripts/pipeline.py:1005` 等旧入口、
     `ops/checker.py:638`），而"收工时被我们叫停的会话"同样是 `rc != 0`
     （实测 `rc=-15`）。v3 的 `agents/session.py:run` 用 `killed_by_us` 自己挡了
     这一层，v2 没有等价守卫；装在写状态的地方，四处调用点一起生效。

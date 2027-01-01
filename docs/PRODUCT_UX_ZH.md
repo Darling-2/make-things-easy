@@ -97,7 +97,7 @@ docs/README.md §5。
 - 系统写者已迁移（2026-12-30 批3）：discovery 个人提案
   （approve/reject）、quad_governance 治理停机、decision_gate
   镜像（含 Orca gate，options/deadline/timeout 策略派生）、
-  security-audit、patch-selfheal、life_archive。outbox 写者在
+  security-audit、patch-selfheal。outbox 写者在
   store 冻结区，未迁移。
 - 人点选业务选项落 `resolved.choice`，消费端优先读 choice
   （个人提案 approve→立项/reject→归档），note 关键词仅作

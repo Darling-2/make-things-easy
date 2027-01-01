@@ -452,7 +452,7 @@ SWALLOW_BASELINE: dict[str, dict[str, int]] = {
     'src/agent_stack/gateways/model/resilience.py': {'TypeError,ValueError|wait = None': 1},
     'src/agent_stack/gateways/model/supply.py': {'OSError,ValueError|return {}': 1, 'OSError|return {}': 1},
     'src/agent_stack/gateways/model/usage.py': {'KeyError,TypeError,ValueError,OverflowError|return False': 1, 'OSError|return []': 1, "ValueError|return {'calls': None, 'ok': None, 'fail': None, 'tokens': None}": 1},
-    'src/agent_stack/limits.py': {"OSError,ValueError|return {'ok': False, 'changed': {}, 'error': 'life.json 读不到，跳过兜底同步'}": 1, 'TypeError,ValueError|md = 0': 1, 'TypeError,ValueError|return None': 1},
+    'src/agent_stack/limits.py': {'TypeError,ValueError|md = 0': 1, 'TypeError,ValueError|return None': 1},
     'src/agent_stack/ops/checker.py': {'TypeError,ValueError|value = None': 1},
     'src/agent_stack/ops/engine.py': {'OSError,SyntaxError,ValueError|return None': 1, 'OSError,ValueError|return False': 1},
     'src/agent_stack/ops/manager.py': {"OSError|return ''": 1},

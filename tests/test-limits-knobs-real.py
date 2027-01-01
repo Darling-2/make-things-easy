@@ -60,8 +60,7 @@ def main() -> int:
     # 预设必须覆盖面板**每一行**：「一键不限量」是个全称承诺，漏一行就是假承诺。
     #
     # 2026-11-02 实测：三档都只写了 35/61 行，剩下的 26 行——包括
-    # bridge.max_runs_per_hour（每小时起几个会话）、gating.mute_after_manual
-    # （连判几次交人工就静音）、explorer.promote_per_round（每轮只转正 1 条）——
+    # bridge.max_runs_per_hour（每小时起几个会话）这类键——
     # 在按下按钮后纹丝不动。当时唯一的检查是这里手点了 5 个键，所以没人发现。
     exempt = set(L.PRESET_EXEMPT)
     check("预设例外清单很小（≤3 行）", len(exempt) <= 3, ",".join(sorted(exempt)))
@@ -107,9 +106,6 @@ def main() -> int:
         fake.write_text(json.dumps(node, ensure_ascii=False), encoding="utf-8")
         L.__dict__.pop("_memo", None)
 
-    def life_cfg() -> dict:
-        return L.overlay_life()
-
     import handoff as HD
     import due as DUE
     import supervisor as SUP
@@ -151,14 +147,12 @@ def main() -> int:
     probed.add("restarts.per_hour")
     check("自愈限速跟着面板走", SUP._panel_per_hour(3) == 42, str(SUP._panel_per_hour(3)))
 
-    # ── 2b. 「每日额度」整组：面板 → 消费者读到的那条路 ──
+    # ── 2b. 额度/限速类：面板 → 消费者读到的那条路 ──
     #
-    # 上面那份清单是**手挑的**，而手挑正是漏网的原因：2026-11-02 发现
-    # `bridge.max_runs_per_hour` 与 `models.hot_calls_per_window` 都不在其中，
-    # 而这两个恰好都是坏的——一个把「0=不限量」实现成「一条都不跑」，
-    # 一个写着「0=不判过热」却永远读回 models.json 的 30。
-    # 所以这一组改成**由面板分组驱动**：group=每日额度 的每条都必须被探针摸到，
-    # 漏一条就红，不靠人记得。
+    # 手挑清单会漏旋钮：2026-11-02 发现 bridge.max_runs_per_hour 与
+    # models.hot_calls_per_window 都没被探到，而它们恰好都是坏的——一个把
+    # 「0=不限量」实现成「一条都不跑」，一个写着「0=不判过热」却读回 30。
+    # 这里直接调真实消费者入口；全量覆盖由结尾按 LABELS 清点兜底。
     # 文件名带连字符，不能 import，只能按路径加载（和 test-delivery-wiring 一样）
     import importlib.util
     _spec = importlib.util.spec_from_file_location("agent_bridge", ROOT / "scripts" / "agent-bridge.py")
@@ -169,19 +163,6 @@ def main() -> int:
 
     # (面板路径, 消费者里的读法, 写进去的值, 期望读到的值)
     quota = [
-        ("attempt_budget.per_day", lambda: life_cfg()["max_attempts_per_day"], 33, 33),
-        ("attempt_budget.pacing", lambda: life_cfg()["budget_pacing"], True, True),
-        ("attempt_budget.min_burst", lambda: life_cfg()["budget_min_burst"], 5, 5),
-        ("integrations_per_day", lambda: life_cfg()["max_integrations_per_day"], 7, 7),
-        ("self_review_every", lambda: life_cfg()["self_review_every"], 9, 9),
-        ("defer_when_user_busy", lambda: life_cfg()["defer_when_user_busy"], True, True),
-        ("user_busy_grace_s", lambda: life_cfg()["user_busy_grace_s"], 300, 300),
-        ("explorer_backlog_per_day",
-         lambda: L.overlay_idle()["explorer_backlog_per_day"], 21, 21),
-        ("explorer.promote_per_round",
-         lambda: L.overlay_explorer()["promote_per_round"], 6, 6),
-        ("explorer.collect_per_round",
-         lambda: L.overlay_explorer()["collect_per_round"], 12, 12),
         ("bridge.max_runs_per_hour", lambda: BR._bridge_max_runs(), 19, 19),
         ("models.hot_calls_per_window", lambda: US.hot_cap(), 5, 5),
         # 限速计划闸的两个旋钮：总开关必须真能关掉闸（SAFE_FALLBACK 默认
@@ -202,13 +183,6 @@ def main() -> int:
     put("models.hot_calls_per_window", 0)
     check("models.hot_calls_per_window=0 传到消费者（不判过热，不是读回 30）",
           US.hot_cap() == 0, str(US.hot_cap()))
-
-    quota_keys = {k for k, m in L.LABELS.items() if m.get("group") == "每日额度"}
-    # self_review_every 等键在 overlay 里换了名字，按"根名"对齐即可
-    roots = {p.split(".")[0] for p in probed} | {p for p in probed}
-    missed = sorted(k for k in quota_keys
-                    if k not in probed and k.split(".")[0] not in roots)
-    check("「每日额度」组没有没被探针摸过的旋钮", not missed, ",".join(missed))
 
     # ── 2c. 并发组：面板 → scheduler.cfg() ──
     #
@@ -439,52 +413,6 @@ def main() -> int:
     missed2 = sorted(k for k in conc_depth_keys if k not in probed)
     check("「并发与深度」组没有没被探针摸过的旋钮", not missed2, ",".join(missed2))
 
-    # ── 2d2. 面板 → config/life.json 兜底副本 ──
-    #
-    # apply_life() 治的是另一种谎：面板说 0（不封顶），life.json 里还写着 12。
-    # 面板可读时以面板为准，所以线上行为一直是对的——但自主循环自己读写的正是
-    # 这个文件，它看见 12 就以为是自己设的 12，还在文件里写下「已恢复 12 次/天」。
-    # 而一旦哪天面板读不到，那条被关掉的老限制会自己回来。
-    # 只测"overlay 读得到"证明不了副本也跟着变，所以这里真的调一次写路径。
-    _snap = fake.read_text(encoding="utf-8")
-    life_copy = tmp / "life.json"
-    _life_src = ROOT / "config" / "life.json"
-    if not _life_src.is_file():
-        _life_src = ROOT / "config" / "life.example.json"
-    if _life_src.is_file():
-        life_copy.write_text(_life_src.read_text(encoding="utf-8"), encoding="utf-8")
-    else:
-        life_copy.write_text("{}", encoding="utf-8")
-    _real_life = L.LIFE_CFG
-    L.LIFE_CFG = life_copy
-    try:
-        put("attempt_budget.per_day", 7)          # 先给副本一个"旧限制"当靶子
-        lf = json.loads(life_copy.read_text(encoding="utf-8"))
-        lf["max_attempts_per_day"] = 12
-        lf.setdefault("idle", {})["project_cooldown_hours"] = 99
-        life_copy.write_text(json.dumps(lf, ensure_ascii=False), encoding="utf-8")
-
-        res = L.set_value("attempt_budget.per_day", 7, who="test")
-        synced = json.loads(life_copy.read_text(encoding="utf-8"))
-        check("写面板会连带下发兜底副本（结果里看得见改了几个键）",
-              res.get("life", {}).get("ok") and res["life"]["keys"] >= 1, str(res.get("life")))
-        check("life.json 的 max_attempts_per_day 真的变成面板那个数",
-              synced.get("max_attempts_per_day") == 7, str(synced.get("max_attempts_per_day")))
-        check("idle 段里的冷却键也跟着刷",
-              abs(float(synced["idle"]["project_cooldown_hours"])
-                  - float(L.get("cooldowns.project_h"))) < 1e-6,
-              str(synced["idle"]["project_cooldown_hours"]))
-        check("副本里留了一句说明，防止下一个读到它的人再信一遍",
-              "_shadow_note" in synced, sorted(k for k in synced if k.startswith("_shadow"))[:1])
-        check("改前留了备份（这是自主循环自己的配置，坏了停摆）",
-              (tmp / "life.json.bak.limits").exists(), "")
-        again = L.apply_life()
-        check("同步是幂等的（没有漂移就不重写）", again.get("keys") == 0, str(again))
-    finally:
-        L.LIFE_CFG = _real_life
-        fake.write_text(_snap, encoding="utf-8")
-        L.__dict__.pop("_memo", None)
-
     # v3 常驻循环的空转间隔：**另一个引擎**也得被同一个面板管着。
     # 这个数原先写死在单元文件的 `--interval 60` 里，切到 v3 之后面板上那一格
     # 就成了装饰品——切档不动、改值不动。而"面板上有但拨了没反应"是这个文件
@@ -509,25 +437,15 @@ def main() -> int:
     os.environ.pop("FLOW_TICK_S", None)
 
     # (面板路径, 读它的地方, 写入值, 期望读到)
-    # 冷却在面板上按"小时"给，life.json idle 段的键却按天/小时各自不同——
-    # 换算只发生在 overlay_idle 一处，所以这里必须按换算后的值断言。
+    # 超时预算由真实消费者入口读取，不用 overlay 影子键自读充当探针。
+    from agent_stack.flow import budget_envelope as BE
+    from agent_stack.agents import manager as MGR
+    from agent_stack.agents.explorer import Explorer
     rest = [
-        ("cooldowns.project_h", lambda: L.overlay_idle()["project_cooldown_hours"], 5.0, 5.0),
-        ("cooldowns.capability_h", lambda: L.overlay_idle()["capability_cooldown_hours"], 4.0, 4.0),
-        ("cooldowns.curiosity_h", lambda: L.overlay_idle()["curiosity_cooldown_hours"], 3.0, 3.0),
-        ("cooldowns.meta_h", lambda: L.overlay_idle()["meta_cooldown_days"], 12.0, 0.5),
-        ("cooldowns.curiosity_revisit_h", lambda: L.overlay_idle()["curiosity_revisit_days"], 48.0, 2.0),
-        ("cooldowns.retry_after_h", lambda: life_cfg()["retry_after_hours"], 2.0, 2.0),
-        ("gating.mute_after_manual", lambda: life_cfg()["mute_after_manual"], 4, 4),
-        ("gating.muted_ttl_hours", lambda: life_cfg()["muted_ttl_hours"], 30, 30),
-        ("gating.starvation_after_rounds", lambda: L.overlay_idle()["starvation_after_rounds"], 9, 9),
-        ("gating.starvation_after_hours", lambda: L.overlay_idle()["starvation_after_hours"], 8, 8),
-        ("timeout_budget.implement_s", lambda: life_cfg()["implement_timeout"], 1500, 1500),
-        ("timeout_budget.propose_s", lambda: life_cfg()["propose_timeout"], 610, 610),
-        ("timeout_budget.audit_s", lambda: life_cfg()["audit_timeout"], 301, 301),
-        ("timeout_budget.explore_note_s", lambda: life_cfg()["explore_note_timeout"], 901, 901),
-        ("timeout_budget.explore_note_min_interval_s",
-         lambda: life_cfg()["explore_note_hours"], 3600, 1.0),
+        ("timeout_budget.implement_s", lambda: BE.impl_budget(), 1500, 1500),
+        ("timeout_budget.audit_s", lambda: MGR._audit_timeout(), 301, 301),
+        ("timeout_budget.explore_note_s",
+         lambda: Explorer._resolve_explore_timeout(None), 901, 901),
         ("models.window_s", lambda: US._window_default(), 1234.0, 1234.0),
         ("models.free_only", lambda: P.free_only(), True, True),
         ("models.paid_allow", lambda: P._limits_policy({})["paid_allow"],

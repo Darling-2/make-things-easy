@@ -21,8 +21,8 @@
 
 - **历史发布副本、运行快照、设计草稿、旧版文档**：只用于对照，不是当前源码；
   不要用旧副本覆盖本仓库。
-- **个人运行配置与数据**：`config/private/`、`config/stack.env`、本机复制的 life/agents
-  配置（模板见 `config/life.example.json`、`config/agents.example.json`）、`topics/`、`life/`、
+- **个人运行配置与数据**：`config/private/`、`config/stack.env`、本机复制的 agent
+  配置（模板见 `config/agents.example.json`）、`topics/`、`life/`（探索者/管理者状态、校准与评测结果）、
   `deliverables/`、日志、状态库和截图均不提交。
 - **模型密钥、provider 账户、个人 Hermes profile、聊天正文和真实交付物**：
   按 `config/README.md` 与 `docs/SECURITY_AND_GITHUB_ZH.md` 在目标机器重建。
@@ -37,10 +37,11 @@ systemd 服务模板、离线测试、无密钥配置样例与公开文档。
 2026-12-28 已从公开树移除内部 `analysis/` 报告、v7 设计草稿 `DESIGN-SPEC.md` / `DESIGN-PREVIEW.html` 与过时的
 内部删除计划文档；这些内容只保留在 Git 历史中，不再作为当前源码或文档入口。
 
-**测试口径（2026-12-28）**：`tests/unit/` 275 个单测文件、`tests/` 75 个顶层回归脚本；
-`tests/run-local.py` 在当前 macOS 验收基线为 **383 通过 / 0 失败 / 4 跳过**（2026-12-31）；
-`docs/TESTING-INVENTORY.md` 记录跳过原因与平台边界。Linux/Windows 保持可移植与测试可跑，
-当前真实运行验收以 macOS 为准。
+**测试口径（2027-01-01 v7 收尾）**：`tests/unit/` **320** 个单测文件、`tests/` **66** 个顶层回归脚本、
+lint 覆盖 **525** 个 Python 文件、Git 跟踪文件 **1179** 个；2027-01-01 全量实跑
+`tests/run-local.py -j 8` 为 **390 通过 / 0 失败 / 0 跳过**，跳过原因与平台边界见
+`docs/TESTING-INVENTORY.md`。2026-12-31 的 **383 通过 / 0 失败 / 4 跳过** 是历史批次结果。
+Linux/Windows 保持可移植与测试可跑，当前真实运行验收以 macOS 为准。
 
 ## 4. 如何验证当前项目完整
 

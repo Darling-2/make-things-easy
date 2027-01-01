@@ -155,7 +155,7 @@ python3 scripts/arch-map.py --check
 python3 tests/test-architecture.py
 ```
 
-> Windows 用 `python` 代替 `python3`。平台能力在三平台均为原生实现：Linux bubblewrap / systemd `--user`，macOS Seatbelt / launchd LaunchAgent，Windows AppContainer+Job Object / Task Scheduler；只有依赖仓库外 Hermes 运行时（`~/.hermes/autonomous/agent_communication.py`）的测试会带缺失路径显式跳过。CI 在 Linux/macOS/Windows 跑同一套。
+> Windows 用 `python` 代替 `python3`。平台能力在三平台均为原生实现：Linux bubblewrap / systemd `--user`，macOS Seatbelt / launchd LaunchAgent，Windows AppContainer+Job Object / Task Scheduler；外部依赖跳过机制保留并会打印缺失路径，当前本机全量实跑为 0 跳过。CI 在 Linux/macOS/Windows 跑同一套。
 > `bin/agent-stack` 是同一组入口（`demo`/`setup`/`submit`/`brief`/`result`/`doctor`）的包装：Linux/macOS 用 `bin/agent-stack`（bash），Windows 用原生 `bin\agent-stack.cmd` 或 `bin\agent-stack.ps1`（由 `bin/agent-stack.py` 承载），委托同一批 Python CLI 并保留参数与退出码。
 
 ```bash
@@ -183,7 +183,7 @@ chmod 600 config/private/secrets.env
 # 编辑 GATEWAY_URL / GATEWAY_KEY / DASH_TOKEN ...
 ```
 
-见 [config/README.md](config/README.md)。可选角色后端 `config/agents.example.json` → `config/agents.json`（默认 CLI；支持 HTTP agent、文件 mailbox、内置 OpenAI 兼容 API agent）；自治策略 `config/life.example.json` → `config/life.json`（自动整合默认关）。
+见 [config/README.md](config/README.md)。可选角色后端 `config/agents.example.json` → `config/agents.json`（默认 CLI；支持 HTTP agent、文件 mailbox、内置 OpenAI 兼容 API agent）。探索者/管理者状态、校准数据与基准结果使用 `life/` 运行目录。
 
 **数据与代码分离。** 运行状态不放在仓库里：桌面端设置/日志/缓存位于系统应用数据目录（或 `MTE_USER_DATA_DIR`），项目/转录/交付物位于 `$AGENT_STACK_HOME`（未设置时为 `$HOME`）下的 `topics/`、`life/`、`deliverables/`、`agent-stack-mailbox/`、`epics/`。仓库只提交通用 `*.example.*` 模板；本机 `config/agents.json`、`config/hermes-profiles.json`、`config/private/` 与运行数据均被 Git 忽略，也不会进入桌面安装包。干净 clone 或 Release 包启动时使用空用户数据，不内置任何个人路径或历史。
 
@@ -195,7 +195,7 @@ chmod 600 config/private/secrets.env
 | **macOS** | 全能力，全部用原生机制：Seatbelt `sandbox-exec` 沙箱（默认 deny、只读白名单、只写工作区/显式路径、真实 `deny network*`、清环境、fail-closed；overlay 会话显式记录只读降级，可设 `AGENT_STACK_REQUIRE_OVERLAY_DISCARD=1` 硬失败）、launchd LaunchAgent 服务（自动生成 plist、`launchctl bootstrap/bootout/kickstart`、经 `services` 读真实状态/MainPID）、原生判活/进程令牌、POSIX `flock` 共享/独占锁、真实资源指标（`proc_pid_rusage`/host_statistics）、`bin/agent-stack`。`priv-exec` 特权 helper 在未单独安装管理员 helper 时显式不可用（fail-closed）。 |
 | **Windows** | 全能力，全部用原生机制：纯 ctypes AppContainer + Job Object 沙箱（`CreateAppContainerProfile`、按 SID 精确 ACL 授权、默认无网络 capability、`KILL_ON_JOB_CLOSE`、fail-closed）、Task Scheduler 用户任务服务（`schtasks` + 生成 XML + `service_runner` PID/日志包装）、`LockFileEx`/`UnlockFileEx` 真共享/独占文件锁、`GetProcessTimes` 启动令牌与进程树终止、GlobalMemoryStatusEx/GetSystemTimes 指标（无原生等价物如实返回 `None`）、Windows 原生入口 `bin\agent-stack.cmd` / `.ps1` / `bin/agent-stack.py`。`priv-exec` 特权 helper 在 Windows 上显式不可用（fail-closed）。 |
 
-服务抽象层 `agent_stack.ops.services` 在三平台统一提供 `install/uninstall/start/stop/restart/status/is_active/is_enabled/main_pid/list_installed/failed_units/diagnose`；`bin/agent-stack`、`doctor`、诊断与控制台都走它，不再直调 `systemctl`。测试在三平台原生运行，只有依赖仓库外 Hermes 运行时的测试带明确原因跳过。详细运行时契约见 [docs/RUNTIME-ADAPTER.md](docs/RUNTIME-ADAPTER.md) 与 [docs/ARCHITECTURE_ZH.md](docs/ARCHITECTURE_ZH.md)。
+服务抽象层 `agent_stack.ops.services` 在三平台统一提供 `install/uninstall/start/stop/restart/status/is_active/is_enabled/main_pid/list_installed/failed_units/diagnose`；`bin/agent-stack`、`doctor`、诊断与控制台都走它，不再直调 `systemctl`。测试在三平台原生运行，外部依赖跳过机制保留明确原因，当前本机全量实跑为 0 跳过。详细运行时契约见 [docs/RUNTIME-ADAPTER.md](docs/RUNTIME-ADAPTER.md) 与 [docs/ARCHITECTURE_ZH.md](docs/ARCHITECTURE_ZH.md)。
 
 ## 仓库地图
 
@@ -214,17 +214,18 @@ chmod 600 config/private/secrets.env
 
 **引擎说明：** Quad 是唯一交付引擎——legacy unit 引擎与经典 pipeline 已物理删除（清单见 `scripts/arch-map.py::RETIRED_LEGACY_MODULES`）；intake 显式拒绝 legacy topic，`scripts/legacy-drain.py` 只观测遗留 legacy 记录。模型供给数据带 provenance 清单（`scripts/model-provenance.py`）。
 
-## 当前状态（2026-12-31）
+## 当前状态（2027-01-01）
 
 - 版本 **6.88.0**；核心运行期保持 **零第三方依赖**。
-- 最新本地 macOS 复验：**383 通过 / 0 失败 / 4 跳过**（`tests/run-local.py`，4 项跳过均为仓库外 Hermes 外部依赖）；lint、docscheck、privacy-scan、arch-map、entrypoint-check、test-architecture 全绿。详细证据见 [docs/STATUS_ZH.md](docs/STATUS_ZH.md)。
+- 当前跟踪文件 **1179** 个、`tests/unit` 测试文件 **320** 个、顶层测试脚本 **66** 个、`scripts/lint.py` 覆盖 Python 文件 **525** 个。最新本地 macOS 实跑 **390 通过 / 0 失败 / 0 跳过**（`tests/run-local.py -j 8`，2027-01-01）；lint、lint-gate、docscheck、privacy-scan、arch-map、entrypoint-check、hygiene 与 test-architecture 全绿。详情见 [docs/TESTING-INVENTORY.md](docs/TESTING-INVENTORY.md)；[docs/STATUS_ZH.md](docs/STATUS_ZH.md) 保留分批次历史证据。
+- v7 落地 ACI 工具引擎、工作区检查点、沙箱 profile、多语言仓库映射与学习闸门；旧 life 自动整合环的生产文件及已删除的旧 life 专属顶层测试已清理。
 - 近期版本：v6.87 深化交互协议（QUESTION 建决策门、返工收敛与缺陷记忆）；v6.86 收紧 agent 间反馈/交接保真、堵住工具审批绕过与 A2A 外发安全漏洞、物理删除 6 个 legacy 退役模块；v6.85 引入 A2A 客户端/服务端、多触发源、decision gate、护栏裁决与 OTel metrics。完整历史见 [CHANGELOG.md](CHANGELOG.md)。
 
 ## 已知边界
 
 - 同预算单 agent 对照实测尚未运行：机制设计有原理依据，收益待真实 adapter 的 bench pilot 测量。
 - 规划调查走控制面摘录回读，不属于自由工具会话；委派/调度/预算评分是待校准启发式。
-- 沙箱：verify 命令与 strict Quad agent 会话在 Linux 上同为默认拒绝最小可见（verify 在内核支持时无网络）；ApiAgent shell 模式与 scripts/ 旧 overlay 会话隔离粒度较粗。
+- 沙箱：verify 命令与 strict Quad agent 会话在 Linux 上同为默认拒绝最小可见（verify 在内核支持时无网络）；ApiAgent shell 模式与兼容 CLI overlay 会话隔离粒度较粗。
 - 这是自托管源码发布。当前边界以 [docs/STATUS_ZH.md](docs/STATUS_ZH.md) 与 [docs/ROADMAP_ZH.md](docs/ROADMAP_ZH.md) 为准；[docs/AUDIT_FINDINGS_ZH.md](docs/AUDIT_FINDINGS_ZH.md) 与 [docs/HEALTH_AUDIT_2026-12-28.md](docs/HEALTH_AUDIT_2026-12-28.md) 是带日期的历史快照。
 
 ## 参与共建

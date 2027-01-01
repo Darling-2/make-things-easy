@@ -88,7 +88,7 @@ def _read_json(p: Path, default: dict) -> dict:
 
 
 def life_cfg() -> dict:
-    """自主循环配置（含 gateway_url / proposer_model / 各种上限）。"""
+    """网关配置（gateway_url，其它运行参数在 limits/agents/runtime）。"""
     return _read_json(_path("CONFIG") / "life.json", {})
 
 

@@ -23,7 +23,7 @@ import agent_stack.gateways.model.providers as providers
 import agent_stack.gateways.model.usage as usage
 from ...core import token_budget as _TB
 
-# 错误用前缀标记而不是抛异常：调用方遍布 pipeline/life/curiosity，
+# 错误用前缀标记而不是抛异常：调用方遍布各执行入口，
 # 每一处都要 try/except 会把主干逻辑埋掉。约定：返回以 __ERROR__ 开头的
 # 字符串就是失败，调用方据此降级。
 ERR = "__ERROR__"
@@ -562,8 +562,7 @@ class Gateway:
             # 而不是装在四个"发活通路"上逐个追。上层 `complete()` /
             # `chat_as()` / `complete_json()` / `review()` 都从这一行走，
             # 而调用点远比四条通路多：`scripts/daily_review.py:314`、
-            # `scripts/dispatch.py:149`、`scripts/pipeline.py:1234`、
-            # `scripts/life.py:2008` 的兜底都不在"发活通路"那几道闸门里。
+            # `scripts/dispatch.py:149` 等旧入口的兜底都不在"发活通路"那几道闸门里。
             # 一次 `systemctl stop` 期间只要有人走到这儿，就是最坏 180 秒的
             # 等待——那正是把优雅停止拖过 `TimeoutStopSec` 的东西。
             #

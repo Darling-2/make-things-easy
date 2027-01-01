@@ -1,6 +1,6 @@
 """从模型回复里抠出 JSON 对象。
 
-**为什么这个函数要单独成模块**：它原来住在 `scripts/life.py` 里，于是
+**为什么这个函数要单独成模块**：它原来住在旧自主循环脚本里，于是
 `curiosity` / `idle` / `hypotheses` 想解析一次 JSON 就得 `import life`。
 而 life 反过来又要 import 这三个模块来做阶段调度——形成 6 个导入环：
 
@@ -11,14 +11,14 @@
     ...
 
 环是靠「函数内延迟 import」遮住的：运行时不出错，但结构上已经耦合了。
-代价是真实的——`life.py` 动一下，三个阶段模块的导入时机都可能变；
+代价是真实的——旧自主循环脚本动一下，三个阶段模块的导入时机都可能变；
 而且没人能靠读 import 头看懂依赖方向。
 
 `extract_json` 是**纯函数**（只依赖 re/json，不碰文件、不碰网络、不碰配置），
 所以它本来就该在 core 层，不该在 2828 行的 god module 里。搬出来之后
 依赖图变成单向：`life → {curiosity, idle, hypotheses} → core.jsonx`。
 
-行为与 life.extract_json **逐字节一致**（含解析失败返回 `{}` 而不是抛异常）。
+行为与搬迁前的 extract_json **逐字节一致**（含解析失败返回 `{}` 而不是抛异常）。
 """
 from __future__ import annotations
 

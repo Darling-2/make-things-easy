@@ -947,8 +947,8 @@ def sandbox_cmd(name: str, argv: list[str], workdir: str | None = None) -> list[
     `~/.ssh` 等没点名的宿主路径在沙箱里**不存在**——`ls ~/topics`
     只看得到当前 topic 一个名字，连其它 topic 的存在都读不到。
 
-    没装 bwrap 时明确降级为不隔离并告警 + obslog 事件（与
-    life.sandboxed_cmd 同一口径），不静默回退全盘只读。
+    没装 bwrap 时明确降级为不隔离并告警 + obslog 事件（与既有降级
+    口径一致），不静默回退全盘只读。
     """
     d = topic_dir(name)
     ws = d / "workspace"

@@ -155,7 +155,7 @@ python3 scripts/arch-map.py --check
 python3 tests/test-architecture.py
 ```
 
-> On Windows use `python` instead of `python3`. Platform capabilities are native on all three OSes: bubblewrap / systemd --user on Linux, Seatbelt / launchd LaunchAgent on macOS, AppContainer+Job Object / Task Scheduler on Windows; only tests that require the external Hermes runtime (`~/.hermes/autonomous/agent_communication.py`) are skipped, with the missing path printed. CI runs the same suite on Linux, macOS and Windows.
+> On Windows use `python` instead of `python3`. Platform capabilities are native on all three OSes: bubblewrap / systemd --user on Linux, Seatbelt / launchd LaunchAgent on macOS, AppContainer+Job Object / Task Scheduler on Windows; the external-dependency skip mechanism is retained with an explicit missing-path reason, and the current local run has 0 skips. CI runs the same suite on Linux, macOS and Windows.
 > The `bin/agent-stack` wrapper exposes the same entry points (`demo`, `setup`, `submit`, `brief`, `result`, `doctor`). Use `bin/agent-stack` (bash) on Linux/macOS, and the native `bin\agent-stack.cmd` or `bin\agent-stack.ps1` (backed by `bin/agent-stack.py`) on Windows; the Windows entry delegates to the same Python CLIs and preserves arguments/exit codes.
 
 ```bash
@@ -183,7 +183,7 @@ chmod 600 config/private/secrets.env
 # edit: GATEWAY_URL, GATEWAY_KEY, DASH_TOKEN, ...
 ```
 
-See [config/README.md](config/README.md). Optional role backends: `config/agents.example.json` → `config/agents.json` (CLI default; HTTP agent, file mailbox and built-in OpenAI-compatible API agent are supported). Autonomy policy: `config/life.example.json` → `config/life.json` (auto-integration off by default).
+See [config/README.md](config/README.md). Optional role backends: `config/agents.example.json` → `config/agents.json` (CLI default; HTTP agent, file mailbox and built-in OpenAI-compatible API agent are supported). Explorer/manager state, calibration data and benchmark outputs use the `life/` runtime directory.
 
 **Data stays separate from code.** Runtime state lives outside the repository: desktop settings/logs/cache in the OS application-data directory (or `MTE_USER_DATA_DIR`), and projects/transcripts/deliverables under `$AGENT_STACK_HOME` when set or `$HOME` by default (`topics/`, `life/`, `deliverables/`, `agent-stack-mailbox/`, `epics/`). Only generic `*.example.*` templates are tracked; local `config/agents.json`, `config/hermes-profiles.json`, `config/private/` and runtime data are gitignored and excluded from desktop packages. A clean clone or Release package starts with empty user data and never embeds personal paths or history.
 
@@ -195,7 +195,7 @@ See [config/README.md](config/README.md). Optional role backends: `config/agents
 | **macOS** | Full capability with native mechanisms: Seatbelt `sandbox-exec` sandbox (default deny, read-only allowlist, writes only to workspace/explicit paths, real `deny network*`, cleared env, fail-closed; overlay sessions explicitly log read-only fallback and can be made hard-fail with `AGENT_STACK_REQUIRE_OVERLAY_DISCARD=1`), launchd LaunchAgent services (auto-generated plist, `launchctl bootstrap/bootout/kickstart`, real status/MainPID via `services`), native liveness/process tokens, `LockFileEx`-equivalent POSIX `flock` shared/exclusive locks, real resource metrics (`proc_pid_rusage`/host_statistics), `bin/agent-stack`. Privileged `priv-exec` helper is explicitly unavailable (fail-closed) on macOS without a separately installed admin helper. |
 | **Windows** | Full capability with native mechanisms: AppContainer + Job Object sandbox via pure-ctypes (`CreateAppContainerProfile`, per-SID ACL grants, no network capability unless `allow_network`, `KILL_ON_JOB_CLOSE`, fail-closed), Task Scheduler user-task services (`schtasks` + generated XML + `service_runner` PID/log wrapper), `LockFileEx`/`UnlockFileEx` true shared/exclusive file locks, `GetProcessTimes` start tokens and process-tree termination, GlobalMemoryStatusEx/GetSystemTimes metrics with honest `None` where no native equivalent exists, native entry `bin\agent-stack.cmd` / `.ps1` / `bin/agent-stack.py`. Privileged `priv-exec` helper is explicitly unavailable (fail-closed) on Windows. |
 
-The shared service abstraction (`agent_stack.ops.services`) exposes `install/uninstall/start/stop/restart/status/is_active/is_enabled/main_pid/list_installed/failed_units/diagnose` on all three platforms; `bin/agent-stack`, `doctor`, diagnostics and console use it instead of calling `systemctl` directly. Tests run natively on all three platforms; only tests requiring the out-of-repo Hermes runtime are skipped with an explicit reason. Detailed runtime contracts are in [docs/RUNTIME-ADAPTER.md](docs/RUNTIME-ADAPTER.md) and [docs/ARCHITECTURE_ZH.md](docs/ARCHITECTURE_ZH.md).
+The shared service abstraction (`agent_stack.ops.services`) exposes `install/uninstall/start/stop/restart/status/is_active/is_enabled/main_pid/list_installed/failed_units/diagnose` on all three platforms; `bin/agent-stack`, `doctor`, diagnostics and console use it instead of calling `systemctl` directly. Tests run natively on all three platforms; the external-dependency skip mechanism retains explicit reasons while the current local run has 0 skips. Detailed runtime contracts are in [docs/RUNTIME-ADAPTER.md](docs/RUNTIME-ADAPTER.md) and [docs/ARCHITECTURE_ZH.md](docs/ARCHITECTURE_ZH.md).
 
 ## Repository map
 
@@ -214,17 +214,18 @@ The shared service abstraction (`agent_stack.ops.services`) exposes `install/uni
 
 **Engine note:** Quad is the sole delivery engine — the legacy unit engine and classic pipeline are physically removed (listed in `scripts/arch-map.py::RETIRED_LEGACY_MODULES`); intake rejects legacy topics and `scripts/legacy-drain.py` only observes leftover legacy records. Model-supply data carries a provenance manifest (`scripts/model-provenance.py`).
 
-## Current status (2026-12-31)
+## Current status (2027-01-01)
 
 - Version **6.88.0**; core runtime stays **stdlib-only**.
-- Latest local macOS verification: **383 passed / 0 failed / 4 skipped** (`tests/run-local.py`; the 4 skips are all out-of-repo Hermes external dependencies); lint, docscheck, privacy-scan, arch-map, entrypoint-check and test-architecture green. See [docs/STATUS_ZH.md](docs/STATUS_ZH.md) for the detailed evidence log.
+- Current tracked inventory: **1179** files, **320** `tests/unit` test files, **66** top-level test scripts and **525** Python files covered by `scripts/lint.py`. Latest local macOS run: **390 passed / 0 failed / 0 skipped** (`tests/run-local.py -j 8`, 2027-01-01); lint, lint-gate, docscheck, privacy-scan, arch-map, entrypoint-check, hygiene and test-architecture green. Details: [docs/TESTING-INVENTORY.md](docs/TESTING-INVENTORY.md); [docs/STATUS_ZH.md](docs/STATUS_ZH.md) keeps dated batch evidence.
+- v7 added the ACI tool engine, worktree checkpoints, sandbox profiles, multilingual repository mapping and learned gates. The old automatic life-integration production files and the removed legacy-life top-level tests are gone.
 - Recent releases: v6.87 deepened the interaction protocol (QUESTION creates a decision gate, rework convergence and defect memory); v6.86 tightened agent-to-agent feedback/handoff fidelity, closed approval-bypass and A2A outbound security holes, and removed six retired legacy modules; v6.85 added A2A client/server, multi-source triggers, decision gates, guardrail adjudication and OTel metrics. Full history: [CHANGELOG.md](CHANGELOG.md).
 
 ## Known limits
 
 - No equal-budget single-agent benchmark result yet: the mechanism design follows established principles; measured gains await the bench pilot with a real adapter.
 - Planner investigation is control-plane excerpt readback. Delegation/scheduling/budget scores are heuristics awaiting calibration data.
-- Sandbox: verify commands and strict Quad agent sessions are default-deny minimal-visibility on Linux (network off for verify where the kernel supports it); API-agent shell mode and legacy scripts overlay sessions have coarser isolation.
+- Sandbox: verify commands and strict Quad agent sessions are default-deny minimal-visibility on Linux (network off for verify where the kernel supports it); API-agent shell mode and compatibility CLI overlay sessions have coarser isolation.
 - This is a self-hosted source release. Current boundaries are in [docs/STATUS_ZH.md](docs/STATUS_ZH.md) and [docs/ROADMAP_ZH.md](docs/ROADMAP_ZH.md); [docs/AUDIT_FINDINGS_ZH.md](docs/AUDIT_FINDINGS_ZH.md) and [docs/HEALTH_AUDIT_2026-12-28.md](docs/HEALTH_AUDIT_2026-12-28.md) are dated snapshots.
 
 ## Contributing & community

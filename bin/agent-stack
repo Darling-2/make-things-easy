@@ -809,20 +809,6 @@ PY
   _why="$(loop_why)"
   [ -n "$_why" ] && { warn "推进器判定降级：$_why"; fail=1; }
   printf '      租约文件记录：%s\n' "$(loop_holder)"
-  # 审计必须跨模型，同家族等于自己给自己打分
-  python3 - "$STACK/config/life.json" <<'PY'
-import json, sys
-try:
-    c = json.loads(open(sys.argv[1], encoding="utf-8").read())
-except Exception:
-    sys.exit(0)
-a, b = c.get("proposer_model", ""), c.get("auditor_model", "")
-fam = lambda m: m.split("/")[0].split("-")[0].split(":")[0]
-if a and b and fam(a) == fam(b):
-    print("  \033[33m!\033[0m 提议与审计同家族（%s / %s），盲审会失真" % (a, b))
-else:
-    print("  \033[32m✓\033[0m 盲审跨模型：proposer=%s auditor=%s" % (a, b))
-PY
 
   # 3e. 模型分配：按任务类型分链 + 并发错峰 + 跨家族盲审
   if [ -f "$STACK/config/models.json" ]; then
@@ -863,70 +849,12 @@ if ts:
         pass
 PY
 
-  # 3f. 优先级：用户任务优先，后台让路
-  if [ -f "$STACK/scripts/user-activity.py" ]; then
-    ok "用户活跃探测器在位"
-  else
-    bad "缺 user-activity.py（后台无法判断该不该让路）→ agent-stack install"; fail=1
-  fi
-  python3 - "$STACK" <<'PY'
-import json, sys
-from pathlib import Path
-stack = Path(sys.argv[1])
-# 真值在限额面板，不在 life.json：life.cfg() 是 DEFAULTS ← life.json ← 面板覆盖。
-# 原来这里直接读 life.json，于是面板把每日上限归 0 之后，体检还在播报文件里
-# 那个早已不生效的 12，还把"0 = 不封顶"当成一条警告念出来——自主循环听见了
-# 就照着把限制加回文件（2026-11-02 实际发生过）。体检说谎是会改变系统行为的。
-try:
-    sys.path.insert(0, str(stack / "src"))
-    from agent_stack import limits as L
-    cap = int(L.get("attempt_budget.per_day") or 0)
-    defer = bool(L.get("defer_when_user_busy"))
-    grace = int(L.get("user_busy_grace_s") or 0)
-    src = "面板"
-except Exception:  # noqa: BLE001  # noqa: swallow（面板读不到时退回兜底副本，体检要继续给得出数）
-    try:
-        l = json.loads((stack / "config" / "life.json").read_text(encoding="utf-8"))
-    except Exception:  # noqa: BLE001  # noqa: swallow（副本也坏了就按"没设"报）
-        l = {}
-    cap = int(l.get("max_attempts_per_day", 0) or 0)
-    defer = bool(l.get("defer_when_user_busy", True))
-    grace = int(l.get("user_busy_grace_s", 120) or 0)
-    src = "life.json（面板读不到）"
-if defer:
-    print("  \033[32m✓\033[0m 自主循环：你在用时整轮让路（回看 %ds，来源 %s）" % (grace, src))
-else:
-    print("  \033[33m!\033[0m 自主循环：让路已关——后台探索会跟你的交互会话抢网关")
-if cap > 0:
-    print("  \033[32m✓\033[0m 每日尝试上限 %d 次（0=不封顶，在面板 attempt_budget.per_day 改）" % cap)
-else:
-    print("  \033[32m✓\033[0m 每日尝试不封顶：只管内存、上游 429 与风险分级")
-PY
-
   # 3g. 自主循环的安全边界
   if command -v bwrap >/dev/null 2>&1; then
-    ok "bubblewrap 可用（实现者可做文件系统隔离）"
+    ok "bubblewrap 可用（Linux 沙箱后端）"
   else
-    warn "没有 bwrap：实现阶段无隔离（apt install bubblewrap）"
+    warn "没有 bwrap：Linux 沙箱后端不可用（apt install bubblewrap）"
   fi
-  python3 - "$STACK/config/life.json" <<'PYEOF'
-import json, sys
-try:
-    c = json.load(open(sys.argv[1], encoding="utf-8"))
-except Exception:
-    sys.exit(0)
-if c.get("sandbox", True):
-    print("  \033[32m✓\033[0m 实现阶段沙箱开启（仓库/配置 overlay，写入不落盘）")
-else:
-    print("  \033[31m✗\033[0m 实现阶段沙箱已关闭：agent 能改真实文件")
-rp = c.get("risk_policy") or {}
-if c.get("auto_integrate") and rp.get("guarded"):
-    print("  \033[32m✓\033[0m 自主执行开启：A 类直接落地，B 类先检查点+失败回滚，C 类拒绝")
-elif c.get("auto_integrate"):
-    print("  \033[33m!\033[0m auto_integrate=on 但没有 risk_policy（所有改动同等对待）")
-else:
-    print("  \033[33m!\033[0m 自动集成关闭：所有改动都要人工确认（自主性受限）")
-PYEOF
 
   # 3h. Hermes 自身 cron（agent 型，按次烧大量 token）
   python3 - <<'PYEOF'

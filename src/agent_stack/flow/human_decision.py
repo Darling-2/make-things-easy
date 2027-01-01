@@ -2,7 +2,7 @@
 
 为什么在 flow 层：写者横跨 flow（discovery 个人提案、
 quad_governance 治理停机、decision_gate 镜像）、apps
-（life_archive、人工 ask）与 scripts（security-audit、
+（人工 ask）与 scripts（security-audit、
 patch-selfheal）。分层方向 contracts→…→flow→apps，flow 不能
 import apps；形状构造若留在 apps/decision，flow 写者就只能
 继续写自由文本——这正是此前 decision_row 零系统写者的根源。

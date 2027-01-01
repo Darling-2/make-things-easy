@@ -29,13 +29,6 @@ sys.path.insert(0, str(Path.home() / ".hermes" / "autonomous"))
 
 FAILED = []
 
-_RETIRED_LIFE_CONSUMER_KEYS = frozenset({
-    "integrations_per_day",
-    "attempt_budget.per_day",
-    "explorer_backlog_per_day",
-    "self_review_every",
-})
-
 
 def check(name, cond, why=""):
     print(f"  {'✓' if cond else '✗'} {name}" + (f"  {why}" if why else ""))
@@ -138,9 +131,7 @@ def main() -> int:
               "" if re.search(pat, src) else f"找不到守卫写法 {pat}")
 
     # 反向：新加的「0 =」键如果没登记，就会是下一个静默死锁。
-    orphan = [k for k in declared
-              if k not in zero_semantics
-              and k not in _RETIRED_LIFE_CONSUMER_KEYS]
+    orphan = [k for k in declared if k not in zero_semantics]
     check("B4 所有声明了「0 =」的键都已登记（新增旋钮不会漏）",
           not orphan, f"漏网：{orphan}" if orphan else "")
 

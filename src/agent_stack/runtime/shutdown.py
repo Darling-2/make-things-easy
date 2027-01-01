@@ -27,8 +27,8 @@
 
 为什么闸门在 `wait_session` 而不是在各处 `run()`：v3 确实只从
 `agents/session.py:run` 起会话，但 v2（`--legacy` 回退引擎）的
-`scripts/pipeline.py:supervise`、`scripts/life.py`、`scripts/manager.py`
-都**直接**调 `wait_session`。只在上层设闸，回退引擎就是漏点——
+`scripts/pipeline.py:supervise`、旧自主循环、`scripts/manager.py`
+都曾**直接**调 `wait_session`。只在上层设闸，回退引擎就是漏点——
 实测 2026-11-04 05:23:48 的 `agent-conductor` 和 08:57:59 的 `agent-flow`
 死法完全一样（`State 'stop-sigterm' timed out. Killing.`）。
 上层闸门仍然留着，因为它拦的是**更早的副作用**：占模型租约、拼提示词、

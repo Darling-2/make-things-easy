@@ -3,11 +3,11 @@
 
 为什么要搬
 ----------
-2026-10 从 life.py 抽出来成为 scripts 叶子；2026-11-15 终审材料
+2026-10 从旧自主循环抽出来成为 scripts 叶子；2026-11-15 终审材料
 （final_review → ops/hygiene.scan_workspace）也要用 stale-doc 检查，
 而 **src 不能反向 import scripts**（test-architecture 的分层锁）——
 所以核心晋升到 src/agent_stack/ops/，这里转发全部旧名字，
-旧导入方（life / explorer / hygiene / test-autonomy-hardening 的
+旧导入方（旧自主循环 / explorer / hygiene / test-autonomy-hardening 的
 `docscheck.STACK` 断言）一行不用改。
 """
 from __future__ import annotations

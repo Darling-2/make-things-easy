@@ -1,6 +1,6 @@
 # 测试清单与验证边界
 
-版本：agent-stack 6.88.0（2027-01-01 **Batch 5 主线真闭环收口后全量复验**：本地 macOS 全量 `tests/run-local.py -j 8` **391 通过 / 0 失败 / 4 跳过（EXIT=0）**；`test_quad_unit.py` 111/111；`test_rsi_delta_final.py` 18/18；`test_mainline_wiring_audit.py` 8/8；Batch 4 基线 390/0/4 与真实本地端到端验收：多文件任务 10/10 判据、多子 Unit 拆分/根整合任务 21/21 判据（3 子 Unit + 根整合）均 `closed/succeeded`、scorecard 100、F1 pass；历史基线：2026-12-28 325 通过 / 0 失败 / 31 跳过、2026-12-27 第二轮 314/0/40、首轮 313/0/40、2026-12-26 292 通过 / 1 失败 / 44 跳过）
+版本：agent-stack 6.88.0（2027-01-01 **v7 收尾后全量实跑**：本地 macOS `tests/run-local.py -j 8` **390 通过 / 0 失败 / 0 跳过（EXIT=0）**，跟踪文件 1179、`tests/unit/` 320、顶层 66、lint 525；此前 Batch 5 历史记录为 391 通过 / 0 失败 / 4 跳过（EXIT=0），当时 4 个跳过来自已清空的 `EXTERNAL_DEPS`；Batch 4 历史基线 390/0/4 与真实本地端到端验收：多文件任务 10/10 判据、多子 Unit 拆分/根整合任务 21/21 判据（3 子 Unit + 根整合）均 `closed/succeeded`、scorecard 100、F1 pass；历史基线：2026-12-28 325 通过 / 0 失败 / 31 跳过、2026-12-27 第二轮 314/0/40、首轮 313/0/40、2026-12-26 292 通过 / 1 失败 / 44 跳过）
 
 ## 规模
 
@@ -148,11 +148,11 @@ python3 scripts/coverage-gate.py --update-baseline --from-json coverage.json
 
 ### 跳过来源（`run-local.py` 汇总里的"跳过"）
 
-跳过必须打印原因；静默跳过会让"全绿"变成一句谎话。**文件级跳过只剩一类**：
+跳过必须打印原因；静默跳过会让"全绿"变成一句谎话。`run-local.py` 保留 `EXTERNAL_DEPS` 机制（依赖仓库外运行时文件缺失时带路径跳过），但 v7 Wave2 退役旧 life 环后该清单已清空，2027-01-01 全量回归实测 **跳过 0**。历史口径如下：
 
 | 机制 | 触发条件 | 例子 |
 |---|---|---|
-| `EXTERNAL_DEPS` | 依赖仓库外运行时文件 `~/.hermes/autonomous/agent_communication.py`，且该文件不存在 | `test-bus` / `test-core` / `test-delivery-wiring` / `test-limits-knobs-real` |
+| `EXTERNAL_DEPS`（当前为空） | 依赖仓库外运行时文件 `~/.hermes/autonomous/agent_communication.py`，且该文件不存在 | 历史：`test-bus` / `test-core` / `test-delivery-wiring` / `test-limits-knobs-real`（现均已真跑） |
 
 旧的 `LINUX_ONLY` / `POSIX_MODULE_MISSING` / `PLATFORM_SKIP` / `PORTABLE_TESTS` 文件级跳过已移除：
 测试必须跨平台可跑（平台专属机制段落用 `unittest.skipUnless(平台)` 在文件内显式限定，并由该平台

@@ -70,7 +70,7 @@
 `safe_edit.py`（命中恰好一次的脚本化替换原语）、`recall_fts.py`（FTS5 历史会话检索）、
 `priv-exec`、`_shell.py`、`sandbox.py`、`priv.py`、`msgtypes.py` 等。
 
-> `scripts/` 不是废弃目录：`life.py`、`manager.py`、
+> `scripts/` 不是废弃目录：`manager.py`、
 > `dispatch.py`、`delegation.py` 等旧库仍有现役引用（迁移债）。删前必须
 > `grep` 全仓引用；不要把"看起来旧"当"可以删"。
 

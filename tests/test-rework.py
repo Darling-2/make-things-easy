@@ -95,12 +95,12 @@ check("要求逐条说明改了什么", "列出你为每一条做了什么" in p
 print("\n[B2] 读与改必须分开（否则分析型任务会被冻结区误杀）")
 p2 = _EX.prompt_body(AgentTask(
     goal="分析一下", cwd=Path("/tmp/wd"), write_set=["docs/R.md"],
-    read_set=["scripts/conductor.py", "scripts/idle.py"],
+    read_set=["scripts/flow.py", "scripts/manager.py"],
     verify_commands=["test -s docs/R.md"]))
 check("执行者知道哪些是只读", "可以读但不要改" in p2, p2[:200])
-check("只读文件列出来了", "scripts/idle.py" in p2)
+check("只读文件列出来了", "scripts/manager.py" in p2)
 check("只读清单不混进可改清单",
-      p2.index("scripts/idle.py") > p2.index("可以读但不要改"),
+      p2.index("scripts/manager.py") > p2.index("可以读但不要改"),
       "顺序不对，可能被当成可改文件")
 check("没有 read_set 时不硬塞段落",
       "可以读但不要改" not in _EX.prompt_body(AgentTask(

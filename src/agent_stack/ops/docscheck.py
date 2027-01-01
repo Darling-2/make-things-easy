@@ -2,8 +2,8 @@
 
 家史
 ----
-原是 `life.py` 里的一段自审逻辑，2026-10 抽成 `scripts/docscheck.py`
-叶子模块（explorer 的 docs-drift 规则要用，直连 life 会构成导入环）。
+原是旧自主循环里的一段自审逻辑，2026-10 抽成 `scripts/docscheck.py`
+叶子模块（explorer 的 docs-drift 规则要用，直连旧自主循环会构成导入环）。
 2026-11-15 再晋升到 `src/agent_stack/ops/`：**终审材料也要用它的
 stale-doc 检查**（ops/hygiene.scan_workspace），而 src 不能反向 import
 scripts——扫描核心必须住在 src 层，scripts 侧留兼容薄壳
@@ -177,10 +177,9 @@ def docs_mismatches(limit: int = 6, stack: Path | None = None) -> list[dict]:
     再逐行核对 docs/*.md 里出现的 `agent-stack <子命令>` 和 `--flag`。
     找到的每一条都带 文件:行号 和原文，不需要模型判断。
 
-    `stack`：仓库根，默认本仓库。**必须可传**——`life.docs_mismatches()`
-    的调用方（含 `tests/test-core.py`）会 monkeypatch `life.STACK` 指到当前
-    worktree；如果这里写死自己的 STACK，那个契约就断了（假文档写进 worktree、
-    扫描却去主仓库，永远抓不到）。抽出模块时踩过这一次。
+    `stack`：仓库根，默认本仓库。**必须可传**——调用方会把当前 worktree
+    的根显式传进来；如果这里写死自己的 STACK，那个契约就断了（假文档写进
+    worktree、扫描却去主仓库，永远抓不到）。抽出模块时踩过这一次。
     """
     base = stack or globals().get("STACK") or _stack_root()
     out: list[dict] = []

@@ -18,7 +18,7 @@
 用法
 ----
     metrics.py            打印报告
-    metrics.py --json     输出 JSON（给 life loop 当发现源用）
+    metrics.py --json     输出 JSON（供自动化聚合使用）
     metrics.py --days 7   只看最近 N 天
 """
 from __future__ import annotations
@@ -235,7 +235,7 @@ def render(m: dict) -> str:
     lines = ["自主循环指标", "─" * 52]
     lm = m.get("loop", {})
     if not lm.get("rounds"):
-        lines.append("  还没有任何一轮记录（先跑 life.py run）")
+        lines.append("  还没有任何一轮记录")
     else:
         lines.append(f"  轮次            {lm['rounds']}")
         lines.append(f"  提案可执行率    {lm['proposal_actionable_rate']:.0%}"

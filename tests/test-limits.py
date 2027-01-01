@@ -9,9 +9,8 @@
 刻意**不碰**真实的 config/limits.json：所有读写都指向 monkeypatch 出来的临时
 `limits.LIMITS_FILE`（模块级 Path，直接替换即可）。跑这个测试不会改动生产配置，
 也不会写审计日志（`AUDIT_LOG` 同样被重定向）。写路径的下游（Hermes 的 4 份
-config.yaml、兜底副本 config/life.json）也一样被 redirect 拦住——它们现在由
+config.yaml）也一样被 redirect 拦住——它们现在由
 `set_value`/`apply_preset` 自己负责下发，少拦一个就是在生产系统上做了一次真调参。
-
 覆盖：
   [A] 面板元数据自洽：LABELS 里的每个旋钮都可校验；可校验的每个旋钮都在面板上
   [B] 没有"假旋钮"：每个面板路径都能追到一个真实消费者（overlay 或代码引用）
@@ -52,12 +51,11 @@ def check(name: str, cond: bool, detail: str = "") -> None:
 
 # ── 把读写口整体搬到临时目录，不碰生产文件 ────────────────────────────
 #
-# 面板的写路径现在会连带下发两处下游（set_value/apply_preset 里的
-# _sync_downstream）：turns.* → Hermes 的 4 份 config.yaml，影子键 →
-# config/life.json。只搬 LIMITS_FILE 的话，`apply_preset("unrestricted")`
-# 这一条用例会真的去改 ~/.hermes 和线上 life.json——测试写完配置，
-# 就等于在生产系统里做了一次真实调参。所以四个 hermes 路径和 life.json
-# 一起指到临时目录（指向不存在的文件即可：apply_* 读不到就跳过）。
+# 面板的写路径会连带下发 Hermes 的 turns.* 配置（set_value/apply_preset 里的
+# _sync_downstream）。只搬 LIMITS_FILE 的话，`apply_preset("unrestricted")`
+# 这一条用例会真的去改 ~/.hermes——测试写完配置，就等于在生产系统里做了一次
+# 真实调参。所以四个 hermes 路径一起指到临时目录（指向不存在的文件即可：
+# apply_* 读不到就跳过）；LIFE_CFG 也一并重定向作兜底隔离。
 _tmp = Path(tempfile.mkdtemp(prefix="limits-test-"))
 _SANDBOXED = ("LIMITS_FILE", "AUDIT_LOG", "LIFE_CFG", "HERMES_CFG",
               "HERMES_LIFE", "HERMES_WORKER", "HERMES_MANAGER")
@@ -132,32 +130,33 @@ try:
     # ── [C] set_value 拒绝越界/未知，且不夹取；get() 套地板 ──────────
     print("\n[C] 写入校验 + 读取地板")
     use_panel({})  # 干净起步（其余键走 SAFE_FALLBACK）
-    lo, hi = L.RANGE["cooldowns.project_h"]
-    ok = raises(lambda: L.set_value("cooldowns.project_h", hi))  # 上界合法
+    lo, hi = L.RANGE["flow.tick_s"]
+    ok = raises(lambda: L.set_value("flow.tick_s", hi))  # 上界合法
     check("边界值合法写入不被拒", ok is None, str(ok))
-    check("边界值原样落地（不夹取）", L.get("cooldowns.project_h") == hi,
-          str(L.get("cooldowns.project_h")))
-    over = raises(lambda: L.set_value("cooldowns.project_h", hi + 1))
+    check("边界值原样落地（不夹取）", L.get("flow.tick_s") == hi,
+          str(L.get("flow.tick_s")))
+    over = raises(lambda: L.set_value("flow.tick_s", hi + 1))
     check("越上界被拒（ValueError，而不是悄悄夹到上限）",
           isinstance(over, ValueError), repr(over))
-    under = raises(lambda: L.set_value("cooldowns.project_h", lo - 1))
+    under = raises(lambda: L.set_value("flow.tick_s", lo - 1))
     check("越下界（负数）被拒", isinstance(under, ValueError), repr(under))
     check("非法写入没有改变已存的值（拒绝而非夹取）",
-          L.get("cooldowns.project_h") == hi, str(L.get("cooldowns.project_h")))
+          L.get("flow.tick_s") == hi, str(L.get("flow.tick_s")))
     unknown = raises(lambda: L.set_value("totally.unknown_knob", 1))
     check("未知路径被拒（KeyError）", isinstance(unknown, KeyError), repr(unknown))
     check("get(未知路径) 返回 fallback 而不抛", L.get("no.such.path", "FB") == "FB")
 
     # 间隔类 0 → 地板；额度类 0 → 0（0=不限量，不是关掉）
-    use_panel({"cooldowns": {"project_h": 0}, "attempt_budget": {"per_day": 0}})
-    floor = L.FLOORS["cooldowns.project_h"]
-    check("间隔类旋钮 project_h=0 被抬到地板 1/60（避免退化成忙等）",
-          abs(float(L.get("cooldowns.project_h")) - floor) < 1e-9,
-          str(L.get("cooldowns.project_h")))
-    check("额度类旋钮 attempt_budget.per_day=0 保持 0（0=不限量）",
-          L.get("attempt_budget.per_day") == 0, str(L.get("attempt_budget.per_day")))
-    check("project_h 确实在 FLOORS 里而 per_day 不在（语义前提）",
-          "cooldowns.project_h" in L.FLOORS and "attempt_budget.per_day" not in L.FLOORS)
+    use_panel({"flow": {"tick_s": 0}, "bridge": {"max_runs_per_hour": 0}})
+    floor = L.FLOORS["flow.tick_s"]
+    check("间隔类旋钮 tick_s=0 被抬到地板 10（避免退化成忙等）",
+          abs(float(L.get("flow.tick_s")) - floor) < 1e-9,
+          str(L.get("flow.tick_s")))
+    check("额度类旋钮 bridge.max_runs_per_hour=0 保持 0（0=不限量）",
+          L.get("bridge.max_runs_per_hour") == 0,
+          str(L.get("bridge.max_runs_per_hour")))
+    check("tick_s 确实在 FLOORS 里而 bridge 上限键不在（语义前提）",
+          "flow.tick_s" in L.FLOORS and "bridge.max_runs_per_hour" not in L.FLOORS)
 
     # ── [D] 列表型阶梯 + 预设整体写入 ───────────────────────────────
     print("\n[D] 列表阶梯解析 + 预设")
@@ -194,28 +193,16 @@ try:
     # ── [E] overlays 把面板值覆盖到旧键名 ───────────────────────────
     print("\n[E] overlays 真的覆盖旧键（消费者读旧键，值来自面板）")
     use_panel({
-        "attempt_budget": {"per_day": 33},
-        "cooldowns": {"project_h": 33},
         "concurrency": {"cooldown_s": 44},
         "bridge": {"max_runs_per_hour": 66},
-        "explorer": {"promote_per_round": 7},
         "models": {"window_s": 55, "free_only": False},
     })
-    check("overlay_life: attempt_budget.per_day=33 → max_attempts_per_day==33",
-          L.overlay_life()["max_attempts_per_day"] == 33,
-          str(L.overlay_life()["max_attempts_per_day"]))
-    check("overlay_idle: cooldowns.project_h=33 → project_cooldown_hours==33",
-          L.overlay_idle()["project_cooldown_hours"] == 33,
-          str(L.overlay_idle()["project_cooldown_hours"]))
     check("overlay_scheduler: concurrency.cooldown_s=44 → cooldown_s==44",
           L.overlay_scheduler()["cooldown_s"] == 44,
           str(L.overlay_scheduler()["cooldown_s"]))
     check("overlay_bridge: bridge.max_runs_per_hour=66 → max_runs_per_hour==66",
           L.overlay_bridge()["max_runs_per_hour"] == 66,
           str(L.overlay_bridge()["max_runs_per_hour"]))
-    check("overlay_explorer: explorer.promote_per_round=7 → promote_per_round==7",
-          L.overlay_explorer()["promote_per_round"] == 7,
-          str(L.overlay_explorer()["promote_per_round"]))
     check("overlay_models_policy: models.free_only=False → free_only is False",
           L.overlay_models_policy()["free_only"] is False,
           str(L.overlay_models_policy()["free_only"]))
@@ -229,11 +216,10 @@ try:
     got = raises(lambda: L.load())
     check("load() 面对垃圾内容不抛异常", got is None, repr(got))
     _fb = L.load()
-    check("load() 损坏回退 restrictive（自主/外部关、预算有限）",
+    check("load() 损坏回退 restrictive（自主/外部关）",
           _fb.get("_fallback_restrictive") is True
           and _fb["autonomy"]["enabled"] is False
-          and _fb["external"]["submit_enabled"] is False
-          and 0 < _fb["attempt_budget"]["per_day"] < 1000,
+          and _fb["external"]["submit_enabled"] is False,
           str(_fb)[:120])
     # 半截对象（能解析但不是 dict）也要兜住
     L.LIMITS_FILE.write_text("[1, 2, 3]", encoding="utf-8")

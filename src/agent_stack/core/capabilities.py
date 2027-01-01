@@ -8,7 +8,7 @@
 在此之前，"某个角色能用哪些工具"散落在三处，而且互相矛盾：
   · `scripts/pipeline.py` 的 ROLE_TOOLSETS —— executor 只有 4 个，planner 多两个，
     checker/scribe 掉进默认值，**根本没有 explorer**；
-  · `scripts/life.py` 的 ROLE_SESSIONS —— propose/audit 只有 terminal,file；
+  · 旧自主循环脚本的 ROLE_SESSIONS —— propose/audit 只有 terminal,file；
   · 两份提示词各自再描述一遍"你没有工具"。
 于是同一个角色在两条线里能力不同，加一个角色要改三处，漏一处就静默降级。
 
@@ -27,14 +27,14 @@ from pathlib import Path
 
 # 所有角色的默认工具集。
 #
-# 任务角色线（pipeline + life + bridge）以这里为**唯一来源**。
+# 各执行入口（flow、bridge 等）以这里为**唯一来源**。
 # 各入口仍保留显式环境变量覆盖（AGENT_STACK_TOOLSETS / AGENT_BRIDGE_TOOLSETS），
 # 那是运维压成本的手段，不是角色能力定义。
 #
 # 例外：pipeline 的**盲审**（audit/plan_review）是控制面直接组装的裁决调用，
 # 不是任务角色——它刻意不拿工具，因为执行过程不在它的输入里。给它工具而
-# 不隐藏执行记录，会破坏"独立判断"这条边界。life 的 audit 走的是带工具
-# 会话，但 attempts/ 被 --tmpfs 遮掉（见 scripts/life.py）。
+# 不隐藏执行记录，会破坏"独立判断"这条边界。旧自主循环的 audit 曾走带工具
+# 会话，attempts/ 曾被临时文件系统遮掉。
 FULL_TOOLSETS = (
     "terminal,file,skills,web,search,memory,todo,vision,"
     "code_execution,session_search,delegation"
@@ -74,7 +74,7 @@ REVIEW_EXEC_TOOLSETS = "terminal,file,web,search,code_execution"
 REVIEW_DEPTH = {"min_tool_calls": 12, "min_exec": 1, "min_output_tokens": 1500}
 
 # 角色 → 提示词文件（相对仓库根）。
-# propose/audit/implement 的提示词在 life.py 里内联生成（要拼发现、产物、
+# propose/audit/implement 的提示词由调用方内联生成（要拼发现、产物、
 # 事实基线），没有独立 md，登记成 None 表示"不由本模块提供"。
 ROLE_PROMPTS: dict[str, str | None] = {
     "planner": "roles/planner.md",

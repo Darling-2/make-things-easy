@@ -40,7 +40,7 @@ check("通配命中",
 check("目录通配命中",
       D.frozen_touched(["src/agent_stack/runtime/sandbox.py"], PATS)
       == ["src/agent_stack/runtime/sandbox.py"])
-check("普通文件不命中", D.frozen_touched(["docs/A.md", "scripts/life.py"], PATS) == [])
+check("普通文件不命中", D.frozen_touched(["docs/A.md", "scripts/metrics.py"], PATS) == [])
 
 print("\n[1b] 自主提交 vs 人工提交（共用 pipe 这个 author，必须区分）")
 import re as _re

@@ -824,9 +824,9 @@ def wait_session(cmd: list[str], cwd: Path, env: dict | None = None, *,
     """起一个会话并等它**真的结束**；返回 (rc, 输出)。
 
     这里是全系统唯一真正起进程的地方，所以收工期间不许再起会话装在
-    第一句：v3 从 `agents/session.py` 进来，v2 从 `scripts/pipeline.py`
-    的 `supervise()`、`scripts/life.py`、`scripts/manager.py` 三处直接
-    进来。任何一条通路自己不看停止旗，`systemctl stop` 就会变成
+    第一句：v3 从 `agents/session.py` 进来，旧 v2 编排路径（经典
+    pipeline、旧自主循环、`scripts/manager.py` 等入口）也曾直接进来。
+    任何一条通路自己不看停止旗，`systemctl stop` 就会变成
     SIGKILL。
 
     判定顺序（与 hermes 自己的 stale-lease 规则一致）：

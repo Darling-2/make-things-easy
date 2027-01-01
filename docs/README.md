@@ -8,7 +8,7 @@
 - [新手指南：一条消息如何变成最终交付](BEGINNER_GUIDE_ZH.md)
 - [Beginner's Guide: How a Message Becomes a Final Delivery](BEGINNER_GUIDE_EN.md)
 - [开发入口：给冷启动 AI agent 的单一入口](../AGENTS.md)
-- [运行与验收手册（当前实现）](系统运行手册-当前实现与验收状态.md)
+- [运行与验收手册（历史基线；最新计数以测试清单为准）](系统运行手册-当前实现与验收状态.md)
 
 ## 架构与契约
 
@@ -44,7 +44,7 @@
 - [外部项目对照：缺点、优点与复用决策](EXTERNAL_REUSE_ZH.md)
 - [Alma 与成熟程序复用对照：ACP/herdr/magpie adopt/adapt/reject](ALMA_REUSE_ZH.md)
 - [自主进化闭环：设计记录与历史断点（feat/self-evolution）](SELF_EVOLUTION_ZH.md)
-- [已归档的一次性研究快照（pstack-fit、多智能体实践、可靠性、提示词评测、基准、集成、架构优化）](archive/research/README.md)
+- [已归档的一次性研究快照（32 份文件；pstack-fit、多智能体实践、可靠性、提示词评测、基准、集成、架构优化）](archive/research/README.md)
 
 ## 研究
 

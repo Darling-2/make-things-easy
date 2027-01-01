@@ -352,7 +352,6 @@ def load() -> dict:
         out = copy.deepcopy(SAFE_FALLBACK)
         out["autonomy"] = {**out["autonomy"], "enabled": False}
         out["external"] = {"submit_enabled": False, "submit_per_day": 0}
-        out["attempt_budget"] = {**out["attempt_budget"], "per_day": 12}
         out["_fallback_restrictive"] = True
         try:
             from agent_stack.ports import obslog as _obs
@@ -386,7 +385,7 @@ def _merge(base: dict, over: dict) -> dict:
 
 
 def get(path: str, fallback=None):
-    """按点号取值，套用地板。`get("attempt_budget.per_day")`。"""
+    """按点号取值，套用地板。`get("flow.tick_s")`。"""
     if path.endswith("role_caps") or path.endswith("paid_allow"):
         return get_nested(path, fallback)
     node = load()
@@ -505,66 +504,8 @@ def apply_preset(name: str, who: str = "web") -> dict:
 
 
 def _sync_downstream() -> dict:
-    """面板落盘后必须跟着做的两件同步——所以放在写路径**里面**，而不是每个调用方
-    自己记得做一次。
-
-    这两步原来只有网页端做了：CLI `limits set turns.agent_max_turns 150` 写完
-    limits.json 就返回，Hermes 仍按 config.yaml 跑；而 config/life.json 里那批
-    同名影子键一直是旧值，于是"面板读不到时"会静默回到 2026-11-02 之前的限制
-    （实测文件里还写着每天 12 次 + 按小时摊开，面板早就归 0 了）。
-    谁记得调用谁生效 = 迟早有一个调用方忘记。
-    """
-    return {"hermes": apply_turns(), "life": apply_life()}
-
-
-def apply_life() -> dict:
-    """把面板值刷进 config/life.json 的同名影子键（自主循环的兜底副本）。
-
-    life.cfg() 的优先级是 DEFAULTS ← life.json ← overlay_life()：面板能读时
-    面板赢，所以线上生效的确实是面板的数。但影子键留着旧值有两个后果——
-    一个是面板坏掉的那天，限制自己回来了；另一个更常见：自主循环自己读写的
-    就是这个文件，它看到 12 就以为自己设了 12，并在文件里写下"已恢复 12 次/天"
-    的说明。文件开始替系统说谎，比数值错更难查。
-
-    只改 overlay 映射到的那几个键；其余内容与注释原样保留。
-    """
-    try:
-        life_cfg = _path("LIFE_CFG")
-        data = json.loads(life_cfg.read_text(encoding="utf-8"))
-        if not isinstance(data, dict):
-            raise ValueError("life.json 不是对象")
-    except (OSError, ValueError):
-        return {"ok": False, "changed": {}, "error": "life.json 读不到，跳过兜底同步"}
-
-    changed: dict[str, dict] = {}
-
-    def norm(v):
-        if isinstance(v, float) and v == int(v):
-            return int(v)
-        return v
-
-    for key, want in overlay_life().items():
-        want = norm(want)
-        if data.get(key) != want:
-            changed[key] = {"from": data.get(key), "to": want}
-            data[key] = want
-    idle = data.get("idle")
-    if isinstance(idle, dict):
-        for key, want in overlay_idle().items():
-            want = norm(want)
-            if idle.get(key) != want:
-                changed[f"idle.{key}"] = {"from": idle.get(key), "to": want}
-                idle[key] = want
-
-    if changed:
-        data["_shadow_note"] = (
-            "这里以及 idle 段里由限额面板管理的键，是 config/limits.json 的兜底副本："
-            "面板可读时以面板为准（overlay_life / overlay_idle 覆盖），面板读不到时才用这里的值。"
-            "改这里不会生效，要改请到网页端限额面板改。面板每次写入都会把这些键刷成当时的面板值，"
-            "所以两条路都不会出现「文件写着限额、系统其实不限量」那种假象。")
-        _backup(life_cfg)
-        _atomic_write(data, life_cfg)
-    return {"ok": True, "changed": changed, "keys": len(changed)}
+    """面板落盘后同步 Hermes turns 配置；返回各下游写入结果。"""
+    return {"hermes": apply_turns()}
 
 
 def _atomic_write(data: dict, dest: Path | None = None) -> None:
@@ -610,41 +551,6 @@ def schema_for_ui() -> list[dict]:
 
 
 
-def overlay_life() -> dict:
-    """config/life.json 的同名键，值来自面板。"""
-    return {
-        "max_attempts_per_day": get("attempt_budget.per_day"),
-        "budget_pacing": get("attempt_budget.pacing"),
-        "budget_min_burst": get("attempt_budget.min_burst"),
-        "max_integrations_per_day": get("integrations_per_day"),
-        "defer_when_user_busy": get("defer_when_user_busy"),
-        "self_review_every": get("self_review_every"),
-        "retry_after_hours": get("cooldowns.retry_after_h"),
-        "implement_timeout": get("timeout_budget.implement_s"),
-        "propose_timeout": get("timeout_budget.propose_s"),
-        "audit_timeout": get("timeout_budget.audit_s"),
-        "explore_note_timeout": get("timeout_budget.explore_note_s"),
-        "explore_note_hours": float(get("timeout_budget.explore_note_min_interval_s") or 0) / 3600.0,
-        "user_busy_grace_s": get("user_busy_grace_s"),
-        "mute_after_manual": get("gating.mute_after_manual"),
-        "muted_ttl_hours": get("gating.muted_ttl_hours"),
-    }
-
-
-def overlay_idle() -> dict:
-    """life.json 里 `idle` 段的冷却键（idle.py 的 _cfg() 只读这一段）。"""
-    return {
-        "project_cooldown_hours": get("cooldowns.project_h"),
-        "capability_cooldown_hours": get("cooldowns.capability_h"),
-        "meta_cooldown_days": float(get("cooldowns.meta_h") or 0) / 24.0,
-        "curiosity_cooldown_hours": get("cooldowns.curiosity_h"),
-        "curiosity_revisit_days": float(get("cooldowns.curiosity_revisit_h") or 0) / 24.0,
-        "explorer_backlog_per_day": get("explorer_backlog_per_day"),
-        "starvation_after_rounds": get("gating.starvation_after_rounds"),
-        "starvation_after_hours": get("gating.starvation_after_hours"),
-    }
-
-
 def overlay_bridge() -> dict:
     return {"max_runs_per_hour": get("bridge.max_runs_per_hour")}
 
@@ -660,16 +566,6 @@ def overlay_external() -> dict:
     on = v if isinstance(v, bool) else str(v).strip().lower() in ("1", "true", "yes", "on")
     return {"submit_enabled": on,
             "submit_per_day": int(get("external.submit_per_day", 0) or 0)}
-
-
-def overlay_explorer() -> dict:
-    """explorer 每轮的采集/转正条数。
-
-    原来写成 `promote(limit=1)` / `collect(limit=8)` 两个默认参数：
-    「每天候选写入上限」放开之后，每轮还是只放行一条，池子再大也是排队。
-    """
-    return {"promote_per_round": get("explorer.promote_per_round"),
-            "collect_per_round": get("explorer.collect_per_round")}
 
 
 def overlay_scheduler() -> dict:

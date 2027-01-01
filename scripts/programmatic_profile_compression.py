@@ -32,7 +32,7 @@ SOUL）本身就能顶到 `compression.threshold`（默认 0.5），于是触发
     This conversation is too long for auto:executor ...
 
 ——看起来像"上下文超限"，实际是"回退到了窗口过小的档位"。换成具体模型后，
-要么成功，要么失败得明白（"every provider kept failing"），由 life.py 换模型重试。
+要么成功，要么失败得明白（"every provider kept failing"），由上层换模型重试。
 
 还会给这些 profile 设一个**精简的 cli toolset**。原因：不设的话 Hermes 用默认
 全套（20 个 toolset，含 browser / computer_use / tts / vision …），系统提示

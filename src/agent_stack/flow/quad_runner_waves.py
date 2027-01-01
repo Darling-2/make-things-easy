@@ -91,11 +91,14 @@ def _record_wave_task_result(ctx: QuadContext, u: QuadUnit, wt: Path,
             "spec": u.spec or {}})
     except Exception:  # noqa: swallow（attempt 账本失败不阻断任务落盘）
         pass
+    verify_text = str(result.get("verify") or "")
+    if len(verify_text) > 240:
+        verify_text = verify_text[:160] + "…" + verify_text[-79:]
     ctx.store.append_event(u.unit_id, {
         "event": event, "task_id": task_id, "kind": role,
         "capacity": capacity_reason,
         "commit": str(result.get("commit") or ""),
-        "verify": str(result.get("verify") or "")[:240]})
+        "verify": verify_text})
     if ok:
         completed.add(task_id)
         try:

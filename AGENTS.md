@@ -76,7 +76,7 @@
 ## 6. 运行时事实
 
 - 用户服务由 `ops/services.py` 统一管理：Linux `systemd --user`（`agent-flow` 唯一推进器、`agent-autonomy`、`agent-supervisor`、`agent-dashboard`、`agent-bridge` 等）、macOS launchd LaunchAgent、Windows Task Scheduler 用户任务。服务状态读各平台真实结果，查询失败记 unknown；“谁是司机”的判定在 `ops/engine.py`。
-- 数据根：`~/topics/`（项目，内含 `transcripts/`、`captures/`）、`~/life/`、`~/builder/worktrees/`、`~/deliverables/`、`~/delivery-outbox/`、`~/agent-stack-mailbox/`、`~/epics/`。**仓库里不存运行状态。**
+- 数据根：`~/topics/`（项目，内含 `transcripts/`、`captures/`）、`~/life/`（探索者/管理者状态、校准与评测结果）、`~/builder/worktrees/`、`~/deliverables/`、`~/delivery-outbox/`、`~/agent-stack-mailbox/`、`~/epics/`。**仓库里不存运行状态。**
 - 外部接口：`python3 scripts/agent-gateway.py --port 9300 --token <T>`（默认只绑回环）。沙箱策略 `config/runtime.json::sandbox`（auto/required/off）：`auto` 要求三平台各自原生沙箱，后端不可用或构造失败即 fail-closed；`off` 显式关闭并留痕。macOS overlay 会话在无原生 overlay 挂载时显式只读降级并记事件；`priv-exec` 仅 Linux 可用，macOS/Windows fail-closed。
 - **部署 ≠ 生效**：服务 active 时新代码未必在跑；核对 `agent-stack doctor` 的 `running_stale` 与重启后的源码哈希。
 

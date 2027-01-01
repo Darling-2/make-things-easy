@@ -784,9 +784,14 @@ try:
     stop_wd = threading.Event()
     th_wd = SLIVE.start_watchdog(w_wd, stop_wd, time.time() - 3,
                                  heartbeat_s=0.2)
-    time.sleep(1.0)
-    records_wd = [r for r in SLIVE.read_records(led_wd)
-                  if r.get("source") == "session_watchdog"]
+    deadline_wd = time.monotonic() + 4.0
+    records_wd = []
+    while time.monotonic() < deadline_wd:
+        records_wd = [r for r in SLIVE.read_records(led_wd)
+                      if r.get("source") == "session_watchdog"]
+        if records_wd:
+            break
+        time.sleep(0.05)
     check("[I] 子进程无心跳时看门狗补 waiting_output 心跳",
           th_wd is not None and bool(records_wd)
           and all(r.get("activity_state") == "waiting_output"

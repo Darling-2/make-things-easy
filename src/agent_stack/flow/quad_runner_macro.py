@@ -142,6 +142,8 @@ def _macro_decide(ctx: QuadContext, u: QuadUnit, node: Path,
                   "max_tokens": QD.TREE_MAX_TOKENS}
             if ctx.planner_model:
                 kw["model"] = ctx.planner_model
+            if not u.parent_id or _domain_branch_needs_grounding(ctx, u):
+                kw["stage"] = "c4_decompose"
             decision = ctx.hooks.resolve("_planner_call")(ctx, u, prompt, **kw)
         except (QuadPauseRequested, QuadInfra):
             # 同 Micro-Planner：控制信号原样上抛，预算硬闸不能被

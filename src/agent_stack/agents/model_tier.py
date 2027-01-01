@@ -42,6 +42,38 @@ def escalation_stage_allowed(stage: str, *, same_error_streak: int = 0) -> bool:
     return True
 
 
+def resolve_escalation(stage: str, *, topic: str = "",
+                       same_error_streak: int = 0) -> dict:
+    """Claim a stage escalation slot and resolve the configured high-tier model."""
+    st = str(stage or "").strip().lower()
+    try:
+        streak = int(same_error_streak or 0)
+    except (TypeError, ValueError):  # noqa: swallow（坏同错计数按未达标处理）
+        streak = 0
+    out = {"stage": st, "topic": str(topic or ""), "same_error_streak": streak,
+           "eligible": False, "allowed": False, "model": "",
+           "configured_model": "", "claim": {}}
+    if not escalation_stage_allowed(st, same_error_streak=streak):
+        return out
+    out["eligible"] = True
+    try:
+        configured = escalation_model(st, same_error_streak=streak)
+    except Exception:  # noqa: swallow（提权模型配置读不到按未配置处理）
+        configured = ""
+    out["configured_model"] = configured
+    from agent_stack.gateways.model import policy as _policy
+    try:
+        claim = _policy.claim_escalation(topic, st,
+                                         same_error_streak=streak)
+    except Exception as exc:  # noqa: swallow（配额账本异常按拒绝提权处理）
+        claim = {"allowed": False,
+                 "why": f"{type(exc).__name__}: {exc}"[:160]}
+    out["claim"] = claim if isinstance(claim, dict) else {}
+    out["allowed"] = bool(out["claim"].get("allowed"))
+    out["model"] = configured if out["allowed"] else ""
+    return out
+
+
 def _load_cfg(cfg: dict | None) -> dict:
     if cfg is not None:
         return cfg if isinstance(cfg, dict) else {}

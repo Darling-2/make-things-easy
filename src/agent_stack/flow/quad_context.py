@@ -540,9 +540,50 @@ def _ensure_running(ctx: QuadContext, u: QuadUnit) -> QuadUnit:
     return fresh
 
 
+def _apply_stage_escalation(ctx: QuadContext, stage: str,
+                            same_error_streak: int = 0, *,
+                            unit_id: str = "") -> dict:
+    """Resolve a stage escalation slot, record the claim event, return result."""
+    st = str(stage or "").strip().lower()
+    if not st:
+        return {}
+    from agent_stack.agents import model_tier as MT
+    try:
+        result = MT.resolve_escalation(
+            st, topic=str(ctx.topic or ""),
+            same_error_streak=same_error_streak)
+    except Exception as exc:  # noqa: BLE001  # noqa: swallow（提权解析异常按未获批处理，不挡主调用）
+        result = {"stage": st, "eligible": False, "allowed": False,
+                  "model": "", "claim": {},
+                  "why": f"{type(exc).__name__}: {exc}"[:160]}
+    if result.get("eligible"):
+        claim = result.get("claim") or {}
+        try:
+            ctx.store.append_event(unit_id or str(getattr(ctx, "root_id", "") or ""), {
+                "event": "topic.model.escalation",
+                "stage": st, "allowed": bool(result.get("allowed")),
+                "model": str(result.get("model") or ""),
+                "configured_model": str(result.get("configured_model") or ""),
+                "same_error_streak": int(result.get("same_error_streak") or 0),
+                "slot": str(claim.get("slot") or "economy"),
+                "topic_calls": claim.get("topic_calls"),
+                "escalated_calls": claim.get("escalated_calls"),
+                "share": claim.get("share")})
+        except Exception:  # noqa: BLE001  # noqa: swallow（提权留痕事件写失败不影响本次模型调用）
+            pass
+    return result
+
+
 def _call_llm(ctx: QuadContext, u: QuadUnit, prompt: str, **kw):
     """LLM 派发：预留租约 + Meter 实测 + result 用量合一结算。"""
     _ensure_running(ctx, u)
+    stage = str(kw.pop("stage", "") or "")
+    streak = kw.pop("same_error_streak", 0)
+    if stage:
+        escalation = _apply_stage_escalation(
+            ctx, stage, streak, unit_id=u.unit_id)
+        if escalation.get("model"):
+            kw["model"] = escalation["model"]
     reservation = _reserve_call(ctx, u, "llm")
     started = time.monotonic()
     meter: dict = {}

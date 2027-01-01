@@ -19,6 +19,7 @@ from agent_stack.flow.quad_context import (  # noqa: F401  再导出：既有引
     QuadContext,
     QuadInfra,
     QuadPauseRequested,
+    _apply_stage_escalation,
     _ensure_running,
     _extract_usage,
     _metered,
@@ -667,10 +668,17 @@ def _run_session(ctx: QuadContext, u: QuadUnit, role: str, prompt: str, cwd: Pat
                  model: str = "", *, fresh: bool = False,
                  toolsets: str | None = None,
                  task: dict | None = None,
-                 extra_read_only: tuple[Path, ...] = ()) -> tuple[str, str]:
+                 extra_read_only: tuple[Path, ...] = (),
+                 stage: str = "",
+                 same_error_streak: int = 0) -> tuple[str, str]:
     from agent_stack.runtime import sandbox as SANDBOX
     from agent_stack.core import sandbox_policy as SPOLICY
     _ensure_running(ctx, u)
+    if stage:
+        escalation = _apply_stage_escalation(
+            ctx, stage, same_error_streak, unit_id=u.unit_id)
+        if escalation.get("model"):
+            model = str(escalation["model"])
     try:
         from agent_stack.flow import field_guide as FG
         ws = str(getattr(u, "worktree", "") or "").strip() \

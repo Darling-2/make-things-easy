@@ -61,6 +61,64 @@ def write_sets_overlap(left, right) -> bool:
     return any(paths_overlap(x, y) for x in a for y in b)
 
 
+EXECUTOR_JOURNAL = frozenset({"progress.jsonl"})
+
+
+def within_write_set(rel: str, allowed: list[str]) -> bool:
+    """相对路径是否落在已归一化写集的任一目录/文件条目内。"""
+    return any(path_contains(root, rel) for root in allowed)
+
+
+def write_scope_violations(changed: list[str], write_set: list[str], *,
+                           sibling_write_sets: list[list[str]] | None = None,
+                           locked_contract_paths: list[str] | None = None,
+                           strict: bool = False) -> list[str]:
+    """三区写集硬门禁：contracts/ 只读、上游锁定契约、兄弟独占与严格越界。"""
+    try:
+        own = normalize_write_set(write_set)
+        siblings = [normalize_write_set(paths)
+                    for paths in (sibling_write_sets or [])]
+        locked = normalize_write_set(locked_contract_paths or [])
+        files = [normalize_write_path(path) for path in changed]
+    except ValueError as exc:
+        return [f"写集硬门禁拒绝非法路径：{exc}"]
+    out = []
+    guidance = (
+        " | 修复指引: 接口契约只读，请写 contract_cr.json 走契约变更流程")
+    for path in files:
+        if path == "contracts" or path.startswith("contracts/"):
+            out.append(f"修改 contracts/ 只读区：{path}{guidance}")
+            continue
+        if any(within_write_set(path, [root]) for root in locked):
+            out.append(f"修改上游已锁定契约路径：{path}{guidance}")
+            continue
+        if any(within_write_set(path, paths) and not within_write_set(path, own)
+               for paths in siblings):
+            out.append(f"修改兄弟独占 write_set：{path}")
+            continue
+        if (strict and not within_write_set(path, own)
+                and not within_write_set(path, ["tests"])
+                and path not in EXECUTOR_JOURNAL):
+            out.append(f"修改本节点 write_set/tests/ 外路径：{path}")
+    return out
+
+
+def stray_files(changed: list[str], write_set: list[str]) -> list[str]:
+    """改动里不在写集内的越界路径，仅豁免 git 元数据与执行期流水。"""
+    allowed = normalize_write_set(write_set)
+    out: list[str] = []
+    for path in changed:
+        cc = normalize_write_path(path)
+        if within_write_set(cc, allowed) or cc in EXECUTOR_JOURNAL:
+            continue
+        if cc == ".git" or cc.startswith(".git/"):
+            continue
+        if "__pycache__/" in cc or cc.endswith(".pyc"):
+            continue
+        out.append(path)
+    return out
+
+
 _TEST_JUDGMENT_RX = re.compile(
     r"(^|/)(tests?|__tests__|specs?)/"
     r"|(^|/)(conftest\.py|pytest\.ini|tox\.ini|jest\.config\.[^/]+|"
@@ -101,5 +159,6 @@ def verify_edits_own_tests(cmds, changed_files) -> list[str]:
 
 
 __all__ = ["normalize_write_path", "normalize_write_set", "path_contains",
-           "paths_overlap", "write_sets_overlap", "is_judgment_path",
-           "verify_edits_own_tests"]
+           "paths_overlap", "write_sets_overlap", "within_write_set",
+           "write_scope_violations", "stray_files", "EXECUTOR_JOURNAL",
+           "is_judgment_path", "verify_edits_own_tests"]

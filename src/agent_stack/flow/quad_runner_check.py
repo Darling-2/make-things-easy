@@ -19,6 +19,7 @@ from agent_stack.store.topic import now
 from agent_stack.flow.quad_context import (  # noqa: F401  再导出：既有引用面不变
     QuadContext,
     QuadInfra,
+    _apply_stage_escalation,
     _budgets,
     _ensure_running,
     _metered,
@@ -635,10 +636,17 @@ def _check(ctx: QuadContext, u: QuadUnit, label: str, gate: str,
            require_independent: bool | None = None,
            evidence: str = "",
            count_round: bool = True,
-           verify_tier: dict | None = None) -> tuple[dict, bool, bool]:
+           verify_tier: dict | None = None,
+           stage: str = "",
+           same_error_streak: int = 0) -> tuple[dict, bool, bool]:
     _ensure_running(ctx, u)
     u = ctx.store.load(u.unit_id)
     epoch0 = int(u.epoch)
+    esc_model = ""
+    if stage:
+        escalation = _apply_stage_escalation(
+            ctx, stage, same_error_streak, unit_id=u.unit_id)
+        esc_model = str(escalation.get("model") or "")
     # 上一轮缺陷 + 待复核申辩放 evidence 头部（受保护节，不被材料12K 章节装配省略）；
     prior_section, prior_defects = _prior_defects_section(u, label)
     rebuttal_section = _rebuttal_material_section(
@@ -648,6 +656,8 @@ def _check(ctx: QuadContext, u: QuadUnit, label: str, gate: str,
      tier_name, kwargs) = _check_policy(
         ctx, u, label, producer_model, require_independent, verify_tier,
         exclude_family_extra, evidence, gate)
+    if stage and esc_model:
+        kwargs["escalation_model"] = esc_model
     # 预留紧贴派发：预留与 try 之间不再有可抛错的裸奔窗口泄漏租约。
     reservation = _reserve_call(ctx, u, label)
     started = time.monotonic()

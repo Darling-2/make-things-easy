@@ -253,6 +253,25 @@ def _handle_commit_failure(ctx: QuadContext, u: QuadUnit, task: dict,
     raise QuadInfra(f"{task['id']} 提交失败：{detail[:200]}")
 
 
+def _same_error_streak(ctx: QuadContext, u: QuadUnit, task: dict) -> int:
+    """Consecutive trailing same-fingerprint failure count for the task."""
+    try:
+        runs = (_load_task_runs(ctx, u).get("tasks") or {})
+        row = runs.get(str(task.get("id") or ""))
+        history = list((row or {}).get("attempt_fingerprints") or [])
+        if not history:
+            return 0
+        last = str(history[-1])
+        streak = 1
+        for fp in reversed(history[:-1]):
+            if str(fp) != last:
+                break
+            streak += 1
+        return streak
+    except Exception:  # noqa: BLE001  # noqa: swallow（返工指纹读不到按未触发诊断处理）
+        return 0
+
+
 def _route_scout(ctx: QuadContext, u: QuadUnit, role: str, task: dict,
                  feedback_text: str, wt: Path) -> str:
     """route_to 先遣侦察：checker 指名 explorer/planner 时真消费。
@@ -280,9 +299,12 @@ def _route_scout(ctx: QuadContext, u: QuadUnit, role: str, task: dict,
         "输出：根因假设、已核实的事实（带文件:行号/证据）、"
         "建议的修复路线与风险。控制面会把你的结论交给原生产者返工。")
     try:
+        streak = _same_error_streak(ctx, u, task)
+        stage_kw = ({"stage": "same_error_diag", "same_error_streak": streak}
+                    if streak >= 2 else {})
         out, _model = _run_session(ctx, ctx.store.load(u.unit_id), route,
                                    scout_prompt, wt, "", task=task,
-                                   fresh=True)
+                                   fresh=True, **stage_kw)
     except Exception as exc:  # noqa: BLE001  # noqa: swallow（侦察失败不阻断返工，留痕继续）
         ctx.store.append_event(u.unit_id, {
             "event": "unit.rework.route_to_scout_failed",

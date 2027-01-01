@@ -814,19 +814,22 @@ def archive(name: str, *, actor: str, reason: str = "",
 
 
 def curate(*, skills_dir: Path | str | None = None, now: float | None = None,
-           stale_days: float = 30.0, proposer: str = "curator") -> list[dict]:
-    """扫出 stale 技能并生成归档提案（**只提议，不自动归档/删除**）。"""
+           stale_days: float = 30.0, proposer: str = "curator",
+           zero_hit_names: set[str] | None = None) -> list[dict]:
+    """扫出 stale 或滑窗零命中技能并生成归档提案（**只提议，不自动归档/删除**）。"""
     root = skills_root(skills_dir)
     ts = _ts(now)
     state = _state(root)
     out: list[dict] = []
+    zero_hits = {str(x) for x in (zero_hit_names or []) if str(x)}
     seen = scan(skills_dir=root, now=ts)
     for skill in seen["skills"]:
         if skill["source"] != "user":
             continue
-        if skill["age_days"] < float(stale_days):
-            continue
         nm = skill["name"]
+        zero_hit = nm in zero_hits
+        if skill["age_days"] < float(stale_days) and not zero_hit:
+            continue
         st = state["skills"].get(nm)
         if _pinned(st, root, nm):
             continue
@@ -836,9 +839,13 @@ def curate(*, skills_dir: Path | str | None = None, now: float | None = None,
         if active:
             continue
         pid = f"prop-{nm}-{skill['sha256'][:8]}"
+        reason = (f"zero-hit window: {skill['age_days']}d"
+                  if zero_hit else f"stale {skill['age_days']}d ≥ {stale_days}d")
+        if zero_hit and skill["age_days"] >= float(stale_days):
+            reason = f"{reason}; stale {skill['age_days']}d ≥ {stale_days}d"
         event = {"event": "archive_proposed", "id": pid, "name": nm,
                  "sha256": skill["sha256"], "proposer": str(proposer or "curator"),
-                 "reason": f"stale {skill['age_days']}d ≥ {stale_days}d",
+                 "reason": reason, "zero_hit": zero_hit,
                  "ts": ts, "at": _stamp(ts)}
         if _append_events(root, [event]):
             out.append({"id": pid, "name": nm, "sha256": skill["sha256"],

@@ -56,7 +56,7 @@ PROPOSAL_FIELDS = (
     "analyzer", "alternatives", "touched_paths", "new_dimensions",
     "producer_model", "created_at", "effort", "extra_proposals",
     "streams", "completeness", "experiment", "parent_id",
-    "variant_note", "track",
+    "variant_note", "track", "package", "snippet", "source_url",
 )
 
 PROPOSAL_REQUIRED_FIELDS = (
@@ -165,6 +165,9 @@ def _build_proposal_dict(raw: dict, *, problem: str, proposal: str,
         "used_at": _pstr(raw, "used_at", cap=32),
         "parent_id": _pstr(raw, "parent_id", cap=80),
         "variant_note": _pstr(raw, "variant_note", cap=400),
+        "package": _pstr(raw, "package", cap=200),
+        "snippet": _pstr(raw, "snippet", cap=4000),
+        "source_url": _pstr(raw, "source_url", cap=600),
         "track": "DOM" if origin_kind == "external" else "INV",
     }
 
@@ -947,6 +950,24 @@ def _window_rows(rows: list[dict], now_ts: float, recent: bool) -> list:
             if 0 < float(r.get("ts") or 0) <= cutoff]
 
 
+def _topic_cop_rows(store, topics) -> list[dict]:
+    """Terminal topic CoP rows with attempt tokens and delivered_ok."""
+    from agent_stack.flow import phase_cost as PC
+    rows: list[dict] = []
+    for t in topics:
+        phase = str(getattr(t, "phase", "") or "")
+        if phase not in (TopicPhase.CLOSED.value, TopicPhase.FAILED.value):
+            continue
+        try:
+            cop = PC.cop_summary(store.dir(t.name))
+        except Exception:  # noqa: BLE001  # noqa: swallow（单 topic 成本账坏跳过，不拖其余终态 topic）
+            continue
+        rows.append({"topic": t.name, "phase": phase,
+                     "tokens": int(cop.get("total_attempt_tokens") or 0),
+                     "delivered_ok": bool(cop.get("delivered_ok"))})
+    return rows
+
+
 def collect_internal_metrics(store, *, stack_root: Path | str | None = None) -> dict:
     """读自身账本与代码，产出可核对的内部指标（不是模型自述）。"""
     try:
@@ -962,6 +983,9 @@ def collect_internal_metrics(store, *, stack_root: Path | str | None = None) -> 
     phases = Counter(str(getattr(t, "phase", "") or "") for t in topics)
     code = _code_signals(Path(stack_root)) if stack_root else {}
     weak = _metric_weak_themes(failures, stall, tokens, rows)
+    topic_rows = _topic_cop_rows(store, topics)
+    from agent_stack.flow.evolution_experiment import cop_window
+    cop = cop_window(topic_rows)
     now_ts = time.time()
     recent = _window_rows(rows, now_ts, True)
     prior = _window_rows(rows, now_ts, False)
@@ -972,6 +996,8 @@ def collect_internal_metrics(store, *, stack_root: Path | str | None = None) -> 
         "tokens_total": tokens,
         "tokens_per_attempt": (tokens // len(rows)) if rows else None,
         "stall": stall, "topic_phases": dict(phases),
+        "topic_rows": topic_rows, "cop_window": cop,
+        "cop_tokens": cop["cop_tokens"],
         "code": code, "weak_themes": weak,
         "window_recent": _metric_window(recent),
         "window_prior": _metric_window(prior),

@@ -117,8 +117,15 @@ def _run_json(role: str, prompt: str, *, timeout: int) -> tuple[dict | None, str
 
 
 def llm_complete(prompt: str, *, kind: str = "chat", agent: str = "",
-                 timeout: int = 180, **kw) -> dict:
+                 timeout: int = 180, stage: str = "", topic: str = "",
+                 same_error_streak: int = 0, **kw) -> dict:
     """``ctx.llm`` 的壳感知版本。签名/返回与 ``LLM.complete_json`` 同口径。"""
+    if stage:
+        from agent_stack.agents import model_tier as _MT
+        esc = _MT.resolve_escalation(
+            stage, topic=topic, same_error_streak=same_error_streak)
+        if esc.get("model"):
+            kw["model"] = esc["model"]
     role = str(agent or "planner")
     ok, _manifest = local_cli(role)
     if not ok:
@@ -191,13 +198,22 @@ def _gate_judge_via_gateway(material: str, *, gate: str,
 
 def gate_judge(material: str, *, gate: str = "execute", producer_model: str = "",
                evidence: str = "", goal: str = "", history=None, memory=None,
-               arbitration=None, timeout: int = 150, **kw) -> dict:
+               arbitration=None, timeout: int = 150, stage: str = "",
+               topic: str = "", same_error_streak: int = 0,
+               escalation_model: str = "", **kw) -> dict:
     """``ctx.checker`` 的壳感知版本。返回 ``ops.checker.normalize`` 形状。
 
     未配置本机 CLI checker 时原样转给 ``ops.checker.judge``（含全部 kwargs）。
     """
     from agent_stack.ops import checker as GATE
 
+    if stage and not escalation_model:
+        from agent_stack.agents import model_tier as _MT
+        esc = _MT.resolve_escalation(
+            stage, topic=topic, same_error_streak=same_error_streak)
+        escalation_model = str(esc.get("model") or "")
+    if escalation_model:
+        kw["escalation_model"] = escalation_model
     ok, manifest = local_cli("checker")
     if not ok:
         return GATE.judge(material, gate=gate, producer_model=producer_model,

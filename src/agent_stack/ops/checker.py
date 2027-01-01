@@ -938,7 +938,9 @@ def judge(material: str, *, gate: str = "execute", producer_model: str = "",
           arbitration: dict | None = None,
           goal: str = "", evidence: str = "", history: list[str] | None = None,
           memory: list[str] | None = None,
-          timeout: int = 150, max_tokens: int = _TB.JUDGE_TOKENS) -> dict:
+          timeout: int = 150, max_tokens: int = _TB.JUDGE_TOKENS,
+          stage: str = "", topic: str = "", same_error_streak: int = 0,
+          escalation_model: str = "") -> dict:
     """跑一次闸门判定。**跨家族、按档位选裁判，失败即 infra。**
 
     `max_tokens` 默认 JUDGE_TOKENS（8192）：推理模型的 reasoning tokens
@@ -977,6 +979,16 @@ def judge(material: str, *, gate: str = "execute", producer_model: str = "",
                     (producer_family and family and family not in excluded))
 
     pick = choose_auditor(producer_model, **pick_kw)
+    if escalation_model and eligible(escalation_model):
+        pick = dict(pick)
+        cands = [c for c in (pick.get("candidates") or [])
+                 if isinstance(c, dict)]
+        if all(str(c.get("model") or "") != escalation_model for c in cands):
+            cands.insert(0, {
+                "model": escalation_model, "provider": "",
+                "family": model_family(escalation_model), "score": 100.0})
+        pick["candidates"] = cands
+        pick["model"] = pick.get("model") or escalation_model
     if not pick["model"]:
         return normalize({"verdict": "error", "reasons": [pick["why"]]},
                          producer_model=producer_model, gate=gate)

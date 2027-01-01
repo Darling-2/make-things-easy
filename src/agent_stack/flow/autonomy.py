@@ -40,6 +40,7 @@ DISCOVERING，而全仓库没有一处会创建这种 topic——于是整条自
 
 from __future__ import annotations
 
+import hashlib
 import os
 import platform
 import shutil
@@ -524,7 +525,8 @@ def _knowledge_prune_tick(log) -> list[dict]:
         never = list(health.get("never_examples") or [])
         if not never:
             return []
-        proposals = SC.curate(proposer="knowledge-prune")
+        proposals = SC.curate(proposer="knowledge-prune",
+                              zero_hit_names=set(str(x) for x in never))
         _log_row({"kind": "knowledge_prune", "never_hit": len(never),
                   "proposals": len(proposals)})
         if proposals:
@@ -595,21 +597,44 @@ def _record_sandbox_bounty(st: dict, signals: dict) -> bool:
 
 
 def _draft_dom_capsules(props: list[dict], log) -> int:
-    """Draft DOM-track skill capsules for accepted external Explorer proposals."""
+    """Verify executable external candidates via offline spike before publishing DOM capsules."""
     count = 0
     try:
         from agent_stack.flow import skill_curator as SC
+        from agent_stack.flow import spike_verify as SP
+        base = life_dir() / "research" / "spike"
         for prop in props or []:
             if not isinstance(prop, dict) or prop.get("track") != "DOM":
                 continue
             if str(prop.get("origin_kind") or "") != "external":
                 continue
+            package = str(prop.get("package") or "").strip()
+            snippet = str(prop.get("snippet") or "")
+            if not package or not snippet.strip():
+                continue
+            source_url = str(prop.get("source_url") or "").strip()
+            if not source_url:
+                for src in prop.get("sources") or []:
+                    if isinstance(src, dict) and str(src.get("url") or "").strip():
+                        source_url = str(src["url"]).strip()
+                        break
+            slug = hashlib.sha256(
+                f"{package}:{snippet}".encode("utf-8")).hexdigest()[:12]
             try:
-                SC.draft_dom_capsule(prop, author="explorer")
+                result = SP.run_spike(
+                    {"package": package, "snippet": snippet,
+                     "source_url": source_url},
+                    cache_dir=base / "cache", work_dir=base / "work" / slug,
+                    out_dir=base / "out" / slug,
+                    skills_dir=SC.skills_root(), checker="autonomy-gate")
+            except Exception as exc:  # noqa: BLE001  # noqa: swallow（单条外部候选实测异常不挡其余候选入队）
+                log(f"  ! DOM 候选离线实测失败：{type(exc).__name__}: {exc}")
+                continue
+            if result.get("ok"):
                 count += 1
-            except Exception as exc:  # noqa: BLE001  # noqa: swallow（单条 DOM 胶囊草稿失败不挡入队）
-                log(f"  ! DOM 胶囊草稿失败：{type(exc).__name__}: {exc}")
-    except Exception as exc:  # noqa: BLE001  # noqa: swallow（skill_curator 不可用=跳过草稿）
+            else:
+                log(f"  ! DOM 候选未通过离线实测：{result.get('status')}")
+    except Exception as exc:  # noqa: BLE001  # noqa: swallow（skill_curator 不可用=跳过胶囊发布）
         log(f"  ! DOM 胶囊轨不可用：{type(exc).__name__}: {exc}")
     return count
 
@@ -718,7 +743,8 @@ def explorer_tick(store: TopicStore, *, fetcher=None, analyzer=None,
         f"取数 {out['fetches']} 次、新增提议 {len(added)} 条"
         + ("（降级：外部源不可达）" if out["degraded"] else ""))
     return {"kind": "explorer", "origin_kind": "external",
-            "proposals": added, "degraded": out["degraded"],
+            "proposals": added, "dom_drafts": dom_drafts,
+            "degraded": out["degraded"],
             "analyzer_mode": out.get("analyzer_mode", ""),
             "errors": out["errors"], "tasks": out["tasks"]}
 

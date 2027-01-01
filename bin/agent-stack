@@ -1498,40 +1498,59 @@ cmd_rsi() {
   local mode="${1:-status}"
   case "$mode" in
     review)
-      hdr "立即复盘（跳过时间闸门）"
-      ( cd "$HOME/.hermes/autonomous" && python3 rsi_loop.py review ) 2>&1 | tail -20
+      hdr "立即复盘（只读管理者体检）"
+      python3 - <<'PY'
+import json
+from agent_stack.flow import autonomy as AU
+from agent_stack.store.topic import TopicStore
+try:
+    res = AU.manager_tick(TopicStore(), log=lambda m: None)
+    print(json.dumps({k: res.get(k) for k in (
+        "kind", "verdict", "bounties", "knowledge_prune",
+        "calibration")}, ensure_ascii=False, indent=2, default=str))
+except Exception as exc:
+    print(f"  ! RSI 复盘失败：{type(exc).__name__}: {exc}")
+    raise SystemExit(1)
+PY
       ;;
     plan)
-      hdr "立即推进一个目标"
-      ( cd "$HOME/.hermes/autonomous" && python3 rsi_loop.py plan ) 2>&1 | tail -20
+      hdr "对账摘要（只读）"
+      python3 - <<'PY'
+import json
+from agent_stack.flow import autonomy as AU
+from agent_stack.flow import evolution as EV
+try:
+    ev = EV.summary()
+    print(json.dumps({
+        "total": ev.get("total"),
+        "counts": ev.get("counts"),
+        "pending_top": [x.get("id") for x in (ev.get("pending_top") or [])],
+        "diagnostics": ev.get("diagnostics"),
+    }, ensure_ascii=False, indent=2, default=str))
+except Exception as exc:
+    print(f"  ! 对账摘要读取失败：{type(exc).__name__}: {exc}")
+    raise SystemExit(1)
+PY
       ;;
     status|"")
       hdr "RSI 状态"
-      python3 - <<'PY' 2>/dev/null
-import json, pathlib
-p = pathlib.Path.home()/".hermes"/"autonomous"/"rsi-state.json"
-c = pathlib.Path.home()/".hermes"/"autonomous"/"rsi-event-counter.json"
-if p.exists():
-    s = json.loads(p.read_text())
-    print(f"  tick 次数     {s.get('ticks', 0)}")
-    print(f"  目标游标      {s.get('goal_index', 0)}")
-import time
-if p.exists():
-    s = json.loads(p.read_text())
-    for k, label in (("last_review","上次复盘"), ("last_plan","上次派活")):
-        v = s.get(k, 0)
-        print(f"  {label}      {int((time.time()-v)/60)} 分钟前" if v else f"  {label}      从未")
-if c.exists():
-    import os
-    n = json.loads(c.read_text()).get("n", 0)
-    thr = int(os.environ.get("RSI_REVIEW_EVERY_N", "10"))
-    print(f"  完成计数      {n}/{thr}（到阈值自动触发复盘）")
+      python3 - <<'PY'
+import json
+from agent_stack.flow import autonomy as AU
+from agent_stack.flow import evolution as EV
+try:
+    st = AU.status()
+    ev = EV.summary()
+    print(f"  enabled={st.get('enabled')} next={st.get('next_earliest')}")
+    print(f"  待选提案={len(st.get('pending_proposals') or [])} "
+          f"进化账本={ev.get('total')} "
+          f"counts={json.dumps(ev.get('counts') or {}, ensure_ascii=False)}")
+    print("  产出账=" + json.dumps(st.get("landed") or {}, ensure_ascii=False))
+    print("  知识=" + json.dumps(st.get("knowledge") or {}, ensure_ascii=False))
+except Exception as exc:
+    print(f"  ! RSI 状态读取失败：{type(exc).__name__}: {exc}")
+    raise SystemExit(1)
 PY
-      echo
-      echo "  事件驱动：每完成 10 个任务自动复盘，不再靠定时器"
-      echo "  （阈值由 RSI_REVIEW_EVERY_N 控制，见 agent-bridge.py；"
-      echo "   轻量通道的短消息不计入，否则一串「收到」就能顶起一轮复盘）"
-      echo "  手动触发：agent-stack rsi review"
       ;;
     *) bad "用法: agent-stack rsi [status|review|plan]" ;;
   esac

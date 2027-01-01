@@ -983,12 +983,6 @@ def _micro_parallel_issues(plan: dict, tasks: list[dict], by_id: dict,
         _micro_serial_reason_issues(plan, soft, pairs)
 
 
-def _micro_analysis(plan: dict, tasks: list[dict]) -> tuple[list[str], list[str]]:
-    """C1 计划的硬问题与软提示（warnings）。"""
-    if not micro_schema_active(plan):
-        return [], []
-    bad: list[str] = []
-    soft: list[str] = []
 def _micro_analysis(plan: dict, tasks: list[dict], *,
                     goal: str = "") -> tuple[list[str], list[str]]:
     """C1 计划的硬问题与软提示（warnings）。`goal` 是原始目标，供 restate 照抄闸对照。"""

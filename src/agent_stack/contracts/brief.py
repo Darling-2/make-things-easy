@@ -585,12 +585,25 @@ def _merge_delivery(deliverables: list[dict], delivery) -> list[dict]:
     return _append_external_rows(deliverables, rows)
 
 
-def _source_policy(goal: str, delivery) -> str:
+_INTERNAL_RESTRICT_WORDS = (
+    "仅限仓内", "仅仓内", "只用仓内", "仅使用仓内", "离线", "纯重构",
+    "禁止外部", "不使用外部", "不访问外部", "internal_only",
+)
+
+
+def _source_policy(goal: str, delivery, kind: str = "") -> str:
+    """显式交付策略优先；工具构建/调研默认允许外部来源，显式限定仓内/离线/纯重构除外。"""
     raw = delivery.get("source_policy") if isinstance(delivery, dict) else None
     if isinstance(raw, str) and raw in {"internal_only", "external_allowed"}:
         return raw
-    return ("external_allowed" if "external_allowed" in str(goal or "").lower()
-            else "internal_only")
+    text = str(goal or "").lower()
+    if "external_allowed" in text:
+        return "external_allowed"
+    if any(word in text for word in _INTERNAL_RESTRICT_WORDS):
+        return "internal_only"
+    if str(kind or "") in {"build_tool", "research"}:
+        return "external_allowed"
+    return "internal_only"
 
 
 def build_brief(goal: str, *, delivery=None, task_type: str = "",
@@ -598,7 +611,7 @@ def build_brief(goal: str, *, delivery=None, task_type: str = "",
     """确定性构建任务书（不调用模型、不读文件）。"""
     raw = str(goal or "").strip()
     kind = task_type if task_type in TASK_TYPES else detect_task_type(raw)
-    source_policy = _source_policy(raw, delivery)
+    source_policy = _source_policy(raw, delivery, kind)
     constraints = extract_constraints(raw)
     if not constraints:
         constraints = list(_DEFAULT_CONSTRAINTS)

@@ -320,6 +320,21 @@ def distill(store, name: str, *, kind: str, life_dir: Path,
                 description=ck["description"], principle=lesson["principle"],
                 category=lesson["category"], topic=name,
                 source=f"lesson:{kind}:{name}", evidence=lesson.get("evidence"))
+            if ck["kind"] == "lint":
+                src_root = Path(__file__).resolve().parents[1]
+                live_samples: list[str] = []
+                try:
+                    for path in sorted(src_root.rglob("*.py"))[:24]:
+                        if "__pycache__" in path.parts:
+                            continue
+                        live_samples.append(
+                            path.read_text(encoding="utf-8", errors="replace")[:4000])
+                except OSError:  # noqa: swallow（存量源码读不到时以空样本验真，verified.ok 如实为 false）
+                    live_samples = []
+                verified = GC.verify_candidate(
+                    cand, live_samples=live_samples, life_dir=life_dir)
+                cand = {**cand, "verified": verified}
+                out["verified"] = verified
             rec, _new = GC.record_candidate(cand, life_dir=life_dir)
             out.update(ok=True, action="check", candidate_id=rec["id"], path="")
             log(f"  ✓ 闸门候选 {rec['id']}")

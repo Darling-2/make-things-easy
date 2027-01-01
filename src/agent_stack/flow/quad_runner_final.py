@@ -22,6 +22,7 @@ from agent_stack.flow.quad_context import (  # noqa: F401  再导出：既有引
     QuadPauseRequested,
     _EST_SESSION_TOKENS,
     _EST_SESSION_WALL_S,
+    _apply_stage_escalation,
     _ensure_running,
     _metered,
     _reserve_call,
@@ -216,6 +217,7 @@ def _panel_final_check(ctx: QuadContext, u: QuadUnit, *,
     与 attempt 账本，与单裁判同账。预算/暂停控制信号原样上抛。
     """
     _ensure_running(ctx, u)
+    _apply_stage_escalation(ctx, "f1_final", 0, unit_id=u.unit_id)
     reservation = _reserve_call(
         ctx, u, "final_panel", est_tokens=2 * _EST_SESSION_TOKENS,
         est_wall_s=2 * _EST_SESSION_WALL_S)
@@ -493,7 +495,7 @@ def _final_run_check(ctx: QuadContext, u: QuadUnit, *, producer_models,
                 _Q_quad_runner_check._primary_producer(producer_models),
                 exclude_family_extra=_producer_families(producer_models),
                 evidence=final_evidence, count_round=False,
-                require_independent=True)
+                require_independent=True, stage="f1_final")
             if isinstance(verdict, dict):
                 verdict = dict(verdict)
                 verdict["panel_fallback"] = panel_reason
@@ -503,7 +505,7 @@ def _final_run_check(ctx: QuadContext, u: QuadUnit, *, producer_models,
             _Q_quad_runner_check._primary_producer(producer_models),
             exclude_family_extra=_producer_families(producer_models),
             evidence=final_evidence, count_round=False,
-            require_independent=True)
+            require_independent=True, stage="f1_final")
     return verdict, passed, infra
 
 

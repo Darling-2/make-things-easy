@@ -55,7 +55,9 @@ from agent_stack.flow.verify_command import (
 
 # 执行期工作日志 progress.jsonl：**不是交付物**，但也不算越界。
 # 越界检查只认 write_set，避免每轮因日志文件被误判"越界修改"而返工。
-EXECUTOR_JOURNAL = {"progress.jsonl"}
+EXECUTOR_JOURNAL = set(WP.EXECUTOR_JOURNAL)
+write_scope_violations = WP.write_scope_violations
+stray_files = WP.stray_files
 
 # 上游全挂时 hermes/网关的输出特征。用它们区分"执行者做错了"和"没额度"。
 INFRA_PAT = re.compile(
@@ -746,64 +748,6 @@ def changed_files(wd: Path) -> list[str]:
     return _parse_porcelain(r.stdout)
 
 
-def _within_write_set(rel: str, allowed: list[str]) -> bool:
-    return any(WP.path_contains(root, rel) for root in allowed)
-
-
-def stray_files(changed: list[str], write_set: list[str]) -> list[str]:
-    """改动里哪些越界了。纯函数，方便测试锁住"流水文件不算越界"。
-
-    写集条目可以是文件或目录；目录覆盖其全部真实子路径。两侧都走严格
-    归一化，绝对路径、盘符和 ``..`` 不允许被悄悄剥成仓库内路径。
-    """
-    allowed = WP.normalize_write_set(write_set)
-    out: list[str] = []
-    for c in changed:
-        cc = WP.normalize_write_path(c)
-        if _within_write_set(cc, allowed) or cc in EXECUTOR_JOURNAL:
-            continue
-        # **只豁免 git 元数据本身**，不豁免 `.git*`。
-        if cc == ".git" or cc.startswith(".git/"):
-            continue
-        if "__pycache__/" in cc or cc.endswith(".pyc"):
-            continue
-        out.append(c)
-    return out
-
-
-def write_scope_violations(changed: list[str], write_set: list[str], *,
-                           sibling_write_sets: list[list[str]] | None = None,
-                           locked_contract_paths: list[str] | None = None,
-                           strict: bool = False) -> list[str]:
-    try:
-        own = WP.normalize_write_set(write_set)
-        siblings = [WP.normalize_write_set(paths)
-                    for paths in (sibling_write_sets or [])]
-        locked = WP.normalize_write_set(locked_contract_paths or [])
-        files = [WP.normalize_write_path(path) for path in changed]
-    except ValueError as exc:
-        return [f"写集硬门禁拒绝非法路径：{exc}"]
-    out = []
-    guidance = (
-        " | 修复指引: 接口契约只读，请写 contract_cr.json 走契约变更流程")
-    for path in files:
-        if path == "contracts" or path.startswith("contracts/"):
-            out.append(f"修改 contracts/ 只读区：{path}{guidance}")
-            continue
-        if any(_within_write_set(path, [root]) for root in locked):
-            out.append(f"修改上游已锁定契约路径：{path}{guidance}")
-            continue
-        if any(_within_write_set(path, paths) and not _within_write_set(path, own)
-               for paths in siblings):
-            out.append(f"修改兄弟独占 write_set：{path}")
-            continue
-        if (strict and not _within_write_set(path, own)
-                and not _within_write_set(path, ["tests"])
-                and path not in EXECUTOR_JOURNAL):
-            out.append(f"修改本节点 write_set/tests/ 外路径：{path}")
-    return out
-
-
 def workspace_fingerprint(ws: Path) -> tuple[str, str] | None:
     """工作区的 (HEAD, status) 指纹。读不出来返回 None。
 
@@ -975,7 +919,7 @@ def _collect_commit_targets(wd: Path, allowed: list[str],
             targets.append(rel)
     # changed 含已删除文件；磁盘上不存在时仍要把路径传给 git add。
     for rel, raw in normalized_changed.items():
-        if _within_write_set(rel, allowed) and raw not in targets \
+        if WP.within_write_set(rel, allowed) and raw not in targets \
                 and rel not in targets:
             targets.append(raw)
     for p in EXECUTOR_JOURNAL:
@@ -1014,7 +958,7 @@ def _stage_and_validate(wd: Path, targets: list[str], allowed: list[str]):
         _reset_targets(wd, targets)
         return None, (False, f"暂存区含冻结区文件：{frozen[:3]}")
     staged_targets = [p for p in staged
-                      if _within_write_set(WP.normalize_write_path(p), allowed)
+                      if WP.within_write_set(WP.normalize_write_path(p), allowed)
                       or p in EXECUTOR_JOURNAL]
     if not staged_targets:
         return None, _already_landed(wd, {"write_set": allowed})

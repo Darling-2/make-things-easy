@@ -767,7 +767,8 @@ def replay_world_pool(world_pool_dirs, candidate_knobs: dict | None = None) -> d
 
 
 def tune(rows: list[dict], *, path: Path | None = None,
-         min_n: int = MIN_N, now: float | None = None) -> dict:
+         min_n: int = MIN_N, now: float | None = None,
+         world_pool_dirs=None) -> dict:
     """按账本证据有界调阈。返回 {changed, values, changes, reason,...}。
 
     同一账本指纹（与全部历史比对）重复 tune 不重复调整；调后
@@ -826,6 +827,13 @@ def tune(rows: list[dict], *, path: Path | None = None,
                         "values": dict(state["values"]), "changes": {},
                         "reason": f"调前预演拒止：{preview.get('why')}",
                         "preview": preview, "stats": stats,
+                        "version": state["version"], "state_note": note}
+            replay = replay_world_pool(world_pool_dirs, values)
+            if not replay.get("ok"):
+                return {"changed": False,
+                        "values": dict(state["values"]), "changes": {},
+                        "reason": f"World Pool 树级重放拒止：{replay['rejected'][:2]}",
+                        "replay": replay, "preview": preview, "stats": stats,
                         "version": state["version"], "state_note": note}
         entry = {"kind": "tune", "at": int(now_ts),
                  "fingerprint": fp, "changes": changes,

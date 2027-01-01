@@ -532,7 +532,7 @@ preload 窄 IPC 代理调用同一组 `/api/console/*` 只读数据层与既有�
 
 ## 附：独立测试与拼接
 
-### 14.1 单测清单（320 个，[A14] 会核对这张表）
+### 14.1 单测清单（321 个，[A14] 会核对这张表）
 
 | 文件 | 钉住什么 |
 |---|---|
@@ -628,6 +628,7 @@ preload 窄 IPC 代理调用同一组 `/api/console/*` 只读数据层与既有�
 | `test_mcp_real.py` | 真 MCP 联调（默认跳过，`AGENT_STACK_TEST_REAL_MCP=1`）：官方 server-filesystem 真包 stdio+bwrap 沙箱，协商/tools/list/allowed 外拒读/write 默认拒绝/审计账 |
 | `test_otel_real.py` | 真 OTel 联调（默认跳过，`AGENT_STACK_TEST_REAL_OTEL=1`）：真 SDK+otelcol-contrib，traces/metrics 到达与 id/时间/父子保真、collector 宕机不假报 sent、恢复重发；logs 经 OTLP/HTTP 到 file exporter 落盘并校验字段/时间/可证明 trace 关联，非 2xx/宕机关闭失败不写 marker |
 | `test_a2a_official_real.py` | 真官方 A2A SDK 联调（默认跳过，`AGENT_STACK_TEST_REAL_A2A_SDK=1`）：官方 echo 服务纯 v1 card 端点选择/SendMessage/GetTask 到 completed |
+| `test_a2a_structured_parts.py` | A2A v1/v0.2 三元 Part 编解码（TextPart/DataPart/FilePart 原生结构化、零字符串二次转义）、客户端 DataPart 发送与解析/SSE 结构化事件、服务端入站 DataPart 与 artifacts 同时输出 TextPart 报告 + DataPart 元数据、a2a_delegate 契约 DataPart 与纯人话提示词 |
 | `test_live_proof_a2a_v1.py` | A2A v1 断裂修复回归：delegate TASK_STATE_* 轮询/流式方言/纯 v1 card 端点/extensions 容忍/push 显式拒绝/双 gateway loopback |
 | `test_live_proof_webhook_proxy.py` | webhook 反代形态真 HTTP：Host 改写+operate token 注入后四签名变体正签受理/错签与过期窗拒绝、直连公网 Host 仍拒、nginx/caddy 样例占位符纪律 |
 | `test_live_proof_script.py` | live-proof 一键脚本：四子命令缺条件 fail-closed 逐项报缺退出 2、用法错误 64、overlay 按本机 bwrap 版本分支断言 |

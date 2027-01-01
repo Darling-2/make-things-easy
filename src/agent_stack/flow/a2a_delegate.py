@@ -127,6 +127,9 @@ class DelegationOutcome:
     stream_event_kinds: dict = field(default_factory=dict)
     recoverable: bool = False
     gate_id: str = ""
+    data: dict = field(default_factory=dict)
+    data_parts: list[dict] = field(default_factory=list)
+    file_parts: list[dict] = field(default_factory=list)
 
     def ledger_row(self) -> dict:
         """进 Unit 账本/记录文件的形状（全文只进 deliverable 材料）。"""
@@ -142,6 +145,9 @@ class DelegationOutcome:
             "stream_events": self.stream_events,
             "stream_event_kinds": dict(self.stream_event_kinds),
             "recoverable": self.recoverable, "gate_id": self.gate_id,
+            "data_keys": sorted(str(k) for k in self.data)[:40],
+            "data_parts": len(self.data_parts),
+            "file_parts": len(self.file_parts),
             "text_chars": len(self.text), "truncated": self.truncated,
             "text_sha256": hashlib.sha256(
                 self.text.encode("utf-8")).hexdigest() if self.text else "",
@@ -280,44 +286,175 @@ def delegate_for_unit(unit) -> DelegateConfig | None:
     return None
 
 
-def build_prompt(unit, *, role: str = "") -> str:
-    """给远端的任务文本：goal + spec 契约 + 继承上下文摘要。
+MAX_CONTRACT_CHARS = 4000
+MAX_CONTRACT_ITEMS = 50
 
-    不带本地文件路径/密钥/账本内容；验收口径明说给远端，但远端
-    自报达标不算证据——回来仍过本地 checker。
-    """
-    from agent_stack.ports.obslog import clean_fields, redact
+
+def _clean_scalar(value, limit: int = 2000) -> str:
+    """字符串脱敏并按字符上限截断。"""
+    from agent_stack.ports.obslog import redact
+    return redact(str(value or "").strip())[:limit]
+
+
+def _shrink_value(value, limit: int):
+    """递归裁剪容器条目数与字符串长度。"""
+    if isinstance(value, str):
+        return value[:limit]
+    if isinstance(value, list):
+        return [_shrink_value(v, limit) for v in value[:MAX_CONTRACT_ITEMS]]
+    if isinstance(value, dict):
+        return {str(k)[:80]: _shrink_value(v, limit)
+                for k, v in list(value.items())[:MAX_CONTRACT_ITEMS]}
+    return value
+
+
+def _json_size(value) -> int:
+    """估算 JSON 序列化后的字符长度（仅用于体积控制）。"""
+    try:
+        return len(json.dumps(value, ensure_ascii=False, sort_keys=True,
+                              default=str))
+    except (TypeError, ValueError):
+        return 10 ** 9
+
+
+def _fitted(value, *, cap: int = MAX_CONTRACT_CHARS):
+    """脱敏清洗并按 JSON 体积裁剪，仍超则退化为可读摘要。"""
+    from agent_stack.ports.obslog import clean_fields
+    cleaned = clean_fields(value)
+    if _json_size(cleaned) <= cap:
+        return cleaned
+    for limit in (200, 80, 32, 12):
+        shrunk = _shrink_value(cleaned, limit)
+        if _json_size(shrunk) <= cap:
+            return shrunk
+    raw = json.dumps(cleaned, ensure_ascii=False, sort_keys=True, default=str)
+    return {"truncated": True, "bytes": len(raw.encode("utf-8")),
+            "sha256": hashlib.sha256(raw.encode("utf-8")).hexdigest(),
+            "keys": sorted(cleaned.keys())[:40]
+            if isinstance(cleaned, dict) else []}
+
+
+def build_contract_data(unit) -> dict:
+    """把 Unit 契约组装成脱敏裁剪后的干净结构化 dict（DataPart 载荷）。"""
+    spec = dict(getattr(unit, "spec", None) or {})
+    data: dict = {
+        "schema": "agent-stack.a2a.delegation.v1",
+        "unit_id": _clean_scalar(getattr(unit, "unit_id", ""), 200),
+        "goal": _clean_scalar(getattr(unit, "goal", ""), 2000),
+    }
+    for key in ("deliverable", "acceptance", "interface"):
+        value = _clean_scalar(spec.get(key), 2000)
+        if value:
+            data[key] = value
+    for key in ("write_set", "verify_commands", "rubric"):
+        value = spec.get(key)
+        if value:
+            data[key] = _fitted(value)
+    inherit = getattr(unit, "inherit_context", None)
+    if isinstance(inherit, dict) and inherit:
+        child_contract = inherit.get("child_contract")
+        if child_contract:
+            data["child_contract"] = _fitted(child_contract)
+        data["inherit_context"] = _fitted(inherit)
+    return data
+
+
+def _scalar_text(value) -> str:
+    """单值脱敏成一行文本（None/空显示占位）。"""
+    from agent_stack.ports.obslog import redact
+    if value is None:
+        return "（无）"
+    text = redact(str(value)).replace("\r", " ").replace("\n", " ").strip()
+    return text[:400] if text else "（空）"
+
+
+def _render_value_lines(value, *, depth: int = 0, cap: int = 40) -> list[str]:
+    """结构化值渲染为缩进列表文本（不使用 JSON 倾倒）。"""
+    pad = "  " * depth
+    lines: list[str] = []
+    if isinstance(value, dict):
+        items = list(value.items())
+        for idx, (key, item) in enumerate(items):
+            if idx >= cap:
+                lines.append(f"{pad}- …（其余 {len(items) - cap} 项省略）")
+                break
+            name = _scalar_text(key)[:120]
+            if isinstance(item, (dict, list)) and item:
+                lines.append(f"{pad}- {name}：")
+                lines.extend(_render_value_lines(
+                    item, depth=depth + 1, cap=cap))
+            else:
+                lines.append(f"{pad}- {name}：{_scalar_text(item)}")
+        return lines or [f"{pad}- （空）"]
+    if isinstance(value, (list, tuple)):
+        items = list(value)
+        for idx, item in enumerate(items):
+            if idx >= cap:
+                lines.append(f"{pad}- …（其余 {len(items) - cap} 项省略）")
+                break
+            if isinstance(item, (dict, list)) and item:
+                lines.extend(_render_value_lines(
+                    item, depth=depth + 1, cap=cap))
+            else:
+                lines.append(f"{pad}- {_scalar_text(item)}")
+        return lines or [f"{pad}- （空）"]
+    return [f"{pad}- {_scalar_text(value)}"]
+
+
+def _section_lines(title: str, value, *, max_lines: int = 40) -> str:
+    """标题 + 缩进列表小节（超行数截断留痕）。"""
+    rendered = _render_value_lines(value, cap=40)
+    if len(rendered) > max_lines:
+        rendered = rendered[:max_lines] + [
+            f"- …（共 {len(rendered)} 行，其余省略）"]
+    return f"## {title}\n" + "\n".join(rendered)
+
+
+def build_prompt(unit, *, role: str = "") -> str:
+    """给远端的任务文本：人话目标、交付物、验收口径与命令/rubric 列表。"""
+    from agent_stack.ports.obslog import clean_fields
     spec = dict(getattr(unit, "spec", None) or {})
     lines = [f"# 委派任务（{role or 'executor'}）",
-             f"## 目标\n{redact(str(unit.goal or '').strip())}"]
+             f"## 目标\n{_clean_scalar(getattr(unit, 'goal', ''), 2000)}"]
     for key, title in (("deliverable", "交付物"),
                        ("acceptance", "验收口径"),
                        ("interface", "接口契约")):
-        value = redact(str(spec.get(key) or "").strip())
+        value = _clean_scalar(spec.get(key), 2000)
         if value:
-            lines.append(f"## {title}\n{value[:2000]}")
-    for key, title in (("verify_commands", "验收命令（控制面会真实执行）"),
-                       ("rubric", "证据核验清单 rubric"),
-                       ("write_set", "写集（软分工）")):
+            lines.append(f"## {title}\n{value}")
+    for key, title in (("write_set", "写集（软分工）"),
+                       ("verify_commands", "验收命令（控制面会真实执行）"),
+                       ("rubric", "证据核验清单 rubric")):
         value = spec.get(key)
         if value:
-            lines.append(
-                f"## {title}\n"
-                + redact(json.dumps(value, ensure_ascii=False,
-                                    default=str))[:2000])
-    inherit = getattr(unit, "inherit_context", None) or {}
-    child_contract = inherit.get("child_contract") if isinstance(
-        inherit, dict) else None
+            lines.append(_section_lines(title, value))
+    inherit = getattr(unit, "inherit_context", None)
+    child_contract = inherit.get("child_contract") \
+        if isinstance(inherit, dict) else None
     if child_contract:
-        lines.append("## 父树契约 child_contract\n" + redact(json.dumps(
-            child_contract, ensure_ascii=False, default=str))[:2000])
+        lines.append(_section_lines("父树契约 child_contract",
+                                    child_contract))
     if isinstance(inherit, dict) and inherit:
-        summary = redact(json.dumps(
-            clean_fields(inherit), ensure_ascii=False,
-            sort_keys=True, default=str))[:3000]
-        lines.append(f"## 继承上下文（摘要）\n{summary}")
+        summary = _section_lines(
+            "继承上下文（摘要）", clean_fields(inherit), max_lines=60)
+        if len(summary) > 3000:
+            summary = summary[:3000] + "\n- …（摘要已截断）"
+        lines.append(summary)
     lines.append("## 回报要求\n给出完整产物文本与依据；不要只报状态。")
     return "\n\n".join(lines)
+
+
+def _structured_payload(result) -> dict:
+    """从远端结果收集 DataPart/FilePart 并合并成结构化交接字段。"""
+    parts = [dict(p) for p in (getattr(result, "data_parts", None) or [])
+             if isinstance(p, dict)]
+    files = [dict(f) for f in (getattr(result, "file_parts", None) or [])
+             if isinstance(f, dict)]
+    merged: dict = {}
+    for part in parts:
+        for key, value in part.items():
+            merged.setdefault(str(key), value)
+    return {"data": merged, "data_parts": parts, "file_parts": files}
 
 
 def _outcome_from(cfg: DelegateConfig, result: A2A.A2AResult,
@@ -330,7 +467,8 @@ def _outcome_from(cfg: DelegateConfig, result: A2A.A2AResult,
     base = dict(delegate=cfg.name, card_name=result.card_name,
                 skill=cfg.skill, task_id=result.task_id,
                 context_id=result.context_id, state=result.state,
-                polls=polls, **(stream or {}))
+                polls=polls, **(stream or {}),
+                **_structured_payload(result))
     if _state(result) != _TERMINAL_OK:
         return DelegationOutcome(
             ok=False, error_kind="remote_state",
@@ -394,6 +532,7 @@ def _recoverable_outcome(cfg, unit, result, *, polls, stream,
         text=text, truncated=len(str(result.text or "")) > MAX_RESULT_CHARS,
         error_kind=_state(result).replace("-", "_"), polls=polls,
         recoverable=True, gate_id=gate_id, **stream,
+        **_structured_payload(result),
         why=(f"远端任务 {result.task_id or '(无 id)'} {result.state}："
              "可恢复中断，已转 needs-human"
              + (f"（gate {gate_id}）" if gate_id else "")
@@ -410,7 +549,8 @@ def _total_budget_s(cfg: DelegateConfig) -> float:
 
 def _send_or_stream(card, cfg: DelegateConfig, prompt: str,
                     task_token_env: str, oauth_kw: dict, stream: dict,
-                    call_timeout) -> "A2ATaskResult":
+                    call_timeout, data: dict | None = None
+                    ) -> "A2ATaskResult":
     """优先流式发送（card 声明支持时），否则回退同步 send；更新流统计。"""
     if cfg.stream and card.supports_streaming:
         kinds: dict[str, int] = {}
@@ -420,7 +560,7 @@ def _send_or_stream(card, cfg: DelegateConfig, prompt: str,
 
         result = A2A.send_task_stream(
             card, prompt, skill_id=cfg.skill, on_event=_count,
-            timeout=call_timeout(), token_env=task_token_env,
+            data=data, timeout=call_timeout(), token_env=task_token_env,
             **oauth_kw)
         stream.update(stream_used=True,
                       stream_events=sum(kinds.values()),
@@ -433,6 +573,7 @@ def _send_or_stream(card, cfg: DelegateConfig, prompt: str,
             "message/send + 有界轮询")
     return A2A.send_task(card, prompt,
                          skill_id=cfg.skill,
+                         data=data,
                          timeout=call_timeout(),
                          token_env=task_token_env, **oauth_kw)
 
@@ -468,6 +609,7 @@ def _terminal_outcome(cfg: DelegateConfig, card, unit, result, *, polls: int,
             skill=cfg.skill, task_id=result.task_id,
             context_id=result.context_id, state=result.state,
             error_kind="poll_exhausted", polls=polls, **stream,
+            **_structured_payload(result),
             why=(f"远端任务 {result.task_id or '(无 id)'} 轮询 "
                  f"{polls} 次仍 {result.state or '(未知)'}，"
                  "有界放弃（远端可能仍在跑，凭 task_id 人工查）"))
@@ -481,6 +623,7 @@ def _terminal_outcome(cfg: DelegateConfig, card, unit, result, *, polls: int,
         skill=cfg.skill, task_id=result.task_id,
         context_id=result.context_id, state=result.state,
         error_kind="remote_state", polls=polls, **stream,
+        **_structured_payload(result),
         why=f"远端任务状态 {result.state!r} 不认识，不猜完成")
 
 
@@ -517,8 +660,10 @@ def run_delegation(cfg: DelegateConfig, unit, *, role: str = "",
             "oauth_client_secret_env": cfg.oauth_client_secret_env,
             "oauth_scope": cfg.oauth_scope}
         prompt = build_prompt(unit, role=role)
+        contract = build_contract_data(unit)
         result = _send_or_stream(
-            card, cfg, prompt, task_token_env, oauth_kw, stream, call_timeout)
+            card, cfg, prompt, task_token_env, oauth_kw, stream,
+            call_timeout, data=contract)
         result, polls = _poll_until_terminal(
             card, result, cfg, task_token_env, oauth_kw,
             remaining=remaining, call_timeout=call_timeout, sleep=sleep)
@@ -534,7 +679,8 @@ def run_delegation(cfg: DelegateConfig, unit, *, role: str = "",
 
 
 __all__ = ["ENV_ENABLE", "ENV_CONFIG", "ON_FAILURE_POLICIES",
-           "MAX_RESULT_CHARS", "A2ADelegateConfigError",
-           "DelegateConfig", "DelegationOutcome", "enabled",
-           "config_path", "load_delegates", "delegate_for_unit",
-           "build_prompt", "run_delegation"]
+           "MAX_RESULT_CHARS", "MAX_CONTRACT_CHARS",
+           "A2ADelegateConfigError", "DelegateConfig", "DelegationOutcome",
+           "enabled", "config_path", "load_delegates",
+           "delegate_for_unit", "build_contract_data", "build_prompt",
+           "run_delegation"]

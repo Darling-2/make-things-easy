@@ -19,6 +19,7 @@ __all__ = [
     "PURPOSE_LABEL", "KIND_LABEL", "unit_label", "task_title",
     "contract_lines", "context_brief", "sibling_contracts_brief",
     "recalled_brief", "one_line", "clip_text", "action_phrase",
+    "path_list", "inline_value", "field_lines",
 ]
 
 PURPOSE_LABEL = {
@@ -62,6 +63,103 @@ def clip_text(text, limit: int) -> str:
             cut = cut[:pos]
             break
     return cut.rstrip("，,；;：: ") + "…"
+
+
+def _scalar_text(value, *, width: int = 120) -> str:
+    if isinstance(value, bool):
+        return "是" if value else "否"
+    if value is None:
+        return ""
+    if isinstance(value, (int, float)):
+        return str(value)
+    return clip_text(value, width)
+
+
+def path_list(paths, *, limit: int = 16) -> str:
+    """路径集合 → 反引号列表（超条数显式标「…另有 N 项」）。"""
+    if isinstance(paths, str):
+        paths = [paths]
+    items = [one_line(x) for x in (paths or []) if one_line(x)]
+    shown = "、".join(f"`{x}`" for x in items[:limit])
+    if len(items) > limit:
+        tail = f"…另有 {len(items) - limit} 项"
+        return f"{shown} {tail}" if shown else tail
+    return shown
+
+
+def inline_value(value, *, width: int = 120) -> str:
+    """任意 JSON 值 → 单行中文摘要（嵌套 dict/list 递归，不吐裸 JSON）。"""
+    if isinstance(value, dict):
+        parts = []
+        for key, sub in value.items():
+            text = inline_value(sub, width=width)
+            if text:
+                parts.append(f"{key}：{text}")
+        return "；".join(parts)
+    if isinstance(value, list):
+        return "、".join(x for x in (
+            inline_value(item, width=width) for item in value) if x)
+    return _scalar_text(value, width=width)
+
+
+def _nested_lines(value, *, indent: str, width: int, depth: int) -> list[str]:
+    lines: list[str] = []
+    if isinstance(value, dict):
+        for key, sub in value.items():
+            if sub in (None, "", [], {}):
+                continue
+            if isinstance(sub, (dict, list)) and sub and depth < 3:
+                lines.append(f"{indent}- {key}：")
+                lines += _nested_lines(
+                    sub, indent=indent + "  ", width=width, depth=depth + 1)
+            else:
+                lines.append(
+                    f"{indent}- {key}：{inline_value(sub, width=width)}")
+        return lines
+    for item in value if isinstance(value, list) else []:
+        if item in (None, "", [], {}):
+            continue
+        lines.append(f"{indent}- {inline_value(item, width=width)}")
+    return lines
+
+
+def field_lines(label, value, *, prefix: str = "- ", indent: str = "  ",
+                paths: bool = False, max_items: int = 12,
+                width: int = 160) -> list[str]:
+    """任务字段 → Markdown 要点行（路径反引号；嵌套结构缩进列表）。"""
+    if value in (None, "", [], {}):
+        return []
+    if isinstance(value, (str, int, float, bool)):
+        text = f"`{one_line(value)}`" if paths else _scalar_text(
+            value, width=width)
+        return [f"{prefix}{label}：{text}"]
+    if isinstance(value, list):
+        if all(not isinstance(x, (dict, list)) for x in value):
+            if paths:
+                return [f"{prefix}{label}：{path_list(value, limit=max_items)}"]
+            items = [x for x in (_scalar_text(v, width=width) for v in value) if x]
+            if not items:
+                return []
+            if len(items) <= max_items and sum(map(len, items)) <= width * 2:
+                return [f"{prefix}{label}：" + "、".join(items)]
+            out = [f"{prefix}{label}："]
+            out += [f"{indent}- {x}" for x in items[:max_items]]
+            if len(items) > max_items:
+                out.append(f"{indent}- …另有 {len(items) - max_items} 项")
+            return out
+        rows = [x for x in value if x not in (None, "", [], {})]
+        out = [f"{prefix}{label}："]
+        for row in rows[:max_items]:
+            text = (inline_value(row, width=width) if isinstance(row, (dict, list))
+                    else _scalar_text(row, width=width))
+            out.append(f"{indent}- {text}")
+        if len(rows) > max_items:
+            out.append(f"{indent}- …另有 {len(rows) - max_items} 项")
+        return out
+    if isinstance(value, dict):
+        return [f"{prefix}{label}："] + _nested_lines(
+            value, indent=indent, width=width, depth=0)
+    return [f"{prefix}{label}：{inline_value(value, width=width)}"]
 
 
 def _loads(raw):
@@ -481,7 +579,7 @@ def _context_contract_lines(data: dict, contract_json) -> list[str]:
 def _json_or_text(value) -> str:
     if isinstance(value, str):
         return one_line(value)
-    return clip_text(json.dumps(value, ensure_ascii=False), 300)
+    return clip_text(inline_value(value, width=120), 300)
 
 
 def _context_directive_lines(data: dict) -> list[str]:
@@ -533,7 +631,7 @@ def _context_unknown_lines(data: dict) -> list[str]:
         if key in _HANDLED_CONTEXT_KEYS or key.startswith("_") \
                 or val in (None, "", [], {}):
             continue
-        text = val if isinstance(val, str) else json.dumps(val, ensure_ascii=False)
+        text = val if isinstance(val, str) else inline_value(val, width=120)
         lines.append(f"- {key}：{clip_text(text, 160)}")
     return lines
 
@@ -584,7 +682,7 @@ def context_brief(context_json, *, unit_goal: str = "",
 def _contract_one_line(row: dict) -> str:
     if not any(k in row for k in ("interface_name", "provider_id",
                                    "consumer_id", "version")):
-        return clip_text(json.dumps(row, ensure_ascii=False, sort_keys=True), 140)
+        return clip_text(inline_value(row, width=120), 140)
     kind = str(row.get("kind") or "").strip()
     iface = str(row.get("interface_name") or "").strip() or "（未命名接口）"
     ver = str(row.get("version") or "1")
@@ -638,5 +736,5 @@ def recalled_brief(items, *, limit: int = 6, width: int = 160) -> str:
             head += f"（来源单元 {src}）"
         lines.append(head + (f"\n  - 摘要：{snippet}" if snippet else ""))
     if len(rows) > limit:
-        lines.append(f"- …另有 {len(rows) - limit} 条")
+        lines.append(f"- …另有 {len(rows) - limit} 条（完整条目见节点召回记录）")
     return "\n".join(lines)

@@ -31,10 +31,18 @@ Agent Card 的 capabilities 不声明 streaming/pushNotifications。
 """
 from __future__ import annotations
 
+import hashlib
+import json
 from typing import Any
 
 from agent_stack.contracts import TopicPhase
 from agent_stack.gateways.external.agent_card import A2A_PROTOCOL_VERSION
+from agent_stack.gateways.external.a2a_wire import (
+    data_part,
+    extract_parts,
+    extract_texts,
+    text_part,
+)
 
 JSONRPC_VERSION = "2.0"
 
@@ -130,25 +138,11 @@ def canonical_state(value: Any) -> str:
 
 def parts_text(parts: Any) -> str:
     """从消息 parts 提取文本（兼容 v1 ``text`` 与 v0.2 ``kind:text``）。"""
-    if not isinstance(parts, list):
-        return ""
-    texts: list[str] = []
-    for part in parts:
-        if not isinstance(part, dict):
-            continue
-        text = part.get("text")
-        if not isinstance(text, str) or not text.strip():
-            continue
-        if part.get("kind") not in (None, "", "text"):
-            continue
-        if part.get("type") not in (None, "", "text"):
-            continue
-        texts.append(text)
-    return "\n".join(texts).strip()
+    return "\n".join(extract_texts(parts)).strip()
 
 
-def parse_message(params: dict) -> tuple[str, str, str]:
-    """校验 SendMessage 参数并返回 ``(text, messageId, contextId)``。"""
+def _validate_message(params: dict) -> tuple[dict, str, str]:
+    """校验 SendMessage 信封字段并返回 (message, messageId, contextId)。"""
     message = params.get("message")
     if not isinstance(message, dict):
         raise RPCError(ERR_INVALID_PARAMS, "params.message 必须是对象")
@@ -169,10 +163,68 @@ def parse_message(params: dict) -> tuple[str, str, str]:
         raise RPCError(
             ERR_INVALID_PARAMS,
             f"message.contextId 超过 {MAX_CONTEXT_ID} 字符")
-    text = parts_text(message.get("parts"))
-    if not text:
+    return message, message_id, context_id
+
+
+def parse_message_parts(params: dict) -> dict:
+    """结构化解析入站消息：text/messageId/contextId 与 data/file parts。"""
+    message, message_id, context_id = _validate_message(params)
+    bundle = extract_parts(message.get("parts"))
+    text = "\n".join(t for t in bundle["texts"] if t.strip()).strip()
+    return {"text": text, "message_id": message_id,
+            "context_id": context_id, "data_parts": bundle["data"],
+            "file_parts": bundle["files"]}
+
+
+def extract_message_data(params: dict) -> list[dict]:
+    """容错提取入站消息里的全部 DataPart（原生 dict 列表）。"""
+    message = params.get("message") if isinstance(params, dict) else None
+    if not isinstance(message, dict):
+        return []
+    return extract_parts(message.get("parts"))["data"]
+
+
+def parse_message(params: dict) -> tuple[str, str, str]:
+    """校验 SendMessage 参数并返回 ``(text, messageId, contextId)``。"""
+    parsed = parse_message_parts(params)
+    if not parsed["text"]:
         raise RPCError(ERR_INVALID_PARAMS, "message.parts 缺文本内容")
-    return text, message_id, context_id
+    return parsed["text"], parsed["message_id"], parsed["context_id"]
+
+
+_STRUCTURED_TAG = "\n\n[结构化契约数据] "
+
+
+def compose_goal(text: str, data_parts: list[dict], file_parts: list[dict],
+                 *, limit: int = MAX_GOAL) -> str:
+    """把入站 DataPart/FilePart 以清晰 JSON 附在目标后（总长守 limit）。"""
+    body = str(text or "")
+    if not data_parts and not file_parts:
+        return body
+    payload: dict = {}
+    if data_parts:
+        payload["data"] = data_parts
+    if file_parts:
+        payload["files"] = file_parts
+    try:
+        encoded = json.dumps(payload, ensure_ascii=False, sort_keys=True,
+                             separators=(",", ":"))
+    except (TypeError, ValueError):
+        return body
+    budget = limit - len(body) - len(_STRUCTURED_TAG)
+    if budget <= 0:
+        return body
+    if len(encoded) > budget:
+        raw_bytes = encoded.encode("utf-8")
+        compact = json.dumps(
+            {"truncated": True, "bytes": len(raw_bytes),
+             "sha256": hashlib.sha256(raw_bytes).hexdigest(),
+             "dataParts": len(data_parts), "fileParts": len(file_parts)},
+            ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+        if len(compact) <= budget:
+            return body + _STRUCTURED_TAG + compact
+        return body
+    return body + _STRUCTURED_TAG + encoded
 
 
 def _message_payload(message_id: str, role: str, text: str,
@@ -181,22 +233,65 @@ def _message_payload(message_id: str, role: str, text: str,
     return {"messageId": message_id, "role": role, "parts": [part]}
 
 
-def _task_artifacts(raw: Any, *, v1: bool) -> list[dict]:
+def _normalize_files(raw: Any) -> list[dict]:
+    """交付清单 files 规范为 dict 列表（字符串条目转 name）。"""
+    if raw is None:
+        return []
+    items = raw if isinstance(raw, list) else [raw]
+    out: list[dict] = []
+    for item in items:
+        if isinstance(item, dict):
+            out.append(dict(item))
+        elif isinstance(item, str) and item.strip():
+            out.append({"name": item.strip()})
+    return out
+
+
+def _task_artifacts(raw: Any, *, v1: bool, task_id: str = "",
+                    context_id: str = "", state: str = "") -> list[dict]:
+    """artifact 条目 → TextPart 人类报告 + DataPart 交付清单/状态元数据。"""
     out: list[dict] = []
     if not isinstance(raw, list):
         return out
+    dialect = "v1" if v1 else "v0.2"
     for index, item in enumerate(raw):
         if not isinstance(item, dict):
             continue
+        artifact_id = str(item.get("artifactId") or f"artifact-{index}")
+        name = str(item.get("name") or "result")
         text = str(item.get("text") or "").strip()
-        if not text:
+        summary = str(item.get("summary") or "").strip()
+        item_data = item.get("data") if isinstance(item.get("data"), dict) \
+            else {}
+        files = _normalize_files(item.get("files"))
+        if not files and item_data.get("files"):
+            files = _normalize_files(item_data.get("files"))
+        if not (text or summary or files or item_data):
             continue
-        part = {"text": text} if v1 else {"kind": "text", "text": text}
-        out.append({
-            "artifactId": str(item.get("artifactId") or f"artifact-{index}"),
-            "name": str(item.get("name") or "result"),
-            "parts": [part],
+        segments: list[str] = []
+        if text:
+            segments.append(text)
+        if summary and summary != text:
+            segments.append(summary)
+        if files:
+            listing = ["交付清单："]
+            for f in files:
+                label = str(f.get("name") or f.get("uri") or "未命名文件")
+                listing.append(f"- {label}")
+            segments.append("\n".join(listing))
+        human = "\n\n".join(segments).strip()
+        if not human:
+            human = f"产物 {name}（{artifact_id}）共 {len(files)} 个文件"
+        payload: dict = dict(item_data)
+        payload.update({
+            "taskId": task_id, "state": state, "artifactId": artifact_id,
+            "name": name, "summary": summary or human[:500], "files": files,
         })
+        if context_id:
+            payload["contextId"] = context_id
+        parts = [text_part(human, dialect=dialect),
+                 data_part(payload, dialect=dialect)]
+        out.append({"artifactId": artifact_id, "name": name, "parts": parts})
     return out
 
 
@@ -218,7 +313,9 @@ def build_task(view: dict, *, v1: bool,
     if not v1:
         task["kind"] = "task"
     if include_artifacts:
-        artifacts = _task_artifacts(view.get("artifacts"), v1=v1)
+        artifacts = _task_artifacts(
+            view.get("artifacts"), v1=v1, task_id=task_id,
+            context_id=task["contextId"], state=canonical)
         if artifacts:
             task["artifacts"] = artifacts
     return task
@@ -246,14 +343,19 @@ def _handle_send(params: dict, *, submit, load_task, v1: bool) -> dict:
             ERR_UNSUPPORTED_OPERATION,
             "pushNotificationConfig 不支持：本服务不发送 push 回调，"
             "请用 GetTask 轮询")
-    text, message_id, context_id = parse_message(params)
+    parsed = parse_message_parts(params)
+    text, message_id, context_id = (
+        parsed["text"], parsed["message_id"], parsed["context_id"])
+    if not text:
+        raise RPCError(ERR_INVALID_PARAMS, "message.parts 缺文本内容")
     if len(text) < MIN_GOAL:
         raise RPCError(
             ERR_INVALID_PARAMS, f"文本太短（至少 {MIN_GOAL} 个字符）")
     if len(text) > MAX_GOAL:
         raise RPCError(
             ERR_INVALID_PARAMS, f"文本太长（上限 {MAX_GOAL} 字符）")
-    result = submit(text, message_id, context_id)
+    goal = compose_goal(text, parsed["data_parts"], parsed["file_parts"])
+    result = submit(goal, message_id, context_id)
     if not isinstance(result, dict) or not result.get("ok"):
         detail = (result or {}).get("error") if isinstance(result, dict) else ""
         raise RPCError(ERR_INTERNAL, f"提交被拒：{detail or '未知原因'}")
@@ -413,7 +515,8 @@ __all__ = [
     "ERR_INVALID_REQUEST", "ERR_METHOD_NOT_FOUND", "ERR_PARSE",
     "ERR_TASK_NOT_CANCELABLE", "ERR_TASK_NOT_FOUND",
     "ERR_UNSUPPORTED_OPERATION", "RPCError", "V1_METHODS",
-    "build_task", "canonical_state", "handle_jsonrpc", "is_v1_method",
-    "parse_message", "parts_text", "rpc_error", "rpc_result",
-    "state_for_topic", "state_name",
+    "build_task", "canonical_state", "compose_goal",
+    "extract_message_data", "handle_jsonrpc", "is_v1_method",
+    "parse_message", "parse_message_parts", "parts_text", "rpc_error",
+    "rpc_result", "state_for_topic", "state_name",
 ]

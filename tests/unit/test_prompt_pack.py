@@ -49,13 +49,45 @@ class CanReadFilesTest(unittest.TestCase):
             with mock.patch.object(PP, "_role_entry", return_value={"prompt_files": True}):
                 self.assertTrue(PP.can_read_files("planner"))
 
-    def test_non_cli_driver_cannot_read_files(self):
+    def test_api_driver_reads_files_for_non_control_roles(self):
         decision = SimpleNamespace(kind="api", driver="openai", meta={})
         with mock.patch.dict(os.environ, {}, clear=False):
             os.environ.pop(PP.ENV, None)
             with mock.patch.object(PP, "_role_entry", return_value={}), \
                     mock.patch("agent_stack.agents.shell.resolve", return_value=decision):
-                self.assertFalse(PP.can_read_files("executor"))
+                self.assertTrue(PP.can_read_files("executor"))
+                self.assertTrue(PP.can_read_files("explorer"))
+                self.assertFalse(PP.can_read_files("planner"))
+                self.assertFalse(PP.can_read_files("checker"))
+
+    def test_non_cli_non_api_driver_cannot_read_files(self):
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop(PP.ENV, None)
+            for kind, backend in (("http", "http"), ("mailbox", "mailbox"),
+                                  ("driver", "http"), ("driver", "mailbox")):
+                decision = SimpleNamespace(kind=kind, driver="remote",
+                                           meta={"backend": backend})
+                with mock.patch.object(PP, "_role_entry", return_value={}), \
+                        mock.patch("agent_stack.agents.shell.resolve",
+                                   return_value=decision):
+                    self.assertFalse(PP.can_read_files("executor"), backend)
+
+    def test_api_driver_requires_file_tools_when_declared(self):
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop(PP.ENV, None)
+            with mock.patch.object(PP, "_role_entry", return_value={}):
+                off = SimpleNamespace(
+                    kind="driver", driver=SimpleNamespace(tools="none"),
+                    meta={"backend": "api-default-agent"})
+                with mock.patch("agent_stack.agents.shell.resolve", return_value=off):
+                    self.assertFalse(PP.can_read_files("executor"))
+                for tools in ("files", "full"):
+                    on = SimpleNamespace(
+                        kind="driver", driver=SimpleNamespace(tools=tools),
+                        meta={"backend": "api-default-agent"})
+                    with mock.patch("agent_stack.agents.shell.resolve",
+                                    return_value=on):
+                        self.assertTrue(PP.can_read_files("executor"))
 
     def test_cli_manifest_capabilities(self):
         with mock.patch.dict(os.environ, {}, clear=False):
@@ -136,15 +168,25 @@ class TaskPackTest(unittest.TestCase):
             vis_md = Path(pack["VISIBILITY.md"]).read_text(encoding="utf-8")
             self.assertIn("Tier1 材料", vis_md)
             self.assertIn("严格沙箱", vis_md)
-            self.assertIn('"uri": "a"',
-                          Path(pack["RECALLED.md"]).read_text(encoding="utf-8"))
+            recalled_md = Path(pack["RECALLED.md"]).read_text(encoding="utf-8")
+            self.assertIn("[artifact] a", recalled_md)
+            self.assertNotIn("原始条目", recalled_md)
+            self.assertNotIn("```json", recalled_md)
+            self.assertNotIn('"uri"', recalled_md)
+            self.assertNotIn('["x.py"]', task_md)
+            self.assertNotIn("['x.py']", task_md)
+            self.assertIn("`x.py`", task_md)
+            self.assertNotIn("pack_sha", task_md)
+            self.assertNotIn("回显", task_md)
 
             prompt = PP.task_pointer_prompt(
                 role="executor", task=task, pack=pack,
                 brief_path=str(Path(td) / "BRIEF.md"),
                 has_visibility=True, has_recalled=True)
             self.assertIn("本任务：实现函数 x", prompt)
-            self.assertIn("写集（软建议）：['x.py']", prompt)
+            self.assertIn("写集（软建议）：`x.py`", prompt)
+            self.assertNotIn("pack_sha", prompt)
+            self.assertNotIn("回显", prompt)
             self.assertIn("TASK.md", prompt)
             self.assertIn("FEEDBACK.md", prompt)
             self.assertNotIn("parent_brief", prompt)
@@ -212,6 +254,44 @@ class TaskPackTest(unittest.TestCase):
             self.assertNotIn("## 父树契约", task_md)   # 空契约/空上下文不写噪音小节
             self.assertNotIn("## 继承上下文", task_md)
 
+    def test_task_markdown_renders_task_fields_without_raw_json(self):
+        task = {
+            "id": "t9", "kind": "executor", "purpose": "build",
+            "goal": "实现接口", "deliverable": "api.py",
+            "write_set": ["src/api.py", "tests/test_api.py"],
+            "read_set": ["src/base.py"],
+            "inputs": ["输入契约：请求体"],
+            "outputs": [{"name": "resp", "type": "json"}],
+            "ports": [{"name": "get_user", "schema": {"id": "int"}}],
+            "outreach": {"channel": "email", "to": "owner@example.invalid"},
+            "extra": {"priority": "high", "nested": {"k": "v"}},
+            "verify_commands": ["pytest -q"], "rubric": ["接口可用"],
+        }
+        md = PP.task_markdown(role="executor", unit_id="u1", unit_goal="g",
+                              task=task, context_json="{}")
+        self.assertIn("`src/api.py`、`tests/test_api.py`", md)
+        self.assertIn("读集 read_set：`src/base.py`", md)
+        self.assertIn("输入契约：请求体", md)
+        self.assertIn("- name：resp；type：json", md)
+        self.assertIn("- name：get_user", md)
+        self.assertIn("channel：email", md)
+        self.assertIn("priority：high", md)
+        for raw in ('["src/api.py"', '["src/api.py", "tests/test_api.py"]',
+                    '{"name": "resp"', '{"channel": "email"',
+                    '{"priority": "high"', '["src/base.py"]'):
+            self.assertNotIn(raw, md)
+        self.assertNotIn("json.dumps", md)
+
+    def test_task_markdown_closing_evidence_discipline(self):
+        md = PP.task_markdown(role="executor", unit_id="u1", unit_goal="g",
+                              task=self._task(), context_json="{}")
+        for marker in ("[实测]", "[推断]", "[假设]", "严禁粘贴原始大段终端日志",
+                       "## 结论", "## 决策", "## 风险", "## 未决问题", "## 证据",
+                       "NO_CHANGE:", "BLOCKED:", "QUESTION:"):
+            self.assertIn(marker, md)
+        self.assertNotIn("pack_sha", md)
+        self.assertNotIn("回显", md)
+
     def test_time_budget_guidance_optional(self):
         with tempfile.TemporaryDirectory() as td:
             base = PP.task_markdown(
@@ -237,6 +317,29 @@ class TaskPackTest(unittest.TestCase):
                 role="executor", unit_id="u1", unit_goal="g",
                 task=self._task(), context_json="{}", time_budget_s=900)
             self.assertIn("时间上限约 900 秒", inline)
+
+
+class RecalledAndPointerCleanTest(unittest.TestCase):
+    def test_recalled_markdown_has_no_json_dump(self):
+        md = PP.recalled_markdown([{"kind": "artifact", "uri": "u/report.md",
+                                    "source_unit": "u1abcdef", "snippet": "结论"}])
+        self.assertIn("[artifact] u/report.md（来源单元 u1abcdef）", md)
+        self.assertIn("结论", md)
+        self.assertNotIn("原始条目", md)
+        self.assertNotIn("```json", md)
+        self.assertNotIn('{"kind"', md)
+        self.assertIn("节点文件", md)
+
+    def test_pointer_prompt_forbids_pack_sha_echo(self):
+        task = {"id": "t1", "kind": "executor", "purpose": "build",
+                "goal": "实现函数 x", "deliverable": "x.py",
+                "write_set": ["x.py"]}
+        pack = {"TASK.md": "/abs/TASK.md",
+                "pack_manifest.json": "/abs/pack_manifest.json"}
+        prompt = PP.task_pointer_prompt(role="executor", task=task, pack=pack)
+        self.assertIn("写集（软建议）：`x.py`", prompt)
+        self.assertNotIn("pack_sha", prompt)
+        self.assertNotIn("回显", prompt)
 
 
 class SiblingContractsAndManifestTest(unittest.TestCase):
@@ -308,7 +411,7 @@ class InlineFallbackTest(unittest.TestCase):
             sibling_contracts=[{"to": "peer-x"}], feedback="缺陷-x",
             guidance="DELEGATION_JSON 协议-x", visibility="Tier1 可见-x",
             recalled=[{"uri": "recall-x"}], brief_text="任务书对齐-x")
-        for piece in ("本任务：goal-x", "允许写集：['a.py']", "unit-goal-x", "brief-x",
+        for piece in ("本任务：goal-x", "允许写集：`a.py`", "unit-goal-x", "brief-x",
                       "人工意见-x", "治理-x", "peer-x", "缺陷-x", "REBUTTAL_JSON",
                       "DELEGATION_JSON", "可见-x", "recall-x", "任务书对齐-x",
                       "rubric-x", "python -c pass"):
@@ -397,6 +500,11 @@ class RoleTemplateTest(unittest.TestCase):
         self.assertIn("软分工", text)
         self.assertIn("可逆假设", text)
         self.assertIn("NO_CHANGE", text)
+        for evidence in ("[实测]", "[推断]", "[假设]"):
+            self.assertIn(evidence, text)
+        for heading in ("## 结论", "## 决策", "## 风险", "## 未决问题", "## 证据"):
+            self.assertIn(heading, text)
+        self.assertIn("严禁粘贴原始大段终端日志", text)
         self.assertNotIn("最后一行必须只输出", text)
         self.assertNotIn("feature-list.json", text)
         self.assertNotIn("直接失败", text)
@@ -417,6 +525,11 @@ class RoleTemplateTest(unittest.TestCase):
         self.assertIn("模型任务类型：**research**", text)
         for anchor in ("route_to", "调研问题清单", "不修代码"):
             self.assertIn(anchor, text)
+        for evidence in ("[实测]", "[推断]", "[假设]"):
+            self.assertIn(evidence, text)
+        for heading in ("## 结论", "## 决策", "## 风险", "## 未决问题", "## 证据"):
+            self.assertIn(heading, text)
+        self.assertIn("严禁粘贴原始大段终端日志", text)
         self.assertNotIn("最后一行只输出", text)
 
     def test_autonomy_and_ambiguity_guidance_in_roles(self):
@@ -486,7 +599,7 @@ class QuadRunnerPromptDeliveryTest(unittest.TestCase):
         ctx, u, task = self._build()
         prompt = QR._task_prompt(ctx, u, "executor", task, "上次漏了日志")
         self.assertIn("本任务：实现工具核心", prompt)
-        self.assertIn("写集（软建议）：['tool.txt']", prompt)
+        self.assertIn("写集（软建议）：`tool.txt`", prompt)
         self.assertNotIn("父级很长的背景材料", prompt)
         self.assertLess(len(prompt), 1800)
         match = re.search(r"任务说明[^：]*：([^\n]+)$", prompt, re.M)
@@ -829,6 +942,13 @@ class MaterialContractTest(unittest.TestCase):
                        "edge_cases", "human_decisions", "docs_impact",
                        "cleanup", "ui_impact", "planner 附加字段"):
             self.assertIn(marker, md)
+        self.assertIn("`a.py`", md)
+        self.assertIn("name：api", md)
+        self.assertIn("custom：x", md)
+        self.assertNotIn('"read_set"', md)
+        self.assertNotIn('{"name"', md)
+        self.assertNotIn('{"custom"', md)
+        self.assertNotIn('["a.py"]', md)
         inline = PP.task_inline_fallback(
             role="executor", unit_id="u", unit_goal="g", task=task,
             context_json="{}")

@@ -41,6 +41,7 @@ from ...core import token_budget as _TB
 from .attempts import bounded, current
 
 ERR = _gw.ERR
+JSON_RESPONSE_FORMAT = {"type": "json_object"}
 
 
 def pick(kind: str = "chat", exclude_family: str = "", live: bool = False) -> str:
@@ -195,7 +196,8 @@ def _wait_if_all_cooling(cap: float = 45.0) -> bool:
 def _chat_with_budget(model: str, prompt: str, system: str,
                       max_tokens: int, timeout: int, *, agent: str,
                       kind: str, provider: str = "",
-                      session_id: str = "") -> str:
+                      session_id: str = "",
+                      response_format: dict | None = None) -> str:
     """一次补全 + 预算自适应重试（有界，至多 3 次 HTTP 尝试）。
 
     空内容/截断（EMPTY/TRUNCATED）多半是 reasoning 烧完 max_tokens：
@@ -209,13 +211,18 @@ def _chat_with_budget(model: str, prompt: str, system: str,
     out = ""
     for _try in range(3):
         gw = _gw.gateway()
+        extra: dict = {}
         if session_id:
+            extra["session_id"] = session_id
+        if (response_format is not None
+                and _gw._accepts_kw(gw.chat, "response_format")):
+            extra["response_format"] = response_format
+        # 不给会话标识时保持旧调用形状（测试/适配层对 chat 的桩不会因
+        # 多一个默认参数而 TypeError）。
+        if extra:
             out = gw.chat(model, prompt, system, cur, timeout,
-                          agent=agent, kind=kind, provider=provider,
-                          session_id=session_id)
+                          agent=agent, kind=kind, provider=provider, **extra)
         else:
-            # 不给会话标识时保持旧调用形状（测试/适配层对 chat 的桩不会因
-            # 多一个默认参数而 TypeError）。
             out = gw.chat(model, prompt, system, cur, timeout,
                           agent=agent, kind=kind, provider=provider)
         if out.startswith((_gw.EMPTY_MARK, _gw.TRUNCATED_MARK)):
@@ -319,6 +326,21 @@ def _looks_truncated_json(text: str) -> bool:
     return depth > 0 or in_str
 
 
+def _json_chat(model: str, prompt: str, sys_msg: str, max_tokens: int,
+               timeout: int, *, agent: str, kind: str, provider: str,
+               session_id: str) -> str:
+    """带原生 JSON 约束调用补全；旧签名桩不接收新参数时回退旧调用。"""
+    if _gw._accepts_kw(_chat_with_budget, "response_format"):
+        return _chat_with_budget(
+            model, prompt, sys_msg, max_tokens, timeout,
+            agent=agent, kind=kind, provider=provider,
+            session_id=session_id,
+            response_format=dict(JSON_RESPONSE_FORMAT))
+    return _chat_with_budget(
+        model, prompt, sys_msg, max_tokens, timeout,
+        agent=agent, kind=kind, provider=provider, session_id=session_id)
+
+
 @bounded
 def _json_attempt_one(m: str, prov: str, prompt: str, sys_msg: str,
                        max_tokens: int, timeout: int, agent: str,
@@ -330,9 +352,9 @@ def _json_attempt_one(m: str, prov: str, prompt: str, sys_msg: str,
     重试错误，调用方应停止更换候选。
     """
     used_before = int(budget.used) if budget is not None else 0
-    raw = _chat_with_budget(m, prompt, sys_msg, max_tokens, timeout,
-                            agent=agent, kind=kind, provider=prov,
-                            session_id=session_id)
+    raw = _json_chat(m, prompt, sys_msg, max_tokens, timeout,
+                     agent=agent, kind=kind, provider=prov,
+                     session_id=session_id)
     admitted = budget is not None and budget.used > used_before
     if raw.startswith(ERR):
         if not _is_down(raw):
@@ -347,7 +369,7 @@ def _json_attempt_one(m: str, prov: str, prompt: str, sys_msg: str,
     retry_tokens = (_TB.escalate(max_tokens) if _looks_truncated_json(raw)
                     else max_tokens)
     used_before_retry = int(budget.used) if budget is not None else 0
-    raw2 = _chat_with_budget(
+    raw2 = _json_chat(
         m, "上一次的输出不是合法 JSON。现在只输出一个 JSON 对象，"
            "第一个字符必须是 {，最后一个必须是 }。\n\n" + prompt,
         sys_msg, retry_tokens, timeout, agent=agent, kind=kind,

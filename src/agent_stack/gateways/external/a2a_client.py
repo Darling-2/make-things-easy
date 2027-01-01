@@ -131,6 +131,10 @@ from agent_stack.gateways.external.a2a_wire import (
     _rpc_headers,
     _rpc_method,
     canonical_state,
+    data_part,
+    extract_parts,
+    extract_texts,
+    text_part,
     unwrap_result,
     unwrap_stream_result,
 )
@@ -156,6 +160,8 @@ class A2AResult:
     text: str = ""           # artifacts/history/message 里的 text parts 拼接
     skill_id: str = ""
     message_id: str = ""
+    data_parts: list[dict] = field(default_factory=list)
+    file_parts: list[dict] = field(default_factory=list)
 
     @property
     def completed(self) -> bool:
@@ -181,6 +187,8 @@ class A2AStreamEvent:
     artifact_id: str = ""
     append: bool = False     # artifact-update：True=拼到同 id 已有内容
     final: bool = False      # 服务端声明的流终点（或终态 state 推得）
+    data_parts: list[dict] = field(default_factory=list)
+    file_parts: list[dict] = field(default_factory=list)
     raw: dict = field(default_factory=dict, repr=False)
 
 
@@ -324,12 +332,16 @@ def _rpc(card: RemoteCard, method: str, params: dict, *,
 
 
 def _parts_text(parts) -> list[str]:
-    out = []
-    if isinstance(parts, list):
-        for p in parts:
-            if isinstance(p, dict) and _text(p.get("text")):
-                if p.get("kind") in (None, "text"):
-                    out.append(str(p["text"]))
+    """只取非空 TextPart 文本列表（DataPart/FilePart 不混入）。"""
+    return extract_texts(parts)
+
+
+def _unique_parts(items: list[dict]) -> list[dict]:
+    """保序去重结构化 part 列表（dict 相等判定）。"""
+    out: list[dict] = []
+    for item in items:
+        if item not in out:
+            out.append(item)
     return out
 
 
@@ -339,63 +351,85 @@ def _normalize_result(card: RemoteCard, result: dict, *,
     result = unwrap_result(result)
     kind = _text(result.get("kind"))
     if kind == "message" or ("parts" in result and "status" not in result):
+        bundle = extract_parts(result.get("parts"))
         return A2AResult(
             card_name=card.name, task_id=_text(result.get("taskId")),
             context_id=_text(result.get("contextId")),
             state="completed",  # 同步 Message 回复即终态（A2A 语义）
-            text="\n".join(_parts_text(result.get("parts"))),
+            text="\n".join(t for t in bundle["texts"] if t.strip()),
             skill_id=skill_id,
-            message_id=_text(result.get("messageId")) or message_id)
+            message_id=_text(result.get("messageId")) or message_id,
+            data_parts=_unique_parts(bundle["data"]),
+            file_parts=_unique_parts(bundle["files"]))
     status = result.get("status")
     if not isinstance(status, dict) or not _text(status.get("state")):
         raise A2AClientError(
             "bad_shape", f"{card.name} 任务结果缺 status.state，拒绝猜状态")
     texts: list[str] = []
+    data_parts: list[dict] = []
+    file_parts: list[dict] = []
     artifacts = result.get("artifacts")
     if isinstance(artifacts, list):
         for a in artifacts:
             if isinstance(a, dict):
-                texts.extend(_parts_text(a.get("parts")))
-    if not texts:
-        msg = status.get("message")
-        if isinstance(msg, dict):
-            texts.extend(_parts_text(msg.get("parts")))
-    if not texts:
+                bundle = extract_parts(a.get("parts"))
+                texts.extend(t for t in bundle["texts"] if t.strip())
+                data_parts.extend(bundle["data"])
+                file_parts.extend(bundle["files"])
+    msg = status.get("message")
+    if isinstance(msg, dict):
+        msg_bundle = extract_parts(msg.get("parts"))
+        if not texts:
+            texts.extend(t for t in msg_bundle["texts"] if t.strip())
+        data_parts.extend(msg_bundle["data"])
+        file_parts.extend(msg_bundle["files"])
+    if not texts or not data_parts or not file_parts:
         history = result.get("history")
         if isinstance(history, list):
             for h in reversed(history):
                 if isinstance(h, dict) and h.get("role") == "agent":
-                    texts.extend(_parts_text(h.get("parts")))
-                    if texts:
+                    hist_bundle = extract_parts(h.get("parts"))
+                    if not texts:
+                        texts.extend(
+                            t for t in hist_bundle["texts"] if t.strip())
+                    data_parts.extend(hist_bundle["data"])
+                    file_parts.extend(hist_bundle["files"])
+                    if texts and data_parts and file_parts:
                         break
     return A2AResult(
         card_name=card.name, task_id=_text(result.get("id")),
         context_id=_text(result.get("contextId")),
         state=_text(status["state"]), text="\n".join(texts),
-        skill_id=skill_id, message_id=message_id)
+        skill_id=skill_id, message_id=message_id,
+        data_parts=_unique_parts(data_parts),
+        file_parts=_unique_parts(file_parts))
 
 
-def _message_params(card: RemoteCard, text: str,
-                    skill_id: str) -> tuple[dict, str]:
-    """发送前校验 + message 参数。同步/流式同一口径，联网前拒绝。"""
+def _message_params(card: RemoteCard, text: str, skill_id: str,
+                    data: dict | None = None) -> tuple[dict, str]:
+    """发送前校验 + message 参数（可选 Standard DataPart，按 card 方言）。"""
     text = str(text or "").strip()
     if not text:
         raise A2AClientError("bad_shape", "任务文本为空，拒绝发送")
+    if data is not None and not isinstance(data, dict):
+        raise A2AClientError("bad_shape", "data 必须是 JSON 对象（dict）")
     if skill_id and not card.has_skill(skill_id):
         raise A2AClientError(
             "unknown_skill",
             f"card {card.name!r} 未声明 skill {skill_id!r}"
             f"（声明了：{card.skill_ids() or '无'}），联网前拒绝")
     message_id = uuid.uuid4().hex
-    if _protocol_dialect(card) == "v1":
+    dialect = _protocol_dialect(card)
+    parts = [text_part(text, dialect=dialect)]
+    if data:
+        parts.append(data_part(data, dialect=dialect))
+    if dialect == "v1":
         params: dict = {"message": {
-            "role": "ROLE_USER", "messageId": message_id,
-            "parts": [{"text": text}],
+            "role": "ROLE_USER", "messageId": message_id, "parts": parts,
         }}
     else:
         params = {"message": {
-            "role": "user", "messageId": message_id,
-            "parts": [{"kind": "text", "text": text}],
+            "role": "user", "messageId": message_id, "parts": parts,
         }}
     if skill_id:
         params["metadata"] = {"skillId": skill_id}
@@ -520,6 +554,7 @@ def _push_config(card: RemoteCard, push_notification) -> dict:
 
 
 def send_task(card: RemoteCard, text: str, *, skill_id: str = "",
+              data: dict | None = None,
               timeout: float = DEFAULT_TIMEOUT,
               token_env: str = "",
               push_notification: dict | None = None,
@@ -536,7 +571,7 @@ def send_task(card: RemoteCard, text: str, *, skill_id: str = "",
     oauth_*_env 点名覆盖，oauth_scope 覆盖 card 要求 scope）；
     取不到 token 明确报错，不降级匿名。
     """
-    params, message_id = _message_params(card, text, skill_id)
+    params, message_id = _message_params(card, text, skill_id, data=data)
     push_config = None
     if push_notification is not None:
         push_config = _push_config(card, push_notification)
@@ -576,12 +611,14 @@ def _stream_event(card: RemoteCard, result: dict) -> A2AStreamEvent:
         if not isinstance(artifact, dict):
             raise A2AClientError(
                 "bad_shape", f"{card.name} artifact-update 缺 artifact 对象")
+        bundle = extract_parts(artifact.get("parts"))
         return A2AStreamEvent(
             kind="artifact", task_id=_text(result.get("taskId")),
             context_id=_text(result.get("contextId")),
-            text="".join(_parts_text(artifact.get("parts"))),
+            text="".join(t for t in bundle["texts"] if t.strip()),
             artifact_id=_text(artifact.get("artifactId")),
-            append=result.get("append") is True, raw=result)
+            append=result.get("append") is True, raw=result,
+            data_parts=bundle["data"], file_parts=bundle["files"])
     if kind == "status-update":
         status = result.get("status")
         if not isinstance(status, dict) or not _text(status.get("state")):
@@ -590,26 +627,31 @@ def _stream_event(card: RemoteCard, result: dict) -> A2AStreamEvent:
                 f"{card.name} status-update 缺 status.state，拒绝猜状态")
         state = _text(status["state"])
         msg = status.get("message")
+        bundle = extract_parts(msg.get("parts")) if isinstance(msg, dict) \
+            else {"texts": [], "data": [], "files": []}
         return A2AStreamEvent(
             kind="status", task_id=_text(result.get("taskId")),
             context_id=_text(result.get("contextId")), state=state,
-            text="\n".join(_parts_text(msg.get("parts")))
-            if isinstance(msg, dict) else "",
+            text="\n".join(t for t in bundle["texts"] if t.strip()),
             final=result.get("final") is True
-            or canonical_state(state) in _TERMINAL_STATES, raw=result)
+            or canonical_state(state) in _TERMINAL_STATES, raw=result,
+            data_parts=bundle["data"], file_parts=bundle["files"])
     if kind == "message" or ("parts" in result and "status" not in result):
+        bundle = extract_parts(result.get("parts"))
         return A2AStreamEvent(
             kind="message", task_id=_text(result.get("taskId")),
             context_id=_text(result.get("contextId")), state="completed",
-            text="\n".join(_parts_text(result.get("parts"))),
-            final=True, raw=result)
+            text="\n".join(t for t in bundle["texts"] if t.strip()),
+            final=True, raw=result,
+            data_parts=bundle["data"], file_parts=bundle["files"])
     if kind in ("task", "") and isinstance(result.get("status"), dict):
         snap = _normalize_result(card, result)
         return A2AStreamEvent(
             kind="task", task_id=snap.task_id,
             context_id=snap.context_id, state=snap.state, text=snap.text,
             final=canonical_state(snap.state) in _TERMINAL_STATES,
-            raw=result)
+            raw=result, data_parts=list(snap.data_parts),
+            file_parts=list(snap.file_parts))
     raise A2AClientError(
         "bad_shape",
         f"{card.name} SSE 事件 kind={kind or '(缺失)'} 不认识，拒绝猜形状")
@@ -748,15 +790,22 @@ def _apply_stream_event(card: RemoteCard, event: A2AStreamEvent,
             artifacts[key] += event.text
         else:
             artifacts[key] = event.text
+        acc["data"].extend(event.data_parts)
+        acc["files"].extend(event.file_parts)
     elif event.kind == "task":
         for a in event.raw.get("artifacts") or []:
             if isinstance(a, dict):
                 artifacts[_text(a.get("artifactId"))
                           or f"#{len(artifacts)}"] = "".join(
-                    _parts_text(a.get("parts")))
+                    extract_texts(a.get("parts")))
         acc["status_text"] = acc["status_text"] or event.text
-    elif event.text:
-        acc["status_text"] = event.text
+        acc["data"].extend(event.data_parts)
+        acc["files"].extend(event.file_parts)
+    else:
+        if event.text:
+            acc["status_text"] = event.text
+        acc["data"].extend(event.data_parts)
+        acc["files"].extend(event.file_parts)
 
 
 def _consume_sse_stream(card: RemoteCard, resp, *, timeout: float,
@@ -765,7 +814,7 @@ def _consume_sse_stream(card: RemoteCard, resp, *, timeout: float,
     events = 0
     total_bytes = 0
     acc = {"task_id": "", "context_id": "", "state": "",
-           "artifacts": {}, "status_text": ""}
+           "artifacts": {}, "status_text": "", "data": [], "files": []}
     deadline = time.monotonic() + timeout
     with resp:
         _ensure_event_stream(card, resp)
@@ -802,7 +851,9 @@ def _consume_sse_stream(card: RemoteCard, resp, *, timeout: float,
                         context_id=acc["context_id"], state=acc["state"],
                         text="\n".join(texts) if texts
                         else acc["status_text"],
-                        skill_id=skill_id, message_id=message_id)
+                        skill_id=skill_id, message_id=message_id,
+                        data_parts=_unique_parts(acc["data"]),
+                        file_parts=_unique_parts(acc["files"]))
                 continue
             if text_line.startswith(":"):
                 continue  # SSE 注释/心跳
@@ -824,6 +875,7 @@ def _consume_sse_stream(card: RemoteCard, resp, *, timeout: float,
 
 
 def send_task_stream(card: RemoteCard, text: str, *, skill_id: str = "",
+                     data: dict | None = None,
                      on_event=None, timeout: float = DEFAULT_TIMEOUT,
                      token_env: str = "",
                      oauth_client_id_env: str = "",
@@ -857,7 +909,7 @@ def send_task_stream(card: RemoteCard, text: str, *, skill_id: str = "",
     _require_same_origin(endpoint, card.source_url, "card 任务端点")
     if token_env:
         _require_credential_transport(endpoint, "card 任务端点")
-    params, message_id = _message_params(card, text, skill_id)
+    params, message_id = _message_params(card, text, skill_id, data=data)
     provider = _resolve_oauth(
         card, token_env=token_env,
         oauth_client_id_env=oauth_client_id_env,

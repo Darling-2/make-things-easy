@@ -712,5 +712,335 @@ class DynamicDelegationIntegrationTests(unittest.TestCase):
             "bad retry\n")
 
 
+
+class ControlFileChannelTests(unittest.TestCase):
+    ENV_KEYS = ("AGENT_STACK_HOME", "AGENT_STACK_TOPICS",
+                "AGENT_STACK_LIFE_DIR", "AGENT_STACK_WORKTREES",
+                "AGENT_STACK_TEST")
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory(prefix="ctrl-file-test-")
+        self.home = Path(self.tmp.name)
+        self.saved = {k: os.environ.get(k) for k in self.ENV_KEYS}
+        os.environ["AGENT_STACK_HOME"] = str(self.home)
+        os.environ["AGENT_STACK_TOPICS"] = str(self.home / "topics")
+        os.environ["AGENT_STACK_LIFE_DIR"] = str(self.home / "life")
+        os.environ["AGENT_STACK_WORKTREES"] = str(self.home / "worktrees")
+        os.environ["AGENT_STACK_TEST"] = "1"
+
+    def tearDown(self):
+        for key, value in self.saved.items():
+            if value is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = value
+        self.tmp.cleanup()
+
+    def _delegation_payload(self):
+        children = [{
+            "name": name, "goal": f"独立完成 {name} 子模块",
+            "kind": "build", "deliverable": f"{name}.py",
+            "acceptance": f"{name} 测试通过",
+            "interface": "按接口交付指定模块",
+            "independence": "写集独立，可单独验证",
+            "write_set": [f"{name}.py"], "budget_share": 0.3,
+        } for name in ("alpha", "beta")]
+        return {
+            "reason": "两个子模块边界清晰且可并行实现，收益大于协调成本",
+            "parent_retains": "整合两个子模块并运行最终验收",
+            "signals": {
+                "independent_slices": 0.9, "coupling": 0.1,
+                "shared_state": 0.1, "interface_clarity": 0.9,
+                "context_load": 0.5, "uncertainty": 0.3,
+                "verifiability": 0.8, "risk": 0.3,
+            },
+            "children": children,
+        }
+
+    def _grounded(self, *_args, **_kwargs):
+        return {
+            "independent_slices": 0.9, "coupling": 0.1,
+            "shared_state": 0.1, "interface_clarity": 0.9,
+            "_evidence": {"import_edges": 1},
+        }
+
+    def test_delegation_file_consumed_once_and_archived(self):
+        from types import SimpleNamespace
+        from unittest import mock
+        from agent_stack.flow import quad_delegation as QDL
+        from agent_stack.flow import quad_delegation_flow as QDF
+
+        ws = self.home / "ws"
+        req_path = QDL.delegation_request_path(ws)
+        req_path.parent.mkdir(parents=True, exist_ok=True)
+        req_path.write_text(
+            json.dumps(self._delegation_payload(), ensure_ascii=False),
+            encoding="utf-8")
+        ctx = SimpleNamespace(topic="topic")
+        tasks = [{"id": "build", "kind": "executor"}]
+        runs = {"build": {"output": "已提交委派请求，详见受控请求文件。"}}
+        with mock.patch(
+                "agent_stack.flow.planner_evidence.grounded_signals",
+                side_effect=self._grounded), mock.patch(
+                "agent_stack.flow.workspace.topic_workspace",
+                return_value=ws):
+            requests, problems = QDF._collect_delegation_requests(
+                ctx, tasks, runs, "完成产品")
+            self.assertEqual(problems, [])
+            self.assertEqual(len(requests), 1)
+            self.assertEqual(requests[0][0]["id"], "build")
+            self.assertIn("decision", requests[0][1])
+            self.assertTrue(requests[0][1].get("grounded_evidence"))
+            self.assertFalse(req_path.exists())
+            archived = list((req_path.parent / "archive").glob("delegation-*.json"))
+            self.assertEqual(len(archived), 1)
+            again, more_problems = QDF._collect_delegation_requests(
+                ctx, tasks, runs, "完成产品")
+        self.assertEqual(again, [])
+        self.assertEqual(more_problems, [])
+
+    def test_delegation_inline_fallback_still_works_without_file(self):
+        from types import SimpleNamespace
+        from unittest import mock
+        from agent_stack.flow import quad_delegation_flow as QDF
+
+        ws = self.home / "ws-inline"
+        ws.mkdir(parents=True, exist_ok=True)
+        output = "DELEGATION_JSON: " + json.dumps(
+            self._delegation_payload(), ensure_ascii=False)
+        ctx = SimpleNamespace(topic="topic")
+        tasks = [{"id": "build", "kind": "executor"}]
+        runs = {"build": {"output": output}}
+        with mock.patch(
+                "agent_stack.flow.planner_evidence.grounded_signals",
+                side_effect=self._grounded), mock.patch(
+                "agent_stack.flow.workspace.topic_workspace",
+                return_value=ws):
+            requests, problems = QDF._collect_delegation_requests(
+                ctx, tasks, runs, "完成产品")
+        self.assertEqual(problems, [])
+        self.assertEqual(len(requests), 1)
+
+    def test_delegation_invalid_file_reports_problem_and_is_archived(self):
+        from types import SimpleNamespace
+        from unittest import mock
+        from agent_stack.flow import quad_delegation as QDL
+        from agent_stack.flow import quad_delegation_flow as QDF
+
+        ws = self.home / "ws-bad"
+        req_path = QDL.delegation_request_path(ws)
+        req_path.parent.mkdir(parents=True, exist_ok=True)
+        req_path.write_text("{not valid json", encoding="utf-8")
+        ctx = SimpleNamespace(topic="topic")
+        tasks = [{"id": "build", "kind": "executor"}]
+        runs = {"build": {"output": "ok"}}
+        with mock.patch(
+                "agent_stack.flow.planner_evidence.grounded_signals",
+                side_effect=self._grounded), mock.patch(
+                "agent_stack.flow.workspace.topic_workspace",
+                return_value=ws):
+            requests, problems = QDF._collect_delegation_requests(
+                ctx, tasks, runs, "完成产品")
+        self.assertEqual(requests, [])
+        self.assertTrue(any("委派请求文件" in p for p in problems), problems)
+        self.assertFalse(req_path.exists())
+
+    def _rebuttal_ctx(self, name):
+        from agent_stack.flow.quad_runner import QuadContext
+        from agent_stack.store.quad import QuadStore
+        from agent_stack.store.topic import TopicStore, tag_for
+
+        topics = TopicStore()
+        topics.create(name, "交付一个可验证的工具", tag_for("human"))
+        topics.ensure_workspace(name)
+        topics.set_phase(name, "received", engine_version="quad_step_v1",
+                         unit_id="root", root_topic_id="root")
+        qs = QuadStore(topics, name)
+        qs.init_root("root", "交付一个可验证的工具",
+                     {"root_goal": "交付一个可验证的工具"})
+        ctx = QuadContext(topics=topics, topic=name, root_id="root",
+                          llm=lambda *a, **k: {},
+                          session=lambda *a, **k: (0, ""),
+                          checker=lambda *a, **k: {})
+        return ctx, qs.load("root")
+
+    def test_rebuttal_file_consumed_and_invalid_file_rejected(self):
+        from agent_stack.flow import feedback_render as FR
+        from agent_stack.flow import quad_delegation as QDL
+        from agent_stack.flow import quad_rebuttal as QR
+        from agent_stack.flow import workspace as WS
+
+        ctx, u = self._rebuttal_ctx("rebuttal-file")
+        task = {"id": "t1", "kind": "executor"}
+        verdict = {"verdict": "revise", "issues": [{
+            "where": "src/a.py:42", "what": "空指针", "fix": "判空",
+            "severity": "blocker"}]}
+        defects = FR.annotate_defects(verdict, gate="E1", round_no=1)
+        did = defects[0]["defect_id"]
+        feedback_text = json.dumps({"defects": defects}, ensure_ascii=False)
+        req_path = QDL.request_path(
+            WS.topic_workspace(ctx.topic), QDL.REBUTTAL_REQUEST_NAME)
+        req_path.parent.mkdir(parents=True, exist_ok=True)
+        req_path.write_text(json.dumps({"entries": [{
+            "defect_id": did, "claim": "已判空",
+            "evidence": ["pytest passed"]}]}, ensure_ascii=False),
+            encoding="utf-8")
+        records = QR._record_rebuttals(ctx, u, task, "done", feedback_text)
+        self.assertEqual([r["status"] for r in records],
+                         ["pending_checker_review"])
+        self.assertFalse(req_path.exists())
+        archived = list((req_path.parent / "archive").glob("rebuttal-*.json"))
+        self.assertEqual(len(archived), 1)
+        req_path.write_text("{broken", encoding="utf-8")
+        bad_records = QR._record_rebuttals(ctx, u, task, "done", feedback_text)
+        self.assertTrue(bad_records)
+        self.assertEqual(bad_records[0]["status"], "rejected")
+        self.assertFalse(req_path.exists())
+
+
+class JsonModeRequestTests(unittest.TestCase):
+    def test_complete_json_requests_native_json_mode(self):
+        from unittest import mock
+        from agent_stack.gateways.model import service as SVC
+
+        seen = []
+
+        class FakeGW:
+            def chat(self, model, prompt, system="", max_tokens=0,
+                     timeout=0, agent="", kind="chat", probe=False,
+                     provider="", session_id="", response_format=None):
+                seen.append(response_format)
+                return '{"verdict": "pass"}'
+
+        real_gw = SVC._gw.gateway
+        SVC._gw.gateway = lambda: FakeGW()
+        try:
+            with mock.patch.object(SVC.policy, "ok"), \
+                    mock.patch.object(SVC.policy, "fail"):
+                d = SVC.complete_json("x", model="m", agent="t")
+        finally:
+            SVC._gw.gateway = real_gw
+        self.assertEqual(d.get("verdict"), "pass")
+        self.assertEqual(seen, [{"type": "json_object"}])
+
+    def test_complete_json_tolerates_old_signature_chat_and_budget(self):
+        from unittest import mock
+        from agent_stack.gateways.model import service as SVC
+
+        class OldGW:
+            def chat(self, model, prompt, system="", max_tokens=0,
+                     timeout=0, agent="", kind="chat", probe=False,
+                     provider=""):
+                return '{"ok": true}'
+
+        real_gw = SVC._gw.gateway
+        SVC._gw.gateway = lambda: OldGW()
+        try:
+            with mock.patch.object(SVC.policy, "ok"), \
+                    mock.patch.object(SVC.policy, "fail"):
+                d = SVC.complete_json("x", model="m", agent="t")
+        finally:
+            SVC._gw.gateway = real_gw
+        self.assertEqual(d.get("ok"), True)
+        saved = SVC._chat_with_budget
+
+        def old_budget(model, prompt, system, max_tokens, timeout, *,
+                       agent, kind, provider="", session_id=""):
+            return '{"legacy": true}'
+
+        SVC._chat_with_budget = old_budget
+        try:
+            with mock.patch.object(SVC.policy, "ok"), \
+                    mock.patch.object(SVC.policy, "fail"):
+                d2 = SVC.complete_json("x", model="m", agent="t")
+        finally:
+            SVC._chat_with_budget = saved
+        self.assertEqual(d2.get("legacy"), True)
+
+    def test_post_variants_include_response_format_only_when_given(self):
+        from agent_stack.gateways.model import gateway as GW
+
+        plain = GW._post_variants("m", [], 10, 0.2, False)
+        self.assertTrue(all("response_format" not in v for v in plain))
+        with_rf = GW._post_variants(
+            "m", [], 10, 0.2, False,
+            response_format={"type": "json_object"})
+        self.assertTrue(all(
+            v.get("response_format") == {"type": "json_object"}
+            for v in with_rf))
+
+    def test_http_400_response_format_falls_back_without_param(self):
+        import io
+        import urllib.error
+        from unittest import mock
+        from agent_stack.gateways.model import gateway as GW
+
+        seen = []
+
+        def fake_urlopen(req, timeout=0):
+            body = json.loads(req.data.decode())
+            seen.append(body)
+            if "response_format" in body:
+                raise urllib.error.HTTPError(
+                    req.full_url, 400, "Bad Request", {},
+                    io.BytesIO(
+                        b'{"error":{"message":'
+                        b'"response_format is not supported"}}'))
+
+            class Resp:
+                headers = {"Content-Type": "application/json"}
+
+                def read(self):
+                    return json.dumps({
+                        "choices": [{"message": {"content": '{"ok":true}'},
+                                     "finish_reason": "stop"}],
+                        "usage": {"prompt_tokens": 1,
+                                  "completion_tokens": 1}}).encode()
+
+                def __enter__(self):
+                    return self
+
+                def __exit__(self, *exc):
+                    return False
+
+            return Resp()
+
+        client = GW._Client("http://127.0.0.1:9", "k", "test")
+        with mock.patch.dict(os.environ, {"AGENT_STACK_MODEL_STREAM": "0"}), \
+                mock.patch("urllib.request.urlopen",
+                           side_effect=fake_urlopen):
+            out, _tin, _tout = client._post(
+                "m", [{"role": "user", "content": "hi"}], 16, 5, 0.2, False,
+                response_format={"type": "json_object"})
+        self.assertEqual(out, '{"ok":true}')
+        self.assertEqual(len(seen), 2)
+        self.assertIn("response_format", seen[0])
+        self.assertNotIn("response_format", seen[1])
+
+    def test_http_400_unrelated_error_is_not_retried(self):
+        import io
+        import urllib.error
+        from unittest import mock
+        from agent_stack.gateways.model import gateway as GW
+
+        seen = []
+
+        def fake_urlopen(req, timeout=0):
+            seen.append(json.loads(req.data.decode()))
+            raise urllib.error.HTTPError(
+                req.full_url, 400, "Bad Request", {},
+                io.BytesIO(b'{"error":"bad request"}'))
+
+        client = GW._Client("http://127.0.0.1:9", "k", "test")
+        with mock.patch.dict(os.environ, {"AGENT_STACK_MODEL_STREAM": "0"}), \
+                mock.patch("urllib.request.urlopen",
+                           side_effect=fake_urlopen):
+            out, _tin, _tout = client._post(
+                "m", [{"role": "user", "content": "hi"}], 16, 5, 0.2, False,
+                response_format={"type": "json_object"})
+        self.assertTrue(str(out).startswith(GW.ERR))
+        self.assertEqual(len(seen), 1)
+
+
 if __name__ == "__main__":
     unittest.main()

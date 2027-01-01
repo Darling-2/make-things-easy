@@ -14,10 +14,15 @@ from __future__ import annotations
 
 import json
 import re
+import time
 from dataclasses import asdict, dataclass, field
+from pathlib import Path
 
 MAX_DYNAMIC_CHILDREN = 6
 MAX_DELEGATION_WAVES = 3
+REQUESTS_DIR = ".agent-stack/requests"
+DELEGATION_REQUEST_NAME = "delegation.json"
+REBUTTAL_REQUEST_NAME = "rebuttal.json"
 WORK_SHAPES = frozenset({
     "solo", "scout_solo", "fanout", "pipeline", "tree", "tournament",
 })
@@ -26,6 +31,51 @@ _ROLE_ONLY_KINDS = frozenset({
     "scribe", "handoff", "researcher", "reviewer",
 })
 _DELEGATION_MARKER = "DELEGATION_JSON:"
+
+
+def request_path(workspace, filename: str) -> Path:
+    """受控请求文件路径：<workspace>/.agent-stack/requests/<filename>。"""
+    return Path(workspace) / REQUESTS_DIR / filename
+
+
+def delegation_request_path(workspace) -> Path:
+    """动态委派控制文件路径（优先于回复内联 DELEGATION_JSON）。"""
+    return request_path(workspace, DELEGATION_REQUEST_NAME)
+
+
+def archive_request_file(path, tag: str = "") -> Path | None:
+    """把已消费的请求文件移到同目录 archive/，避免重复消费。"""
+    src = Path(path)
+    if not src.is_file():
+        return None
+    dest = None
+    try:
+        dest_dir = src.parent / "archive"
+        dest_dir.mkdir(parents=True, exist_ok=True)
+        stem = f"{src.stem}-{tag}" if tag else src.stem
+        dest = dest_dir / f"{stem}-{time.time_ns()}{src.suffix or '.json'}"
+        src.replace(dest)
+        return dest
+    except OSError:  # noqa: swallow（归档改名失败仍继续尝试删除，避免重复消费）
+        dest = None
+    try:
+        src.unlink()
+    except OSError:  # noqa: swallow（删除失败只能交由下次运行去重）
+        return None
+    return dest
+
+
+def consume_request_file(path, tag: str = "") -> tuple[str | None, str | None]:
+    """读取并归档受控请求文件；不存在返回 (None, None)。"""
+    src = Path(path)
+    if not src.is_file():
+        return None, None
+    try:
+        text = src.read_text(encoding="utf-8", errors="replace")
+    except OSError as exc:
+        return None, f"读取 {src.name} 失败：{type(exc).__name__}: {exc}"
+    archive_request_file(src, tag=tag)
+    return text, None
 
 
 def _clamp(value: object, default: float = 0.0) -> float:
@@ -453,6 +503,20 @@ def signals_from_children(children) -> dict:
     }
 
 
+def decode_delegation_payload(payload):
+    """校验委派载荷（JSON 文本或已解码对象）必须是对象。"""
+    if isinstance(payload, str):
+        text = re.sub(r"^```(?:json)?\s*", "", payload.strip())
+        text = re.sub(r"\s*```\s*$", "", text)
+        try:
+            payload = json.loads(text)
+        except (TypeError, ValueError) as exc:
+            return None, [f"委派请求文件不是合法 JSON：{exc}"]
+    if not isinstance(payload, dict):
+        return None, ["DELEGATION_JSON 必须是对象"]
+    return payload, []
+
+
 def decode_delegation_json(text):
     """只解析输出尾部的委派 JSON；普通闲聊不触发调度。"""
     raw = str(text or "")
@@ -472,15 +536,11 @@ def decode_delegation_json(text):
     return request, []
 
 
-def parse_delegation_request(text, *, parent_goal="", grounded_signals=None):
-    """解析并评估委派；普通闲聊不触发调度。
-
-    ``parent_goal`` 用于拒绝把父目标原样转交（子任务必须真正产生分解）；
-    ``grounded_signals`` 存在时优先融合程序测量的信号。
-    """
-    request, parse_problems = decode_delegation_json(text)
-    if parse_problems or request is None:
-        return None, parse_problems
+def parse_delegation_payload(request, *, parent_goal="",
+                             grounded_signals=None):
+    """校验已解码的委派对象并按证据接地评估工作形状。"""
+    if not isinstance(request, dict):
+        return None, ["DELEGATION_JSON 必须是对象"]
     problems = []
     if len(_text(request.get("reason"))) < 12:
         problems.append("委派必须说明为何收益大于单 agent 继续做的协调成本")
@@ -526,6 +586,19 @@ def parse_delegation_request(text, *, parent_goal="", grounded_signals=None):
     return request, []
 
 
+def parse_delegation_request(text, *, parent_goal="", grounded_signals=None):
+    """解析并评估委派；普通闲聊不触发调度。
+
+    ``parent_goal`` 用于拒绝把父目标原样转交（子任务必须真正产生分解）；
+    ``grounded_signals`` 存在时优先融合程序测量的信号。
+    """
+    request, parse_problems = decode_delegation_json(text)
+    if parse_problems or request is None:
+        return None, parse_problems
+    return parse_delegation_payload(
+        request, parent_goal=parent_goal, grounded_signals=grounded_signals)
+
+
 def guidance_text() -> str:
     """给 planner / lead agent 的短引导：只给判断原则，不塞协议模板。"""
     try:
@@ -556,7 +629,8 @@ def delegation_reference_text() -> str:
         "## 动态委派（可选）\n\n"
         "只有当你发现在执行中确实存在边界清晰、可独立交付/验收、且并行或上下文隔离"
         "收益大于协调成本的子问题时才用。耦合强、共享状态多、接口说不清时不要拆。\n\n"
-        "在最终回复末尾另起一段写 `DELEGATION_JSON:`，跟一个 JSON 对象：\n\n"
+        "首选：把干净 JSON 写入项目工作区受控路径 "
+        "`.agent-stack/requests/delegation.json`（相对工作区根目录），内容：\n\n"
         "```json\n"
         "{\n"
         "  \"reason\": \"为什么这块值得独立交出去（收益 > 协调成本）\",\n"
@@ -574,6 +648,10 @@ def delegation_reference_text() -> str:
         "  }]\n"
         "}\n"
         "```\n\n"
+        "写完文件后，在最终回复正文里用一句话说明已提交委派请求即可；控制面读取后会"
+        "归档该文件，不会重复消费。旧写法（在最终回复末尾另起一段写 `DELEGATION_JSON:` "
+        "跟同一个 JSON 对象）仅作为兼容保留；能用文件通道就用文件通道，不要把手搓大段 "
+        "JSON 塞进对话流。\n\n"
         "规则很少但都是硬约束：一次最多 6 个子 Unit、每轮最多 3 波；"
         "`budget_share` 合计 ≤ 0.85（父级保留 ≥15% 给整合、验证和返工）；"
         "兄弟写集不能重叠，子目标不要复述父目标或互相重复；子 Unit 的材料与结果会"
@@ -597,8 +675,12 @@ def delegation_reference_text() -> str:
 
 __all__ = [
     "MAX_DELEGATION_WAVES", "MAX_DYNAMIC_CHILDREN", "WORK_SHAPES",
+    "REQUESTS_DIR", "DELEGATION_REQUEST_NAME", "REBUTTAL_REQUEST_NAME",
     "WorkSignals", "DelegationDecision", "assess", "verification_level",
     "validate_children", "signals_from_children", "parse_delegation_request",
+    "decode_delegation_payload", "parse_delegation_payload",
+    "request_path", "delegation_request_path", "archive_request_file",
+    "consume_request_file",
     "guidance_text", "delegation_reference_text",
     "blend_signals", "structural_shape", "allocate_budget_shares",
 ]

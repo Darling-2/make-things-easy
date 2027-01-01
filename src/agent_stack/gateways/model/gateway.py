@@ -9,6 +9,7 @@ base_url、用对应的密钥。上层完全不用知道模型是哪家的。
 
 from __future__ import annotations
 
+import inspect
 import json
 import os
 import re
@@ -183,12 +184,31 @@ def paid_block_reason(model: str, provider: str) -> str | None:
         return f"PAID_BLOCKED {provider}/{model} 无法确认付费安全：{type(exc).__name__}"
 
 
+def _accepts_kw(fn, name: str) -> bool:
+    """可调用对象是否显式接受该关键字参数或 **kwargs（兼容旧签名桩）。"""
+    try:
+        params = inspect.signature(fn).parameters.values()
+    except (TypeError, ValueError):  # noqa: swallow（签名不可读时按不接受新参数处理，走旧调用形状）
+        return False
+    for param in params:
+        if param.kind is param.VAR_KEYWORD:
+            return True
+        if (param.name == name
+                and param.kind in (param.POSITIONAL_OR_KEYWORD,
+                                   param.KEYWORD_ONLY)):
+            return True
+    return False
+
+
 def _post_variants(model: str, messages: list[dict], max_tokens: int,
-                   temperature: float, stream_on: bool) -> list[dict]:
+                   temperature: float, stream_on: bool,
+                   response_format: dict | None = None) -> list[dict]:
     """请求体变体：SSE+usage → SSE → 非流式（网关不支持时逐级降级重试）。"""
     variants: list[dict] = []
     base = {"model": model, "messages": messages,
             "temperature": temperature, "max_tokens": max_tokens}
+    if response_format is not None:
+        base["response_format"] = dict(response_format)
     if stream_on:
         variants.append({**base, "stream": True,
                          "stream_options": {"include_usage": True}})
@@ -219,13 +239,32 @@ def _read_post_response(r, timeout: int, meta: dict | None
     return json.loads(r.read().decode()), ""
 
 
-def _http_error_message(e, vi: int, variants: list[dict]) -> str | None:
-    """HTTP 错误的处置：流式选项不兼容返回 None 让调用方降级重试，否则给错误文本。"""
-    detail = ""
+_RESPONSE_FORMAT_400_MARKS = (
+    "response_format", "unsupported parameter", "unknown field",
+    "unknown parameter", "unrecognized parameter",
+    "unrecognized request argument", "extra_fields", "extra fields",
+)
+
+
+def _http_detail(e) -> str:
+    """读一次 HTTP 错误体（≤300 字符），读不出只保留状态码。"""
     try:
-        detail = e.read().decode()[:300]
+        return e.read().decode(errors="replace")[:300]
     except Exception:  # noqa: BLE001  # noqa: swallow（HTTP错误体读不出只保留状态码，降级判定仍按码走）
-        detail = ""
+        return ""
+
+
+def _is_response_format_400(detail: str) -> bool:
+    """这个 400 是否因上游不认识 response_format 参数。"""
+    low = str(detail or "").lower()
+    return any(mark in low for mark in _RESPONSE_FORMAT_400_MARKS)
+
+
+def _http_error_message(e, vi: int, variants: list[dict],
+                        detail: str | None = None) -> str | None:
+    """HTTP 错误的处置：流式选项不兼容返回 None 让调用方降级重试，否则给错误文本。"""
+    if detail is None:
+        detail = _http_detail(e)
     low = detail.lower()
     if (e.code == 400 and vi < len(variants) - 1
             and ("stream" in low or "stream_options" in low)):
@@ -350,7 +389,8 @@ class _Client:
              timeout: int, temperature: float, allow_empty: bool = False,
              agent: str = "", kind: str = "chat", probe: bool = False,
              session_id: str = "", meta: dict | None = None,
-             via_magpie: bool = False) -> str:
+             via_magpie: bool = False,
+             response_format: dict | None = None) -> str:
         """每次本地 HTTP 尝试均过付费和限额闸，持租约至记账完成，探活不例外。
 
         `via_magpie=True`：请求由外部 Magpie 供给发出——本地 rateplan 闸
@@ -381,17 +421,20 @@ class _Client:
             timeout = max(1, min(timeout, int(budget.remaining_s())))
         in_tok = out_tok = None
         out = f"{ERR} REQUEST_ABORTED"
+        rf_kw = ({"response_format": response_format}
+                 if response_format is not None
+                 and _accepts_kw(self._post, "response_format") else {})
         try:
             if via_magpie:
                 out, in_tok, out_tok = self._post(
                     model, messages, max_tokens, timeout, temperature,
-                    allow_empty, session_id=session_id, meta=meta)
+                    allow_empty, session_id=session_id, meta=meta, **rf_kw)
             else:
                 # 直连路径保持原调用形状（位置参数），测试/适配层对
                 # `_post` 的旧签名打桩不会被关键字参数打坏。
                 out, in_tok, out_tok = self._post(
                     model, messages, max_tokens, timeout, temperature,
-                    allow_empty)
+                    allow_empty, **rf_kw)
         except Exception as exc:
             out = f"{ERR} {type(exc).__name__}: {exc}"
         finally:
@@ -405,7 +448,8 @@ class _Client:
     def _post(self, model: str, messages: list[dict], max_tokens: int,
               timeout: int, temperature: float,
               allow_empty: bool, *, session_id: str = "",
-              meta: dict | None = None) -> tuple[str, int | None, int | None]:
+              meta: dict | None = None,
+              response_format: dict | None = None) -> tuple[str, int | None, int | None]:
         """发请求。返回 (正文, prompt_tokens, completion_tokens)，缺 usage 为 None。
 
         `meta`（可选）由调用方传入以带出响应元数据：`served_model` 是响应体
@@ -416,30 +460,42 @@ class _Client:
         不被误判；网关不支持 stream / stream_options 时自动降级重试。
         """
         stream_on = os.environ.get("AGENT_STACK_MODEL_STREAM", "1") != "0"
-        variants = _post_variants(model, messages, max_tokens, temperature,
-                                  stream_on)
         headers = {"Content-Type": "application/json",
                    "Authorization": f"Bearer {self.key}"}
         if session_id:
             headers["X-Magpie-Session"] = str(session_id)
         d = None
+        phases = ([response_format, None] if response_format is not None
+                  else [None])
         try:
-            for vi, payload in enumerate(variants):
-                req = urllib.request.Request(
-                    f"{self.base_url}/chat/completions",
-                    data=json.dumps(payload).encode(),
-                    headers=headers, method="POST")
-                try:
-                    with urllib.request.urlopen(req, timeout=timeout) as r:
-                        d, stream_err = _read_post_response(r, timeout, meta)
-                        if stream_err:
-                            return f"{ERR} {stream_err}", None, None
+            for phase_rf in phases:
+                variants = _post_variants(
+                    model, messages, max_tokens, temperature, stream_on,
+                    response_format=phase_rf)
+                done = False
+                for vi, payload in enumerate(variants):
+                    req = urllib.request.Request(
+                        f"{self.base_url}/chat/completions",
+                        data=json.dumps(payload).encode(),
+                        headers=headers, method="POST")
+                    try:
+                        with urllib.request.urlopen(req, timeout=timeout) as r:
+                            d, stream_err = _read_post_response(r, timeout, meta)
+                            if stream_err:
+                                return f"{ERR} {stream_err}", None, None
+                        done = True
+                        break
+                    except urllib.error.HTTPError as e:
+                        detail = _http_detail(e)
+                        if (phase_rf is not None and e.code == 400
+                                and _is_response_format_400(detail)):
+                            break
+                        msg = _http_error_message(e, vi, variants, detail)
+                        if msg is None:
+                            continue
+                        return msg, None, None
+                if done:
                     break
-                except urllib.error.HTTPError as e:
-                    msg = _http_error_message(e, vi, variants)
-                    if msg is None:
-                        continue
-                    return msg, None, None
             return _finish_post_response(d, model, max_tokens, allow_empty, meta)
         except Exception as exc:  # noqa: BLE001
             return f"{ERR} {type(exc).__name__}: {exc}", None, None
@@ -542,7 +598,8 @@ class Gateway:
              max_tokens: int = _TB.TEXT_TOKENS, timeout: int | None = None,
              temperature: float = 0.2, allow_empty: bool = False,
              agent: str = "", kind: str = "chat", probe: bool = False,
-             provider: str = "", session_id: str = "") -> str:
+             provider: str = "", session_id: str = "",
+             response_format: dict | None = None) -> str:
         """一次补全。失败返回 `__ERROR__ ...`，不抛。
 
         `provider` 显式指定接入点（排序表里的标签）。只有**真供应商**才生效，
@@ -611,11 +668,14 @@ class Gateway:
         else:
             client = client_for(model, provider)
         meta: dict | None = {} if via_magpie else None
+        rf_kw = ({"response_format": response_format}
+                 if response_format is not None
+                 and _accepts_kw(client.post, "response_format") else {})
         out = client.post(
             model, msgs, max_tokens,
             timeout or self.default_timeout, temperature, allow_empty,
             agent, kind, probe, session_id=sid, meta=meta,
-            via_magpie=via_magpie)
+            via_magpie=via_magpie, **rf_kw)
         if (via_magpie and not probe
                 and supply.get("mode") == "prefer_external"
                 and _magpie_failover_worthy(out)):

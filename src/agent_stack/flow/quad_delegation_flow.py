@@ -44,13 +44,27 @@ def _collect_delegation_requests(ctx: QuadContext, tasks: list[dict],
         if attempt_level >= 1 and not _retry_fission_eligible(row):
             continue
         output = row.get("output")
-        payload, _decode_problems = QDL.decode_delegation_json(output)
+        from agent_stack.flow import workspace as WS
+        workspace = WS.topic_workspace(ctx.topic)
+        file_text, read_err = QDL.consume_request_file(
+            QDL.delegation_request_path(workspace))
+        if read_err:
+            problems.append(f"{task['id']}: {read_err}")
+            continue
+        from_file = file_text is not None
+        if from_file:
+            payload, decode_problems = QDL.decode_delegation_payload(file_text)
+            if decode_problems or payload is None:
+                problems.extend(
+                    f"{task['id']}: 委派请求文件无效：{x}"
+                    for x in decode_problems)
+                continue
+        else:
+            payload, _decode_problems = QDL.decode_delegation_json(output)
         grounded = None
         if payload is not None:
             try:
                 from agent_stack.flow import planner_evidence as PE
-                from agent_stack.flow import workspace as WS
-                workspace = WS.topic_workspace(ctx.topic)
                 child_rows = payload.get("children")
                 grounded = PE.grounded_signals(workspace, child_rows)
                 boundary = PE.grounded_signals(
@@ -67,8 +81,12 @@ def _collect_delegation_requests(ctx: QuadContext, tasks: list[dict],
                     f"{task['id']}: 无法接地委派信号，拒绝本次拆分："
                     f"{type(exc).__name__}: {exc}")
                 continue
-        request, found = QDL.parse_delegation_request(
-            output, parent_goal=parent_goal, grounded_signals=grounded)
+        if from_file:
+            request, found = QDL.parse_delegation_payload(
+                payload, parent_goal=parent_goal, grounded_signals=grounded)
+        else:
+            request, found = QDL.parse_delegation_request(
+                output, parent_goal=parent_goal, grounded_signals=grounded)
         if found:
             problems.extend(f"{task['id']}: {x}" for x in found)
         elif request is not None:

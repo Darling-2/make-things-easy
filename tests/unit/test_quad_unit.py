@@ -218,8 +218,8 @@ class QuadStepTests(unittest.TestCase):
                                     "child commits stray"], cwd=cwd, check=True,
                                    capture_output=True)
             elif role == "explorer":
-                match = re.search(r"写集（软建议）：\[(.*?)\]", prompt)
-                paths = re.findall(r"'([^']+)'", match.group(1)) if match else []
+                match = re.search(r"写集（软建议）：(.+)", prompt)
+                paths = re.findall(r"`([^`]+)`", match.group(1)) if match else []
                 for rel in paths:
                     (cwd / rel).write_text("research\n", encoding="utf-8")
             elif role == "assembler":
@@ -1318,8 +1318,8 @@ class QuadStepTests(unittest.TestCase):
             fresh_flags.append((role, bool(kw.get("fresh")), kw.get("toolsets")))
             cwd = Path(cwd)
             if role == "explorer":
-                match = re.search(r"写集（软建议）：\[(.*?)\]", prompt)
-                paths = re.findall(r"'([^']+)'", match.group(1)) if match else []
+                match = re.search(r"写集（软建议）：(.+)", prompt)
+                paths = re.findall(r"`([^`]+)`", match.group(1)) if match else []
                 for rel in paths:
                     (cwd / rel).write_text("research\n", encoding="utf-8")
             elif role == "executor":
@@ -2154,8 +2154,8 @@ class QuadStepTests(unittest.TestCase):
         def session(role, prompt, cwd, **kw):
             cwd = Path(cwd)
             if role == "explorer":
-                match = re.search(r"写集（软建议）：\[(.*?)\]", prompt)
-                for rel in (re.findall(r"'([^']+)'", match.group(1)) if match else []):
+                match = re.search(r"写集（软建议）：(.+)", prompt)
+                for rel in (re.findall(r"`([^`]+)`", match.group(1)) if match else []):
                     (cwd / rel).write_text("research\n", encoding="utf-8")
             elif role == "executor":
                 (cwd / "root.txt").write_text("root\n", encoding="utf-8")
@@ -2329,8 +2329,8 @@ class QuadStepTests(unittest.TestCase):
         def session(role, prompt, cwd, **kw):
             cwd = Path(cwd)
             if role == "explorer":
-                match = re.search(r"写集（软建议）：\[(.*?)\]", prompt)
-                for rel in (re.findall(r"'([^']+)'", match.group(1)) if match else []):
+                match = re.search(r"写集（软建议）：(.+)", prompt)
+                for rel in (re.findall(r"`([^`]+)`", match.group(1)) if match else []):
                     (cwd / rel).write_text("research\n", encoding="utf-8")
             elif role == "executor":
                 (cwd / "root.txt").write_text("root\n", encoding="utf-8")
@@ -2598,8 +2598,8 @@ class QuadStepTests(unittest.TestCase):
         def session(role, prompt, cwd, **kw):
             cwd = Path(cwd)
             if role == "explorer":
-                m = re.search(r"写集（软建议）：\[(.*?)\]", prompt)
-                for rel in (re.findall(r"'([^']+)'", m.group(1)) if m else []):
+                m = re.search(r"写集（软建议）：(.+)", prompt)
+                for rel in (re.findall(r"`([^`]+)`", m.group(1)) if m else []):
                     (cwd / rel).write_text("research\n", encoding="utf-8")
             elif role == "executor":
                 if "反向整合" in prompt:
@@ -2998,8 +2998,8 @@ class QuadStepTests(unittest.TestCase):
 
         def session(role, prompt, cwd, **kw):
             cwd = Path(cwd)
-            match = re.search(r"写集（软建议）：\[(.*?)\]", prompt)
-            paths = re.findall(r"'([^']+)'", match.group(1)) if match else []
+            match = re.search(r"写集（软建议）：(.+)", prompt)
+            paths = re.findall(r"`([^`]+)`", match.group(1)) if match else []
             if role in {"executor", "explorer"}:
                 for rel in paths:
                     p = cwd / rel

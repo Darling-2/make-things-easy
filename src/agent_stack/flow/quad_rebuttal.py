@@ -16,6 +16,7 @@ from pathlib import Path
 
 from agent_stack.contracts.unit import QuadUnit
 from agent_stack.flow import feedback_render as FR
+from agent_stack.flow import quad_delegation as QDL
 from agent_stack.flow.quad_context import QuadContext
 from agent_stack.flow.quad_plan_views import _node_dir, _read_json, _write_json
 
@@ -174,15 +175,58 @@ def _merge_pending_rebuttals(ctx: QuadContext, unit_id: str,
         not in _seen])
 
 
+def _rebuttal_request_path(ctx: QuadContext) -> Path | None:
+    """受控申辩请求文件路径；无 topic 时返回 None。"""
+    topic = str(getattr(ctx, "topic", "") or "")
+    if not topic:
+        return None
+    from agent_stack.flow import workspace as WS
+    return QDL.request_path(WS.topic_workspace(topic), QDL.REBUTTAL_REQUEST_NAME)
+
+
+def _parse_rebuttal_file(text: str) -> tuple[list[dict], list[dict]]:
+    """把 rebuttal.json 文本适配成 parse_rebuttals 的 (entries, errors)。"""
+    try:
+        value = json.loads(str(text or ""))
+    except (TypeError, ValueError) as exc:
+        return [], [{"raw": str(text or "")[:120],
+                     "error": f"rebuttal.json 解析失败：{exc}"}]
+    if isinstance(value, dict) and "entries" in value:
+        value = value.get("entries")
+    items = value if isinstance(value, list) else [value]
+    entries: list[dict] = []
+    errors: list[dict] = []
+    for item in items:
+        if isinstance(item, dict):
+            entries.append(item)
+        else:
+            errors.append({"raw": str(item)[:120],
+                           "error": "rebuttal.json 条目不是对象"})
+    return entries, errors
+
+
 def _record_rebuttals(ctx: QuadContext, u: QuadUnit, task: dict,
                       output: str, feedback_text: str) -> list[dict]:
-    """解析并校验 executor 的 REBUTTAL_JSON，落事件留痕。
+    """校验申辩（受控文件优先，内联 REBUTTAL_JSON 兼容兜底），落事件留痕。
 
     校验通过只是待 checker 复核：缺陷不撤回、验收不放行，下一轮
     checker 材料里 task output 与本记录共同作为复核输入。未知
     defect_id / 无证据 / 解析失败一律拒绝留痕，不抛错阻断 task。
     """
-    entries, errors = FR.parse_rebuttals(output)
+    entries: list[dict] = []
+    errors: list[dict] = []
+    from_file = False
+    req_path = _rebuttal_request_path(ctx)
+    if req_path is not None:
+        file_text, read_err = QDL.consume_request_file(req_path)
+        if read_err:
+            from_file = True
+            errors.append({"raw": "", "error": read_err})
+        elif file_text is not None:
+            from_file = True
+            entries, errors = _parse_rebuttal_file(file_text)
+    if not from_file:
+        entries, errors = FR.parse_rebuttals(output)
     if not entries and not errors:
         return []
     feedback_obj = None

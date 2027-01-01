@@ -374,7 +374,6 @@
   "src/agent_stack/gateways/external/a2a_oauth.py": 37,
   "src/agent_stack/gateways/external/a2a_push.py": 64,
   "src/agent_stack/gateways/external/a2a_server.py": 25,
-  "src/agent_stack/gateways/external/a2a_wire.py": 4,
   "src/agent_stack/gateways/external/agent_card.py": 77,
   "src/agent_stack/gateways/external/api.py": 66,
   "src/agent_stack/gateways/external/cron_expr.py": 30,

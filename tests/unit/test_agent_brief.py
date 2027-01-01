@@ -181,6 +181,56 @@ class ContractAndContextTest(unittest.TestCase):
         self.assertIn("另有 2 条", text)
 
 
+class HumanizedFieldsTest(unittest.TestCase):
+    def test_path_list_backticks_and_overflow(self):
+        text = AB.path_list(["src/foo.py", "tests/test_foo.py"])
+        self.assertEqual(text, "`src/foo.py`、`tests/test_foo.py`")
+        many = AB.path_list([f"f{i}.py" for i in range(20)], limit=16)
+        self.assertIn("`f0.py`", many)
+        self.assertIn("…另有 4 项", many)
+        self.assertNotIn("['", many)
+
+    def test_field_lines_scalars_lists_and_nested_dict(self):
+        lines = AB.field_lines("写集", ["a.py", "b.py"], paths=True)
+        self.assertEqual(lines, ["- 写集：`a.py`、`b.py`"])
+        nested = AB.field_lines("附加", {"k": {"inner": "值"}, "n": 2})
+        text = "\n".join(nested)
+        self.assertIn("- 附加：", text)
+        self.assertIn("  - k：", text)
+        self.assertIn("    - inner：值", text)
+        self.assertIn("  - n：2", text)
+        self.assertNotIn("{", text)
+        self.assertNotIn('"', text)
+
+    def test_field_lines_list_of_dicts_indented(self):
+        lines = AB.field_lines("接口 ports", [{"name": "api", "v": 1}])
+        self.assertEqual(lines[0], "- 接口 ports：")
+        self.assertIn("  - name：api；v：1", lines)
+        self.assertFalse(any("{" in line for line in lines))
+
+    def test_inline_value_no_json(self):
+        text = AB.inline_value({"a": [1, 2], "b": {"c": True}})
+        self.assertIn("a：1、2", text)
+        self.assertIn("b：c：是", text)
+        self.assertNotIn("{", text)
+        self.assertNotIn("[", text)
+
+    def test_task_markdown_uses_humanized_fields(self):
+        task = {"id": "t1", "kind": "executor", "purpose": "build",
+                "goal": "实现 x", "deliverable": "x.py",
+                "write_set": ["src/x.py"], "read_set": ["src/y.py"],
+                "outreach": {"owner": "team"}, "extra": {"why": "兼容旧接口"}}
+        md = PP.task_markdown(role="executor", unit_id="u1", unit_goal="g",
+                              task=task, context_json="{}")
+        self.assertIn("`src/x.py`", md)
+        self.assertIn("`src/y.py`", md)
+        self.assertIn("owner：team", md)
+        self.assertIn("why：兼容旧接口", md)
+        self.assertNotIn('["src/x.py"]', md)
+        self.assertNotIn('{"owner"', md)
+        self.assertNotIn('{"why"', md)
+
+
 class PromptPackIntegrationTest(unittest.TestCase):
     def test_shrink_json_value_keeps_identity_and_summary(self):
         row = {

@@ -33,6 +33,8 @@ MAX_SNIPPET_CHARS = 900
 _ALLOWED = (
     ("RESULT.md", "result"),
     ("BRIEF.md", "brief"),
+    ("FIELD_GUIDE.md", "field_guide"),
+    ("verified_snippets.json", "verified_snippets"),
     ("phase3_aggregated/report.md", "report"),
     ("phase3_aggregated/evidence.json", "evidence"),
 )

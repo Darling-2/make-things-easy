@@ -320,7 +320,8 @@ class Manager(Agent):
         return rep, json.dumps(d, ensure_ascii=False)[:4000], model
 
     def review_flow(self, *, material: str, cwd=None, store=None,
-                    tracker=None, llm=None, log=None) -> dict:
+                    tracker=None, llm=None, log=None,
+                    offline: bool = False) -> dict:
         """跑一次流程体检。返回解析后的报告（可能 `verdict=unknown`）。
 
         **先快速路径，再工具兜底。** 快速路径是一次无工具补全：摘要里已经
@@ -365,7 +366,8 @@ class Manager(Agent):
                 difficulty="light",
                 read_set=["config/frozen.json", "config/limits.json",
                           "src/agent_stack/", "roles/"]),
-                store=store, tracker=tracker, llm=llm, log=log)
+                store=store, tracker=tracker, llm=llm, log=log,
+                toolsets="file" if offline else None)
             rep = parse_flow_report(res.out)
             if rep.get("verdict") != "unknown":
                 break

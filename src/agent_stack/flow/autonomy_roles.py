@@ -56,7 +56,7 @@ PROPOSAL_FIELDS = (
     "analyzer", "alternatives", "touched_paths", "new_dimensions",
     "producer_model", "created_at", "effort", "extra_proposals",
     "streams", "completeness", "experiment", "parent_id",
-    "variant_note",
+    "variant_note", "track",
 )
 
 PROPOSAL_REQUIRED_FIELDS = (
@@ -165,6 +165,7 @@ def _build_proposal_dict(raw: dict, *, problem: str, proposal: str,
         "used_at": _pstr(raw, "used_at", cap=32),
         "parent_id": _pstr(raw, "parent_id", cap=80),
         "variant_note": _pstr(raw, "variant_note", cap=400),
+        "track": "DOM" if origin_kind == "external" else "INV",
     }
 
 
@@ -186,6 +187,14 @@ def normalize_proposal(raw: dict, *, origin_kind: str, author: str) -> dict | No
     sources = _proposal_sources(raw)
     if origin_kind == "external" and not sources:
         return None  # 外部提议无来源 = 不可核对，拒绝入库
+    if origin_kind == "external":
+        from agent_stack.flow.evolution import kernel_path_hits
+        hits = kernel_path_hits(
+            f"{problem} {proposal} {raw.get('diff_vs_self') or ''} "
+            f"{raw.get('root_cause') or ''}",
+            raw.get("touched_paths"))
+        if hits:
+            return None
     risks = _proposal_ls(raw, "risks")
     reuse, reuse_note = _proposal_reuse(raw, origin_kind)
     if reuse_note:

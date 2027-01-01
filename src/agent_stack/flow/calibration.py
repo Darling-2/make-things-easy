@@ -48,7 +48,7 @@ from contextlib import contextmanager
 from pathlib import Path
 
 __all__ = ["DEFAULTS", "BOUNDS", "MIN_N", "current", "tune", "rollback",
-           "preview_tune",
+           "preview_tune", "replay_world_pool",
            "state_path", "status", "reconciliation_summary",
            "decomposition_review", "append_weight_suggestions",
            "render_decomposition_review"]
@@ -472,6 +472,298 @@ def preview_tune(rows: list[dict], candidate_values: dict | None = None, *,
         out["why"] = (f"预演成功率下降超 {_SIGNAL:.0%} 且每成功成本未降，"
                       "净收益不显著")
     return out
+
+
+_WORLD_TOL_SCORE = 0.05
+_WORLD_TOL_COP = 1.05
+_WORLD_COLLAPSE_COST = 0.30
+
+
+def _world_read_json(path: Path):
+    try:
+        data = json.loads(path.read_text(encoding="utf-8", errors="replace"))
+    except (OSError, ValueError):  # noqa: swallow（坏节点文件跳过，历史树其余节点照读）
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def _world_topic_dirs(roots) -> list[Path]:
+    from agent_stack.runtime.paths import topics_dir
+    raw = [roots] if isinstance(roots, (str, Path)) else list(roots or [])
+    if not raw:
+        raw = [topics_dir()]
+    out: list[Path] = []
+    seen: set[str] = set()
+    for item in raw:
+        base = Path(item).expanduser()
+        if not base.is_dir():
+            continue
+        candidates = [base] if (base / "nodes").is_dir() else []
+        if not candidates:
+            candidates = [d for d in sorted(base.iterdir())
+                          if d.is_dir() and (d / "nodes").is_dir()]
+        for cand in candidates:
+            key = str(cand.resolve())
+            if key not in seen:
+                seen.add(key)
+                out.append(cand)
+    return out
+
+
+def _world_signals(unit: dict, decision: dict) -> dict:
+    econ = decision.get("economics") if isinstance(
+        decision.get("economics"), dict) else {}
+    spec = unit.get("spec") if isinstance(unit.get("spec"), dict) else {}
+    for cand in (econ.get("signals"), econ.get("grounded_signals"),
+                 decision.get("signals"), spec.get("signals"),
+                 unit.get("grounded_signals"), unit.get("signals")):
+        if isinstance(cand, dict) and cand:
+            return cand
+    return {}
+
+
+def _world_child_shares(unit: dict, decision: dict) -> list[float]:
+    shares: list[float] = []
+    rows = decision.get("children") if isinstance(
+        decision.get("children"), list) else []
+    for child in rows:
+        if not isinstance(child, dict):
+            continue
+        raw = child.get("budget_share")
+        if raw is None and isinstance(child.get("spec"), dict):
+            raw = child["spec"].get("budget_share")
+        try:
+            val = float(raw)
+        except (TypeError, ValueError):  # noqa: swallow（坏份额字段跳过该项，不编造预算比例）
+            continue
+        if val > 0:
+            shares.append(val)
+    if not shares:
+        for cid in unit.get("children_ids") or []:
+            spec = unit.get("_child_specs", {}).get(cid) if isinstance(
+                unit.get("_child_specs"), dict) else {}
+            try:
+                val = float(spec.get("budget_share"))
+            except (TypeError, ValueError):  # noqa: swallow（子节点坏份额跳过，不编造预算比例）
+                continue
+            if val > 0:
+                shares.append(val)
+    return shares
+
+
+def _world_rework_count(unit: dict) -> int:
+    rounds = unit.get("rounds") if isinstance(unit.get("rounds"), dict) else {}
+    count = 0
+    for key, value in rounds.items():
+        if "rework" in str(key).lower() or "返工" in str(key):
+            try:
+                count += max(0, int(value or 0))
+            except (TypeError, ValueError):  # noqa: swallow（坏返工计数跳过该项，其余照计）
+                continue
+    checks = unit.get("checks") if isinstance(unit.get("checks"), dict) else {}
+    for value in checks.values():
+        if isinstance(value, dict) and str(value.get("verdict") or "").lower() in (
+                "reject", "rework", "fail", "revise"):
+            count += 1
+    if str(unit.get("failure_reason") or "").strip():
+        count += 1
+    return count
+
+
+def _world_load_topic(topic_dir: Path) -> dict | None:
+    nodes = topic_dir / "nodes"
+    units: dict[str, dict] = {}
+    for path in sorted(nodes.glob("*/unit.json")):
+        data = _world_read_json(path)
+        if not data:
+            continue
+        uid = str(data.get("unit_id") or path.parent.name)
+        usage = data.get("usage") if isinstance(data.get("usage"), dict) else {}
+        try:
+            tokens = int(usage.get("tokens_in") or 0) + int(
+                usage.get("tokens_out") or 0)
+        except (TypeError, ValueError):  # noqa: swallow（坏 usage 按 0 token）
+            tokens = 0
+        data["_uid"] = uid
+        data["_tokens"] = tokens
+        decision = _world_read_json(path.parent / "phase4_subdivision.json")
+        plan = _world_read_json(path.parent / "phase1_plan.json")
+        data["_decision"] = decision
+        data["_signals"] = _world_signals(data, decision)
+        data["_parallel_enabled"] = bool(plan.get("parallel_enabled"))
+        data["_shares"] = _world_child_shares(data, decision)
+        data["_rework"] = _world_rework_count(data)
+        units[uid] = data
+    if not units:
+        return None
+    root = next((u for u in units.values()
+                 if not u.get("parent_id") or u.get("unit_id") == "root"), None)
+    if root is None:
+        return None
+    root_phase = str(root.get("phase") or "")
+    if root_phase not in ("COMPLETED", "FAILED"):
+        return None
+    for uid, unit in units.items():
+        unit["_child_specs"] = {
+            str(cid): (units.get(str(cid)) or {}).get("spec") or {}
+            for cid in (unit.get("children_ids") or [])}
+    completed_units = sum(1 for u in units.values()
+                          if str(u.get("phase")) == "COMPLETED")
+    failed_units = sum(1 for u in units.values()
+                       if str(u.get("phase")) == "FAILED")
+    total_tokens = sum(int(u["_tokens"]) for u in units.values())
+    rework_units = sum(1 for u in units.values() if int(u["_rework"]) > 0)
+    split_nodes: list[dict] = []
+    for uid, unit in units.items():
+        kids = [str(c) for c in (unit.get("children_ids") or [])
+                if str(c) in units]
+        if len(kids) < 2:
+            continue
+        completed_kids = [k for k in kids
+                          if str(units[k].get("phase")) == "COMPLETED"]
+        kids_tokens = sum(int(units[k]["_tokens"]) for k in kids)
+        shares = list(unit.get("_shares") or [])
+        split_nodes.append({
+            "topic": topic_dir.name, "parent": uid, "children": kids,
+            "completed_children": len(completed_kids),
+            "successful_parallel": len(completed_kids) >= 2,
+            "signals": unit.get("_signals") or {},
+            "shares": shares, "shares_sum": round(sum(shares), 4),
+            "children_tokens": kids_tokens,
+            "decision": unit.get("_decision") or {},
+            "parallel_enabled": bool(unit.get("_parallel_enabled")),
+        })
+    return {"topic": topic_dir.name, "root_phase": root_phase,
+            "root_ok": root_phase == "COMPLETED",
+            "units": len(units), "completed_units": completed_units,
+            "failed_units": failed_units, "tokens_total": total_tokens,
+            "rework_units": rework_units, "split_nodes": split_nodes}
+
+
+def _world_split_knobs(candidate_knobs: dict) -> tuple[dict, dict, dict, list]:
+    from agent_stack.flow.plan_weights import WEIGHTS
+    cand = candidate_knobs if isinstance(candidate_knobs, dict) else {}
+    thresholds = dict(DEFAULTS)
+    weights = dict(WEIGHTS)
+    budget = {"max_child_share_total": 0.85, "min_child_share": 0.03}
+    ignored: list[str] = []
+    for key, value in cand.items():
+        if key in DEFAULTS and isinstance(value, (int, float)) and not isinstance(value, bool):
+            thresholds[key] = _clamp(key, value)
+        elif key in WEIGHTS and isinstance(value, (int, float)) and not isinstance(value, bool) and value >= 0:
+            weights[key] = float(value)
+        elif key == "weights" and isinstance(value, dict):
+            for wk, wv in value.items():
+                if wk in WEIGHTS and isinstance(wv, (int, float)) and not isinstance(wv, bool) and wv >= 0:
+                    weights[wk] = float(wv)
+                else:
+                    ignored.append(f"weights.{wk}")
+        elif key == "max_child_share_total" and isinstance(value, (int, float)) and not isinstance(value, bool):
+            budget["max_child_share_total"] = max(0.0, min(1.0, float(value)))
+        elif key == "min_child_share" and isinstance(value, (int, float)) and not isinstance(value, bool):
+            budget["min_child_share"] = max(0.0, min(1.0, float(value)))
+        elif key == "reserve_ratio" and isinstance(value, (int, float)) and not isinstance(value, bool):
+            budget["max_child_share_total"] = max(0.0, min(1.0, 1.0 - float(value)))
+        elif key in DEFAULTS or key in WEIGHTS:
+            ignored.append(key)
+    return thresholds, weights, budget, ignored
+
+
+def replay_world_pool(world_pool_dirs, candidate_knobs: dict | None = None) -> dict:
+    """Zero-token tree-level Dream-RSI replay over historical terminal Unit trees."""
+    from agent_stack.flow import plan_scoring as PS
+    from agent_stack.flow import quad_delegation as QDL
+    thresholds, weights, budget, ignored = _world_split_knobs(candidate_knobs or {})
+    topics = [t for t in (_world_load_topic(d) for d in _world_topic_dirs(world_pool_dirs)) if t]
+    base = {"topics": len(topics),
+            "units": sum(t["units"] for t in topics),
+            "completed_units": sum(t["completed_units"] for t in topics),
+            "failed_units": sum(t["failed_units"] for t in topics),
+            "rework_units": sum(t["rework_units"] for t in topics),
+            "tokens_total": sum(t["tokens_total"] for t in topics),
+            "split_nodes": sum(len(t["split_nodes"]) for t in topics),
+            "successful_parallel_branches": sum(
+                1 for t in topics for s in t["split_nodes"]
+                if s["successful_parallel"])}
+    base["cop_tokens"] = round(base["tokens_total"] / max(1, base["completed_units"]), 2)
+    rejected: list[str] = []
+    miscut: list[dict] = []
+    score_drops: list[dict] = []
+    proj_tokens = base["tokens_total"]
+    proj_units = base["completed_units"]
+    for topic in topics:
+        for node in topic["split_nodes"]:
+            signals = node.get("signals") or {}
+            decision = node.get("decision") or {}
+            if signals:
+                cand_dec = QDL.assess(signals, thresholds=thresholds)
+                cand_shape = str(cand_dec.shape)
+                if node["successful_parallel"] and cand_shape in ("solo", "scout_solo"):
+                    miscut.append({"topic": node["topic"], "parent": node["parent"],
+                                   "children": len(node["children"]),
+                                   "shape": cand_shape})
+                    proj_tokens += int(node["children_tokens"] * _WORLD_COLLAPSE_COST)
+                    proj_units -= max(0, int(node["completed_children"]) - 1)
+            if node["successful_parallel"]:
+                shares = node.get("shares") or []
+                too_small = [s for s in shares if s < budget["min_child_share"]]
+                if shares and (too_small or node["shares_sum"] > budget["max_child_share_total"]):
+                    miscut.append({"topic": node["topic"], "parent": node["parent"],
+                                   "children": len(node["children"]),
+                                   "shape": "budget_reject",
+                                   "shares_sum": node["shares_sum"]})
+                    proj_tokens += int(node["children_tokens"] * _WORLD_COLLAPSE_COST)
+                    proj_units -= max(0, int(node["completed_children"]) - 1)
+                if isinstance(decision.get("children"), list) and decision["children"]:
+                    probe = dict(decision)
+                    probe.setdefault("schema", "decomposition_v2")
+                    probe.setdefault("subdivide", True)
+                    grounds = ((decision.get("economics") or {}).get("grounded_signals")
+                               if isinstance(decision.get("economics"), dict) else None)
+                    try:
+                        score_base = PS.score_candidate(
+                            probe, grounded_signals=grounds, weights=None)
+                        score_cand = PS.score_candidate(
+                            probe, grounded_signals=grounds, weights=weights)
+                    except Exception:  # noqa: BLE001  # noqa: swallow（历史决策无法评分时跳过权重对照）
+                        score_base, score_cand = {}, {}
+                    if (score_base.get("eligible") and score_cand.get("eligible")
+                            and float(score_cand.get("score") or 0)
+                            < float(score_base.get("score") or 0) - _WORLD_TOL_SCORE):
+                        score_drops.append({
+                            "topic": node["topic"], "parent": node["parent"],
+                            "baseline": score_base.get("score"),
+                            "candidate": score_cand.get("score")})
+    for row in miscut:
+        rejected.append(
+            f"误砍历史成功并行分支：{row['topic']}/{row['parent']} shape={row['shape']}")
+    for row in score_drops:
+        rejected.append(
+            f"评分权重劣化历史成功分解：{row['topic']}/{row['parent']} "
+            f"{row['baseline']}→{row['candidate']}")
+    proj_cop = round(proj_tokens / max(1, proj_units), 2)
+    if base["cop_tokens"] > 0 and proj_cop > base["cop_tokens"] * _WORLD_TOL_COP:
+        rejected.append(
+            f"预期 CoP 劣化：{base['cop_tokens']} → {proj_cop}")
+    ok = not rejected
+    return {"schema": "world_pool_replay_v1", "ok": ok,
+            "verdict": "accept" if ok else "reject",
+            "rejected": rejected, "miscut_branches": miscut,
+            "score_drops": score_drops, "baseline": base,
+            "candidate": {"thresholds": thresholds, "weights": weights,
+                          "budget": budget},
+            "projected": {"completed_units": max(0, proj_units),
+                          "tokens_total": proj_tokens,
+                          "cop_tokens": proj_cop,
+                          "cop_delta": round(proj_cop - base["cop_tokens"], 2)},
+            "topics": [{"topic": t["topic"], "root_ok": t["root_ok"],
+                        "units": t["units"],
+                        "completed_units": t["completed_units"],
+                        "rework_units": t["rework_units"],
+                        "tokens_total": t["tokens_total"],
+                        "split_nodes": len(t["split_nodes"])}
+                       for t in topics],
+            "ignored_knobs": ignored}
 
 
 def tune(rows: list[dict], *, path: Path | None = None,

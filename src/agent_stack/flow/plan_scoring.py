@@ -157,7 +157,8 @@ def _interface_completeness(children: list) -> float:
 
 def score_candidate(decision: dict, grounded_signals: dict | None = None,
                     envelope_remaining=None, *, parent_goal: str = "",
-                    requirements: list | None = None) -> dict:
+                    requirements: list | None = None,
+                    weights: dict | None = None) -> dict:
     """给一个 C4 候选打分。硬问题非空 → eligible=False、score=-inf。
 
     ``grounded_signals`` 为程序测得的接地信号（耦合图/契约完整度
@@ -204,7 +205,13 @@ def score_candidate(decision: dict, grounded_signals: dict | None = None,
         "evidence_coverage": max(0.0, min(1.0, evidence_cov)),
     }
     eligible = not hard
-    score = (sum(WEIGHTS[k] * dimensions[k] for k in WEIGHTS)
+    active = dict(WEIGHTS)
+    if isinstance(weights, dict):
+        for key, value in weights.items():
+            if key in active and isinstance(value, (int, float)) \
+                    and not isinstance(value, bool) and value >= 0:
+                active[key] = float(value)
+    score = (sum(active[k] * dimensions[k] for k in active)
              if eligible else float("-inf"))
     return {
         "candidate_hash": candidate_hash(decision),
@@ -213,6 +220,7 @@ def score_candidate(decision: dict, grounded_signals: dict | None = None,
         "hard_problems": hard,
         "dimensions": {k: round(v, 6) for k, v in dimensions.items()},
         "weights_uncalibrated": dict(WEIGHTS),
+        "weights_used": dict(active),
         "economics": {
             "net_value": econ.net_value,
             "shape": econ.shape,

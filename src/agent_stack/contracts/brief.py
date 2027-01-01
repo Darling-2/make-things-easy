@@ -34,8 +34,10 @@ from .base import Contract
 __all__ = [
     "BRIEF_SCHEMA",
     "TASK_TYPES",
+    "DEPTH_TIERS",
     "RUBRIC_DIMENSIONS",
     "TaskBrief",
+    "derive_depth_tier",
     "build_brief",
     "validate_brief",
     "brief_to_markdown",
@@ -44,6 +46,16 @@ __all__ = [
 ]
 
 BRIEF_SCHEMA = "task_brief_v1"
+DEPTH_TIERS = ("lite", "medium", "heavy")
+_HEAVY_WORDS = (
+    "架构", "重构", "迁移", "平台", "系统", "多模块", "跨平台", "端到端",
+    "全量", "部署", "集成", "发布", "升级", "批量", "流水线",
+    "architecture", "refactor", "migrate", "platform", "end-to-end",
+)
+_LITE_WORDS = (
+    "改一行", "错别字", "typo", "rename", "重命名", "单文件", "小改",
+    "补充注释", "格式化", "只改", "fix typo",
+)
 
 #: 任务类型词表。不是"阶段"，而是"这一单最终交付什么"。
 TASK_TYPES = (
@@ -374,6 +386,7 @@ class TaskBrief(Contract):
     source: str = "deterministic"
     created_at: str = ""
     source_policy: str = "internal_only"
+    depth_tier: str = "medium"
 
 
 def _clean(text) -> str:
@@ -400,6 +413,22 @@ def detect_task_type(goal: str) -> str:
         if hits > best_hits:
             best, best_hits = kind, hits
     return best
+
+
+def derive_depth_tier(goal: str, *, task_type: str = "general",
+                      deliverables=None) -> str:
+    """Deterministic lite/medium/heavy tier from goal shape and deliverables."""
+    text = str(goal or "").lower()
+    count = len([d for d in (deliverables or []) if isinstance(d, dict)]) \
+        if isinstance(deliverables, list) else 0
+    if any(word in text for word in _HEAVY_WORDS) or len(text) >= 200 \
+            or count >= 4:
+        return "heavy"
+    if any(word in text for word in _LITE_WORDS):
+        return "lite"
+    if str(task_type or "") == "code_change" and 0 < len(text) <= 36:
+        return "lite"
+    return "medium"
 
 
 def extract_constraints(goal: str) -> list[str]:
@@ -599,12 +628,15 @@ def build_brief(goal: str, *, delivery=None, task_type: str = "",
     decision_priority = _extract_block_items(raw, _PRIORITY_BLOCK_KEYS)
     if not decision_priority:
         decision_priority = list(_DEFAULT_DECISION_PRIORITY)
+    depth_tier = derive_depth_tier(raw, task_type=kind,
+                                   deliverables=deliverables)
     created = now or datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     return {
         "schema": BRIEF_SCHEMA,
         "title": _title(raw) or "未命名目标",
         "objective": raw,
         "task_type": kind,
+        "depth_tier": depth_tier,
         "deliverables": deliverables,
         "constraints": constraints,
         "non_goals": [
@@ -684,6 +716,8 @@ def validate_brief(brief) -> list[str]:
     if brief.get("source_policy", "internal_only") not in {
             "internal_only", "external_allowed"}:
         bad.append("source_policy.invalid")
+    if "depth_tier" in brief and brief.get("depth_tier") not in DEPTH_TIERS:
+        bad.append("depth_tier.invalid")
     bad.extend(_deliverable_problems(brief.get("deliverables")))
     bad.extend(_rubric_problems(brief.get("quality_rubric")))
     dod = brief.get("definition_of_done")
@@ -707,6 +741,7 @@ def brief_summary(brief) -> dict:
     return {
         "title": _clean(brief.get("title"))[:120],
         "task_type": _clean(brief.get("task_type")),
+        "depth_tier": _clean(brief.get("depth_tier") or "medium"),
         "source_policy": _clean(brief.get("source_policy") or "internal_only"),
         "source": _clean(brief.get("source")),
         "deliverable_count": len(brief.get("deliverables") or []),
@@ -794,6 +829,7 @@ def brief_to_markdown(brief) -> str:
         f"# 任务书 · {_clean(b.get('title')) or '未命名目标'}",
         "",
         f"> 类型：`{_clean(b.get('task_type')) or 'general'}` ｜ "
+        f"深度档：`{_clean(b.get('depth_tier') or 'medium')}` ｜ "
         f"来源策略：`{_clean(b.get('source_policy') or 'internal_only')}` ｜ "
         f"来源：{_clean(b.get('source')) or 'deterministic'} ｜ "
         f"生成：{_clean(b.get('created_at'))}",
@@ -966,7 +1002,8 @@ def brief_prompt_text(brief, limit: int = 2200) -> str:
     clar_section = _prompt_clarifications_section(brief)
     if clar_section is not None:
         sections.append(clar_section)
-    header = f"任务类型：{_clean(brief.get('task_type'))}"
+    header = (f"任务类型：{_clean(brief.get('task_type'))} ｜ "
+              f"深度档：{_clean(brief.get('depth_tier') or 'medium')}")
     # objective 最多占 30% 预算，长目标截断留标记，合同节不陪葬。
     obj_budget = max(160, limit * 3 // 10)
     if len(objective) > obj_budget:

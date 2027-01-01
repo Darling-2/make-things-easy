@@ -58,7 +58,8 @@ __all__ = [
     "expire_stale", "proposals", "pending", "score_proposal",
     "select_next", "track_record", "summary", "reconcile",
     "research_memory", "record_verification", "verification_due",
-    "verify_landed",
+    "verify_landed", "TRACK_DOM", "TRACK_INV", "leakage_critic",
+    "kernel_path_hits", "track_for",
 ]
 
 STATES = ("proposed", "selected", "landed", "failed",
@@ -72,6 +73,109 @@ _TRANSITIONS = {
 }
 REVISIT_COOLDOWN_S = 30 * 86400
 PENDING_TTL_S = 90 * 86400
+TRACK_DOM = "DOM"
+TRACK_INV = "INV"
+_EVAL_DIR_RE = re.compile(r"(?:^|[\s\"'`(\[=:,])\.?/?eval/")
+_KERNEL_PATH_RE = re.compile(r"src/agent_stack(?:/[A-Za-z0-9_./-]*)?")
+
+
+def track_for(prop: dict) -> str:
+    """Resolve a proposal's Harness^2 track (DOM for external, INV for internal)."""
+    raw = str((prop or {}).get("track") or "").strip().upper()
+    if raw in (TRACK_DOM, TRACK_INV):
+        return raw
+    return TRACK_DOM if str((prop or {}).get("origin_kind") or "") == "external" else TRACK_INV
+
+
+def _clean_path(raw) -> str:
+    text = str(raw or "").replace("\\", "/").strip()
+    while text.startswith("./"):
+        text = text[2:]
+    return text.strip(".,;:()[]{}'\"`")
+
+
+def kernel_path_hits(text: str = "", touched_paths=None) -> list[str]:
+    """Return kernel paths under src/agent_stack/ named by a proposal or capsule."""
+    hits: list[str] = []
+    raw_paths = touched_paths if isinstance(touched_paths, (list, tuple, set)) \
+        else ([touched_paths] if touched_paths else [])
+    for raw in raw_paths:
+        p = _clean_path(raw)
+        if p == "src/agent_stack" or p.startswith("src/agent_stack/"):
+            hits.append(p)
+    for m in _KERNEL_PATH_RE.finditer(str(text or "").replace("\\", "/")):
+        hits.append(m.group(0))
+    return sorted(set(hits))
+
+
+def _benchmark_ids() -> set[str]:
+    """Load benchmark task/case IDs dynamically from eval/ JSON files."""
+    from agent_stack.runtime.paths import stack_root
+    root = stack_root() / "eval"
+    ids: set[str] = set()
+    if not root.is_dir():
+        return ids
+    for path in sorted(root.rglob("*.json")):
+        try:
+            if path.is_symlink() or path.stat().st_size > 2_000_000:
+                continue
+            data = json.loads(path.read_text(encoding="utf-8", errors="replace"))
+        except (OSError, ValueError):  # noqa: swallow（坏/不可读评测文件跳过，其余照载）
+            continue
+        if not isinstance(data, dict):
+            continue
+        for key in ("tasks", "cases"):
+            rows = data.get(key)
+            if not isinstance(rows, list):
+                continue
+            for row in rows:
+                if isinstance(row, dict):
+                    ident = str(row.get("id") or "").strip()
+                elif isinstance(row, str):
+                    ident = row.strip()
+                else:
+                    ident = ""
+                if len(ident) >= 4 and re.fullmatch(r"[A-Za-z0-9_.-]+", ident):
+                    ids.add(ident)
+    return ids
+
+
+def leakage_critic(text: str, touched_paths=None) -> tuple[bool, str]:
+    """Runtime benchmark-leakage critic: blocks eval/ paths and benchmark ID fingerprints."""
+    reasons: list[str] = []
+    raw_paths = touched_paths if isinstance(touched_paths, (list, tuple, set)) \
+        else ([touched_paths] if touched_paths else [])
+    for raw in raw_paths:
+        p = _clean_path(raw)
+        low = p.lower()
+        if low == "eval" or low.startswith("eval/") or "/eval/" in low:
+            reasons.append(f"触碰 eval/ 目录：{p[:120]}")
+    body = str(text or "").replace("\\", "/")
+    for raw in raw_paths:
+        body += "\n" + str(raw or "").replace("\\", "/")
+    if _EVAL_DIR_RE.search(body):
+        reasons.append("文本提及 eval/ 目录")
+    for ident in _benchmark_ids():
+        if ident.lower() in body.lower():
+            pattern = r"(?<![A-Za-z0-9_-])" + re.escape(ident) + r"(?![A-Za-z0-9_-])"
+            if re.search(pattern, body, re.I):
+                reasons.append(f"含基准题 ID 指纹：{ident}")
+    uniq = list(dict.fromkeys(reasons))
+    return (not uniq), "；".join(uniq)
+
+
+def _proposal_text(prop: dict) -> str:
+    keys = ("id", "problem", "proposal", "diff_vs_self", "root_cause",
+            "expected_benefit", "theme", "name", "description", "content")
+    parts = [str(prop.get(k) or "") for k in keys]
+    for key in ("evidence", "risks", "alternatives", "touched_paths",
+                "applies", "avoid", "check"):
+        val = prop.get(key)
+        if isinstance(val, (list, tuple)):
+            parts.extend(str(x) for x in val)
+        elif val:
+            parts.append(str(val))
+    return "\n".join(parts)
 
 
 def ledger_path() -> Path:
@@ -393,6 +497,20 @@ def score_proposal(prop: dict, *, record: dict | None = None,
     战绩、弱主题加成、等待老化。reject 与冻结触碰直接不合格——
     前者是负知识，后者要人批，都不该被自动选走。
     """
+    ok_leak, leak_why = leakage_critic(_proposal_text(prop),
+                                       prop.get("touched_paths"))
+    if not ok_leak:
+        return {"score": -999.0, "parts": {"leakage": -999.0},
+                "eligible": False, "needs_human": False,
+                "risk_grade": "defer",
+                "why": f"leakage_critic 拦截：{leak_why}"}
+    if track_for(prop) == TRACK_DOM:
+        hits = kernel_path_hits(_proposal_text(prop), prop.get("touched_paths"))
+        if hits:
+            return {"score": -999.0, "parts": {"track_lock": -999.0},
+                    "eligible": False, "needs_human": False,
+                    "risk_grade": "defer",
+                    "why": f"DOM 轨禁止触碰内核路径：{hits[:3]}"}
     if prop.get("reuse_mode") == "reject":
         return {"score": -999.0, "parts": {"reject": -999.0},
                 "eligible": False, "needs_human": False,
@@ -539,6 +657,21 @@ def record_proposals(new: list[dict], *, now: float | None = None,
     suppressed: list[dict] = []
     events: list[dict] = []
     for raw in new or []:
+        if isinstance(raw, dict):
+            ok_leak, leak_why = leakage_critic(_proposal_text(raw),
+                                               raw.get("touched_paths"))
+            if not ok_leak:
+                suppressed.append({"id": str(raw.get("id") or ""),
+                                   "reason": f"leakage_critic：{leak_why}"})
+                continue
+            if track_for(raw) == TRACK_DOM:
+                hits = kernel_path_hits(_proposal_text(raw),
+                                        raw.get("touched_paths"))
+                if hits:
+                    suppressed.append({
+                        "id": str(raw.get("id") or ""),
+                        "reason": f"DOM 轨物理禁止触碰内核路径：{hits[:3]}"})
+                    continue
         action, payload = _evaluate_new_proposal(
             raw, existing, history_problems, ts)
         if action == "skip":
@@ -550,6 +683,7 @@ def record_proposals(new: list[dict], *, now: float | None = None,
         from agent_stack.flow.autonomy_roles import PROPOSAL_FIELDS
         prop = {k: raw.get(k) for k in PROPOSAL_FIELDS
                 if raw.get(k) not in (None, "")}
+        prop["track"] = track_for(prop)
         events.append({"event": "proposed", "id": pid, "ts": ts,
                        "at": _fmt(ts), "proposal": prop})
         added.append({**prop, "state": ("rejected_knowledge"

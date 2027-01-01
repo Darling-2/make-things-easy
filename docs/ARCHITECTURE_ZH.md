@@ -532,7 +532,7 @@ preload 窄 IPC 代理调用同一组 `/api/console/*` 只读数据层与既有�
 
 ## 附：独立测试与拼接
 
-### 14.1 单测清单（314 个，[A14] 会核对这张表）
+### 14.1 单测清单（315 个，[A14] 会核对这张表）
 
 | 文件 | 钉住什么 |
 |---|---|
@@ -583,6 +583,7 @@ preload 窄 IPC 代理调用同一组 `/api/console/*` 只读数据层与既有�
 | `test_context_allocation.py` | 上下文预算权重分配/保底/截断标注 |
 | `test_recovery_policy.py` | 失败恢复策略分级建议/推翻记录/未知不编造 |
 | `test_rsi_pstack_closure.py` | pstack/RSI 收口：restate 照抄硬闸、discovery 分片缺口记 BLOCKED、lint 评测集泄漏铁幕、L0 稀疏锁、calibration 调前预演拒止、70/30 悬赏配额、闸门候选正例必拦+零误报验真 |
+| `test_rsi_delta_final.py` | Batch 4 差集补齐：两阶段断网 Spike 成败分流与 global_index 收录、Lite/atomic_impl direct 免税路由与 <=5% 提权配额封顶、Explorer 触碰 src/agent_stack 被 DOM 轨硬拒、运行时 leakage_critic 拦截、历史 Unit 树 World Pool 离线重放拒止劣化参数 |
 | `test_verify_tier.py` | 验证强度分级定级/阈值只抬不降/账本落级 |
 | `test_critical_path.py` | 关键路径链长权重/环截断/终态排除/调度优先 |
 | `test_convergence_mode.py` | 预算收敛五级状态机/迟滞恢复/动作表 |

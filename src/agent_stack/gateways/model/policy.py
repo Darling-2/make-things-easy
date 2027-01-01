@@ -1013,11 +1013,67 @@ def _try_affinity(agent: str, affinity: str, cap: float | None,
         return None, left
 
 
+from . import escalation as _ESC
+ESCALATION_MAX_SHARE = _ESC.ESCALATION_MAX_SHARE
+ESCALATION_STAGES = _ESC.ESCALATION_STAGES
+escalation_stage_ok = _ESC.escalation_stage_ok
+escalation_quota_remaining = _ESC.escalation_quota_remaining
+escalation_allowed = _ESC.escalation_allowed
+
+
+def claim_escalation(topic: str, stage: str, *,
+                     same_error_streak: int = 0) -> dict:
+    """Record one topic call and grant/deny the escalation slot atomically."""
+    key = str(topic or "").strip() or "unknown"
+    with _Locked():
+        st = _prune(_read())
+        table = st.get("escalation_topics")
+        table = dict(table) if isinstance(table, dict) else {}
+        row = table.get(key) if isinstance(table.get(key), dict) else {}
+        try:
+            calls = int(row.get("calls") or 0)
+            escalated = int(row.get("escalated") or 0)
+        except (TypeError, ValueError):  # noqa: swallow（坏历史计数从零重计，不放开配额）
+            calls, escalated = 0, 0
+        allowed = escalation_allowed(calls, escalated, stage=stage,
+                                     same_error_streak=same_error_streak)
+        calls += 1
+        if allowed:
+            escalated += 1
+        table[key] = {"calls": calls, "escalated": escalated}
+        st["escalation_topics"] = table
+        _write(st)
+    return {"stage": str(stage or "").strip().lower(), "topic": key,
+            "allowed": allowed, "slot": "high" if allowed else "economy",
+            "topic_calls": calls, "escalated_calls": escalated,
+            "share": round(escalated / max(1, calls), 4),
+            "quota_share": ESCALATION_MAX_SHARE}
+
+
+def acquire_stage(agent: str = "", *, stage: str, topic: str = "",
+                  same_error_streak: int = 0, exclude_family: str = "",
+                  difficulty: str = "", provider: str = "",
+                  affinity: str = "", hermes_only: bool = False,
+                  max_p95_ms: int = 0, kind: str = "",
+                  hold: bool = True) -> dict | None:
+    """Acquire with an escalation slot; denied slots fall back to the normal economy pool."""
+    claim = claim_escalation(topic, stage,
+                             same_error_streak=same_error_streak)
+    chosen_diff = "" if claim["allowed"] else (difficulty or "normal")
+    got = acquire(agent, exclude_family, hold=hold, provider=provider,
+                  difficulty=chosen_diff, max_score=None, affinity=affinity,
+                  hermes_only=hermes_only, max_p95_ms=max_p95_ms, kind=kind)
+    if isinstance(got, dict):
+        got = {**got, "escalation": claim}
+    return got
+
+
 def acquire(agent: str = "", exclude_family: str = "",
             hold: bool = True, provider: str = "",
             difficulty: str = "", max_score: float | None = None,
             affinity: str = "", hermes_only: bool = False,
-            max_p95_ms: int = 0, kind: str = "") -> dict | None:
+            max_p95_ms: int = 0, kind: str = "", stage: str = "",
+            topic: str = "", same_error_streak: int = 0) -> dict | None:
     """取一个可用的模型。
 
     三件事按顺序：
@@ -1033,6 +1089,13 @@ def acquire(agent: str = "", exclude_family: str = "",
     会整体排在能撑完的之后——外部长任务不再被分给半途断粮的模型；亲和模型
     撑不完时本次割爱（保留偏好，额度重置后自动回位）。
     """
+    if stage:
+        return acquire_stage(agent, stage=stage, topic=topic,
+                             same_error_streak=same_error_streak,
+                             exclude_family=exclude_family,
+                             difficulty=difficulty, provider=provider,
+                             affinity=affinity, hermes_only=hermes_only,
+                             max_p95_ms=max_p95_ms, kind=kind, hold=hold)
     cap = max_score if max_score is not None else ceiling_for(difficulty)
     rounds = ROUNDS_BY_DIFFICULTY.get(difficulty, 0)
     eligibility_policy = _policy_cfg()

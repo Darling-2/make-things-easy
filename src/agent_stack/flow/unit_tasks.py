@@ -246,6 +246,11 @@ def task_track(task: dict) -> str:
 
 
 EXECUTION_MODES = frozenset({"direct", "standard", "full"})
+ATOMIC_IMPL = "atomic_impl"
+_ATOMIC_WORDS = (
+    "改一行", "错别字", "typo", "rename", "重命名", "单文件", "补充注释",
+    "格式化", "只改一处", "fix typo",
+)
 
 
 def _initial_execution_mode(plan: dict, tasks: list[dict]) -> str:
@@ -275,13 +280,51 @@ def _direct_blocked_by_missing_verify(tasks: list[dict]) -> bool:
         for t in tasks)
 
 
-def normalize_execution_mode(plan: dict, tasks: list[dict]) -> str:
-    """把 C1 计划归一为三档执行模式；direct 仅在存在 executor 任务时生效。"""
+def is_atomic_impl(plan: dict, tasks: list[dict], *, goal: str = "") -> bool:
+    """True when plan/tasks/leaf goal mark an atomic implementation leaf."""
+    plan = plan if isinstance(plan, dict) else {}
+    if plan.get("atomic_impl") is True \
+            or str(plan.get("leaf_kind") or "").strip().lower() == ATOMIC_IMPL:
+        return True
+    rows = [t for t in (tasks or []) if isinstance(t, dict)]
+    if any(str(t.get("purpose") or "").strip().lower() == ATOMIC_IMPL
+           or t.get("atomic_impl") is True for t in rows):
+        return True
+    spec = plan.get("unit_spec") if isinstance(plan.get("unit_spec"), dict) else {}
+    if str(spec.get("kind") or "").strip().lower() == ATOMIC_IMPL:
+        return True
+    text = f"{goal} {plan.get('goal') or ''}".lower()
+    return bool(rows and all(t.get("kind") == "executor" for t in rows)
+                and len(text.strip()) <= 120
+                and any(w in text for w in _ATOMIC_WORDS))
+
+
+def auto_direct_eligible(plan: dict, tasks: list[dict], *,
+                         depth_tier: str = "", goal: str = "") -> bool:
+    """Atomic leaf or lite-tier verified convergence task auto-routes to direct."""
+    rows = [t for t in (tasks or []) if isinstance(t, dict)]
+    if not rows:
+        return False
+    if _direct_blocked_by_explorer_mix(rows) \
+            or _direct_blocked_by_missing_verify(rows):
+        return False
+    if is_atomic_impl(plan, rows, goal=goal):
+        return True
+    return str(depth_tier or "").strip().lower() == "lite"
+
+
+def normalize_execution_mode(plan: dict, tasks: list[dict], *,
+                             depth_tier: str = "", goal: str = "") -> str:
+    """把 C1 计划归一为三档执行模式；atomic/lite 免税直通 direct。"""
+    raw = str((plan or {}).get("execution_mode") or "").strip().lower()
     mode = _initial_execution_mode(plan, tasks)
     if mode == "direct" and (
             _direct_blocked_by_explorer_mix(tasks)
             or _direct_blocked_by_missing_verify(tasks)):
         return "standard"
+    if mode != "full" and raw != "full" and auto_direct_eligible(
+            plan, tasks, depth_tier=depth_tier, goal=goal):
+        return "direct"
     return mode
 
 
@@ -532,7 +575,7 @@ def task_result(task_id: str, *, status: str, output: str = "",
 
 __all__ = ["TaskPlanError", "normalize_plan", "plan_parallelism",
            "plan_verify_timeout", "DEFAULT_VERIFY_TIMEOUT", "ready_wave",
-           "task_result", "task_track", "normalize_execution_mode",
+           "task_result", "task_track", "normalize_execution_mode", "auto_direct_eligible", "is_atomic_impl", "ATOMIC_IMPL",
            "EXECUTION_MODES", "RUBRIC_PURPOSES", "COMMAND_PURPOSES",
            "DEFAULT_PARALLEL_ENABLED", "DEFAULT_MAX_PARALLEL",
            "TASK_FIELDS", "TASK_FIELD_ALIASES", "FIVE_ELEMENTS"]

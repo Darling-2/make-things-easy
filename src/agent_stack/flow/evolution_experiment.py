@@ -141,6 +141,45 @@ _THEME_METRIC = (
 
 DEFAULT_WINDOW_DAYS = 7
 DEFAULT_MIN_SAMPLES = 20
+DEFAULT_NOISE_DELTA = 0.02
+_COP_BASELINE_KEYS = ("cop_baseline", "cop_tokens_baseline",
+                      "baseline_cop_tokens", "l2_cop_baseline")
+
+
+def _cop_value(metrics: dict | None):
+    """Extract window cop_tokens from metrics (cop_window/cop_tokens/topic_rows)."""
+    if not isinstance(metrics, dict):
+        return None
+    window = metrics.get("cop_window")
+    if isinstance(window, dict):
+        val = window.get("cop_tokens")
+        if isinstance(val, (int, float)) and not isinstance(val, bool):
+            return float(val)
+    val = metrics.get("cop_tokens")
+    if isinstance(val, (int, float)) and not isinstance(val, bool):
+        return float(val)
+    rows = metrics.get("topic_rows")
+    if rows is None:
+        rows = metrics.get("topic_window")
+    if isinstance(rows, list) and rows:
+        return float(cop_window(rows)["cop_tokens"])
+    return None
+
+
+def _cop_baseline(exp: dict):
+    for key in _COP_BASELINE_KEYS:
+        val = (exp or {}).get(key)
+        if isinstance(val, (int, float)) and not isinstance(val, bool):
+            return float(val)
+    return None
+
+
+def _noise_delta(exp: dict) -> float:
+    for key in ("delta", "noise_delta"):
+        val = (exp or {}).get(key)
+        if isinstance(val, (int, float)) and not isinstance(val, bool) and val >= 0:
+            return float(val)
+    return DEFAULT_NOISE_DELTA
 
 
 def metric_value(name: str, metrics: dict | None):
@@ -270,6 +309,9 @@ def derive_experiment(prop: dict, metrics: dict | None) -> dict | None:
         guards = _default_guardrails(exp["metric"], metrics)
         if guards:
             exp["guardrails"] = guards
+    cop_now = _cop_value(metrics)
+    if cop_now is not None and _cop_baseline(exp) is None:
+        exp["cop_baseline"] = cop_now
     return exp
 
 
@@ -329,7 +371,9 @@ def evaluate(exp: dict, metrics: dict | None, *,
     out = {"verdict": "inconclusive", "metric": metric,
            "baseline": base, "target": exp.get("target"),
            "current": None, "realized_rel": None, "samples": 0,
-           "guardrail_breaches": [], "detail": ""}
+           "guardrail_breaches": [], "detail": "",
+           "delta": _noise_delta(exp), "cop_tokens": None,
+           "cop_baseline": _cop_baseline(exp), "l2_breached": False}
     if spec is None or not isinstance(base, (int, float)):
         out["detail"] = "无合法实验契约或基线未实测，无法判定兑现"
         return out
@@ -347,8 +391,19 @@ def evaluate(exp: dict, metrics: dict | None, *,
         out["detail"] = (f"样本不足（{samples}/"
                          f"{exp.get('min_samples')}）或指标测不到")
         return out
+    cur_cop = _cop_value(metrics)
+    if cur_cop is not None:
+        out["cop_tokens"] = cur_cop
+    if cur_cop is not None and out["cop_baseline"] is not None \
+            and cur_cop > out["cop_baseline"]:
+        out["l2_breached"] = True
     if base == 0:
-        return _evaluate_zero_base(spec, current, out)
+        _evaluate_zero_base(spec, current, out)
+        if out["l2_breached"]:
+            out["verdict"] = "regressed"
+            out["detail"] = (f"L2 购买力基线锁突破：cop_tokens "
+                             f"{out['cop_tokens']} > {out['cop_baseline']}")
+        return out
     delta_rel = (current - base) / abs(base)
     realized = delta_rel if spec["direction"] == "higher" else -delta_rel
     out["realized_rel"] = round(realized, 4)
@@ -358,13 +413,22 @@ def evaluate(exp: dict, metrics: dict | None, *,
     if isinstance(target, (int, float)):
         hit = current >= target if spec["direction"] == "higher" \
             else current <= target
+    delta = out["delta"]
     if out["guardrail_breaches"]:
         out["verdict"] = "regressed"
         out["detail"] = f"护栏突破 {out['guardrail_breaches']}"
-    elif hit:
+    elif out["l2_breached"]:
+        out["verdict"] = "regressed"
+        out["detail"] = (f"L2 购买力基线锁突破：cop_tokens "
+                         f"{out['cop_tokens']} > {out['cop_baseline']}")
+    elif hit and realized >= delta:
         out["verdict"] = "confirmed"
         out["detail"] = (f"{spec['label']} {base} → {current}"
-                         f"（目标 {target}，相对改善 {realized:+.1%}）")
+                         f"（目标 {target}，相对改善 {realized:+.1%}"
+                         f"，跨过噪声带 δ={delta:.2%}）")
+    elif hit:
+        out["detail"] = (f"{spec['label']} {base} → {current}"
+                         f"（相对改善 {realized:+.1%} 未跨过噪声带 δ={delta:.2%}）")
     elif realized <= -spec["regress_rel"]:
         out["verdict"] = "regressed"
         out["detail"] = (f"{spec['label']} {base} → {current}"

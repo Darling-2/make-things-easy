@@ -41,6 +41,9 @@ DISCOVERING，而全仓库没有一处会创建这种 topic——于是整条自
 from __future__ import annotations
 
 import os
+import platform
+import shutil
+import sys
 import time
 from contextlib import contextmanager
 from datetime import datetime
@@ -533,6 +536,84 @@ def _knowledge_prune_tick(log) -> list[dict]:
         return []
 
 
+def local_hardware_signals() -> dict:
+    """Collect local hardware/GPU/sandbox adaptation and degradation signals."""
+    from agent_stack.runtime import sandbox as _SB
+    ok, reason, backend = False, "", ""
+    try:
+        ok, reason = _SB.probe()
+    except Exception as exc:  # noqa: BLE001  # noqa: swallow（探测异常转降级信号，不中断体检）
+        ok, reason = False, f"{type(exc).__name__}: {exc}"
+    try:
+        backend = str(_SB.backend_name() or "")
+    except Exception:  # noqa: BLE001  # noqa: swallow（后端名读不到留空，不猜）
+        backend = ""
+    gpu = "nvidia" if shutil.which("nvidia-smi") else (
+        "apple" if sys.platform == "darwin" else "unknown")
+    return {"platform": sys.platform, "machine": platform.machine(),
+            "cpu_count": os.cpu_count() or 0, "gpu": gpu,
+            "sandbox_ok": bool(ok), "sandbox_backend": backend,
+            "sandbox_reason": str(reason or "")[:240]}
+
+
+def _hardware_inv_proposals(signals: dict) -> list[dict]:
+    """Turn sandbox/hardware degradation into INV-track static rule proposals."""
+    if not isinstance(signals, dict) or signals.get("sandbox_ok"):
+        return []
+    from agent_stack.flow import autonomy_roles as AR
+    reason = str(signals.get("sandbox_reason") or "unknown")[:160]
+    raw = {
+        "problem": f"本地原生沙箱不可用（{signals.get('platform')}）：{reason}",
+        "proposal": "走 INV 轨补静态规则候选：核对 config/runtime.json 沙箱策略并"
+                    "生成不降级验证命令的适配规则",
+        "evidence": [f"sandbox.probe ok=False backend={signals.get('sandbox_backend')} "
+                     f"reason={reason}", f"platform={signals.get('platform')} "
+                     f"machine={signals.get('machine')} gpu={signals.get('gpu')}"],
+        "root_cause": "运行环境缺少原生沙箱后端或配置降级",
+        "expected_benefit": "恢复原生隔离，避免验证命令无沙箱降级",
+        "cost": "small", "risks": ["静态规则改动需复核沙箱策略"],
+        "alternatives": ["等待运维修复沙箱后端"],
+        "touched_paths": ["config/runtime.json"], "theme": "environment",
+        "analyzer": "deterministic",
+    }
+    prop = AR.normalize_proposal(raw, origin_kind="internal", author="manager")
+    return [prop] if prop else []
+
+
+def _record_sandbox_bounty(st: dict, signals: dict) -> bool:
+    """Record sandbox degradation as a manager bounty in the autonomy seed pool."""
+    if not isinstance(signals, dict) or signals.get("sandbox_ok"):
+        return False
+    pool = [b for b in (st.get("bounties") or []) if isinstance(b, dict)
+            and str(b.get("fingerprint") or "") != "sandbox_unavailable"]
+    pool.append({"fingerprint": "sandbox_unavailable",
+                 "count": 1, "topics": 1,
+                 "note": str(signals.get("sandbox_reason") or "")[:200],
+                 "source": "manager", "created_at": now()})
+    st["bounties"] = pool[-20:]
+    return True
+
+
+def _draft_dom_capsules(props: list[dict], log) -> int:
+    """Draft DOM-track skill capsules for accepted external Explorer proposals."""
+    count = 0
+    try:
+        from agent_stack.flow import skill_curator as SC
+        for prop in props or []:
+            if not isinstance(prop, dict) or prop.get("track") != "DOM":
+                continue
+            if str(prop.get("origin_kind") or "") != "external":
+                continue
+            try:
+                SC.draft_dom_capsule(prop, author="explorer")
+                count += 1
+            except Exception as exc:  # noqa: BLE001  # noqa: swallow（单条 DOM 胶囊草稿失败不挡入队）
+                log(f"  ! DOM 胶囊草稿失败：{type(exc).__name__}: {exc}")
+    except Exception as exc:  # noqa: BLE001  # noqa: swallow（skill_curator 不可用=跳过草稿）
+        log(f"  ! DOM 胶囊轨不可用：{type(exc).__name__}: {exc}")
+    return count
+
+
 def manager_tick(store: TopicStore, *, log=None) -> dict:
     """管理者体检：只读地看流程/设备/架构，产出**提议**（不立项）。"""
     from agent_stack.agents.manager import Manager, to_findings
@@ -540,14 +621,17 @@ def manager_tick(store: TopicStore, *, log=None) -> dict:
     log = log or (lambda m: None)
     governed = _manager_poll_governance(store, log)
     log("  · 管理者体检…")
+    hardware = local_hardware_signals()
     rep = Manager().review_flow(material=digest(store), cwd=_stack(),
-                                store=store, log=log)
+                                store=store, log=log, offline=True)
     findings = to_findings(rep, author="manager")
     from agent_stack.flow import autonomy_roles as AR
     metrics = AR.collect_internal_metrics(store, stack_root=_stack())
     st = load_state()
+    st["hardware_signals"] = hardware
     internal = AR.internal_proposals(
         metrics, previous=st.get("metrics_snapshot") or None)
+    internal.extend(_hardware_inv_proposals(hardware))
     st["metrics_snapshot"] = {
         k: metrics.get(k) for k in
         ("attempts", "failure_modes", "checker_disagreements",
@@ -557,6 +641,8 @@ def manager_tick(store: TopicStore, *, log=None) -> dict:
     added = _enqueue_proposals(st, raw + internal)
     calibration = _manager_calibrate(store, log)
     bounties = _sync_bounties_from_defects(store, log)
+    if _record_sandbox_bounty(st, hardware):
+        bounties = [*bounties, "sandbox_unavailable"]
     knowledge_prune = _knowledge_prune_tick(log)
     st["last_manager_at"] = now()
     _save(st)
@@ -568,6 +654,8 @@ def manager_tick(store: TopicStore, *, log=None) -> dict:
               "bounties": len(bounties),
               "knowledge_prune": len(knowledge_prune),
               "attempts": metrics.get("attempts"),
+              "hardware_sandbox_ok": hardware.get("sandbox_ok"),
+              "hardware_gpu": hardware.get("gpu"),
               "model": rep.get("_model", ""),
               "parse_error": rep.get("parse_error", "")})
     log(f"  · 管理者结论={rep.get('verdict')}，新增提议 {len(added)} 条")
@@ -577,6 +665,7 @@ def manager_tick(store: TopicStore, *, log=None) -> dict:
             "proposals": added, "metrics": metrics,
             "bounties": bounties,
             "knowledge_prune": len(knowledge_prune),
+            "hardware": hardware,
             "model": rep.get("_model", ""),
             "calibration": {k: calibration.get(k) for k in
                             ("changed", "reason", "values", "evaluation")},
@@ -612,12 +701,14 @@ def explorer_tick(store: TopicStore, *, fetcher=None, analyzer=None,
         rejected_themes=memory["rejected_themes"],
         track_record=EV.track_record())
     added = _enqueue_proposals(st, out["proposals"])
+    dom_drafts = _draft_dom_capsules(added, log)
     st["research_cursor"] = out["next_cursor"]
     st["last_explorer_at"] = now()
     _save(st)
     _log_row({"kind": "explorer", "origin_kind": "external",
               "tasks": [t["theme"] for t in out["tasks"]],
               "fetches": out["fetches"], "proposals": len(added),
+              "dom_drafts": dom_drafts,
               "degraded": out["degraded"],
               "analyzer_mode": out.get("analyzer_mode", ""),
               "analyzer_calls": out.get("analyzer_calls", 0),

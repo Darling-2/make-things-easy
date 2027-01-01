@@ -36,6 +36,7 @@ from pathlib import Path
 
 from agent_stack.core import token_budget as _TB
 from agent_stack.core.jsonx import extract_json
+from agent_stack.flow.evolution import leakage_critic
 from agent_stack.flow.gate_candidates import KINDS as _GATE_KINDS
 from agent_stack.store.topic import now
 
@@ -186,8 +187,26 @@ def _lesson_check_spec(obj: dict) -> tuple[dict, str | None]:
     return {"kind": ckind, "target": ctarget, "description": cdesc}, None
 
 
+def _lesson_text(obj: dict) -> str:
+    """Concatenate every lesson field for the runtime leakage critic."""
+    parts = [str(obj.get(k) or "") for k in
+             ("category", "principle", "why", "compare", "same_as",
+              "action", "check")]
+    for key in ("applies", "avoid", "evidence"):
+        val = obj.get(key) or []
+        if isinstance(val, (list, tuple)):
+            parts.extend(str(x) for x in val)
+        else:
+            parts.append(str(val))
+    return "\n".join(parts)
+
+
 def _validate(obj: dict) -> tuple[dict, str]:
     """三道闸的代码侧。返回 `(教训, 拒因)`；拒因非空 = 这条不许落盘。"""
+    ok_leak, leak_why = leakage_critic(_lesson_text(obj),
+                                       obj.get("touched_paths"))
+    if not ok_leak:
+        return {}, f"评测集泄漏（leakage_critic）：{leak_why}"
     cat, principle, applies, action = _lesson_fields(obj)
     why = _lesson_gate(cat, principle, action, applies)
     if why:
@@ -331,4 +350,5 @@ def _defects_of(store, name: str) -> list[str]:
     return _review_defects(store, name)
 
 
-__all__ = ["distill", "lesson_path", "CATEGORIES", "ACTIONS", "LESSON_SCHEMA"]
+__all__ = ["distill", "lesson_path", "CATEGORIES", "ACTIONS",
+           "LESSON_SCHEMA", "leakage_critic"]

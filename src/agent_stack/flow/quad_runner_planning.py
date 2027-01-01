@@ -337,10 +337,12 @@ def _mode(plan: dict, tasks: list[dict]) -> str:
 
 
 
-def _resolve_execution_mode(plan: dict, tasks: list[dict]) -> str:
+def _resolve_execution_mode(plan: dict, tasks: list[dict], *,
+                            depth_tier: str = "", goal: str = "") -> str:
     """弹性执行模式：direct / standard / full（归一化唯一实现在 unit_tasks）。"""
     from agent_stack.flow.unit_tasks import normalize_execution_mode
-    return normalize_execution_mode(plan, tasks)
+    return normalize_execution_mode(plan, tasks, depth_tier=depth_tier,
+                                    goal=goal)
 
 
 

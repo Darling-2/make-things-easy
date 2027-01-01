@@ -453,7 +453,8 @@ def acquire(agent: str = "", exclude_family: str = "",
             difficulty: str = "", provider: str = "",
             max_score: float | None = None, affinity: str = "",
             hermes_only: bool = False, max_p95_ms: int = 0,
-            kind: str = "", hold: bool = True) -> dict | None:
+            kind: str = "", hold: bool = True, stage: str = "",
+            topic: str = "", same_error_streak: int = 0) -> dict | None:
     """给某个 agent 分配模型。
 
     `difficulty`（light/normal/heavy）会设一个**能力上限**：机械活只用
@@ -466,6 +467,13 @@ def acquire(agent: str = "", exclude_family: str = "",
     乘上回合数，一个 p95 47s 的模型在 20 回合任务里必然撑爆 900s 预算，
     而它恰恰可能排在能力榜第一。
     """
+    if stage:
+        return policy.acquire_stage(
+            agent, stage=stage, topic=topic,
+            same_error_streak=same_error_streak,
+            exclude_family=exclude_family, difficulty=difficulty,
+            provider=provider, affinity=affinity, hermes_only=hermes_only,
+            max_p95_ms=max_p95_ms, kind=kind, hold=hold)
     return policy.acquire(agent, exclude_family, difficulty=difficulty,
                           provider=provider, max_score=max_score,
                           affinity=affinity, hermes_only=hermes_only,

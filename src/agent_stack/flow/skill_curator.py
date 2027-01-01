@@ -56,6 +56,11 @@ _CURATOR_DIR = ".curator"
 _ARCHIVE_DIR = ".archive"
 _DRAFTS_DIR = "drafts"
 _LEDGER = "ledger.jsonl"
+TRACK_DOM = "DOM"
+TRACK_INV = "INV"
+H0_SEED = ("H0 干净种子：从零基线出发，只遵守角色提示词与当前 TaskBrief 合同，"
+           "不预置历史领域补丁。")
+DEFAULT_DOM_TOPK = 2
 
 
 class CuratorError(ValueError):
@@ -199,6 +204,10 @@ def _validate_content(name: str, content: str) -> dict:
     if not str(fm.get("description") or "").strip():
         raise CuratorError("description_required",
                            "frontmatter 缺少 description")
+    from agent_stack.flow.evolution import leakage_critic
+    ok, why = leakage_critic(content, [])
+    if not ok:
+        raise CuratorError("leakage_blocked", f"技能内容触发评测集泄漏拦截：{why}")
     return fm
 
 
@@ -1044,9 +1053,127 @@ def status(name: str, *, skills_dir: Path | str | None = None) -> dict:
     }
 
 
+def _capsule_tokens(text: str) -> set[str]:
+    low = str(text or "").lower()
+    out = {w for w in re.findall(r"[a-z0-9_]{3,}", low)}
+    for run in re.findall(r"[\u4e00-\u9fff]+", low):
+        out.update(run[i:i + 2] for i in range(max(0, len(run) - 1)))
+    return out
+
+
+def dom_capsules(*, skills_dir: Path | str | None = None) -> list[dict]:
+    """List published DOM-track capsules (verified domain snippets) from the skill root."""
+    root = skills_root(skills_dir)
+    rows: list[dict] = []
+    try:
+        seen = scan(skills_dir=root)
+    except Exception:  # noqa: BLE001  # noqa: swallow（技能扫描失败=无 DOM 胶囊）
+        return rows
+    for row in seen.get("skills") or []:
+        nm = str(row.get("name") or "")
+        if not nm:
+            continue
+        try:
+            info = get(nm, skills_dir=root)
+        except Exception:  # noqa: BLE001  # noqa: swallow（单个胶囊读取失败跳过）
+            continue
+        fm, _body = parse_frontmatter(str(info.get("content") or ""))
+        track = str(fm.get("track") or "").strip().upper()
+        if track != TRACK_DOM and not nm.startswith("dom-"):
+            continue
+        rows.append({"name": nm, "description": str(fm.get("description") or ""),
+                     "domain": str(fm.get("domain") or ""),
+                     "tags": str(fm.get("tags") or ""),
+                     "version": str(info.get("version") or ""),
+                     "source": str(row.get("source") or ""),
+                     "content": str(info.get("content") or ""),
+                     "sha256": str(info.get("sha256") or "")})
+    return rows
+
+
+def mount_dom_capsules(brief: dict | None, *, k: int = DEFAULT_DOM_TOPK,
+                       skills_dir: Path | str | None = None) -> list[dict]:
+    """Match top-K DOM capsules against the TaskBrief domain; no global stacking."""
+    data = brief if isinstance(brief, dict) else {}
+    if not data:
+        return []
+    parts = [str(data.get("title") or ""), str(data.get("objective") or "")[:1200],
+             str(data.get("task_type") or ""), str(data.get("domain") or "")]
+    for item in data.get("deliverables") or []:
+        if isinstance(item, dict):
+            parts.extend([str(item.get("name") or ""),
+                          str(item.get("description") or "")[:300]])
+    tokens = _capsule_tokens(" ".join(parts))
+    if not tokens:
+        return []
+    scored: list[tuple[int, str, dict]] = []
+    for cap in dom_capsules(skills_dir=skills_dir):
+        cap_tokens = _capsule_tokens(" ".join([
+            cap.get("name", ""), cap.get("description", ""),
+            cap.get("domain", ""), cap.get("tags", ""),
+            str(cap.get("content") or "")[:2400]]))
+        score = len(tokens & cap_tokens)
+        if score <= 0:
+            continue
+        item = dict(cap)
+        item["score"] = score
+        item["content_excerpt"] = str(cap.get("content") or "")[:800]
+        item.pop("content", None)
+        scored.append((score, cap["name"], item))
+    scored.sort(key=lambda row: (-row[0], row[1]))
+    limit = max(1, min(5, int(k or DEFAULT_DOM_TOPK)))
+    return [row[2] for row in scored[:limit]]
+
+
+def h0_prompt_seed(brief: dict | None = None, *,
+                   k: int = DEFAULT_DOM_TOPK,
+                   skills_dir: Path | str | None = None) -> str:
+    """Build the clean H0 seed block plus Top-K TaskBrief-matched DOM capsules."""
+    lines = [f"【{H0_SEED}】"]
+    caps = mount_dom_capsules(brief, k=k, skills_dir=skills_dir)
+    if not caps:
+        lines.append("【按 TaskBrief 领域挂载的 DOM 胶囊】无匹配胶囊（保持干净 H0）")
+        return "\n".join(lines)
+    lines.append(f"【按 TaskBrief 领域挂载的 DOM 胶囊（Top-{len(caps)}，非全局堆叠）】")
+    for cap in caps:
+        lines.append(f"- {cap['name']}：{cap.get('description', '')}")
+        excerpt = " ".join(str(cap.get("content_excerpt") or "").split())[:500]
+        if excerpt:
+            lines.append(f"  {excerpt}")
+    return "\n".join(lines)
+
+
+def draft_dom_capsule(prop: dict, *, skills_dir: Path | str | None = None,
+                      author: str = "explorer", now: float | None = None) -> dict:
+    """Draft an external Explorer finding as a DOM-track skill capsule."""
+    data = prop if isinstance(prop, dict) else {}
+    problem = str(data.get("problem") or "").strip()
+    proposal = str(data.get("proposal") or "").strip()
+    if not problem or not proposal:
+        raise CuratorError("proposal_required", "DOM 胶囊需要 problem 与 proposal")
+    seed = str(data.get("id") or problem)
+    slug = re.sub(r"[^a-z0-9]+", "-", seed.lower()).strip("-") or "capsule"
+    digest = hashlib.sha256(f"{problem}:{proposal}".encode("utf-8")).hexdigest()[:6]
+    name = f"dom-{slug[:44]}-{digest}"
+    desc = problem[:160].replace('"', "'")
+    lines = ["---", f"name: {name}", f'description: "{desc}"',
+             'version: "0.1.0"', f"track: {TRACK_DOM}", "---", "",
+             f"# {problem[:120]}", "", proposal,
+             "", "- 证据：" + "；".join(str(x) for x in (data.get("evidence") or [])[:4])]
+    prov = {"track": TRACK_DOM, "source": str(data.get("source") or "explorer"),
+            "evidence": list(data.get("evidence") or [])[:4],
+            "sources": list(data.get("sources") or [])[:4]}
+    return draft(name, "\n".join(lines) + "\n", author=author,
+                 provenance=prov, topic=str(data.get("theme") or "explorer"),
+                 skills_dir=skills_dir, now=now)
+
+
 __all__ = [
     "SKILLS_DIR_ENV", "CuratorError", "skills_root", "builtin_root",
     "ledger_path", "draft_path", "archive_dir", "parse_frontmatter",
     "draft", "review", "publish", "rollback", "pin", "unpin", "archive",
     "curate", "review_archive", "apply_archive", "scan", "get", "status",
+    "TRACK_DOM", "TRACK_INV", "H0_SEED", "dom_capsules",
+    "mount_dom_capsules", "h0_prompt_seed", "draft_dom_capsule",
 ]
+

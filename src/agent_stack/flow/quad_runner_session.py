@@ -664,6 +664,34 @@ def _record_session_capabilities(ctx: QuadContext, u: QuadUnit, role: str,
         pass
 
 
+def _save_timeout_checkpoint(ctx: QuadContext, u: QuadUnit,
+                            task: dict | None, cwd: Path, *,
+                            rc: int | str = 0, out: str = "",
+                            error: str = "") -> dict | None:
+    from agent_stack.flow import worktree_checkpoint as WCP
+    task_id = str((task or {}).get("id") or "")
+    try:
+        saved = WCP.maybe_save_timeout_checkpoint(
+            cwd, ctx.topic, u.unit_id, task_id, rc=rc, output=out,
+            error=error, task=task)
+        if isinstance(saved, dict) and saved.get("saved"):
+            ctx.store.append_event(u.unit_id, {
+                "event": "unit.task.timeout_checkpoint_saved",
+                "task_id": task_id, "ref": saved.get("ref"),
+                "files": len(saved.get("files") or []),
+                "bytes": saved.get("bytes")})
+        return saved
+    except Exception as exc:  # noqa: BLE001  # noqa: swallow（检查点失败只留痕，原始会话异常仍由调用方抛出）
+        try:
+            ctx.store.append_event(u.unit_id, {
+                "event": "unit.task.timeout_checkpoint_failed",
+                "task_id": task_id,
+                "why": f"{type(exc).__name__}: {exc}"[:240]})
+        except Exception:  # noqa: BLE001  # noqa: swallow（事件落库失败不改变原始异常）
+            pass
+        return {"saved": False, "error": str(exc)}
+
+
 def _run_session(ctx: QuadContext, u: QuadUnit, role: str, prompt: str, cwd: Path,
                  model: str = "", *, fresh: bool = False,
                  toolsets: str | None = None,
@@ -724,6 +752,8 @@ def _run_session(ctx: QuadContext, u: QuadUnit, role: str, prompt: str, cwd: Pat
                              external=external)
         result = ctx.session(role, prompt, cwd, **kw)
     except Exception as exc:
+        _save_timeout_checkpoint(
+            ctx, u, task, cwd, error=f"{type(exc).__name__}: {exc}")
         raise QuadInfra(f"{role} 会话没跑成：{type(exc).__name__}: {exc}") from exc
     finally:
         _settle_session_result(ctx, u, sid, baseline, result,
@@ -731,6 +761,7 @@ def _run_session(ctx: QuadContext, u: QuadUnit, role: str, prompt: str, cwd: Pat
     _ensure_running(ctx, u)
     rc, out = _session_outcome(result)
     if rc != 0:
+        _save_timeout_checkpoint(ctx, u, task, cwd, rc=rc, out=out)
         raise QuadInfra(f"{role} 会话 rc={rc}：{out[:200]}")
     _record_agent_questions(ctx, u, role, task, out)
     return out, str(getattr(result, "model", "") or "")

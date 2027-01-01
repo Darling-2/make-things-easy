@@ -23,6 +23,8 @@ import json
 import math
 from pathlib import Path
 
+from agent_stack.core.repomap import LANGUAGE_BY_SUFFIX, build_repomap
+
 _SKIP_DIRS = {".git", "__pycache__", "node_modules", ".venv", "venv",
               ".localtest", ".mypy_cache", ".pytest_cache"}
 _MAX_FILES = 240
@@ -147,6 +149,15 @@ def _resolve_file_imports(path: Path, name: str,
     return targets
 
 
+def _has_multilang_source(root: Path) -> bool:
+    """工作区是否包含 Python 之外的受支持源码后缀。"""
+    for _path, name in _iter_files(root):
+        suffix = Path(name).suffix.lower()
+        if suffix in LANGUAGE_BY_SUFFIX and suffix != ".py":
+            return True
+    return False
+
+
 def coupling_graph(root: Path, *, max_files: int = 600) -> dict:
     """Python 导入耦合图：边=模块间 import，hub=被多处依赖的共享状态。
 
@@ -166,10 +177,16 @@ def coupling_graph(root: Path, *, max_files: int = 600) -> dict:
             for target in targets:
                 indegree[target] = indegree.get(target, 0) + 1
     hubs = sorted(indegree.items(), key=lambda kv: (-kv[1], kv[0]))[:12]
-    return {"modules": len(py_files),
-            "edges": sum(len(v) for v in edges.values()),
-            "hubs": [{"path": p, "dependents": n} for p, n in hubs],
-            "out_edges": edges}
+    result = {"modules": len(py_files),
+              "edges": sum(len(v) for v in edges.values()),
+              "hubs": [{"path": p, "dependents": n} for p, n in hubs],
+              "out_edges": edges}
+    if _has_multilang_source(root):
+        result["multilang"] = build_repomap(
+            root, max_files=max_files, hub_top_k=8,
+            skeleton_files=6, symbols_per_file=5,
+            signature_limit=100, links_limit=20)
+    return result
 
 
 def _child_paths(child: dict) -> list[str]:
@@ -342,11 +359,15 @@ def evidence_pack(workspace: Path, siblings: list, failures: list) -> dict:
             "failure_reason": str(unit.failure_reason or "")[:160],
         })
     graph = coupling_graph(workspace)
+    coupling = {"py_modules": graph["modules"],
+               "import_edges": graph["edges"],
+               "hubs": graph["hubs"]}
+    multilang = graph.get("multilang")
+    if multilang:
+        coupling["multilang"] = multilang
     return {"schema": "planner_evidence_v2",
             "workspace": workspace_index(workspace),
-            "coupling": {"py_modules": graph["modules"],
-                         "import_edges": graph["edges"],
-                         "hubs": graph["hubs"]},
+            "coupling": coupling,
             "siblings": sib,
             "failures": [str(f)[:200] for f in failures[:8]]}
 
@@ -370,10 +391,36 @@ def evidence_text(pack: dict, *, limit: int = 6000) -> str:
     while len(text) > limit and len(pack.get("failures") or []) > 1:
         pack["failures"] = pack["failures"][:len(pack["failures"]) // 2]
         text = json.dumps(pack, ensure_ascii=False, sort_keys=True)
+    while len(text) > limit:
+        ml = (pack.get("coupling") or {}).get("multilang")
+        if not ml:
+            break
+        skeleton = ml.get("skeleton") or []
+        if len(skeleton) > 1:
+            ml["skeleton"] = skeleton[:max(1, len(skeleton) // 2)]
+        elif any(len(entry.get("symbols") or []) > 1
+                 for entry in skeleton):
+            for entry in skeleton:
+                syms = entry.get("symbols") or []
+                if len(syms) > 1:
+                    entry["symbols"] = syms[:max(1, len(syms) // 2)]
+                    break
+        elif len(ml.get("hubs") or []) > 1:
+            ml["hubs"] = ml["hubs"][:max(1, len(ml["hubs"]) // 2)]
+        elif len(ml.get("links") or []) > 1:
+            ml["links"] = ml["links"][:max(1, len(ml["links"]) // 2)]
+        else:
+            break
+        text = json.dumps(pack, ensure_ascii=False, sort_keys=True)
     if len(text) > limit:
         workspace["files"] = files[:10]
         workspace["tests"] = (workspace.get("tests") or [])[:10]
         pack["siblings"] = (pack.get("siblings") or [])[:2]
         pack["failures"] = (pack.get("failures") or [])[:1]
+        ml = (pack.get("coupling") or {}).get("multilang")
+        if ml:
+            ml["skeleton"] = []
+            ml["links"] = []
+            ml["hubs"] = (ml.get("hubs") or [])[:4]
         text = json.dumps(pack, ensure_ascii=False, sort_keys=True)
     return "【规划证据包】" + text

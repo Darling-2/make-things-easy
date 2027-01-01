@@ -64,6 +64,7 @@ from agent_stack.agents.drivers.anthropic_wire import (
 from agent_stack.agents.drivers.api_agent_guard import (
     ALLOW_UNSANDBOXED_ENV, _is_link, _sensitive_reason,
     _unsandboxed_opt_in, _win_command_allowed)
+from agent_stack.agents.drivers import aci_tools as _ACI
 from agent_stack.agents.drivers.base import RunRequest, RunResult, usage_tokens
 from agent_stack.agents.drivers.transport import (
     TRANSIENT_STATUS, auth_headers, openai_content, post_json)
@@ -82,7 +83,7 @@ _TOOL_ALIASES = {
     "read": "read_file", "write": "write_file",
     "list": "list_dir", "run": "run_command",
 }
-_FILES_TOOLS = {"read_file", "write_file", "list_dir"}
+_FILES_TOOLS = {"read_file", "write_file", "list_dir", "edit_file", "outline_file", "search_code"}
 _FULL_TOOLS = _FILES_TOOLS | {"run_command"}
 
 
@@ -142,6 +143,7 @@ _BUILTIN_TOOL_SCHEMAS = {
         },
     },
 }
+_BUILTIN_TOOL_SCHEMAS.update(_ACI.SCHEMAS)
 
 # 参数协商结论缓存：(endpoint, model) → 调整集合，元素形如
 # "drop:temperature" / "rename:max_tokens"。只缓存**重试成功证明
@@ -246,6 +248,7 @@ _TOOL_HELP = """
 不需要动作时，输出最终答复，最后一行写 `DONE` 或 `BLOCKED: <原因>`。
 所有路径必须相对工作目录，禁止越界；不要输出多个 JSON 对象。
 """
+_TOOL_HELP += _ACI.HELP
 
 
 class ApiAgent:
@@ -265,6 +268,7 @@ class ApiAgent:
         self._configure_approval(opts)
         self._configure_session(opts)
         self._configure_computer_use(opts)
+        self._repeat_guard = _ACI.RepeatGuard()
 
     def _load_provider_defaults(self, name: str) -> dict:
         defaults: dict = {}
@@ -319,7 +323,7 @@ class ApiAgent:
         self.max_tokens = int(opts.get("max_tokens") or _TB.API_AGENT_TOKENS)
         tools = str(opts.get("tools") or "none").strip().lower()
         self.tools = tools if tools in ("none", "files", "full") else "none"
-        self.max_steps = max(1, int(opts.get("max_steps") or 8))
+        self.max_steps = _ACI.resolve_max_steps(opts.get("max_steps"), opts.get("depth_tier"), 8)
 
     def _configure_mcp(self, opts: dict) -> None:
         # MCP 工具面：驱动条目顶层 mcp=true/auto 时把配置声明的
@@ -656,8 +660,7 @@ class ApiAgent:
         if self.mode not in ("openai", "anthropic") or not tools:
             return []
         schemas: list[dict] = []
-        for name in ("read_file", "write_file", "list_dir",
-                     "run_command"):
+        for name in _BUILTIN_TOOL_SCHEMAS:
             if name in tools:
                 schemas.append(_BUILTIN_TOOL_SCHEMAS[name])
         if self.computer_use:
@@ -770,6 +773,9 @@ class ApiAgent:
             "read_file": self._tool_read_file,
             "write_file": self._tool_write_file,
             "list_dir": self._tool_list_dir,
+            "edit_file": self._tool_edit_file,
+            "outline_file": self._tool_outline_file,
+            "search_code": self._tool_search_code,
             "run_command": self._tool_run_command,
         }.get(name)
         if handler is None:
@@ -797,6 +803,8 @@ class ApiAgent:
             return block
         if not path.is_file():
             return f"ERROR: 不是文件：{args.get('path')}"
+        if args.get("start_line") is not None or args.get("end_line") is not None:
+            return self._read_paged(path, args)
         flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
         fd = os.open(path, flags)
         try:
@@ -871,6 +879,39 @@ class ApiAgent:
         for item in sorted(path.iterdir())[:MAX_LIST_ENTRIES]:
             names.append(item.name + ("/" if item.is_dir() else ""))
         return "\n".join(names) or "（空目录）"
+
+    def _aci_guard(self, req: RunRequest, raw, write: bool):
+        path = self._resolve(req, raw)
+        cwd = Path(req.cwd).resolve()
+        block = self._write_block_reason(cwd, path, Path(str(raw or "")), raw)
+        if block:
+            return path, cwd, block
+        if write:
+            self._check_parent_chain(cwd, path)
+            if _is_link(path):
+                return path, cwd, f"ERROR: 目标是链接（symlink/junction），拒绝：{raw}"
+        return path, cwd, ""
+
+    def _tool_edit_file(self, req: RunRequest, args: dict) -> str:
+        path, _cwd, err = self._aci_guard(req, str(args.get("path") or ""), True)
+        return err or _ACI.edit_file(str(path), args.get("old_text"), args.get("new_text"))
+
+    def _tool_outline_file(self, req: RunRequest, args: dict) -> str:
+        path, _cwd, err = self._aci_guard(req, str(args.get("path") or ""), False)
+        return err or _ACI.outline_file(str(path))
+
+    def _tool_search_code(self, req: RunRequest, args: dict) -> str:
+        path, cwd, err = self._aci_guard(req, str(args.get("path") or "."), False)
+        return err or _ACI.search_code(str(args.get("pattern") or ""), str(args.get("path_glob") or ""),
+                                      args.get("context_lines", 2), root=str(path), cwd=str(cwd),
+                                      sensitive_fn=_sensitive_reason)
+
+    def _read_paged(self, path: Path, args: dict) -> str:
+        return _ACI.read_page(str(path), args.get("start_line"), args.get("end_line"))
+
+    def _note_failure_repeat(self, name: str, args: dict, result: str, messages: list) -> None:
+        correction = self._repeat_guard.observe(name, args, result)
+        if correction: messages.append({"role": "user", "content": correction})
 
     def _run_command_denied(self, req: RunRequest, command: str) -> str | None:
         """run_command 的硬性拒绝检查（硬黑名单/沙箱拒因/Windows 策略）。"""
@@ -1239,6 +1280,7 @@ class ApiAgent:
                 "tool_call_id": call["id"],
                 "content": result_text[:MAX_TOOL_OUTPUT],
             })
+            self._note_failure_repeat(name, call["args"], result_text, messages)
 
     def _apply_text_tool_action(self, req: RunRequest, content: str,
                                 tools: list[str], messages: list[dict]) -> bool:
@@ -1255,6 +1297,7 @@ class ApiAgent:
         messages.append({"role": "assistant", "content": content})
         messages.append({"role": "user",
                          "content": f"TOOL_RESULT {name}:\n{result_text}"})
+        self._note_failure_repeat(name, args, result_text, messages)
         return True
 
     def _final_text_result(self, req: RunRequest, data: dict, content: str, *,
@@ -1348,6 +1391,7 @@ class ApiAgent:
     def run(self, req: RunRequest) -> RunResult:
         started = time.time()
         self._approval_log = []
+        self._repeat_guard.reset()
         preflight = self._preflight_error(req)
         if preflight is not None:
             return preflight

@@ -383,7 +383,7 @@
   "src/agent_stack/flow/verify_command.py": 9,
   "src/agent_stack/flow/verify_skill.py": 4,
   "src/agent_stack/flow/verify_tier.py": 22,
-  "src/agent_stack/flow/workspace.py": 165,
+  "src/agent_stack/flow/workspace.py": 159,
   "src/agent_stack/gateways/__init__.py": 11,
   "src/agent_stack/gateways/external/a2a_card.py": 16,
   "src/agent_stack/gateways/external/a2a_client.py": 87,

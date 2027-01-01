@@ -532,7 +532,7 @@ preload 窄 IPC 代理调用同一组 `/api/console/*` 只读数据层与既有�
 
 ## 附：独立测试与拼接
 
-### 14.1 单测清单（316 个，[A14] 会核对这张表）
+### 14.1 单测清单（320 个，[A14] 会核对这张表）
 
 | 文件 | 钉住什么 |
 |---|---|
@@ -853,3 +853,7 @@ preload 窄 IPC 代理调用同一组 `/api/console/*` 只读数据层与既有�
 | `test_method_pack.py` | 方法包：同错成闸候选队列（去重/折叠/审批/跨 Topic 缺陷扫描）、lessons action=check/rule/drop、决策账本白名单派生与幂等写盘、验证技能脚手架与结构校验、技能引用完整性闸 |
 | `test_property_invariants.py` | 核心不变量属性测试（纯 stdlib + 固定种子）：三轴合法状态与迁移闭包/可达终态、预算份额≤0.85 随机分布、随机 DAG 无环 + 反向边必成环 |
 | `test_arena.py` | Arena/Best-of-N：K 门槛（角色/验证命令/非空洞/上限）、盲测匿名视图与随机顺序、执行过滤+最小改动选择、Quad task 级 K 候选接线（隔离树清理、全失败不硬选、事件与 arena 账本） |
+| `test_aci_tools.py` | 现代 ACI 工具引擎：edit_file 唯一命中/行号定位/原子写与 py/json 语法预检拒写、read_file 分页带行号与 outline_file 签名起止行、search_code 跳过噪声目录与上下文/越界敏感过滤、depth_tier 动态步数预算与连续 3 次相同失败调用纠偏注入 |
+| `test_checkpoint_and_profile.py` | 长任务检查点与沙箱足迹：超时脏工作区快照到 refs/quad/checkpoints 与过滤垃圾/悬空软链、重试挂载恢复与第 3 次方向性放弃拒挂、DriverSandboxProfile 校验 read_only_libexec/动态库闭包/scoped_cache_dirs 并拒绝敏感凭据目录 |
+| `test_multilang_repomap.py` | 多语言 RepoMap：Python ast 与 TS/JS/Go/Rust/C/C++ 词法剥离后导入边与符号骨架、按入度 Top-K、planner_evidence 混合栈接线与纯 Python 输出逐字向后兼容 |
+| `test_learned_gates.py` | 声明式学习闸门：四算子 forbid_ast_call/forbid_import_prefix/forbid_token_regex/require_ast_call_with 无 eval/exec、规则校验、候选双盲验真与批准幂等挂载、lint 加载与修复指引输出 |

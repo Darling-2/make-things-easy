@@ -9,6 +9,7 @@ from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
 
+from agent_stack.ops import learned_gates as _LEARNED_GATES
 from agent_stack.ports import filelock as FILELOCK
 from agent_stack.runtime.paths import life_dir as _default_life_dir
 from agent_stack.runtime.paths import topics_dir as _default_topics_dir
@@ -85,7 +86,8 @@ def _evidence(evidence) -> list[str]:
 
 
 def make_candidate(*, kind, target, description, principle="", category="",
-                   topic="", source="", evidence=None, fingerprint="") -> dict:
+                   topic="", source="", evidence=None, fingerprint="",
+                   rule_spec=None) -> dict:
     kind = str(kind or "").strip().lower()
     target = str(target or "").strip()
     description = str(description or "").strip()
@@ -105,7 +107,7 @@ def make_candidate(*, kind, target, description, principle="", category="",
     cid = "gc-" + hashlib.sha256(
         json.dumps(key, ensure_ascii=False, sort_keys=True).encode("utf-8")
     ).hexdigest()[:12]
-    return {
+    candidate = {
         "schema": SCHEMA,
         "id": cid,
         "kind": kind,
@@ -120,6 +122,9 @@ def make_candidate(*, kind, target, description, principle="", category="",
         "status": "pending",
         "created_at": _ts(),
     }
+    if rule_spec is not None:
+        candidate["rule_spec"] = rule_spec
+    return candidate
 
 
 def load_candidates(*, life_dir=None) -> list[dict]:
@@ -145,7 +150,8 @@ def record_candidate(candidate, *, life_dir=None) -> tuple[dict, bool]:
     return candidate, True
 
 
-def decide(candidate_id, decision, *, by="", note="", life_dir=None) -> dict | None:
+def decide(candidate_id, decision, *, by="", note="", life_dir=None,
+           config_path=None, mount_learned=True) -> dict | None:
     if decision not in _DECISIONS:
         raise ValueError(f"decision 非法：{decision!r}（只允许 approved/rejected）")
     path = queue_path(life_dir)
@@ -163,20 +169,39 @@ def decide(candidate_id, decision, *, by="", note="", life_dir=None) -> dict | N
             "decision_note": str(note or "").strip()[:300],
         }
         _append(path, updated)
+    if decision == "approved" and mount_learned:
+        try:
+            mounted_on_approve(updated, config_path=config_path)
+        except Exception:  # noqa: swallow（规则挂载是批准后的附加动作，失败不得影响队列状态）
+            pass
     return updated
 
 
 def verify_candidate(candidate, *, fault_samples=None, live_samples=None,
-                     detector=None, life_dir=None) -> dict:
+                     detector=None, life_dir=None, rule_spec=None) -> dict:
     """静态规则候选验真：正例必拦 + 存量 0 误报，结果以 verified 字段入队。"""
     cand = candidate if isinstance(candidate, dict) else {}
     token = str(cand.get("fingerprint") or "").strip() \
         or str(cand.get("target") or "").strip()
+    spec = rule_spec if isinstance(rule_spec, dict) else cand.get("rule_spec")
+    rule_errors: list[str] = []
+    rule_hit = None
+    if isinstance(spec, dict):
+        rule_errors = _LEARNED_GATES.validate_rule(spec)
+        if not rule_errors:
+            def _rule_hit(text: str, _spec=spec) -> bool:
+                return bool(_LEARNED_GATES.check_source(text, None, [_spec]))
+            rule_hit = _rule_hit
 
     def _default_hit(text: str) -> bool:
         return bool(token) and token in str(text)
 
-    hit = detector if callable(detector) else _default_hit
+    if callable(detector):
+        hit = detector
+    elif rule_hit is not None:
+        hit = rule_hit
+    else:
+        hit = _default_hit
     faults = [str(s) for s in (fault_samples or []) if str(s).strip()]
     lives = [str(s) for s in (live_samples or []) if str(s).strip()]
     missed = [s[:80] for s in faults if not hit(s)]
@@ -185,11 +210,41 @@ def verify_candidate(candidate, *, fault_samples=None, live_samples=None,
                 "ok": bool(faults or lives) and not missed and not false_pos,
                 "fault_samples": len(faults), "live_samples": len(lives),
                 "missed": missed[:3], "false_positives": false_pos[:3]}
+    if isinstance(spec, dict):
+        verified["rule_id"] = str(spec.get("id") or "")
+        verified["rule_valid"] = not rule_errors
+        if rule_errors:
+            verified["ok"] = False
+            verified["rule_errors"] = rule_errors[:5]
     if not faults and not lives:
         verified["why"] = "无样本可验真（需至少 1 条故障样本或存量样本）"
+    elif rule_errors:
+        verified["why"] = "rule_spec 非法：" + "；".join(rule_errors[:3])
     if cand.get("id") and any(faults or lives):
         record_candidate({**cand, "verified": verified}, life_dir=life_dir)
     return verified
+
+
+def mounted_on_approve(candidate, *, config_path=None) -> dict:
+    """验真通过且已批准时幂等挂载声明式规则；任何失败都返回结果而不抛异常。"""
+    cand = candidate if isinstance(candidate, dict) else {}
+    spec = cand.get("rule_spec")
+    if not isinstance(spec, dict):
+        return {"mounted": False, "ok": False, "reason": "no_rule_spec"}
+    if cand.get("status") != "approved":
+        return {"mounted": False, "ok": False, "reason": "not_approved"}
+    verified = cand.get("verified")
+    if not isinstance(verified, dict) or not verified.get("ok"):
+        return {"mounted": False, "ok": False, "reason": "not_verified"}
+    try:
+        result = _LEARNED_GATES.upsert_rule(config_path, spec)
+    except _LEARNED_GATES.LearnedGateConfigError as exc:
+        return {"mounted": False, "ok": False, "reason": "invalid_rule",
+                "error": str(exc)[:200]}
+    except OSError as exc:
+        return {"mounted": False, "ok": False, "reason": "write_failed",
+                "error": str(exc)[:200]}
+    return {"mounted": True, "ok": True, "reason": "mounted", **result}
 
 
 def format_table(rows) -> str:
@@ -274,4 +329,5 @@ def scan_repeated_defects(topics_dir=None, *, min_count=2, life_dir=None,
 
 __all__ = ["SCHEMA", "QUEUE_FILE", "KINDS", "STATUSES", "queue_path",
            "make_candidate", "record_candidate", "load_candidates", "decide",
-           "format_table", "scan_repeated_defects", "verify_candidate"]
+           "format_table", "scan_repeated_defects", "verify_candidate",
+           "mounted_on_approve"]

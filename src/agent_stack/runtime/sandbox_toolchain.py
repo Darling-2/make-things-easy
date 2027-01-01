@@ -270,7 +270,31 @@ def _dedupe_covered_mounts(paths: list[tuple[Path, Path]]
     return deduped
 
 
+def _driver_profile_mounts(wd: Path, exe: Path | None,
+                           warnings: list[str], driver_profile=None):
+    from agent_stack.runtime import sandbox_profile as SP
+    if driver_profile is None:
+        driver_profile = SP.driver_profile_from_env(warnings)
+    if driver_profile is None:
+        return []
+    validation = SP.resolve_driver_profile(
+        driver_profile, wd=wd, executable=exe)
+    warnings.extend(validation.get("warnings") or [])
+    if not validation.get("ok"):
+        warnings.extend(validation.get("errors") or [])
+        return []
+    mounts = []
+    for entry in validation.get("read_only_mounts") or []:
+        dst = Path(entry["dst"])
+        src = Path(entry["src"])
+        pair = (dst, src)
+        if pair not in mounts:
+            mounts.append(pair)
+    return mounts
+
+
 def _toolchain_closure(argv: list[str], wd: Path,
+                       driver_profile=None
                        ) -> tuple[list[tuple[Path, Path]], list[str]]:
     """strict 路径的工具链闭包 + 降级警告。
 
@@ -296,10 +320,12 @@ def _toolchain_closure(argv: list[str], wd: Path,
                 f"agent 工具链目录被沙箱硬边界拒绝，未挂载：{exe.parent}")
         paths += closure
     paths += _toolchain_env_mounts(warnings)
+    paths += _driver_profile_mounts(wd, exe, warnings, driver_profile)
     return _dedupe_covered_mounts(paths), warnings
 
 
-def probe_quad_profile(profile: str = "worker") -> tuple[bool, str]:
+def probe_quad_profile(profile: str = "worker", *,
+                        driver_profile=None) -> tuple[bool, str]:
     """只读预检：严格 Quad 会话的沙箱后端 + execution profile 是否就绪。
 
     比 sandbox.probe() 多验证 execution profile 状态库（~/.hermes/profiles/
@@ -319,6 +345,21 @@ def probe_quad_profile(profile: str = "worker") -> tuple[bool, str]:
         _home_dir, pdir, _db = SB._quad_validate_profile(profile)
     except SB.SandboxUnavailable as exc:
         return False, str(exc)
-    return True, f"{SB.backend_name()} 可用；profile={pdir.name}，state.db 就绪"
+    from agent_stack.runtime import sandbox_profile as SP
+    profile_warnings: list[str] = []
+    if driver_profile is None:
+        driver_profile = SP.driver_profile_from_env(profile_warnings)
+    profile_note = ""
+    if driver_profile is not None:
+        validation = SP.resolve_driver_profile(driver_profile, wd=None)
+        if not validation.get("ok"):
+            return False, "driver sandbox profile 校验失败：" + "；".join(
+                validation.get("errors") or [])
+        profile_note = (
+            f"；driver 足迹 ro={len(validation.get('read_only_mounts') or [])}"
+            f" cache={len(validation.get('scoped_cache_dirs') or [])}")
+    return True, (
+        f"{SB.backend_name()} 可用；profile={pdir.name}，state.db 就绪"
+        f"{profile_note}")
 
 

@@ -60,6 +60,7 @@ from agent_stack.ops.hygiene import (  # noqa: E402
     dup_key as _dup_key,
 )
 from agent_stack.ops import comment_debt as _COMMENT_DEBT  # noqa: E402
+from agent_stack.ops import learned_gates as _LEARNED_GATES  # noqa: E402
 #: 默认扫哪些目录。**`src` 必须在里面**：v3 的整个正文（contracts/core/
 #: gateways/agents/flow/ops…）都住在那儿，而这里以前只列 v2 的
 #: `scripts/bin/lib/plugins/hooks`——于是 `agent-stack doctor` 每轮都报
@@ -651,6 +652,47 @@ def _with_guide(prob: dict) -> dict:
     return prob
 
 
+_LEARNED_RULES: list[dict] | None = None
+_LEARNED_CONFIG_ERROR = ""
+
+
+def _learned_rules() -> list[dict]:
+    """加载 config/learned-gates.json 并缓存；缺失返回空列表，非法配置降级记录。"""
+    global _LEARNED_RULES, _LEARNED_CONFIG_ERROR
+    if _LEARNED_RULES is None:
+        try:
+            _LEARNED_RULES = _LEARNED_GATES.load_rules()
+        except _LEARNED_GATES.LearnedGateConfigError as exc:
+            _LEARNED_RULES = []
+            _LEARNED_CONFIG_ERROR = str(exc)
+    return _LEARNED_RULES
+
+
+def check_learned_config() -> list[dict]:
+    """学习规则配置非法时输出一条确定性配置问题。"""
+    if not _LEARNED_CONFIG_ERROR:
+        return []
+    return [{"file": str(_LEARNED_GATES.default_config_path()), "line": 0,
+             "kind": "learned:config",
+             "msg": _LEARNED_CONFIG_ERROR
+                    + " | 修复指引: 按提示修正 config/learned-gates.json 的规则字段后重跑"}]
+
+
+def check_learned_source(p: Path, src: str, rules: list[dict]) -> list[dict]:
+    """把声明式规则引擎违规转成 lint 问题；msg 已由引擎附带修复指引。"""
+    if not rules:
+        return []
+    problems: list[dict] = []
+    for violation in _LEARNED_GATES.check_source(src, p, rules):
+        problems.append({
+            "file": str(p),
+            "line": int(violation.get("line") or 0),
+            "kind": str(violation.get("kind") or "learned:invalid"),
+            "msg": str(violation.get("msg") or ""),
+        })
+    return problems
+
+
 _BENCHMARK_LEAK_TOKEN = "equal-budget-pilot"
 _LEAK_SCAN_RELPREFIX = "src/agent_stack/flow/"
 
@@ -682,7 +724,7 @@ def check_benchmark_leakage(p: Path, src: str) -> list[dict]:
     return out
 
 
-def check_file(p: Path) -> list[dict]:
+def check_file(p: Path, rules: list[dict] | None = None) -> list[dict]:
     """单文件全量检查（语法/未定义/吞异常/左移规则），msg 统一带修复指引。"""
     out = check_syntax(p)
     out += check_undefined(p)
@@ -695,6 +737,9 @@ def check_file(p: Path) -> list[dict]:
         tree = None
     if tree is not None:
         out += check_patch_excuses(p, src, tree)
+    if rules is None:
+        rules = _learned_rules()
+    out += check_learned_source(p, src, rules)
     return [_with_guide(x) for x in out]
 
 
@@ -852,9 +897,11 @@ def check_duplicates(files: list[Path]) -> list[dict]:
 def run(paths: list[Path] | None = None) -> list[dict]:
     roots = paths or [STACK / d for d in DEFAULT_PATHS]
     files = py_files(roots)
+    rules = _learned_rules()
     problems: list[dict] = []
+    problems += check_learned_config()
     for f in files:
-        problems += check_file(f)
+        problems += check_file(f, rules)
     problems += check_reason_reuse(files)
     problems += check_duplicates(files)
     problems += check_baseline_total()

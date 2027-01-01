@@ -50,6 +50,13 @@ from agent_stack.flow.verify_command import (
     _verify_word_step,
     topic_verify_timeout,
 )
+from agent_stack.flow.worktree_checkpoint import (
+    CheckpointError,
+    load_checkpoint,
+    parse_status_paths as _parse_porcelain,
+    restore_checkpoint,
+    save_checkpoint,
+)
 
 
 
@@ -685,51 +692,6 @@ def resolve_worktree(ws_row, workspace: Path, topic: str) -> Path:
     return make_worktree(workspace, topic, str(getattr(ws_row, "id", "") or ""))
 
 
-def _status_path(raw: str) -> str:
-    """还原 porcelain 里被引号包住的路径（含空格/非 ASCII 时 git 会加引号）。"""
-    s = str(raw or "").strip()
-    if len(s) >= 2 and s[0] == '"' and s[-1] == '"':
-        try:
-            return str(json.loads(s))
-        except (ValueError, TypeError):
-            return s[1:-1]
-    return s
-
-
-def _parse_porcelain(text: str) -> list[str]:
-    """解析 `git status --porcelain` 的输出。纯函数，可单测。
-
-    格式：`XY<space>PATH`，重命名是 `XY<space>OLD -> NEW`。
-    重命名的**两端都要算改动**：只记新路径的话，"把 write_set 里的文件
-    移到外面"会被当成"删了一个允许改的文件"，越界检查看不见。
-
-    `PEXEC.run` 会 strip() 整段输出，于是未暂存的修改 `" M tracked.py"`
-    到这里会变成 `"M tracked.py"`。原来固定 `line[3:]` 会把文件名第一个
-    字母吃掉（tracked.py → racked.py），越界检查因此把合法修改判成越界。
-    """
-    out: list[str] = []
-    for line in str(text or "").splitlines():
-        if len(line) < 2:
-            continue
-        if len(line) >= 3 and line[2] == " ":
-            rest = line[3:]
-        elif len(line) >= 2 and line[1] == " ":
-            rest = line[2:]
-        else:
-            continue
-        if " -> " in rest:
-            old, new = rest.split(" -> ", 1)
-            for p in (old, new):
-                p = _status_path(p)
-                if p:
-                    out.append(p)
-        else:
-            p = _status_path(rest)
-            if p:
-                out.append(p)
-    return out
-
-
 def changed_files(wd: Path) -> list[str]:
     """工作区里**所有**改动，含未跟踪文件。
 
@@ -1349,7 +1311,9 @@ def commit_optimistic(wd: Path, task: dict, *, base_ref: str = ""
         normalized=normalized, task=task)
 
 
-def make_isolated_tree(ws: Path, topic: str, unit_id: str, task_id: str
+def make_isolated_tree(ws: Path, topic: str, unit_id: str, task_id: str, *,
+                       attempt_level: int = 1,
+                       restore_checkpoints: bool = True
                        ) -> tuple[Path, str]:
     """为单元内并行 task 建轻量临时 worktree/分支（隔离并发写）。"""
     ws = Path(ws)
@@ -1357,6 +1321,12 @@ def make_isolated_tree(ws: Path, topic: str, unit_id: str, task_id: str
     tid = f"{unit_id}-{safe}"
     base = ws.parent / ".quad-tasks" / str(unit_id)
     path = make_worktree(ws, topic, tid, base=base)
+    if restore_checkpoints:
+        try:
+            restore_checkpoint(path, topic, unit_id, task_id,
+                               attempt_level=attempt_level)
+        except CheckpointError:  # noqa: swallow（检查点损坏时保留新树并由任务重试）
+            pass
     return path, f"pipe/{topic}/{tid}"
 
 
@@ -1494,6 +1464,7 @@ __all__ = [
     "commit_worktree", "merge", "verify", "is_upstream_failure",
     "collect_changes", "frozen_hit", "frozen_patterns",
     "changed_since", "commit_optimistic", "make_isolated_tree",
+    "save_checkpoint", "restore_checkpoint", "load_checkpoint",
     "remove_isolated_tree", "merge_isolated_branch",
     "finish_conflict_resolution", "abort_conflict_merge",
 ]

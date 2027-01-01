@@ -1,6 +1,7 @@
 # 完善路线图
 
-> 更新：2026-12-30 · 对应版本 **6.88.0**（`pyproject.toml`）。
+> 更新：2027-01-02 · 对应版本 **6.88.0**（`pyproject.toml`；v7.1 核心智能与受控自进化已落地）。
+> v7.1 增量：两阶段根级合同（Provisional → Committed + Holdout 延后承诺）、探索后 `verify_commands` 确定性重绑、Ring 0 / Ring 1 同心权限圈与 Dream-RSI 0-Token 晋升门；`config/policy-knobs.json` 已登记出厂资产与领域校验，`plan_weights` / `context_allocation` / `calibration` 安全读取生效覆盖值。
 > 本文件是当前路线口径；现状细节见 [STATUS_ZH.md](STATUS_ZH.md)，版本历史见 [CHANGELOG.md](../CHANGELOG.md)。
 > 6.54–6.71 的历史更新记录只保留在 Git 历史中（工作树不保留过程归档）；阶段定义与验收标准保留在文末供追溯。
 

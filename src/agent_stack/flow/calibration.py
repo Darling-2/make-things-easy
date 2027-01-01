@@ -47,7 +47,10 @@ import time
 from contextlib import contextmanager
 from pathlib import Path
 
-__all__ = ["DEFAULTS", "BOUNDS", "MIN_N", "current", "tune", "rollback",
+from agent_stack.flow.policy_ring import section_values
+
+__all__ = ["DEFAULTS", "BOUNDS", "MIN_N", "effective_defaults", "current",
+           "tune", "rollback",
            "preview_tune", "replay_world_pool",
            "state_path", "status", "reconciliation_summary",
            "decomposition_review", "append_weight_suggestions",
@@ -68,6 +71,19 @@ STEP = {
     "fanout_min_slices": 0.03,
     "scheduling_downstream_weight": 1.0,
 }
+
+
+def effective_defaults() -> dict:
+    """安全读取 Ring 1 生效的委派阈值，缺省逐位等于 DEFAULTS。"""
+    return section_values("delegation_thresholds", DEFAULTS)
+
+
+def _ring1_overrides() -> dict:
+    """仅返回相对 DEFAULTS 显式变更的 Ring 1 旋钮，不压制本地校准状态。"""
+    return {k: v for k, v in effective_defaults().items()
+            if k in DEFAULTS and v != DEFAULTS[k]}
+
+
 MIN_N = 20
 _SPLIT_SHAPES = ("fanout", "tree", "pipeline", "tournament")
 _SIGNAL = 0.10
@@ -139,9 +155,9 @@ def _load(path: Path | None = None) -> tuple[dict, str]:
 
 
 def current(path: Path | None = None) -> dict:
-    """当前生效阈值（消费者读这个；坏状态自动回落默认）。"""
+    """当前生效阈值（消费者读这个；坏状态回落默认，Ring 1 覆盖优先）。"""
     state, _note = _load(path)
-    return dict(state["values"])
+    return {**state["values"], **_ring1_overrides()}
 
 
 def status(path: Path | None = None) -> dict:
@@ -643,7 +659,7 @@ def _world_load_topic(topic_dir: Path) -> dict | None:
 def _world_split_knobs(candidate_knobs: dict) -> tuple[dict, dict, dict, list]:
     from agent_stack.flow.plan_weights import WEIGHTS
     cand = candidate_knobs if isinstance(candidate_knobs, dict) else {}
-    thresholds = dict(DEFAULTS)
+    thresholds = dict(effective_defaults())
     weights = dict(WEIGHTS)
     budget = {"max_child_share_total": 0.85, "min_child_share": 0.03}
     ignored: list[str] = []

@@ -241,6 +241,40 @@ class Ring1PolicyRsiTests(unittest.TestCase):
         self.assertEqual(PR.knob_domains()["delegation_net_threshold"],
                          (0.0, 0.10))
 
+    def test_proposal_whitelist_keeps_candidate_knobs(self):
+        from agent_stack.flow import autonomy_roles as AR
+        from agent_stack.flow import autonomy_state as AS
+        self.assertIn("candidate_knobs", AR.PROPOSAL_FIELDS)
+        prop = _prop("wl-1", state="proposed", candidate_knobs={
+            "delegation_net_threshold": 0.03})
+        projected = AS._project_proposal(EV, prop, {})
+        self.assertEqual(projected["candidate_knobs"],
+                         {"delegation_net_threshold": 0.03})
+
+    def test_ring1_delegation_thresholds_take_effect(self):
+        self.assertEqual(CAL.effective_defaults(), CAL.DEFAULTS)
+        self.assertEqual(CAL.current(path=self.home / "no-state.json"),
+                         CAL.DEFAULTS)
+        cfg = json.loads((ROOT / "config" / "policy-knobs.json").read_text(
+            encoding="utf-8"))
+        cfg["delegation_thresholds"]["delegation_net_threshold"]["value"] = 0.04
+        overrides = self.home / "config" / "policy-knobs.json"
+        overrides.parent.mkdir(parents=True, exist_ok=True)
+        overrides.write_text(json.dumps(cfg), encoding="utf-8")
+        original = PR.config_file
+        PR.config_file = lambda name="": (overrides if name == "policy-knobs.json"
+                                          else original(name))
+        try:
+            self.assertEqual(CAL.effective_defaults()[
+                "delegation_net_threshold"], 0.04)
+            self.assertEqual(CAL.current(path=self.home / "no-state.json")[
+                "delegation_net_threshold"], 0.04)
+            thresholds, _weights, _budget, ignored = CAL._world_split_knobs({})
+            self.assertEqual(thresholds["delegation_net_threshold"], 0.04)
+            self.assertEqual(ignored, [])
+        finally:
+            PR.config_file = original
+
 
 if __name__ == "__main__":
     unittest.main()

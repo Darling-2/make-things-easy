@@ -14,6 +14,7 @@
 - **双低价异构家族互审 + ≤5% 高阶提权槽**：常规生产与跨家族盲审优先使用两个独立低价模型家族，避免 `family_degraded`；高阶旗舰模型仅限 `c4_decompose`（C4 架构拆解）、`f1_final`（F1 终审）、`same_error_diag`（同指纹连败 ≥2 诊断），由 `gateways/model/policy_scoring/escalation.py::claim_escalation()` 在 Topic 级硬帽 `<= 5%` 调用占比（`ESCALATION_MAX_SHARE = 0.05`）；不得把常规 planner/checker 全量绑定到高价推理模型。
 - **冻结考卷绝对隔离**：`eval/equal-budget-pilot.json`（20 题）是 100% 冻结的终极盲测考卷，物理严禁接入任何自动 RSI 晋升环、超参搜索或策略筛选门；`flow/evolution.py::leakage_critic` 运行时阻断评测路径/题 ID 泄漏，`scripts/lint.py::check_benchmark_leakage` 作静态铁幕，`_benchmark_ids()` 明确跳过该冻结考卷不在自动进化中读取。自动化策略演进只用 Dream-RSI 本地历史轨迹池（World Pool）0-Token 反事实重放、物理隔离的内部开发校准集、线上观察窗（`L0 <= 2` / `L2 CoP` 购买力锁）。
 - **Harness² 双轨物理边界**：Manager（`INV` 内治轨）以只读/离线 file 工具巡检，产出 0-Token 静态规则候选（须经故障样本正例必拦 + 全仓 0 误报双盲验真后入 `config/learned-gates.json`）或签发 ResearchBounty；Explorer（`DOM` 外拓轨）按 70% 响应悬赏 / 30% 自由巡航，经断网沙箱实测（`flow/spike_verify.py`）后只写领域胶囊，`flow/evolution.py::kernel_path_hits` 物理禁止触碰 `src/agent_stack/` 内核源码。
+- **Ring 0 / Ring 1 同心权限圈（v7.1）**：Ring 0 = `config/frozen.json` 全部路径 + `eval/**`（永不可自动立项）；Ring 1 = 唯一可写 `config/policy-knobs.json`（纯数值策略旋钮，逐键 `[min,max]`、计划权重归一化守恒、`L0 ≤3` 键稀疏槽位）。`TRACK_INV` 的 Ring 1 提案必须过 `calibration.replay_world_pool(None, candidate_knobs)` 历史 Unit 树 0-Token 反事实重放，拒止即 `eligible=False, score=-999.0`，通过赋 `risk_grade="ring1_guarded"` 进入 7 天观察窗回滚闭环；`plan_weights` / `context_allocation` / `calibration` 安全读取生效覆盖值，缺省与现役常量逐位一致。
 - **状态机唯一真源**：九态三轴（`QuadPhase` × `ScheduleState` × `ControlState`，74 个 `LEGAL_STATES`）只在 `contracts/unit.py` 定义，下文 §3 给出精确枚举与转移表。
 - **工程硬护栏**：100% Python 标准库；`scripts/arch-map.py --check` 单向分层（Rank 0 = `contracts/ports/core/runtime`）；所有文件 `< 1500` 行且 `config/god-file-exemptions.json == {}`；新建代码 0 普通注释、docstring 严格单行；零本机真实隐私路径。
 
@@ -22,6 +23,7 @@
 - 交互协议（v6.87.0 起）：`QUESTION:` 建 decision gate、裁决答案回注；返工指纹用缺陷内容键、checker 跨轮缺陷记忆与 convergence 指标；子 Unit 层级状态不下沉；`compact_context` 字段级装配。
 - 结构性递归与本地调研：领域分支不可 direct；进入制作前需本地调研证据，或拆出调研/设计子 Unit 与依赖它的交付子 Unit；调研叶子快车道收口；拆分时父级重叠 executor 由子接管；每 Unit 每角色首跑写 `unit.session.capabilities` 事件。
 - 多智能体研究落地（v6.88.0）：目标复述 `restate`；跨轮缺陷 quote-only + 锚点复核；effort 规模软引导；死 attempt 快照与续做回灌；判据自改信号；启动钩子防篡改闸；F1 第二裁判意图镜头；pipeline 净收益门槛；会话时间预算提示；收尾确定性跳过 Macro-Planner+C4；Topic Field Guide；验收强度透出（只披露不硬拒）。
+- v7.1 两阶段根级合同与验证重绑：`contracts/brief.py::needs_root_recon` 仅对无显式交付物/指标的重型模糊目标产出 `contract_state="provisional"`（其余默认 `committed`）；`flow/task_brief.py::freeze_provisional_brief` 在根级探索聚合后唯一一次单向升格并记 `topic.brief.committed`；provisional 期间暂缓生成式 holdout、强制 `direct→standard` 必经探索；转 `EXECUTING` 前 `flow/verify_rebind.py::probe_and_rebind_plan` 零 Token 预检并只重绑不可达首可执行 token，参数/管道/`assert` 100% 保真并记 `unit.verify.rebound`。
 - 任务书与材料保真：结构化目标分区抽取显式【交付物】；`_fit_prompt_sections` 每节保底可见；checker/planner 材料结构化收缩；F1 材料注入主交付物正文摘录。
 - legacy 收口：legacy unit 引擎与经典 pipeline 退役模块已物理删除（`scripts/arch-map.py::RETIRED_LEGACY_MODULES` 10 项），arch-map 退役闸防复活；legacy Topic 由 intake 显式拒绝。
 
@@ -38,10 +40,10 @@
 
 **真实试跑（2026-12-31，Topic `mte-intro-video`）**：真实 doubao CLI 跑完 60 秒中文介绍视频交付并 `closed/succeeded`（scorecard 100，F1 干净快照复验 14/14）。过程中修复：严格沙箱预检与最小 profile 补建、Node 工具链闭包、人工 resume 清熔断计数、大 manifest 截断 verify 证据、F1 快照 symlink/overlay、交付密钥闸误拒。遗留：strict Seatbelt 对第三方 Node CLI 运行期足迹不兼容、会话超时丢工作树、父级拆分后原 executor 任务重复、单家族 checker 全程降级；16 项问题与证据见 `docs/REAL_RUN_INTRO_VIDEO_2026-12-31.md`。
 
-**文件计数（v6.88.0，2027-01-01 v7 收尾）**
-- `tests/unit/` **320** 个 `test_*.py`、`tests/` **66** 个顶层 `test*.py`；lint 覆盖 **525** 个 Python 文件；`git ls-files` **1144** 个跟踪文件。口径与 [TESTING-INVENTORY.md](TESTING-INVENTORY.md)、[PUBLICATION_MANIFEST.md](PUBLICATION_MANIFEST.md)、[ARCHITECTURE_ZH.md](ARCHITECTURE_ZH.md) §14.1 一致，由 docscheck 计数闸核对。
+**文件计数（v6.88.0，2027-01-02 v7.1 收尾）**
+- `tests/unit/` **324** 个 `test_*.py`、`tests/` **66** 个顶层 `test*.py`；lint 覆盖 **527** 个 Python 文件；`git ls-files` **1151** 个跟踪文件。口径与 [TESTING-INVENTORY.md](TESTING-INVENTORY.md)、[PUBLICATION_MANIFEST.md](PUBLICATION_MANIFEST.md)、[ARCHITECTURE_ZH.md](ARCHITECTURE_ZH.md) §14.1 一致，由 docscheck 计数闸核对。
 - v7 Wave1 落地 `agents/drivers/aci_tools.py`、`flow/worktree_checkpoint.py`、`runtime/sandbox_profile.py`、`core/repomap.py`、`ops/learned_gates.py` 及配套测试；Wave2 删除旧 life 自动整合环的生产文件及 9 个旧 life 专属顶层测试；v7 收尾移除 22 个旧 life/idle 死旋钮与整条旧 life/idle 影子同步链；可选本机 life 配置仅保留 `gateway_url` 覆盖（仓库不再附带 life 示例文件）。
-- 2027-01-01 v7 收尾实跑（当前提交树）：`tests/run-local.py -j 8` **390 通过 / 0 失败 / 0 跳过（EXIT=0）**；`lint`（525 文件）、`test-lint-gate` 48/0、`arch-map --check` 0 失败、`entrypoint-check`、`docscheck`、`privacy-scan`（1144 跟踪文件 0 命中）、`hygiene --summary`（报告型：死代码候选 0 / 复杂度热点 0 / 上帝模块 0；文档预算告警 0）、`test-architecture` 62/0、4 个 v7 单测（47/12/17/33）全绿。
+- 2027-01-02 v7.1 实测：8 道静态门禁全 `exit 0`（`lint` 527 文件、`test-lint-gate` 48/0、`arch-map --check` 0 失败、`entrypoint-check`、`docscheck`、`privacy-scan` 1151 跟踪文件 0 命中、`hygiene --summary`、`test-architecture` 62/0）；当前受控宿主 `tests/run-local.py -j 8` **374 通过 / 20 失败 / 0 跳过**，20 项均为 macOS Seatbelt `sandbox_apply: Operation not permitted` 环境限制，与 `fe7cfdb` 基线副本逐文件一致、零回归；具备原生 Seatbelt 的宿主历史基线 390/0/0（EXIT=0）。
 - 2027-01-01 Batch 4 历史复验为 `tests/run-local.py -j 8` **390 通过 / 0 失败 / 4 跳过（EXIT=0）**，当时 lint 539 文件、跟踪文件 1195。
 - CI：Linux / macOS / Windows 三平台矩阵与 `cross-platform-smoke` 由 GitHub Actions 执行。
 

@@ -57,6 +57,7 @@ PROPOSAL_FIELDS = (
     "producer_model", "created_at", "effort", "extra_proposals",
     "streams", "completeness", "experiment", "parent_id",
     "variant_note", "track", "package", "snippet", "source_url",
+    "candidate_knobs",
 )
 
 PROPOSAL_REQUIRED_FIELDS = (

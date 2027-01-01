@@ -1,9 +1,13 @@
 from __future__ import annotations
 
+import hashlib
+import importlib.util
+import io
 import json
 import os
 import subprocess
 import sys
+import tarfile
 import tempfile
 import unittest
 from pathlib import Path
@@ -20,6 +24,8 @@ from agent_stack.flow.quad_runner_session import _run_session  # noqa: E402
 from agent_stack.runtime import sandbox_profile as sp  # noqa: E402
 from agent_stack.runtime.sandbox_toolchain import (  # noqa: E402
     _toolchain_closure,
+    driver_profile_mounts,
+    probe_driver_profile,
 )
 
 
@@ -68,10 +74,20 @@ class CheckpointTests(unittest.TestCase):
         (self.repo / "vendor").mkdir()
         (self.repo / "vendor" / "noise.js").write_text("noise")
         (self.repo / "large.bin").write_bytes(b"x" * 4096)
-        (self.repo / "dangling").symlink_to("/does/not/exist")
         paths = [
             "src/progress.py", "vendor/noise.js", "large.bin", "dangling",
         ]
+        dangling = self.repo / "dangling"
+        try:
+            dangling.symlink_to("/does/not/exist")
+        except (OSError, NotImplementedError):
+            kept, skipped = cp.filter_checkpoint_paths(
+                self.repo, paths[:-1], max_file_bytes=1024)
+            self.assertEqual(kept, ["src/progress.py"])
+            reasons = {item["path"]: item["reason"] for item in skipped}
+            self.assertEqual(reasons["vendor/noise.js"], "junk")
+            self.assertEqual(reasons["large.bin"], "oversized")
+            return
         kept, skipped = cp.filter_checkpoint_paths(
             self.repo, paths, max_file_bytes=1024)
         self.assertEqual(kept, ["src/progress.py"])
@@ -232,7 +248,13 @@ class ProfileTests(unittest.TestCase):
         self.cache = self.work / ".cache" / "driver"
         self.cache.mkdir(parents=True)
         self.env_patch = mock.patch.dict(
-            os.environ, {"HOME": str(self.home)}, clear=False)
+            os.environ,
+            {
+                "HOME": str(self.home),
+                "AGENT_STACK_HOME": str(self.home),
+                "USERPROFILE": str(self.home),
+            },
+            clear=False)
         self.env_patch.start()
 
     def tearDown(self) -> None:
@@ -277,7 +299,7 @@ class ProfileTests(unittest.TestCase):
             self.assertIn(fragment, joined)
 
     def test_cache_must_be_scoped_and_mode_valid(self) -> None:
-        outside = self.home / "unscoped-cache"
+        outside = self.root / "unscoped-cache"
         outside.mkdir()
         with mock.patch.object(
                 sp.tempfile, "gettempdir",
@@ -298,16 +320,39 @@ class ProfileTests(unittest.TestCase):
             "scoped_cache_dirs": [str(self.cache)],
         }
         mounts, warnings = _toolchain_closure(
-            ["/usr/bin/true"], self.work, driver_profile=valid)
+            [sys.executable], self.work, driver_profile=valid)
         self.assertTrue(
             any(src == self.libexec.resolve() for _, src in mounts))
+        self.assertEqual(
+            len(mounts.writable_cache_mounts), 1)
+
+        ro_mounts, cache_mounts = driver_profile_mounts(
+            self.work, None, [], valid)
+        self.assertTrue(
+            any(src == self.libexec.resolve() for _, src in ro_mounts))
+        self.assertEqual(
+            [src for _, src in cache_mounts], [self.cache.resolve()])
+
+        missing_cache = self.work / "missing-cache"
+        missing_profile = {
+            "scoped_cache_dirs": [{"path": str(missing_cache), "mode": "rw"}],
+        }
+        ok, report = probe_driver_profile(
+            [sys.executable], missing_profile, wd=self.work)
+        self.assertTrue(ok, report)
+        self.assertEqual(report["writable_cache_mounts"], 1)
+        self.assertIn(str(missing_cache.resolve()), report["missing_paths"])
 
         bad = {"read_only_libexec": [str(self.home / ".ssh")]}
         bad_mounts, bad_warnings = _toolchain_closure(
-            ["/usr/bin/true"], self.work, driver_profile=bad)
+            [sys.executable], self.work, driver_profile=bad)
         self.assertFalse(
             any(".ssh" in str(src) for _, src in bad_mounts))
         self.assertTrue(any(".ssh" in item for item in bad_warnings))
+        ok, reason = probe_driver_profile(
+            [sys.executable], bad, wd=self.work)
+        self.assertFalse(ok)
+        self.assertIn(".ssh", reason)
 
     def test_json_string_and_path_parsing(self) -> None:
         payload = json.dumps({
@@ -320,6 +365,95 @@ class ProfileTests(unittest.TestCase):
         profile_file.write_text(payload, encoding="utf-8")
         loaded = sp.load_driver_profile(profile_file)
         self.assertEqual(loaded.read_only_libexec, [str(self.libexec)])
+
+    def test_windows_drive_path_is_recognized_as_profile_file(self) -> None:
+        self.assertTrue(sp._is_profile_path(r"C:\drivers\profile.json"))
+        self.assertTrue(sp._is_profile_path("C:/drivers/profile.json"))
+        self.assertFalse(sp._is_profile_path("{\n  \"name\": \"cli\"\n}"))
+        self.assertFalse(sp._is_profile_path("relative/profile.json"))
+
+
+def _load_checkpoint_script():
+    scripts_dir = str(ROOT / "scripts")
+    if scripts_dir not in sys.path:
+        sys.path.insert(0, scripts_dir)
+    spec = importlib.util.spec_from_file_location(
+        "mte_checkpoint_script_under_test",
+        ROOT / "scripts" / "checkpoint.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+class CheckpointScriptTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.temp = tempfile.TemporaryDirectory()
+        self.root = Path(self.temp.name)
+        self.ck = _load_checkpoint_script()
+        self.saved_globals = {
+            name: getattr(self.ck, name)
+            for name in ("ROOT", "HERMES", "STACK", "TARGETS")
+        }
+        self.ck.ROOT = self.root / "checkpoints"
+        self.ck.HERMES = self.root / "missing-hermes"
+        self.ck.STACK = self.root
+        self.ck.TARGETS = []
+
+    def tearDown(self) -> None:
+        for name, value in self.saved_globals.items():
+            setattr(self.ck, name, value)
+        self.temp.cleanup()
+
+    def test_latest_symlink_failure_writes_pointer_and_resolves(self) -> None:
+        with mock.patch.object(
+                self.ck.PRIV, "docker", side_effect=OSError("no docker")), \
+                mock.patch.object(
+                    Path, "symlink_to",
+                    side_effect=OSError(1314, "client policy")):
+            cid = self.ck.create("latest-fallback")
+        pointer = self.ck.ROOT / "latest.txt"
+        self.assertEqual(pointer.read_text(encoding="utf-8"), cid)
+        self.assertEqual(self.ck.resolve_id("latest"), cid)
+
+    def test_windows_drive_manifest_maps_tar_member_back_to_original(self) -> None:
+        original = r"C:\Work\demo\config.yaml"
+        arcname = "C:/Work/demo/config.yaml"
+        self.assertEqual(self.ck._norm_rel(original), arcname)
+        cid = "20260101-000000"
+        checkpoint_dir = self.ck.ROOT / cid
+        checkpoint_dir.mkdir(parents=True)
+        content = b"gateway: {}\n"
+        with tarfile.open(checkpoint_dir / "files.tar.gz", "w:gz") as tar:
+            info = tarfile.TarInfo(arcname)
+            info.size = len(content)
+            tar.addfile(info, io.BytesIO(content))
+        manifest = {
+            "id": cid,
+            "git": {},
+            "files": [{
+                "path": original,
+                "sha256": hashlib.sha256(content).hexdigest(),
+                "size": len(content),
+            }],
+        }
+        (checkpoint_dir / "manifest.json").write_text(
+            json.dumps(manifest), encoding="utf-8")
+        self.assertTrue(self.ck.verify(cid))
+        with tarfile.open(checkpoint_dir / "files.tar.gz") as tar:
+            member = next(iter(tar))
+        self.assertEqual(
+            self.ck._restore_destination(member.name, manifest),
+            Path(original))
+
+    def test_legacy_relative_and_drive_arcnames_restore_without_manifest(self) -> None:
+        self.assertEqual(
+            self.ck._restore_destination(
+                "opt/demo/config.yaml", {"files": []}),
+            Path("/opt/demo/config.yaml"))
+        self.assertEqual(
+            self.ck._restore_destination(
+                "C:/Work/demo/config.yaml", {"files": []}),
+            Path("C:/Work/demo/config.yaml"))
 
 
 if __name__ == "__main__":

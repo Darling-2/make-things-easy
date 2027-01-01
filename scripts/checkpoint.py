@@ -88,6 +88,38 @@ def _norm_rel(value: str | Path) -> str:
     return str(value).replace("\\", "/").lstrip("/")
 
 
+def _has_drive_prefix(value: str) -> bool:
+    """识别 Windows 盘符前缀，POSIX 上的 Path.is_absolute 不会识别它。"""
+    return (len(value) >= 3 and value[1] == ":"
+            and value[2] in "/\\" and value[0].isalpha())
+
+
+def _is_absolute_path(value: str) -> bool:
+    """判断路径在当前宿主或 Windows 语义下是否为绝对路径。"""
+    return Path(value).is_absolute() or _has_drive_prefix(value)
+
+
+def _manifest_path_map(manifest: dict) -> dict[str, str]:
+    """建立归一化 tar 名到清单原始绝对路径的映射。"""
+    mapping = {}
+    for item in manifest.get("files") or []:
+        original = item.get("path")
+        if original:
+            mapping[_norm_rel(original)] = str(original)
+    return mapping
+
+
+def _restore_destination(member_name: str, manifest: dict) -> Path:
+    """按清单原始路径、旧绝对 arcname 或相对根规则还原 tar 成员目标。"""
+    normalized = _norm_rel(member_name)
+    original = _manifest_path_map(manifest).get(normalized)
+    if original:
+        return Path(original)
+    if _is_absolute_path(member_name):
+        return Path(member_name)
+    return Path("/") / member_name
+
+
 def _collect() -> list[tuple[Path, str]]:
     """返回 [(绝对路径, 相对路径)]，相对路径用于 tar 内布局。"""
     items: list[tuple[Path, str]] = []
@@ -128,6 +160,52 @@ def _gitrun(args: list[str], cwd=None, timeout=None, **kw):  # noqa: dup（各�
     except GITCMD.GitConfigDanger as exc:
         print(f"! {exc}", file=sys.stderr)
         return PEXEC.ExecResult(127, "", str(exc))
+
+
+def _latest_pointer_path() -> Path:
+    """返回无软链权限时使用的文本指针路径。"""
+    return ROOT / "latest.txt"
+
+
+def _read_latest_text_pointer() -> str:
+    """读取 latest.txt 并确认指向的检查点目录仍存在。"""
+    pointer = _latest_pointer_path()
+    try:
+        cid = pointer.read_text(encoding="utf-8").strip()
+    except OSError:  # noqa: swallow（指针缺失或不可读时回退目录 mtime 解析）
+        return ""
+    if cid and (ROOT / cid).is_dir():
+        return cid
+    return ""
+
+
+def _read_latest_symlink_pointer() -> str:
+    """读取有效 latest 软链目标；断链或跨盘符不可解析时返回空。"""
+    latest = ROOT / "latest"
+    try:
+        if not latest.is_symlink():
+            return ""
+        target = os.readlink(latest)
+    except OSError:  # noqa: swallow（软链状态不可读时不阻断 mtime 解析）
+        return ""
+    cid = Path(target).name
+    if cid and (ROOT / cid).is_dir():
+        return cid
+    return ""
+
+
+def _set_latest(cid: str) -> None:
+    """更新 latest 软链；Windows 无权限时降级为 latest.txt 文本指针。"""
+    latest = ROOT / "latest"
+    try:
+        if latest.is_symlink() or latest.exists():
+            latest.unlink()
+        latest.symlink_to(cid, target_is_directory=True)
+    except OSError:  # noqa: swallow（软链创建/替换失败时改写字面指针，快照本体仍已落盘）
+        try:
+            _latest_pointer_path().write_text(cid, encoding="utf-8")
+        except OSError as exc:  # noqa: swallow（文本指针也不可写时保留检查点目录，调用方仍可显式传 ID）
+            print(f"  ! latest 指针写入失败：{exc}", file=sys.stderr)
 
 
 def create(label: str = "") -> str:
@@ -184,10 +262,7 @@ def create(label: str = "") -> str:
     (d / "manifest.json").write_text(
         json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8")
 
-    latest = ROOT / "latest"
-    if latest.is_symlink() or latest.exists():
-        latest.unlink()
-    latest.symlink_to(d.name)
+    _set_latest(ts)
 
     print(f"✓ 检查点 {ts}：{len(manifest['files'])} 个文件"
           f"{'（含未提交改动 ' + str(manifest['git'].get('patch_bytes', 0)) + ' 字节）' if patch else ''}")
@@ -295,7 +370,7 @@ def restore(cid: str, dry_run: bool = False) -> int:
         for member in tar.getmembers():
             if not member.isfile():
                 continue
-            dest = Path("/") / member.name
+            dest = _restore_destination(member.name, m)
             if dry_run:
                 restored += 1
                 continue
@@ -344,8 +419,11 @@ def resolve_id(cid: str) -> str:
         return cid
     if not ROOT.is_dir():          # 还没有任何检查点（新机器/刚清过）不是错
         return ""
+    pointers = {p for p in (_read_latest_symlink_pointer(),
+                            _read_latest_text_pointer()) if p}
     dirs = sorted([p for p in ROOT.iterdir() if p.is_dir()],
-                  key=lambda p: p.stat().st_mtime, reverse=True)
+                  key=lambda p: (p.stat().st_mtime, p.name, p.name in pointers),
+                  reverse=True)
     return dirs[0].name if dirs else ""
 
 
@@ -357,13 +435,7 @@ def prune(keep: int = 20) -> None:
         shutil.rmtree(old, ignore_errors=True)
         print(f"  删除旧检查点 {old.name}")
     if dirs:
-        latest = ROOT / "latest"
-        try:
-            if latest.is_symlink() or latest.exists():
-                latest.unlink()
-            latest.symlink_to(dirs[0].name)
-        except Exception:  # noqa: BLE001  # noqa: swallow（latest 软链建不上不影响快照本体已落盘，下次 checkpoint 再建）
-            pass
+        _set_latest(dirs[0].name)
 
 
 def main() -> int:

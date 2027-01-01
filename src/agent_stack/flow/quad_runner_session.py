@@ -692,6 +692,97 @@ def _save_timeout_checkpoint(ctx: QuadContext, u: QuadUnit,
         return {"saved": False, "error": str(exc)}
 
 
+LONG_SESSION_TIMEOUT_S = 1800
+HEAVY_TOOLSET_TOKENS = {"code_execution", "delegation"}
+TIMEOUT_CONVERGENCE_MARKER = "[TIMEOUT_CONVERGENCE]"
+
+
+def _is_shared_project_cwd(ctx: QuadContext, u: QuadUnit, cwd: Path) -> bool:
+    """cwd 是否为 Topic 唯一共享工作区（隔离 worktree 在其目录之外）。"""
+    raw = str(getattr(u, "worktree", "") or "").strip()
+    if not raw:
+        topics = getattr(ctx, "topics", None)
+        try:
+            raw = (str(topics.dir(ctx.topic) / "workspace")
+                   if topics is not None else "")
+        except Exception:  # noqa: BLE001  # noqa: swallow（topics 不可用时无法定位共享根，保守跳过恢复）
+            raw = ""
+    if not raw:
+        return False
+    try:
+        cwd_resolved = Path(cwd).resolve()
+        root = Path(raw).resolve()
+    except OSError:  # noqa: swallow（路径无法规范化时不做写集恢复）
+        return False
+    return cwd_resolved == root or str(cwd_resolved).startswith(
+        str(root) + os.sep)
+
+
+def _append_checkpoint_event(ctx: QuadContext, unit_id: str, task_id: str,
+                             event: str, **fields) -> None:
+    try:
+        ctx.store.append_event(
+            unit_id, {"event": event, "task_id": task_id, **fields})
+    except Exception:  # noqa: BLE001  # noqa: swallow（恢复事件落库失败不阻断会话主路径）
+        pass
+
+
+def _checkpoint_resume_prompt(ctx: QuadContext, u: QuadUnit,
+                              task: dict | None, cwd: Path) -> str:
+    """共享工作区重试前写集内恢复超时检查点，并返回续做摘要；失败只留事件。"""
+    if not isinstance(task, dict):
+        return ""
+    task_id = str(task.get("id") or "")
+    if not task_id or not _is_shared_project_cwd(ctx, u, cwd):
+        return ""
+    from agent_stack.flow import worktree_checkpoint as WCP
+    try:
+        level = int(task.get("attempt_level") or 1)
+    except (TypeError, ValueError):  # noqa: swallow（attempt_level 非数字时按首轮处理）
+        level = 1
+    try:
+        result = WCP.restore_task_checkpoint(
+            cwd, ctx.topic, u.unit_id, task_id,
+            write_set=task.get("write_set") or [], attempt_level=level)
+    except Exception as exc:  # noqa: BLE001  # noqa: swallow（检查点恢复异常只记事件，原始会话仍继续）
+        _append_checkpoint_event(
+            ctx, u.unit_id, task_id,
+            "unit.task.checkpoint_restore_failed",
+            why=f"{type(exc).__name__}: {exc}"[:240])
+        return ""
+    if not isinstance(result, dict) or not result.get("restored"):
+        return ""
+    _append_checkpoint_event(
+        ctx, u.unit_id, task_id, "unit.task.checkpoint_restored",
+        files=len(result.get("restored_files") or []),
+        mount_count=result.get("mount_count"))
+    return WCP.build_resume_prompt("", result)
+
+
+def _timeout_convergence_note(role: str, timeout_s, toolsets: str | None,
+                              task: dict | None) -> str:
+    """执行角色在长超时或重型工具集会话前得到确定性的落盘提醒。"""
+    if str(role or "") != "executor":
+        return ""
+    try:
+        timeout = float(timeout_s or 0)
+    except (TypeError, ValueError):  # noqa: swallow（超时值非法时不触发长会话提醒）
+        timeout = 0.0
+    difficulty = str((task or {}).get("difficulty") or "").lower()
+    tokens = {str(t).strip().lower()
+              for t in str(toolsets or "").split(",") if str(t).strip()}
+    heavy_toolset = ("heavy" in tokens
+                     or HEAVY_TOOLSET_TOKENS <= tokens)
+    if (timeout < LONG_SESSION_TIMEOUT_S and difficulty != "heavy"
+            and not heavy_toolset):
+        return ""
+    return (
+        f"{TIMEOUT_CONVERGENCE_MARKER} 本轮可能在超时前被中断："
+        "请边做边把已完成改动落盘（保存文件或提交），并在输出末尾用一行"
+        "“当前进度/未完成项”总结；不要等到最后才写盘，避免超时丢失工作树。"
+    )
+
+
 def _run_session(ctx: QuadContext, u: QuadUnit, role: str, prompt: str, cwd: Path,
                  model: str = "", *, fresh: bool = False,
                  toolsets: str | None = None,
@@ -745,6 +836,13 @@ def _run_session(ctx: QuadContext, u: QuadUnit, role: str, prompt: str, cwd: Pat
     reservation = _reserve_call(ctx, u=ctx.store.load(ctx.root_id), role=role)
     result = None
     started = time.monotonic()
+    resume_note = _checkpoint_resume_prompt(ctx, u, task, cwd)
+    if resume_note:
+        prompt = f"{prompt}\n\n{resume_note}" if prompt else resume_note
+    convergence_note = _timeout_convergence_note(
+        role, getattr(ctx, "session_timeout_s", 0), toolsets, task)
+    if convergence_note and TIMEOUT_CONVERGENCE_MARKER not in str(prompt):
+        prompt = f"{prompt}\n\n{convergence_note}" if prompt else convergence_note
     try:
         kw = _session_kwargs(ctx, u, role, fresh=fresh, session=session,
                              store=store, toolsets=toolsets, model=model,

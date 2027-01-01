@@ -853,7 +853,7 @@ preload 窄 IPC 代理调用同一组 `/api/console/*` 只读数据层与既有�
 | `test_method_pack.py` | 方法包：同错成闸候选队列（去重/折叠/审批/跨 Topic 缺陷扫描）、lessons action=check/rule/drop、决策账本白名单派生与幂等写盘、验证技能脚手架与结构校验、技能引用完整性闸 |
 | `test_property_invariants.py` | 核心不变量属性测试（纯 stdlib + 固定种子）：三轴合法状态与迁移闭包/可达终态、预算份额≤0.85 随机分布、随机 DAG 无环 + 反向边必成环 |
 | `test_arena.py` | Arena 实验（非生产主路；生产默认 k=1 硬锁）：显式实验开关 + K 门槛（角色/验证命令/非空洞/上限）、盲测匿名视图与随机顺序、执行过滤+最小改动选择、Quad task 级 K 候选接线（隔离树清理、全失败不硬选、事件与 arena 账本） |
-| `test_aci_tools.py` | 现代 ACI 工具引擎：edit_file 唯一命中/行号定位/原子写与 py/json 语法预检拒写、read_file 分页带行号与 outline_file 签名起止行、search_code 跳过噪声目录与上下文/越界敏感过滤、depth_tier 动态步数预算与连续 3 次相同失败调用纠偏注入 |
-| `test_checkpoint_and_profile.py` | 长任务检查点与沙箱足迹：超时脏工作区快照到 refs/quad/checkpoints 与过滤垃圾/悬空软链、重试挂载恢复与第 3 次方向性放弃拒挂、DriverSandboxProfile 校验 read_only_libexec/动态库闭包/scoped_cache_dirs 并拒绝敏感凭据目录 |
-| `test_multilang_repomap.py` | 多语言 RepoMap：Python ast 与 TS/JS/Go/Rust/C/C++ 词法剥离后导入边与符号骨架、按入度 Top-K、planner_evidence 混合栈接线与纯 Python 输出逐字向后兼容 |
-| `test_learned_gates.py` | 声明式学习闸门：四算子 forbid_ast_call/forbid_import_prefix/forbid_token_regex/require_ast_call_with 无 eval/exec、规则校验、候选双盲验真与批准幂等挂载、lint 加载与修复指引输出 |
+| `test_aci_tools.py` | 现代 ACI 工具引擎：edit_file 唯一命中/行号定位/原子写与 py/json 语法预检拒写、read_file 分页带行号（原生 Schema 含 start_line/end_line）与 outline_file 签名起止行（Python AST + 7 语言 RepoMap 符号大纲）、search_code 跳过噪声目录与上下文/越界敏感过滤、depth_tier 动态步数预算（请求级 difficulty 动态启用）与连续 3 次相同失败调用纠偏注入 |
+| `test_checkpoint_and_profile.py` | 长任务检查点与沙箱足迹：超时脏工作区快照到 refs/quad/checkpoints 与过滤垃圾/悬空软链（无软链权限平台优雅降级断言）、重试挂载恢复与第 3 次方向性放弃拒挂、latest 软链失败降级文本指针与 Windows 盘符路径还原、DriverSandboxProfile 校验 read_only_libexec/动态库闭包/scoped_cache_dirs 可写缓存挂载与 driver profile 只读预检并拒绝敏感凭据目录 |
+| `test_multilang_repomap.py` | 多语言 RepoMap：Python ast 与 TS/JS/Go/Rust/C/C++ 词法剥离后导入边与符号骨架、按入度 Top-K、planner_evidence 混合栈接线（多语言 links/hubs 接入 grounded_signals 耦合/shared_state）与纯 Python 输出逐字向后兼容、共享工作区写集受限断点恢复与 [CHECKPOINT_RESUMED] 续做摘要/超时收敛提醒 |
+| `test_learned_gates.py` | 声明式学习闸门：四算子 forbid_ast_call/forbid_import_prefix/forbid_token_regex/require_ast_call_with 无 eval/exec、规则校验、候选双盲验真与批准幂等挂载、入队自动双盲验真（故障正例推导 + 现役源码 0 误报，误报硬拒）、rule_spec 模式提炼与 lessons 透传、lint 加载与修复指引输出 |

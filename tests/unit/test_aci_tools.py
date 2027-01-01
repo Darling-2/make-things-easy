@@ -2,6 +2,7 @@ import os
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 
 from agent_stack.agents.drivers import aci_tools as ACI
 from agent_stack.agents.drivers.api_agent import ApiAgent
@@ -163,6 +164,56 @@ class OutlineTests(unittest.TestCase):
         out = ACI.outline_file(str(p))
         self.assertIn("仅支持 Python", out)
 
+    def test_multilang_symbols(self):
+        cases = {
+            "a.ts": (
+                "export function foo(a: number): number {\n"
+                "  return a + 1\n}\n\n"
+                "export class Bar {\n"
+                "  run(): void {}\n}\n",
+                ["function foo [1-3]", "class Bar [5-7]"]),
+            "a.tsx": (
+                "export function Foo() {\n  return <div/>;\n}\n",
+                ["function Foo [1-3]"]),
+            "a.js": (
+                "function foo() {\n  return 1;\n}\n",
+                ["function foo [1-3]"]),
+            "a.go": (
+                "package main\n\nfunc Foo() int {\n"
+                "\treturn 1\n}\n\n"
+                "type Bar struct {\n\tX int\n}\n",
+                ["func Foo [3-5]", "type Bar [7-9]"]),
+            "a.rs": (
+                "pub fn foo() -> i32 {\n    1\n}\n\n"
+                "struct Bar {\n    x: i32,\n}\n",
+                ["fn foo [1-3]", "struct Bar [5-7]"]),
+            "a.c": (
+                "int foo(int x) {\n    return x;\n}\n\n"
+                "struct Bar {\n    int x;\n};\n",
+                ["function foo [1-3]", "class Bar [5-7]"]),
+            "a.h": (
+                "int foo(int x) { return x; }\n",
+                ["function foo [1-1]"]),
+            "a.cpp": (
+                "int foo(int x) {\n    return x;\n}\n\n"
+                "class Bar {\npublic:\n    int run();\n};\n",
+                ["function foo [1-3]", "class Bar [5-8]"]),
+            "a.hpp": (
+                "class Bar {\npublic:\n    int run();\n};\n",
+                ["class Bar [1-4]"]),
+        }
+        for name, (src, expected) in cases.items():
+            with self.subTest(file=name):
+                p = write_file(self.root, name, src)
+                out = ACI.outline_file(str(p))
+                for fragment in expected:
+                    self.assertIn(fragment, out, out)
+
+    def test_multilang_empty_symbols(self):
+        p = write_file(self.root, "a.go", "package main\n")
+        out = ACI.outline_file(str(p))
+        self.assertIn("没有可提取的符号", out)
+
     def test_syntax_error(self):
         p = write_file(self.root, "bad.py", "def broken(:\n")
         out = ACI.outline_file(str(p))
@@ -294,6 +345,64 @@ class BudgetAndGuardTests(unittest.TestCase):
             self.assertEqual(g.observe("f", {}, "OK: done"), "")
 
 
+class RequestBudgetTests(unittest.TestCase):
+    def _req(self, difficulty="normal", depth_tier=None):
+        return SimpleNamespace(difficulty=difficulty, depth_tier=depth_tier)
+
+    def test_difficulty_clues(self):
+        self.assertEqual(
+            ACI.request_step_budget(self._req("light"), None, 8), 16)
+        self.assertEqual(
+            ACI.request_step_budget(self._req("normal"), None, 8), 32)
+        self.assertEqual(
+            ACI.request_step_budget(self._req("heavy"), None, 8), 64)
+
+    def test_depth_tier_precedence_and_fallback(self):
+        self.assertEqual(ACI.request_step_budget(
+            self._req("heavy", "lite"), None, 8), 16)
+        self.assertEqual(ACI.request_step_budget(
+            self._req("normal", "medium"), None, 8), 32)
+        self.assertEqual(ACI.request_step_budget(
+            self._req("weird", "unknown"), None, 8), 8)
+        self.assertEqual(ACI.request_step_budget(
+            self._req("heavy", "unknown"), None, 8), 64)
+
+    def test_explicit_wins_with_resolve_semantics(self):
+        self.assertEqual(ACI.request_step_budget(
+            self._req("heavy"), 3, 8), 3)
+        self.assertEqual(ACI.request_step_budget(
+            self._req("lite"), "12", 8), 12)
+        self.assertEqual(ACI.request_step_budget(
+            self._req("heavy"), 0, 8), 64)
+        self.assertEqual(ACI.request_step_budget(
+            self._req("heavy"), "", 8), 64)
+
+    def test_configured_fallback(self):
+        self.assertEqual(ACI.request_step_budget(
+            self._req("unknown"), None, 20), 20)
+        self.assertEqual(ACI.request_step_budget(
+            self._req("", "unknown"), None, 20), 20)
+
+
+class ReadFileSchemaTests(unittest.TestCase):
+    def setUp(self):
+        self.agent = ApiAgent("x", {"tools": "files", "tool_approval": False})
+
+    def test_pagination_properties(self):
+        schemas = self.agent._tool_schemas(["read_file"])
+        read_file = next(s for s in schemas
+                         if s["function"]["name"] == "read_file")
+        parameters = read_file["function"]["parameters"]
+        props = parameters["properties"]
+        self.assertEqual(props["start_line"]["type"], "integer")
+        self.assertEqual(props["end_line"]["type"], "integer")
+        self.assertIn("分页", props["start_line"]["description"])
+        self.assertIn("分页", props["end_line"]["description"])
+        self.assertEqual(parameters["required"], ["path"])
+        self.assertNotIn("start_line", parameters["required"])
+        self.assertNotIn("end_line", parameters["required"])
+
+
 class ApiWiringTests(unittest.TestCase):
     def setUp(self):
         self._tmp = tempfile.TemporaryDirectory()
@@ -395,6 +504,32 @@ class ApiWiringTests(unittest.TestCase):
         self.assertEqual(explicit.max_steps, 3)
         plain = ApiAgent("x", {"tools": "files"})
         self.assertEqual(plain.max_steps, 8)
+
+    def _run_to_cap(self, agent, difficulty):
+        req = RunRequest(role="executor", prompt="p", cwd=self.root,
+                         difficulty=difficulty)
+        agent._call_step = lambda *a, **k: (None, {})
+        agent._process_step_outcome = (
+            lambda *a, **k: ("", [], None, 0, 0, ""))
+        return agent.run(req)
+
+    def test_run_dynamic_steps_by_difficulty(self):
+        for difficulty, budget in (("light", 16), ("normal", 32),
+                                   ("heavy", 64)):
+            agent = ApiAgent("x", {"tools": "files", "tool_approval": False,
+                                   "endpoint": "http://127.0.0.1:9/v1",
+                                   "model": "m"})
+            res = self._run_to_cap(agent, difficulty)
+            self.assertEqual(res.meta["steps"], budget, res.error)
+            self.assertIn(f"max_steps={budget}", res.error)
+
+    def test_run_explicit_steps_override_difficulty(self):
+        agent = ApiAgent("x", {"tools": "files", "tool_approval": False,
+                               "endpoint": "http://127.0.0.1:9/v1",
+                               "model": "m", "max_steps": 3})
+        res = self._run_to_cap(agent, "heavy")
+        self.assertEqual(res.meta["steps"], 3)
+        self.assertIn("max_steps=3", res.error)
 
     def test_repeat_note_appends_user_message(self):
         messages = []

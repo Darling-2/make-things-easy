@@ -98,7 +98,14 @@ _BUILTIN_TOOL_SCHEMAS = {
             "description": "读取工作目录内的文件（相对路径）",
             "parameters": {
                 "type": "object",
-                "properties": {"path": {"type": "string"}},
+                "properties": {
+                    "path": {"type": "string"},
+                    "start_line": {"type": "integer",
+                                   "description": "可选，分页起始行号，从 1 开始"},
+                    "end_line": {"type": "integer",
+                                 "description": "可选，分页结束行号（含该行），"
+                                                "与 start_line 配合读取大文件区间"},
+                },
                 "required": ["path"],
             },
         },
@@ -324,6 +331,7 @@ class ApiAgent:
         tools = str(opts.get("tools") or "none").strip().lower()
         self.tools = tools if tools in ("none", "files", "full") else "none"
         self.max_steps = _ACI.resolve_max_steps(opts.get("max_steps"), opts.get("depth_tier"), 8)
+        self._max_steps_explicit = opts.get("max_steps")
 
     def _configure_mcp(self, opts: dict) -> None:
         # MCP 工具面：驱动条目顶层 mcp=true/auto 时把配置声明的
@@ -1406,7 +1414,8 @@ class ApiAgent:
         last = ""
         supply_chain: list[dict] = []
         session_key = f"{req.topic or ''}|{req.key or ''}|{req.role}"
-        steps = self.max_steps if tools else 1
+        steps = (_ACI.request_step_budget(
+            req, self._max_steps_explicit, self.max_steps) if tools else 1)
         for step in range(1, steps + 1):
             if SHUTDOWN.requested():
                 return self._shutdown_result(
@@ -1431,7 +1440,7 @@ class ApiAgent:
             rc=1, out=last, model=req.model or self.model,
             input_tokens=total_in, output_tokens=total_out,
             elapsed=round(time.time() - started, 1),
-            error=f"工具循环超过 max_steps={self.max_steps}",
+            error=f"工具循环超过 max_steps={steps}",
             conversation=messages,
             meta=_with_compress(self._meta(steps), compressor))
 

@@ -8,10 +8,16 @@ import re
 import tempfile
 from pathlib import Path
 
+from agent_stack.core.workspace_paths import (
+    normalize_write_set,
+    within_write_set,
+)
 from agent_stack.ports import gitcmd as GITCMD
 
 CHECKPOINT_REF_PREFIX = "refs/quad/checkpoints"
 CHECKPOINT_INDEX_DIR = "quad-checkpoints"
+CHECKPOINT_RESUME_MARKER = "[CHECKPOINT_RESUMED]"
+RESUME_FILE_CAP = 12
 DEFAULT_MAX_FILE_BYTES = 2 * 1024 * 1024
 DEFAULT_JUNK_DIRS = {
     ".git", ".venv", "venv", "__pycache__", ".pytest_cache",
@@ -424,6 +430,147 @@ def restore_checkpoint(wd: Path | str, topic: str, unit_id: str, task_id: str, *
             "mount_count": count, "attempt_level": attempt_level}
 
 
+def _scoped_checkpoint_files(files: list[str], allowed: list[str]):
+    """把检查点文件拆成写集内、写集外与非法路径三组。"""
+    kept: list[str] = []
+    out_of_scope: list[str] = []
+    invalid: list[str] = []
+    for raw in files or []:
+        rel = str(raw or "").replace("\\", "/").strip()
+        if not rel:
+            continue
+        try:
+            inside = within_write_set(rel, allowed)
+        except ValueError:  # noqa: swallow（检查点路径含绝对路径或 ..，不参与恢复）
+            invalid.append(rel)
+            continue
+        if inside:
+            if rel not in kept:
+                kept.append(rel)
+        else:
+            out_of_scope.append(rel)
+    return kept, out_of_scope, invalid
+
+
+def restore_task_checkpoint(wd: Path | str, topic: str, unit_id: str,
+                            task_id: str, *, write_set=(),
+                            attempt_level: int = 1, max_mounts: int = 2,
+                            mount_count: int | None = None,
+                            apply: bool = True) -> dict:
+    """只还原写集前缀内的检查点文件；无写集/非法/无交集/第3档/挂载满均不碰工作树，返回兼容 restore_checkpoint 的结构并附 restored_files 与 skipped_out_of_scope。"""
+    root = Path(wd)
+    ref = checkpoint_ref(topic, unit_id, task_id)
+    level = int(attempt_level or 1)
+    empty_scope = {"restored_files": [], "skipped_out_of_scope": [],
+                   "invalid_paths": [], "write_set": []}
+    if level >= 3:
+        return {"restored": False, "reason": "attempt_level_limit",
+                "ref": ref, "commit": None, "mount_count": 0,
+                "attempt_level": level, **empty_scope}
+    loaded = load_checkpoint(root, topic, unit_id, task_id)
+    if loaded is None:
+        return {"restored": False, "reason": "missing_checkpoint", "ref": ref,
+                "commit": None, "mount_count": 0, "attempt_level": level,
+                **empty_scope}
+    metadata = loaded.get("metadata") or {}
+    count = int(mount_count if mount_count is not None
+                else metadata.get("mount_count") or 0)
+    if count >= max(0, max_mounts):
+        return {"restored": False, "reason": "mount_limit",
+                "ref": loaded["ref"], "commit": loaded["commit"],
+                "mount_count": count, "attempt_level": level, **empty_scope}
+    try:
+        allowed = normalize_write_set(write_set or [])
+    except ValueError as exc:  # noqa: swallow（写集含非法相对路径时放弃恢复，避免越权 checkout）
+        return {"restored": False, "reason": "invalid_write_set",
+                "ref": loaded["ref"], "commit": loaded["commit"],
+                "mount_count": count, "attempt_level": level,
+                "error": str(exc)[:160], **empty_scope}
+    summary = loaded.get("diff_summary") or {}
+    all_files = list(loaded.get("files") or summary.get("files") or [])
+    if not allowed:
+        return {"restored": False, "reason": "write_set_unscoped",
+                "ref": loaded["ref"], "commit": loaded["commit"],
+                "mount_count": count, "attempt_level": level,
+                "files": all_files, "diff_summary": summary, **empty_scope}
+    scoped, out_of_scope, invalid = _scoped_checkpoint_files(all_files, allowed)
+    if not scoped:
+        return {"restored": False, "reason": "no_in_scope_files",
+                "ref": loaded["ref"], "commit": loaded["commit"],
+                "mount_count": count, "attempt_level": level,
+                "files": all_files, "diff_summary": summary,
+                "restored_files": [], "skipped_out_of_scope": out_of_scope,
+                "invalid_paths": invalid, "write_set": allowed}
+    if not apply:
+        return {"restored": False, "reason": "dry_run",
+                "ref": loaded["ref"], "commit": loaded["commit"],
+                "mount_count": count, "attempt_level": level,
+                "files": all_files, "diff_summary": summary,
+                "restored_files": scoped, "skipped_out_of_scope": out_of_scope,
+                "invalid_paths": invalid, "write_set": allowed}
+    restored_files: list[str] = []
+    deleted_files: list[str] = []
+    for rel in scoped:
+        in_commit = _git(
+            ["cat-file", "-e", f"{loaded['commit']}:{rel}"],
+            cwd=root, check=False)
+        if in_commit.returncode == 0:
+            _git(["checkout", loaded["commit"], "--", rel], cwd=root)
+        else:
+            target = root / rel
+            if target.is_symlink() or target.is_file():
+                target.unlink()
+                deleted_files.append(rel)
+        restored_files.append(rel)
+    count += 1
+    metadata["mount_count"] = count
+    metadata["last_attempt_level"] = level
+    metadata["last_restored_commit"] = loaded["commit"]
+    _write_sidecar(root, topic, unit_id, task_id, metadata)
+    return {"restored": True, "reason": "restored", "ref": loaded["ref"],
+            "commit": loaded["commit"], "files": all_files,
+            "restored_files": restored_files, "deleted_files": deleted_files,
+            "skipped_out_of_scope": out_of_scope, "invalid_paths": invalid,
+            "write_set": allowed, "diff_summary": summary,
+            "mount_count": count, "attempt_level": level}
+
+
+def build_resume_prompt(prompt: str, saved: dict | None) -> str:
+    """把检查点 diff 摘要渲染成紧凑的 [CHECKPOINT_RESUMED] 续做提示。"""
+    base = str(prompt or "")
+    if not isinstance(saved, dict):
+        return base
+    summary = saved.get("diff_summary")
+    if not isinstance(summary, dict):
+        summary = {}
+    files = saved.get("restored_files") or saved.get("files") \
+        or summary.get("files") or []
+    files = sorted({str(f) for f in files if str(f).strip()})
+    added = summary.get("added")
+    deleted = summary.get("deleted")
+    if not files and not added and not deleted:
+        return base
+    if CHECKPOINT_RESUME_MARKER in base:
+        return base
+    counts = ""
+    if isinstance(added, int) and isinstance(deleted, int) \
+            and (added or deleted):
+        counts = f"（约 +{added}/-{deleted} 行）"
+    head = ("上一轮超时前的改动已恢复" if saved.get("restored")
+            else "上一轮超时前保存的改动摘要，请先核对工作区现状")
+    lines = [f"- {f}" for f in files[:RESUME_FILE_CAP]]
+    if len(files) > RESUME_FILE_CAP:
+        lines.append(f"- 等共 {len(files)} 个文件")
+    block = (
+        f"{CHECKPOINT_RESUME_MARKER} {head}{counts}，"
+        "请直接基于现有改动继续完成剩余工作，不要推倒重写；"
+        "已满足验收的部分保持现状，并在输出末尾说明当前进度与未完成项。"
+    )
+    if lines:
+        block += "\n" + "\n".join(lines)
+    return f"{base}\n\n{block}" if base else block
+
+
 def is_timeout_failure(rc: int | str | None = 0, output: str = "",
                        error: str = "") -> bool:
     try:
@@ -469,5 +616,7 @@ __all__ = [
     "summarize_checkpoint_diff", "diff_summary",
     "save_checkpoint", "load_checkpoint", "get_checkpoint",
     "restore_checkpoint", "mount_checkpoint",
+    "restore_task_checkpoint", "build_resume_prompt",
+    "CHECKPOINT_RESUME_MARKER",
     "is_timeout_failure", "maybe_save_timeout_checkpoint",
 ]

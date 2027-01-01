@@ -184,7 +184,13 @@ def _lesson_check_spec(obj: dict) -> tuple[dict, str | None]:
         return {}, f"check.kind 非法：{ckind!r}"
     if not ctarget or not cdesc:
         return {}, "check 缺少 target/description"
-    return {"kind": ckind, "target": ctarget, "description": cdesc}, None
+    check = {"kind": ckind, "target": ctarget, "description": cdesc}
+    if isinstance(raw.get("rule_spec"), dict):
+        check["rule_spec"] = raw["rule_spec"]
+    for key in ("fault_samples", "positive_samples", "positive"):
+        if raw.get(key):
+            check[key] = raw[key]
+    return check, None
 
 
 def _lesson_text(obj: dict) -> str:
@@ -315,25 +321,32 @@ def distill(store, name: str, *, kind: str, life_dir: Path,
         if lesson["action"] == "check":
             import agent_stack.flow.gate_candidates as GC
             ck = lesson["check"]
+            embedded_spec = ck.get("rule_spec")
+            spec, spec_err = GC.synthesize_rule_spec(
+                rule_spec=embedded_spec
+                if isinstance(embedded_spec, dict) else None,
+                check=ck, target=ck["target"],
+                description=ck["description"],
+                principle=lesson["principle"])
+            if isinstance(embedded_spec, dict) and spec is None:
+                out.update(ok=False, why=spec_err)
+                log(f"  ⊘ rule_spec 非法，拒绝入队：{spec_err}")
+                return out
+            faults = ck.get("fault_samples") or ck.get("positive_samples") \
+                or ck.get("positive")
             cand = GC.make_candidate(
                 kind=ck["kind"], target=ck["target"],
                 description=ck["description"], principle=lesson["principle"],
                 category=lesson["category"], topic=name,
-                source=f"lesson:{kind}:{name}", evidence=lesson.get("evidence"))
+                source=f"lesson:{kind}:{name}", evidence=lesson.get("evidence"),
+                rule_spec=spec, fault_samples=faults)
+            live_items = None
             if ck["kind"] == "lint":
-                src_root = Path(__file__).resolve().parents[1]
-                live_samples: list[str] = []
-                for path in sorted(src_root.rglob("*.py")):
-                    if "__pycache__" in path.parts:
-                        continue
-                    try:
-                        live_samples.append(
-                            path.read_text(encoding="utf-8", errors="replace"))
-                    except OSError:  # noqa: swallow（单个存量源码读不到跳过，不阻断其余样本）
-                        continue
+                live_items = GC.collect_source_samples()
+            if ck["kind"] == "lint" and spec is None:
                 probe = {k: v for k, v in cand.items() if k != "id"}
                 verified = GC.verify_candidate(
-                    probe, live_samples=live_samples, life_dir=life_dir)
+                    probe, live_samples=live_items, life_dir=life_dir)
                 out["verified"] = verified
                 if verified.get("false_positives"):
                     out.update(ok=False,
@@ -342,7 +355,18 @@ def distill(store, name: str, *, kind: str, life_dir: Path,
                     log("  ⊘ lint 候选误报存量源码，已拒止")
                     return out
                 cand = {**cand, "verified": verified}
-            rec, _new = GC.record_candidate(cand, life_dir=life_dir)
+            rec, _new = GC.record_candidate(
+                cand, life_dir=life_dir, fault_samples=faults,
+                live_samples=live_items)
+            if isinstance(rec, dict) and rec.get("rejected"):
+                out.update(ok=False,
+                           why=rec.get("reason")
+                           or "双盲验真未通过，拒绝入队",
+                           verified=rec.get("verified"))
+                log(f"  ⊘ 候选双盲验真未通过：{rec.get('reason')}")
+                return out
+            if isinstance(rec, dict) and rec.get("verified"):
+                out["verified"] = rec["verified"]
             out.update(ok=True, action="check", candidate_id=rec["id"], path="")
             log(f"  ✓ 闸门候选 {rec['id']}")
             return out

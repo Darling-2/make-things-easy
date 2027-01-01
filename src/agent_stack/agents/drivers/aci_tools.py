@@ -6,6 +6,8 @@ import re
 import tempfile
 from pathlib import Path
 
+from agent_stack.core.repomap import LANGUAGE_BY_SUFFIX, extract_symbols
+
 MAX_TOOL_OUTPUT = 8 * 1024
 MAX_SEARCH_MATCHES = 50
 MAX_SEARCH_FILE_BYTES = 2 * 1024 * 1024
@@ -37,8 +39,12 @@ SCHEMAS = {
          "new_text": _prop("string", "替换后的文本")},
         ["path", "old_text", "new_text"]),
     "outline_file": _schema(
-        "outline_file", "提取 Python 文件的类、函数、异步函数签名与起止行号",
-        {"path": _prop("string", "相对工作目录的 .py 文件路径")}, ["path"]),
+        "outline_file",
+        "提取代码文件符号大纲：Python 为类/函数/异步函数签名与起止行，"
+        "TS/JS/Go/Rust/C/C++ 为顶层符号与起止行",
+        {"path": _prop("string",
+                       "相对工作目录的文件路径（.py/.ts/.js/.go/.rs/.c/.cpp 等）")},
+        ["path"]),
     "search_code": _schema(
         "search_code", "用正则跨文件搜索代码，返回文件路径、行号与上下文",
         {"pattern": _prop("string", "Python 正则表达式"),
@@ -62,6 +68,29 @@ def resolve_max_steps(explicit, depth_tier, default=8):
         return max(1, int(explicit))
     tier = str(depth_tier or "").strip().lower()
     return STEP_BUDGETS.get(tier, max(1, default))
+
+
+DIFFICULTY_TIER_ALIASES = {"light": "lite", "normal": "medium",
+                          "heavy": "heavy"}
+OUTLINE_SYMBOL_LANGS = ("typescript", "javascript", "go", "rust", "c", "cpp")
+OUTLINE_LANG_LABEL = "TypeScript/JavaScript/Go/Rust/C/C++"
+
+
+def request_depth_tier(req):
+    depth = str(getattr(req, "depth_tier", "") or "").strip().lower()
+    if depth in STEP_BUDGETS:
+        return depth
+    difficulty = str(getattr(req, "difficulty", "") or "").strip().lower()
+    return DIFFICULTY_TIER_ALIASES.get(difficulty, "")
+
+
+def request_step_budget(req, explicit, configured=8):
+    tier = request_depth_tier(req)
+    if explicit:
+        return resolve_max_steps(explicit, tier, configured)
+    if tier in STEP_BUDGETS:
+        return STEP_BUDGETS[tier]
+    return resolve_max_steps(None, None, configured)
 
 
 def _canon_args(args):
@@ -295,12 +324,39 @@ def _signature(node):
     return f"{node.name}({ast.unparse(node.args)})"
 
 
+def _outline_structured(target, lang):
+    try:
+        source = target.read_text(encoding="utf-8", errors="replace")
+    except OSError as exc:
+        return f"ERROR: 读取文件失败：{exc}"
+    try:
+        symbols = extract_symbols(source, lang)
+    except Exception as exc:  # noqa: swallow（多语言符号提取器异常时返回错误，不拖垮工具循环）
+        return f"ERROR: 符号提取失败：{exc}"
+    if not symbols:
+        return f"（{target.name} 没有可提取的符号）"
+    lines = [f"{target.name}: {len(symbols)} 个符号"]
+    for sym in symbols:
+        end = sym.get("end") or sym.get("line")
+        lines.append(f'{sym.get("kind") or "symbol"} {sym.get("name")} '
+                     f'[{sym.get("line")}-{end}]')
+    return "\n".join(lines)
+
+
+def _outline_other_language(target, suffix):
+    lang = LANGUAGE_BY_SUFFIX.get(suffix)
+    if lang not in OUTLINE_SYMBOL_LANGS:
+        return (f"outline_file 目前仅支持 Python(.py) 及 "
+                f"{OUTLINE_LANG_LABEL} 等已注册语言：{target.name}")
+    return _outline_structured(target, lang)
+
+
 def outline_file(path):
     target = Path(path)
     if not target.is_file():
         return f"ERROR: 不是文件：{path}"
     if target.suffix.lower() != ".py":
-        return f"outline_file 目前仅支持 Python(.py) 文件：{target.name}"
+        return _outline_other_language(target, target.suffix.lower())
     try:
         source = target.read_text(encoding="utf-8", errors="replace")
     except OSError as exc:

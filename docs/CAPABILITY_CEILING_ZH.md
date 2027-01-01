@@ -16,7 +16,7 @@
    上游不回 usage 按预留估算收费并标注 estimated——未知用量按估算计费。此前规划与审查恒记 0，硬预算闸只约束会话 token，
    equal-budget 在计量层就不成立。
 2. **接地信号**：`planner_evidence` 升级为相关性排名索引 +
-   耦合图（Python import 边 + 多语言 RepoMap：`core/repomap.py` 覆盖 TS/JS/Go/Rust/C/C++ 的导入边与符号骨架，hub = 共享状态热点）；`grounded_signals`
+   耦合图（Python import 边 + 多语言 RepoMap：`core/repomap.py` 覆盖 TS/JS/Go/Rust/C/C++ 的导入边与符号骨架，hub = 共享状态热点；Python 边为空时 `grounded_signals` 用多语言 links/hubs 喂同一套耦合分析）；`grounded_signals`
    从耦合图/契约完整度/写集重叠/工作区规模算客观信号，
    `blend_signals` 以 0.7 权重压过 planner 自报。证据包永不
    硬截断 JSON。
@@ -112,7 +112,7 @@ python3 scripts/eval_paper.py collect --runs ~/life/eval/pilot.jsonl \
   修通接线 ≠ 已证明：优于单 agent 仍未证明，等真实供给跑完判读。
 - S1 会话用量累计/delta 语义按保守口径取增量，未知用量行
   `capability_claim=false`；CLI agent 无用量回报时成本不可比。
-- 多语言仓库映射已随规划证据包提供给 planner（TS/JS/Go/Rust/C/C++ 导入边与骨架）；`grounded_signals` 的确定性耦合数值目前仍只由 Python import 边计算，非 Python 项目回落默认/自报信号。
+- 多语言仓库映射已随规划证据包提供给 planner（TS/JS/Go/Rust/C/C++ 导入边与骨架）；`grounded_signals` 在纯 Python import 边为空时改用 RepoMap 多语言 `links/hubs` 计算 coupling 与 shared_state（非 Python 项目不再回落 0.15 盲放），纯 Python 输出逐字不变。
 - 多候选分解、树手术一等化、F1 干净快照重跑 verify 仍是
   下一批（见审计结论），不在本批冒充完成。
 

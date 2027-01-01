@@ -266,6 +266,36 @@ def _analyze_coupling(graph: dict, owners: list, signals: dict,
     _maybe_shared_hub_paths(graph, owners, signals, evidence)
 
 
+def _multilang_coupling_view(graph: dict) -> dict | None:
+    """把 RepoMap 的跨语言 links/hubs 转成与 Python 图同构的出边与核心节点。"""
+    ml = graph.get("multilang")
+    if not isinstance(ml, dict):
+        return None
+    adjacency: dict[str, set[str]] = {}
+    for link in ml.get("links") or []:
+        if not isinstance(link, dict):
+            continue
+        src = str(link.get("from") or "").replace("\\", "/").strip()
+        dst = str(link.get("to") or "").replace("\\", "/").strip()
+        if src and dst and src != dst:
+            adjacency.setdefault(src, set()).add(dst)
+    if not adjacency:
+        return None
+    hubs: list[dict] = []
+    for hub in ml.get("hubs") or []:
+        if not isinstance(hub, dict) or not hub.get("path"):
+            continue
+        try:
+            dependents = int(hub.get("dependents") or 0)
+        except (TypeError, ValueError):  # noqa: swallow（脏 hub 计数按零依赖处理）
+            dependents = 0
+        hubs.append({"path": str(hub["path"]).replace("\\", "/").strip(),
+                     "dependents": dependents})
+    out_edges = {src: sorted(dsts) for src, dsts in adjacency.items()}
+    return {"out_edges": out_edges, "hubs": hubs,
+            "edges": sum(len(dsts) for dsts in out_edges.values())}
+
+
 def _interface_clarity_signals(rows: list, signals: dict,
                                evidence: dict) -> None:
     complete = sum(
@@ -313,6 +343,17 @@ def grounded_signals(workspace: Path, children: list) -> dict:
     rows = [c for c in (children or []) if isinstance(c, dict)]
     index = workspace_index(workspace)
     graph = coupling_graph(workspace)
+    ml_view = None
+    if not graph["edges"] and rows:
+        ml_view = _multilang_coupling_view(graph)
+    analysis_graph = graph
+    if ml_view is not None:
+        analysis_graph = {
+            "out_edges": ml_view["out_edges"],
+            "hubs": ml_view["hubs"],
+            "edges": ml_view["edges"],
+        }
+    owners = [_child_paths(c) for c in rows]
     total_files = int(index["total_files"])
     signals: dict = {}
     evidence: dict = {
@@ -326,9 +367,8 @@ def grounded_signals(workspace: Path, children: list) -> dict:
         signals["coupling"] = 0.15
         signals["shared_state"] = 0.10
         evidence["coupling_basis"] = "empty-workspace"
-    elif graph["edges"]:
-        _analyze_coupling(graph, [_child_paths(c) for c in rows],
-                          signals, evidence)
+    elif graph["edges"] or ml_view is not None:
+        _analyze_coupling(analysis_graph, owners, signals, evidence)
     if rows:
         _interface_clarity_signals(rows, signals, evidence)
         _verifiability_signals(rows, signals)
@@ -338,7 +378,7 @@ def grounded_signals(workspace: Path, children: list) -> dict:
             len(rows) > 1 and all(path_sets)
             and evidence.get("write_set_disjoint") == 1.0
             and signals.get("interface_clarity", 0.0) >= 0.8)
-        if not graph["edges"] and explicit_disjoint:
+        if not graph["edges"] and ml_view is None and explicit_disjoint:
             signals["coupling"] = 0.15
             signals["shared_state"] = 0.15
             evidence["coupling_basis"] = (

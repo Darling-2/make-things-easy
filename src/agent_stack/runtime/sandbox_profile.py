@@ -272,6 +272,19 @@ def validate_driver_profile(data: dict | DriverSandboxProfile, *,
     return result
 
 
+def _is_profile_path(value: object) -> bool:
+    """判断字符串是否为可加载的单文件路径，兼容 Windows 盘符。"""
+    if not isinstance(value, str):
+        return False
+    text = value.strip()
+    if not text or "\n" in text:
+        return False
+    if Path(text).is_absolute():
+        return True
+    return (len(text) >= 3 and text[1] == ":"
+            and text[2] in "/\\" and text[0].isalpha())
+
+
 def parse_driver_profile(value: str | dict | DriverSandboxProfile | Path, *,
                          wd: Path | str | None = None
                          ) -> DriverSandboxProfile:
@@ -279,8 +292,8 @@ def parse_driver_profile(value: str | dict | DriverSandboxProfile | Path, *,
         return value
     if isinstance(value, dict):
         return DriverSandboxProfile.from_dict(value)
-    if isinstance(value, Path) or (isinstance(value, str) and "\n" not in value
-                                   and value.strip().startswith("/")):
+    if isinstance(value, Path) or (isinstance(value, str)
+                                   and _is_profile_path(value)):
         path = Path(str(value).strip()).expanduser()
         if path.is_file():
             return load_driver_profile(path)

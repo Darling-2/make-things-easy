@@ -218,7 +218,7 @@ def _resolve_toolchain_exe(raw0: str, wd: Path):
 
     返回 `(exe, warning)`，exe 为 None 且 warning 为 "" 表示未给 argv[0]。
     """
-    if "/" in raw0:
+    if "/" in raw0 or "\\" in raw0 or Path(raw0).is_absolute():
         cand = Path(raw0).expanduser()
         if not cand.is_absolute():
             cand = wd / cand
@@ -262,39 +262,80 @@ def _dedupe_covered_mounts(paths: list[tuple[Path, Path]]
     """去重并剔除已被先挂目录覆盖的目标（后挂覆盖先挂，同内容无意义）。"""
     deduped: list[tuple[Path, Path]] = []
     for dst, src in paths:
-        s = str(dst)
-        if any(s == str(q) or s.startswith(str(q) + "/")
-               for q, _ in deduped):
-            continue
-        deduped.append((dst, src))
+        covered = False
+        for root, _ in deduped:
+            if dst == root:
+                covered = True
+                break
+            try:
+                covered = dst.is_relative_to(root)
+            except ValueError:  # noqa: swallow（跨盘符无法比较时回退分隔符前缀，避免误删后挂挂载）
+                prefix = str(root) + os.sep
+                covered = str(dst).startswith(prefix)
+                if os.altsep:
+                    covered = covered or str(dst).startswith(
+                        str(root) + os.altsep)
+            if covered:
+                break
+        if not covered:
+            deduped.append((dst, src))
     return deduped
 
 
-def _driver_profile_mounts(wd: Path, exe: Path | None,
-                           warnings: list[str], driver_profile=None):
+def _profile_mount_pairs(validation: dict
+                         ) -> tuple[list[tuple[Path, Path]],
+                                    list[tuple[Path, Path]]]:
+    """把已校验 profile 分成只读绑定和可写缓存绑定。"""
+    read_only: list[tuple[Path, Path]] = []
+    writable_cache: list[tuple[Path, Path]] = []
+    for entry in validation.get("read_only_mounts") or []:
+        pair = (Path(entry["dst"]), Path(entry["src"]))
+        if pair not in read_only:
+            read_only.append(pair)
+    for entry in validation.get("scoped_cache_dirs") or []:
+        pair = (Path(entry["dst"]), Path(entry["src"]))
+        mode = str(entry.get("mode") or "rw").lower()
+        target = read_only if mode == "ro" else writable_cache
+        if pair not in target:
+            target.append(pair)
+    return read_only, writable_cache
+
+
+def driver_profile_mounts(wd: Path, exe: Path | None,
+                           warnings: list[str], driver_profile=None
+                           ) -> tuple[list[tuple[Path, Path]],
+                                      list[tuple[Path, Path]]]:
+    """返回校验通过的只读挂载与可写缓存挂载；失败时两项均为空。"""
     from agent_stack.runtime import sandbox_profile as SP
     if driver_profile is None:
         driver_profile = SP.driver_profile_from_env(warnings)
     if driver_profile is None:
-        return []
+        return [], []
     validation = SP.resolve_driver_profile(
         driver_profile, wd=wd, executable=exe)
     warnings.extend(validation.get("warnings") or [])
     if not validation.get("ok"):
         warnings.extend(validation.get("errors") or [])
-        return []
-    mounts = []
-    for entry in validation.get("read_only_mounts") or []:
-        dst = Path(entry["dst"])
-        src = Path(entry["src"])
-        pair = (dst, src)
-        if pair not in mounts:
-            mounts.append(pair)
-    return mounts
+        return [], []
+    return _profile_mount_pairs(validation)
+
+
+_driver_profile_mounts = driver_profile_mounts
+
+
+class ToolchainMountList(list):
+    """工具链只读挂载列表，并携带 profile 可写缓存挂载。"""
+
+    def __init__(self, mounts: list[tuple[Path, Path]],
+                 writable_cache_mounts: list[tuple[Path, Path]]) -> None:
+        """初始化只读挂载列表并保存缓存挂载副本。"""
+        super().__init__(mounts)
+        self.writable_cache_mounts = list(writable_cache_mounts)
 
 
 def _toolchain_closure(argv: list[str], wd: Path,
-                       driver_profile=None
+                       driver_profile=None, *,
+                       writable_cache_mounts: list[tuple[Path, Path]] | None = None
                        ) -> tuple[list[tuple[Path, Path]], list[str]]:
     """strict 路径的工具链闭包 + 降级警告。
 
@@ -320,8 +361,75 @@ def _toolchain_closure(argv: list[str], wd: Path,
                 f"agent 工具链目录被沙箱硬边界拒绝，未挂载：{exe.parent}")
         paths += closure
     paths += _toolchain_env_mounts(warnings)
-    paths += _driver_profile_mounts(wd, exe, warnings, driver_profile)
-    return _dedupe_covered_mounts(paths), warnings
+    profile_mounts, cache_mounts = driver_profile_mounts(
+        wd, exe, warnings, driver_profile)
+    paths += profile_mounts
+    if writable_cache_mounts is not None:
+        writable_cache_mounts.extend(cache_mounts)
+    deduped = _dedupe_covered_mounts(paths)
+    return ToolchainMountList(deduped, cache_mounts), warnings
+
+
+class DriverProbeReport(dict):
+    """driver profile 预检的结构化结果，同时保留可读摘要。"""
+
+    def __str__(self) -> str:
+        """生成包含挂载数量和缺失路径的可读摘要。"""
+        missing = "、".join(self.get("missing_paths") or []) or "无"
+        return (
+            f"driver profile 预检通过：只读挂载 "
+            f"{self.get('read_only_mounts', 0)} 个，可写缓存挂载 "
+            f"{self.get('writable_cache_mounts', 0)} 个，缺失路径：{missing}")
+
+
+def probe_driver_profile(cmd, profile=None, wd=None
+                         ) -> tuple[bool, DriverProbeReport | str]:
+    """只读核验外部 CLI 可达性与 profile 挂载足迹，不执行 CLI。"""
+    try:
+        root = Path(wd) if wd is not None else Path.cwd()
+        if isinstance(cmd, (list, tuple)):
+            raw0 = str(cmd[0]) if cmd else ""
+        else:
+            raw0 = str(cmd or "")
+        exe, warning = _resolve_toolchain_exe(raw0, root)
+        if exe is None:
+            return False, warning or "未指定可执行文件"
+        from agent_stack.runtime import sandbox_profile as SP
+        warnings: list[str] = []
+        if profile is None:
+            profile = SP.driver_profile_from_env(warnings)
+        if profile is None:
+            validation = {
+                "ok": True,
+                "warnings": warnings,
+                "read_only_mounts": [],
+                "scoped_cache_dirs": [],
+            }
+        else:
+            validation = SP.resolve_driver_profile(
+                profile, wd=root, executable=exe)
+        if not validation.get("ok"):
+            return False, "；".join(
+                validation.get("errors") or ["driver profile 校验失败"])
+        read_only, writable_cache = _profile_mount_pairs(validation)
+        missing_paths = []
+        for _dst, src in [*read_only, *writable_cache]:
+            try:
+                exists = src.exists()
+            except OSError:  # noqa: swallow（路径状态不可读时按缺失上报，不阻断其余挂载核验）
+                exists = False
+            if not exists:
+                missing_paths.append(str(src))
+        report = DriverProbeReport(
+            executable=str(exe),
+            read_only_mounts=len(read_only),
+            writable_cache_mounts=len(writable_cache),
+            missing_paths=missing_paths,
+            warnings=[*warnings, *(validation.get("warnings") or [])],
+        )
+        return True, report
+    except Exception as exc:  # noqa: BLE001  # noqa: swallow（预检本身异常转为明确失败，不向 setup 抛栈）
+        return False, f"driver profile 预检异常：{type(exc).__name__}: {exc}"
 
 
 def probe_quad_profile(profile: str = "worker", *,

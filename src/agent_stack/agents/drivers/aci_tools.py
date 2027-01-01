@@ -353,19 +353,33 @@ def _merge_windows(hits, n_lines, context):
     return windows
 
 
-def search_code(pattern, path_glob="", context_lines=2, root=".",
-                cwd=None, sensitive_fn=None, max_matches=MAX_SEARCH_MATCHES,
-                max_chars=MAX_TOOL_OUTPUT):
+def _search_targets(root_path):
+    """Return searchable files under root_path without following symlinks."""
+    if root_path.is_file():
+        return [str(root_path)]
+    files = []
+    for dirpath, dirnames, filenames in os.walk(root_path, followlinks=False):
+        dirnames[:] = [d for d in dirnames if d not in SKIP_DIRS
+                       and not os.path.islink(os.path.join(dirpath, d))]
+        for name in filenames:
+            full = os.path.join(dirpath, name)
+            if not os.path.islink(full):
+                files.append(full)
+    return files
+
+
+def _search_prepare(pattern, context_lines, root, cwd):
+    """Validate search arguments and return regex, context, paths, files and error."""
     if not pattern:
-        return "ERROR: search_code 需要 pattern"
+        return None, 0, None, False, [], "ERROR: search_code 需要 pattern"
     try:
         regex = re.compile(pattern)
     except re.error as exc:
-        return f"ERROR: 非法正则表达式：{exc}"
+        return None, 0, None, False, [], f"ERROR: 非法正则表达式：{exc}"
     try:
         context = int(context_lines)
     except (TypeError, ValueError):  # noqa: swallow（上下文行数非法时返回参数错误）
-        return "ERROR: context_lines 必须是整数"
+        return None, 0, None, False, [], "ERROR: context_lines 必须是整数"
     context = max(0, context)
     root_path = Path(root)
     cwd_path = Path(cwd).resolve() if cwd else None
@@ -373,62 +387,53 @@ def search_code(pattern, path_glob="", context_lines=2, root=".",
         try:
             resolved = root_path.resolve()
         except OSError as exc:
-            return f"ERROR: 搜索路径无效：{exc}"
+            return None, 0, None, False, [], f"ERROR: 搜索路径无效：{exc}"
         if resolved != cwd_path and cwd_path not in resolved.parents:
-            return "ERROR: 搜索路径超出工作目录边界"
+            return None, 0, None, False, [], "ERROR: 搜索路径超出工作目录边界"
     if not root_path.exists():
-        return f"ERROR: 搜索路径不存在：{root}"
+        return None, 0, None, False, [], f"ERROR: 搜索路径不存在：{root}"
     single_file = root_path.is_file()
-    if single_file:
-        files = [str(root_path)]
-    else:
-        files = []
-        for dirpath, dirnames, filenames in os.walk(root_path,
-                                                   followlinks=False):
-            dirnames[:] = [d for d in dirnames if d not in SKIP_DIRS
-                           and not os.path.islink(os.path.join(dirpath, d))]
-            for name in filenames:
-                full = os.path.join(dirpath, name)
-                if not os.path.islink(full):
-                    files.append(full)
-    blocks, hit_total = [], 0
-    for full in files:
-        if len(blocks) >= max_matches:
-            break
+    return regex, context, root_path, single_file, _search_targets(root_path), None
+
+
+def _search_file_blocks(full, rel, regex, path_glob, sensitive_fn,
+                        context, max_blocks):
+    """Return hit count and formatted context blocks for one candidate file."""
+    try:
+        data = Path(full).read_bytes()
+    except OSError:  # noqa: swallow（单个文件不可读时跳过，继续搜索其余文件）
+        return 0, []
+    if len(data) > MAX_SEARCH_FILE_BYTES or \
+            b"\x00" in data[:BINARY_SNIFF_BYTES]:
+        return 0, []
+    if path_glob and not (fnmatch.fnmatchcase(rel, path_glob)
+                          or fnmatch.fnmatchcase(Path(full).name, path_glob)):
+        return 0, []
+    if sensitive_fn is not None:
         try:
-            data = Path(full).read_bytes()
-        except OSError:  # noqa: swallow（单个文件不可读时跳过，继续搜索其余文件）
-            continue
-        if len(data) > MAX_SEARCH_FILE_BYTES or \
-                b"\x00" in data[:BINARY_SNIFF_BYTES]:
-            continue
-        rel = _rel_label(full, root_path, single_file)
-        if path_glob and not (fnmatch.fnmatchcase(rel, path_glob)
-                              or fnmatch.fnmatchcase(Path(full).name,
-                                                     path_glob)):
-            continue
-        if sensitive_fn is not None:
-            try:
-                if sensitive_fn(Path(rel)):
-                    continue
-            except Exception:  # noqa: swallow（敏感判定异常按跳过处理，避免读入受保护文件）
-                continue
-        lines = data.decode("utf-8", "replace").splitlines()
-        hits = [i for i, line in enumerate(lines) if regex.search(line)]
-        if not hits:
-            continue
-        hit_total += len(hits)
-        hit_set = set(hits)
-        for lo, hi in _merge_windows(hits, len(lines), context):
-            if len(blocks) >= max_matches:
-                break
-            body = []
-            for i in range(lo, hi):
-                mark = ">" if i in hit_set else " "
-                body.append(f"{mark} {i + 1:>5}: {lines[i][:200]}")
-            blocks.append(f"{rel}:{lo + 1}\n" + "\n".join(body))
-    if not blocks:
-        return "（无匹配）"
+            if sensitive_fn(Path(rel)):
+                return 0, []
+        except Exception:  # noqa: swallow（敏感判定异常按跳过处理，避免读入受保护文件）
+            return 0, []
+    lines = data.decode("utf-8", "replace").splitlines()
+    hits = [i for i, line in enumerate(lines) if regex.search(line)]
+    if not hits:
+        return 0, []
+    blocks = []
+    hit_set = set(hits)
+    for lo, hi in _merge_windows(hits, len(lines), context):
+        if len(blocks) >= max_blocks:
+            break
+        body = []
+        for i in range(lo, hi):
+            mark = ">" if i in hit_set else " "
+            body.append(f"{mark} {i + 1:>5}: {lines[i][:200]}")
+        blocks.append(f"{rel}:{lo + 1}\n" + "\n".join(body))
+    return len(hits), blocks
+
+
+def _render_search_output(blocks, hit_total, max_matches, max_chars):
+    """Render search blocks with match-limit and character-limit notices."""
     output, total = [], 0
     char_capped = False
     for block in blocks:
@@ -441,4 +446,28 @@ def search_code(pattern, path_glob="", context_lines=2, root=".",
         output.append(f"…（达到 {max_matches} 个上下文块上限，更多结果未显示）")
     if char_capped:
         output.append("…（结果过长已截断，请缩小路径、glob 或上下文行数）")
-    return (f"找到 {hit_total} 处匹配\n" + "\n--\n".join(output))
+    return f"找到 {hit_total} 处匹配\n" + "\n--\n".join(output)
+
+
+def search_code(pattern, path_glob="", context_lines=2, root=".",
+                cwd=None, sensitive_fn=None, max_matches=MAX_SEARCH_MATCHES,
+                max_chars=MAX_TOOL_OUTPUT):
+    """Search files by regex and return bounded context blocks with line numbers."""
+    regex, context, root_path, single_file, files, error = _search_prepare(
+        pattern, context_lines, root, cwd)
+    if error:
+        return error
+    blocks, hit_total = [], 0
+    for full in files:
+        if len(blocks) >= max_matches:
+            break
+        rel = _rel_label(full, root_path, single_file)
+        hit_count, new_blocks = _search_file_blocks(
+            full, rel, regex, path_glob, sensitive_fn, context,
+            max_matches - len(blocks))
+        if hit_count:
+            hit_total += hit_count
+            blocks.extend(new_blocks)
+    if not blocks:
+        return "（无匹配）"
+    return _render_search_output(blocks, hit_total, max_matches, max_chars)

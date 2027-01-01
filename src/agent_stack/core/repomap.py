@@ -146,6 +146,100 @@ def detect_language(path: str | Path) -> str | None:
     return LANGUAGE_BY_SUFFIX.get(Path(path).suffix.lower())
 
 
+def _step_line_comment(src: str, i: int, out: list[str], keep_strings: bool) -> tuple[int, str]:
+    """Consume one character of a line comment and return next index and state."""
+    c = src[i]
+    if c == "\n":
+        out.append(c)
+        return i + 1, "code"
+    out.append(c if keep_strings else " ")
+    return i + 1, "line"
+
+
+def _step_block_comment(src: str, i: int, out: list[str], keep_strings: bool,
+                        depth: int) -> tuple[int, int, str]:
+    """Consume one character of a nested block comment and return index, depth and state."""
+    n = len(src)
+    c = src[i]
+    nxt = src[i + 1] if i + 1 < n else ""
+    if c == "*" and nxt == "/":
+        out.extend((" ", " "))
+        depth = max(0, depth - 1)
+        return i + 2, depth, "code" if depth == 0 else "block"
+    if c == "/" and nxt == "*":
+        out.extend((" ", " "))
+        return i + 2, depth + 1, "block"
+    out.append(c if (keep_strings or c == "\n") else " ")
+    return i + 1, depth, "block"
+
+
+def _closing_quote_len(src: str, i: int, quote: str, triple: bool) -> int:
+    """Return the closing quote delimiter length at i for the active string."""
+    if triple and src.startswith(quote * 3, i):
+        return 3
+    if not triple and src[i] == quote:
+        return 1
+    return 0
+
+
+def _step_string(src: str, i: int, out: list[str], quote: str, triple: bool,
+                 raw: bool, keep_strings: bool) -> tuple[int, str, bool]:
+    """Consume one string character and return next index, state and raw flag."""
+    n = len(src)
+    c = src[i]
+    if not raw and c == "\\" and i + 1 < n:
+        out.append(c if keep_strings else " ")
+        nxt_c = src[i + 1]
+        out.append(nxt_c if (keep_strings or nxt_c == "\n") else " ")
+        return i + 2, "string", raw
+    close_len = _closing_quote_len(src, i, quote, triple)
+    if close_len == 3:
+        out.extend((quote, quote, quote) if keep_strings else (" ", " ", " "))
+        return i + 3, "code", raw
+    if close_len == 1:
+        out.append(c if keep_strings else " ")
+        return i + 1, "code", raw
+    if c == "\n" and not triple:
+        out.append(c)
+        return i + 1, "code", raw
+    out.append(c if (keep_strings or c == "\n") else " ")
+    return i + 1, "string", raw
+
+
+def _is_python_raw_prefix(src: str, i: int) -> bool:
+    """Return True when the Python string quote at i carries a raw prefix."""
+    if i <= 0:
+        return False
+    if src[i - 1] in "rR":
+        return True
+    return i >= 2 and src[i - 2] in "rR" and src[i - 1] in "bBuUfF"
+
+
+def _step_code(src: str, i: int, out: list[str], lang: str,
+               keep_strings: bool) -> tuple[int, str, str, bool, bool]:
+    """Consume one code character and return index, state, quote, triple, raw."""
+    n = len(src)
+    c = src[i]
+    nxt = src[i + 1] if i + 1 < n else ""
+    if lang == "python" and c == "#":
+        out.append(" ")
+        return i + 1, "line", "", False, False
+    if c == "/" and nxt == "/":
+        out.extend((" ", " "))
+        return i + 2, "line", "", False, False
+    if c == "/" and nxt == "*":
+        out.extend((" ", " "))
+        return i + 2, "block", "", False, False
+    if c in ('"', "'", "`"):
+        quote = c
+        triple = src.startswith(c * 3, i)
+        raw = lang == "python" and _is_python_raw_prefix(src, i)
+        out.append(c if keep_strings else " ")
+        return i + 1, "string", quote, triple, raw
+    out.append(c)
+    return i + 1, "code", "", False, False
+
+
 def mask_source(src: str, lang: str, *, keep_strings: bool = False) -> str:
     """把注释与字符串遮蔽为空白并保留换行，使行号不发生漂移。"""
     out: list[str] = []
@@ -157,88 +251,15 @@ def mask_source(src: str, lang: str, *, keep_strings: bool = False) -> str:
     raw = False
     depth = 0
     while i < n:
-        c = src[i]
-        nxt = src[i + 1] if i + 1 < n else ""
         if state == "line":
-            if c == "\n":
-                out.append(c)
-                state = "code"
-            else:
-                out.append(c if keep_strings else " ")
-            i += 1
-            continue
-        if state == "block":
-            if c == "*" and nxt == "/":
-                out.extend((" ", " "))
-                i += 2
-                depth = max(0, depth - 1)
-                if depth == 0:
-                    state = "code"
-                continue
-            if c == "/" and nxt == "*":
-                depth += 1
-                out.extend((" ", " "))
-                i += 2
-                continue
-            out.append(c if (keep_strings or c == "\n") else " ")
-            i += 1
-            continue
-        if state == "string":
-            if not raw and c == "\\" and i + 1 < n:
-                out.append(c if keep_strings else " ")
-                nxt_c = src[i + 1]
-                out.append(nxt_c if (keep_strings or nxt_c == "\n") else " ")
-                i += 2
-                continue
-            if triple and src.startswith(quote * 3, i):
-                out.extend((quote, quote, quote) if keep_strings
-                           else (" ", " ", " "))
-                i += 3
-                state = "code"
-                continue
-            if not triple and c == quote:
-                out.append(c if keep_strings else " ")
-                i += 1
-                state = "code"
-                continue
-            if c == "\n" and not triple:
-                state = "code"
-            out.append(c if (keep_strings or c == "\n") else " ")
-            i += 1
-            continue
-        if lang == "python" and c == "#":
-            state = "line"
-            out.append(" ")
-            i += 1
-            continue
-        if c == "/" and nxt == "/":
-            state = "line"
-            out.extend((" ", " "))
-            i += 2
-            continue
-        if c == "/" and nxt == "*":
-            state = "block"
-            depth = 1
-            out.extend((" ", " "))
-            i += 2
-            continue
-        if c in ('"', "'", "`"):
-            quote = c
-            triple = src.startswith(c * 3, i)
-            raw = False
-            if lang == "python" and i > 0:
-                if src[i - 1] in "rR":
-                    raw = True
-                elif i >= 2 and src[i - 2] in "rR" and src[i - 1] in "bBuUfF":
-                    raw = True
-            state = "string"
-            out.append(c if keep_strings else " ")
-            i += 1
-            continue
-        out.append(c)
-        i += 1
+            i, state = _step_line_comment(src, i, out, keep_strings)
+        elif state == "block":
+            i, depth, state = _step_block_comment(src, i, out, keep_strings, depth)
+        elif state == "string":
+            i, state, raw = _step_string(src, i, out, quote, triple, raw, keep_strings)
+        else:
+            i, state, quote, triple, raw = _step_code(src, i, out, lang, keep_strings)
     return "".join(out)
-
 
 def _compact(text: str, limit: int) -> str:
     collapsed = re.sub(r"\s+", " ", text).strip()

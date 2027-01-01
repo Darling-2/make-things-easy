@@ -147,18 +147,6 @@ def search(text: str, k: int = 3) -> list[dict]:
     return out[:k]
 
 
-def as_context(text: str, k: int = 3) -> str:
-    """拼成给模型看的一段话。空字符串 = 没找到。"""
-    hits = search(text, k=k)
-    if not hits:
-        return ""
-    lines = ["## 过去会话里出现过类似内容（来自 Hermes 会话库，仅供参考）"]
-    for h in hits:
-        snip = re.sub(r"\s+", " ", str(h.get("snippet") or ""))[:180]
-        lines.append(f"- [{h.get('db')}/{str(h.get('session'))[:8]}] {snip}")
-    return "\n".join(lines) + "\n"
-
-
 def main() -> int:
     import sys
     q = " ".join(sys.argv[1:]) or "账本"

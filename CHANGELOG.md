@@ -29,6 +29,8 @@
 
 ## [Unreleased] — v7 收尾清理（2027-01-01）
 
+- **深度卫生收口**：拆掉全部 4 处复杂度热点（`core/repomap.mask_source`、`agents/drivers/aci_tools.search_code`、`flow/calibration.replay_world_pool`、`flow/quad_runner._task_write_scope`）为单一职责 helper，行为与公开接口不变；删除全仓零引用的 `scripts/recall_fts.py::as_context`。`hygiene --summary` 报告型指标收敛为死代码候选 0 / 复杂度热点 0 / 上帝模块 0。
+- **Agent 文档预算收口**：`roles/checker.md`（6795 B → 4096 B；保留 checker 输出 schema 四副本一致性闸所需的字面量）、`roles/manager.md`（4443 B → 3876 B）、`AGENTS.md`（17912 B → 16380 B）均压回预算内，`docscheck.py` 文档超预算告警归零。
 - **旧 life 环限额退役**：删除 22 个无运行时消费者的旧 life/idle 面板旋钮（每日额度/自动落地上限/候选写入上限/自审间隔/冷却与门控/用户忙让路等）及整条 life/idle 影子同步链；旧 life 示例配置收敛为 `gateway_url` 覆盖示例（v7 校准已物理删除，可选本机 `config/life.json` 直接覆盖），doctor 删除旧 life 配置检查；`config/limits.json` 面板 7 组 64 键。
 - **旧 life 残留清扫**：清理源码注释/docstring、测试夹具与现役文档中已删除的 `scripts/life.py`、`life_archive` 等入口；保留合法的 `life` 角色/profile/数据根与带日期历史快照。
 - **测试与文档**：`tests/unit/test_demo.py` 的验收摘录改为首尾保留，避免超长沙箱解释器路径把末尾 `OK` 截掉；README/STATUS/PROJECT-MAP/TESTING-INVENTORY/运行手册计数与 2027-01-01 全量实跑（390 通过 / 0 失败 / 0 跳过）对齐；`.gitignore` 补 `.dev_handoff/`。

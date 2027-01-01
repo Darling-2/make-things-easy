@@ -41,7 +41,7 @@
 **文件计数（v6.88.0，2027-01-01 v7 收尾）**
 - `tests/unit/` **320** 个 `test_*.py`、`tests/` **66** 个顶层 `test*.py`；lint 覆盖 **525** 个 Python 文件；`git ls-files` **1144** 个跟踪文件。口径与 [TESTING-INVENTORY.md](TESTING-INVENTORY.md)、[PUBLICATION_MANIFEST.md](PUBLICATION_MANIFEST.md)、[ARCHITECTURE_ZH.md](ARCHITECTURE_ZH.md) §14.1 一致，由 docscheck 计数闸核对。
 - v7 Wave1 落地 `agents/drivers/aci_tools.py`、`flow/worktree_checkpoint.py`、`runtime/sandbox_profile.py`、`core/repomap.py`、`ops/learned_gates.py` 及配套测试；Wave2 删除旧 life 自动整合环的生产文件及 9 个旧 life 专属顶层测试；v7 收尾移除 22 个旧 life/idle 死旋钮与整条旧 life/idle 影子同步链；可选本机 life 配置仅保留 `gateway_url` 覆盖（仓库不再附带 life 示例文件）。
-- 2027-01-01 v7 收尾实跑（当前提交树）：`tests/run-local.py -j 8` **390 通过 / 0 失败 / 0 跳过（EXIT=0）**；`lint`（525 文件）、`test-lint-gate` 48/0、`arch-map --check` 0 失败、`entrypoint-check`、`docscheck`、`privacy-scan`（1144 跟踪文件 0 命中）、`hygiene --summary`（报告型：死代码候选 1 / 复杂度热点 4 / 上帝模块 0）、`test-architecture` 62/0、4 个 v7 单测（47/12/17/33）全绿。
+- 2027-01-01 v7 收尾实跑（当前提交树）：`tests/run-local.py -j 8` **390 通过 / 0 失败 / 0 跳过（EXIT=0）**；`lint`（525 文件）、`test-lint-gate` 48/0、`arch-map --check` 0 失败、`entrypoint-check`、`docscheck`、`privacy-scan`（1144 跟踪文件 0 命中）、`hygiene --summary`（报告型：死代码候选 0 / 复杂度热点 0 / 上帝模块 0；文档预算告警 0）、`test-architecture` 62/0、4 个 v7 单测（47/12/17/33）全绿。
 - 2027-01-01 Batch 4 历史复验为 `tests/run-local.py -j 8` **390 通过 / 0 失败 / 4 跳过（EXIT=0）**，当时 lint 539 文件、跟踪文件 1195。
 - CI：Linux / macOS / Windows 三平台矩阵与 `cross-platform-smoke` 由 GitHub Actions 执行。
 

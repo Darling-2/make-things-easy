@@ -669,12 +669,8 @@ def _world_split_knobs(candidate_knobs: dict) -> tuple[dict, dict, dict, list]:
     return thresholds, weights, budget, ignored
 
 
-def replay_world_pool(world_pool_dirs, candidate_knobs: dict | None = None) -> dict:
-    """Zero-token tree-level Dream-RSI replay over historical terminal Unit trees."""
-    from agent_stack.flow import plan_scoring as PS
-    from agent_stack.flow import quad_delegation as QDL
-    thresholds, weights, budget, ignored = _world_split_knobs(candidate_knobs or {})
-    topics = [t for t in (_world_load_topic(d) for d in _world_topic_dirs(world_pool_dirs)) if t]
+def _world_base_stats(topics: list[dict]) -> dict:
+    """Aggregate baseline metrics over historical topic trees."""
     base = {"topics": len(topics),
             "units": sum(t["units"] for t in topics),
             "completed_units": sum(t["completed_units"] for t in topics),
@@ -686,54 +682,89 @@ def replay_world_pool(world_pool_dirs, candidate_knobs: dict | None = None) -> d
                 1 for t in topics for s in t["split_nodes"]
                 if s["successful_parallel"])}
     base["cop_tokens"] = round(base["tokens_total"] / max(1, base["completed_units"]), 2)
-    rejected: list[str] = []
+    return base
+
+
+def _world_shape_miscut(node: dict, thresholds: dict) -> dict | None:
+    """Return a miscut row when replay would cut a historically successful branch."""
+    from agent_stack.flow import quad_delegation as QDL
+    signals = node.get("signals") or {}
+    if not signals or not node["successful_parallel"]:
+        return None
+    cand_shape = str(QDL.assess(signals, thresholds=thresholds).shape)
+    if cand_shape not in ("solo", "scout_solo"):
+        return None
+    return {"topic": node["topic"], "parent": node["parent"],
+            "children": len(node["children"]), "shape": cand_shape}
+
+
+def _world_budget_miscut(node: dict, budget: dict) -> dict | None:
+    """Return a miscut row when candidate shares would fail the budget policy."""
+    if not node["successful_parallel"]:
+        return None
+    shares = node.get("shares") or []
+    too_small = [s for s in shares if s < budget["min_child_share"]]
+    if not shares or not (too_small or node["shares_sum"] > budget["max_child_share_total"]):
+        return None
+    return {"topic": node["topic"], "parent": node["parent"],
+            "children": len(node["children"]), "shape": "budget_reject",
+            "shares_sum": node["shares_sum"]}
+
+
+def _world_score_drop(node: dict, weights: dict) -> dict | None:
+    """Return a regression row when candidate weights lower a historical decision score."""
+    from agent_stack.flow import plan_scoring as PS
+    if not node["successful_parallel"]:
+        return None
+    decision = node.get("decision") or {}
+    if not isinstance(decision.get("children"), list) or not decision["children"]:
+        return None
+    probe = dict(decision)
+    probe.setdefault("schema", "decomposition_v2")
+    probe.setdefault("subdivide", True)
+    economics = decision.get("economics")
+    grounds = economics.get("grounded_signals") if isinstance(economics, dict) else None
+    try:
+        score_base = PS.score_candidate(probe, grounded_signals=grounds, weights=None)
+        score_cand = PS.score_candidate(probe, grounded_signals=grounds, weights=weights)
+    except Exception:  # noqa: BLE001  # noqa: swallow（历史决策无法评分时跳过权重对照）
+        return None
+    if (score_base.get("eligible") and score_cand.get("eligible")
+            and float(score_cand.get("score") or 0)
+            < float(score_base.get("score") or 0) - _WORLD_TOL_SCORE):
+        return {"topic": node["topic"], "parent": node["parent"],
+                "baseline": score_base.get("score"),
+                "candidate": score_cand.get("score")}
+    return None
+
+
+def _world_project_topics(topics: list[dict], thresholds: dict, weights: dict,
+                          budget: dict) -> tuple[list[dict], list[dict], int, int]:
+    """Replay split nodes and return miscuts, score drops and projected totals."""
     miscut: list[dict] = []
     score_drops: list[dict] = []
-    proj_tokens = base["tokens_total"]
-    proj_units = base["completed_units"]
+    proj_tokens = sum(t["tokens_total"] for t in topics)
+    proj_units = sum(t["completed_units"] for t in topics)
     for topic in topics:
         for node in topic["split_nodes"]:
-            signals = node.get("signals") or {}
-            decision = node.get("decision") or {}
-            if signals:
-                cand_dec = QDL.assess(signals, thresholds=thresholds)
-                cand_shape = str(cand_dec.shape)
-                if node["successful_parallel"] and cand_shape in ("solo", "scout_solo"):
-                    miscut.append({"topic": node["topic"], "parent": node["parent"],
-                                   "children": len(node["children"]),
-                                   "shape": cand_shape})
-                    proj_tokens += int(node["children_tokens"] * _WORLD_COLLAPSE_COST)
-                    proj_units -= max(0, int(node["completed_children"]) - 1)
-            if node["successful_parallel"]:
-                shares = node.get("shares") or []
-                too_small = [s for s in shares if s < budget["min_child_share"]]
-                if shares and (too_small or node["shares_sum"] > budget["max_child_share_total"]):
-                    miscut.append({"topic": node["topic"], "parent": node["parent"],
-                                   "children": len(node["children"]),
-                                   "shape": "budget_reject",
-                                   "shares_sum": node["shares_sum"]})
-                    proj_tokens += int(node["children_tokens"] * _WORLD_COLLAPSE_COST)
-                    proj_units -= max(0, int(node["completed_children"]) - 1)
-                if isinstance(decision.get("children"), list) and decision["children"]:
-                    probe = dict(decision)
-                    probe.setdefault("schema", "decomposition_v2")
-                    probe.setdefault("subdivide", True)
-                    grounds = ((decision.get("economics") or {}).get("grounded_signals")
-                               if isinstance(decision.get("economics"), dict) else None)
-                    try:
-                        score_base = PS.score_candidate(
-                            probe, grounded_signals=grounds, weights=None)
-                        score_cand = PS.score_candidate(
-                            probe, grounded_signals=grounds, weights=weights)
-                    except Exception:  # noqa: BLE001  # noqa: swallow（历史决策无法评分时跳过权重对照）
-                        score_base, score_cand = {}, {}
-                    if (score_base.get("eligible") and score_cand.get("eligible")
-                            and float(score_cand.get("score") or 0)
-                            < float(score_base.get("score") or 0) - _WORLD_TOL_SCORE):
-                        score_drops.append({
-                            "topic": node["topic"], "parent": node["parent"],
-                            "baseline": score_base.get("score"),
-                            "candidate": score_cand.get("score")})
+            for row in (_world_shape_miscut(node, thresholds),
+                        _world_budget_miscut(node, budget)):
+                if not row:
+                    continue
+                miscut.append(row)
+                proj_tokens += int(node["children_tokens"] * _WORLD_COLLAPSE_COST)
+                proj_units -= max(0, int(node["completed_children"]) - 1)
+            drop = _world_score_drop(node, weights)
+            if drop:
+                score_drops.append(drop)
+    return miscut, score_drops, proj_tokens, proj_units
+
+
+def _world_rejected_lines(miscut: list[dict], score_drops: list[dict],
+                          base: dict, proj_tokens: int,
+                          proj_units: int) -> tuple[list[str], float]:
+    """Build rejection reasons and projected CoP for world-pool replay."""
+    rejected: list[str] = []
     for row in miscut:
         rejected.append(
             f"误砍历史成功并行分支：{row['topic']}/{row['parent']} shape={row['shape']}")
@@ -745,6 +776,18 @@ def replay_world_pool(world_pool_dirs, candidate_knobs: dict | None = None) -> d
     if base["cop_tokens"] > 0 and proj_cop > base["cop_tokens"] * _WORLD_TOL_COP:
         rejected.append(
             f"预期 CoP 劣化：{base['cop_tokens']} → {proj_cop}")
+    return rejected, proj_cop
+
+
+def replay_world_pool(world_pool_dirs, candidate_knobs: dict | None = None) -> dict:
+    """Zero-token tree-level Dream-RSI replay over historical terminal Unit trees."""
+    thresholds, weights, budget, ignored = _world_split_knobs(candidate_knobs or {})
+    topics = [t for t in (_world_load_topic(d) for d in _world_topic_dirs(world_pool_dirs)) if t]
+    base = _world_base_stats(topics)
+    miscut, score_drops, proj_tokens, proj_units = _world_project_topics(
+        topics, thresholds, weights, budget)
+    rejected, proj_cop = _world_rejected_lines(
+        miscut, score_drops, base, proj_tokens, proj_units)
     ok = not rejected
     return {"schema": "world_pool_replay_v1", "ok": ok,
             "verdict": "accept" if ok else "reject",

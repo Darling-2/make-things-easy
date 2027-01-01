@@ -335,6 +335,44 @@ def _task_write_scope(ctx: QuadContext, u: QuadUnit) -> dict:
         for sibling in siblings
         if sibling.control_state != "retired"
         and (sibling.spec or {}).get("write_set")]
+    peer_write_sets: list[list[str]] = []
+    committed_peer_write_sets: list[list[str]] = []
+    try:
+        rows = ctx.store.list() if hasattr(ctx.store, "list") else []
+        by_id = {str(row.unit_id): row for row in rows}
+        related = {str(u.unit_id)}
+        cur = str(parent_id)
+        while cur and cur in by_id and cur not in related:
+            related.add(cur)
+            cur = str(by_id[cur].parent_id or "")
+        stack = [str(x) for x in (u.children_ids or [])]
+        while stack:
+            cid = stack.pop()
+            if cid in related:
+                continue
+            related.add(cid)
+            row = by_id.get(cid)
+            if row:
+                stack.extend(str(x) for x in (row.children_ids or []))
+        for row in rows:
+            if str(row.unit_id) in related:
+                continue
+            paths = list((row.spec or {}).get("write_set") or [])
+            plan_path = _node_dir(ctx, row.unit_id) / "phase1_plan.json"
+            plan = _read_json(plan_path, {}) if plan_path.is_file() else {}
+            for task in (plan.get("tasks") or []) if isinstance(plan, dict) else []:
+                if isinstance(task, dict):
+                    paths.extend(task.get("write_set") or [])
+            paths = list(dict.fromkeys(str(p) for p in paths if str(p)))
+            if not paths:
+                continue
+            committed_peer_write_sets.append(paths)
+            if (not row.terminal and str(row.schedule_state or "")
+                    == ScheduleState.RUNNING.value):
+                peer_write_sets.append(paths)
+    except Exception as exc:
+        raise QuadInfra(
+            f"读取并发单元写集失败：{type(exc).__name__}: {exc}") from exc
     context = u.inherit_context or {}
     locked_contract_paths = []
     for contract in context.get("sibling_contracts") or []:
@@ -345,6 +383,8 @@ def _task_write_scope(ctx: QuadContext, u: QuadUnit) -> dict:
         if isinstance(export, dict) and export.get("artifact"):
             locked_contract_paths.append(str(export["artifact"]))
     return {"strict": True, "sibling_write_sets": sibling_write_sets,
+            "peer_write_sets": peer_write_sets,
+            "committed_peer_write_sets": committed_peer_write_sets,
             "locked_contract_paths": sorted(set(locked_contract_paths))}
 
 

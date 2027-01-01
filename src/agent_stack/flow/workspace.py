@@ -1271,28 +1271,29 @@ def _stage_and_commit(wd: Path, *, before: list[str],
                       committed_since: list[str], normalized: list[str],
                       task: dict) -> tuple[bool, str, list[str]]:
     """暂存工作区改动并提交；无内容可提交时区分自提交/未进暂存/已落地。"""
-    if before:
-        add = _git(["add", "-A"], cwd=str(wd),
-                   capture_output=True, text=True)
-        if add.returncode != 0:
-            return False, ("暂存失败："
-                           + ((add.stdout or "") + (add.stderr or "")).strip()[:120]), normalized
-    if _nothing_staged(wd):
-        if committed_since:
-            return True, "执行者已自行提交（改动已记录）", normalized
+    with commit_lock(wd):
         if before:
-            return False, f"改动没能进暂存区：{before[:3]}", normalized
-        ok, detail = _already_landed(
-            wd, {"write_set": task.get("write_set") or []})
-        return ok, detail, normalized
-    r = _git(["-c", "user.name=pipe", "-c", "user.email=pipe@local",
-              "commit", "-qm",
-              f"pipe: {str(task.get('goal') or '')[:60]}"],
-             cwd=str(wd), capture_output=True, text=True)
-    if r.returncode != 0:
-        return False, ("提交失败："
-                       + ((r.stdout or "") + (r.stderr or "")).strip()[:120]), normalized
-    return True, "已提交", normalized
+            add = _git(["--literal-pathspecs", "add", "-A", "--", *before],
+                       cwd=str(wd), capture_output=True, text=True)
+            if add.returncode != 0:
+                return False, ("暂存失败："
+                               + ((add.stdout or "") + (add.stderr or "")).strip()[:120]), normalized
+        if _nothing_staged(wd):
+            if committed_since:
+                return True, "执行者已自行提交（改动已记录）", normalized
+            if before:
+                return False, f"改动没能进暂存区：{before[:3]}", normalized
+            ok, detail = _already_landed(
+                wd, {"write_set": task.get("write_set") or []})
+            return ok, detail, normalized
+        r = _git(["-c", "user.name=pipe", "-c", "user.email=pipe@local",
+                  "commit", "-qm",
+                  f"pipe: {str(task.get('goal') or '')[:60]}"],
+                 cwd=str(wd), capture_output=True, text=True)
+        if r.returncode != 0:
+            return False, ("提交失败："
+                           + ((r.stdout or "") + (r.stderr or "")).strip()[:120]), normalized
+        return True, "已提交", normalized
 
 
 def commit_optimistic(wd: Path, task: dict, *, base_ref: str = ""
@@ -1311,15 +1312,29 @@ def commit_optimistic(wd: Path, task: dict, *, base_ref: str = ""
     committed_since, base_err = _changed_since_base(wd, base_ref)
     if base_err:
         return False, base_err, []
+    scope = task.get("_write_scope") or {}
+    try:
+        own = WP.normalize_write_set(task.get("write_set") or [])
+        peers = [WP.normalize_write_set(paths)
+                 for paths in (scope.get("peer_write_sets") or [])]
+        committed_peers = [WP.normalize_write_set(paths) for paths in
+                           (scope.get("committed_peer_write_sets") or [])]
+    except ValueError as exc:  # noqa: swallow（非法写集/peer 路径直接拒绝提交）
+        return False, f"改动路径非法：{exc}", []
+    before = [p for p in before
+              if not WP.path_in_other_sets(p, own, peers)]
+    committed_since = [p for p in committed_since
+                       if not WP.path_in_other_sets(
+                           p, own, committed_peers or peers)]
     all_changed = list(dict.fromkeys([*committed_since, *before]))
     normalized, bad_rel = _normalize_changed_paths(all_changed)
     if bad_rel:
         return False, f"改动路径非法：{bad_rel!r}", []
-    scope = task.get("_write_scope") or {}
     violations = write_scope_violations(
         normalized, task.get("write_set") or [],
         sibling_write_sets=scope.get("sibling_write_sets"),
         locked_contract_paths=scope.get("locked_contract_paths"),
+        peer_write_sets=scope.get("peer_write_sets"),
         strict=bool(scope.get("strict")))
     if violations:
         return False, "写集硬门禁：" + "；".join(violations[:3]), normalized

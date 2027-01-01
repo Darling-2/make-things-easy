@@ -69,15 +69,28 @@ def within_write_set(rel: str, allowed: list[str]) -> bool:
     return any(path_contains(root, rel) for root in allowed)
 
 
+def path_in_other_sets(rel: str, own: list[str], others) -> bool:
+    """Relative path covered by another unit/task write set but not own."""
+    try:
+        path = normalize_write_path(rel)
+    except ValueError:  # noqa: swallow（非法路径交给后续校验拒绝）
+        return False
+    return (any(within_write_set(path, ps) for ps in others or [])
+            and not within_write_set(path, own))
+
+
 def write_scope_violations(changed: list[str], write_set: list[str], *,
                            sibling_write_sets: list[list[str]] | None = None,
                            locked_contract_paths: list[str] | None = None,
+                           peer_write_sets: list[list[str]] | None = None,
                            strict: bool = False) -> list[str]:
     """三区写集硬门禁：contracts/ 只读、上游锁定契约、兄弟独占与严格越界。"""
     try:
         own = normalize_write_set(write_set)
         siblings = [normalize_write_set(paths)
                     for paths in (sibling_write_sets or [])]
+        peers = [normalize_write_set(paths)
+                 for paths in (peer_write_sets or [])]
         locked = normalize_write_set(locked_contract_paths or [])
         files = [normalize_write_path(path) for path in changed]
     except ValueError as exc:
@@ -88,6 +101,9 @@ def write_scope_violations(changed: list[str], write_set: list[str], *,
     for path in files:
         if path == "contracts" or path.startswith("contracts/"):
             out.append(f"修改 contracts/ 只读区：{path}{guidance}")
+            continue
+        if any(within_write_set(path, paths)
+               and not within_write_set(path, own) for paths in peers):
             continue
         if any(within_write_set(path, [root]) for root in locked):
             out.append(f"修改上游已锁定契约路径：{path}{guidance}")
@@ -160,5 +176,6 @@ def verify_edits_own_tests(cmds, changed_files) -> list[str]:
 
 __all__ = ["normalize_write_path", "normalize_write_set", "path_contains",
            "paths_overlap", "write_sets_overlap", "within_write_set",
-           "write_scope_violations", "stray_files", "EXECUTOR_JOURNAL",
+           "path_in_other_sets", "write_scope_violations",
+           "stray_files", "EXECUTOR_JOURNAL",
            "is_judgment_path", "verify_edits_own_tests"]

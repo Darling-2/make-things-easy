@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -15,6 +16,27 @@ from unittest import mock
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "src"))
 sys.path.insert(0, str(ROOT / "scripts"))
+
+
+def _usable_bash() -> str | None:
+    """Find usable bash; Windows PATH bash may be a WSL stub."""
+    cands: list[str] = []
+    if os.name == "nt":
+        git = shutil.which("git")
+        if git:
+            root = Path(git).resolve().parent.parent
+            cands += [str(root / "bin" / "bash.exe"),
+                      str(root / "usr" / "bin" / "bash.exe")]
+        cands += [r"C:\Program Files\Git\bin\bash.exe",
+                  r"C:\Program Files\Git\usr\bin\bash.exe"]
+    found = shutil.which("bash")
+    if found:
+        cands.append(found)
+    for cand in cands:
+        if cand and Path(cand).is_file() and (
+                os.name != "nt" or "system32" not in cand.lower()):
+            return cand
+    return None
 
 from agent_stack.contracts import brief as BR
 from agent_stack.flow import autonomy as AU
@@ -457,12 +479,15 @@ class MainlineWiringAuditTests(unittest.TestCase):
         self.assertFalse(GC.queue_path(life).exists())
 
     def test_bin_agent_stack_rsi_status_exits_zero_without_legacy_loop(self):
+        bash = _usable_bash()
+        if not bash:
+            self.skipTest("无可用 bash")
         env = dict(os.environ)
         env["AGENT_STACK_HOME"] = str(self.home)
         env["AGENT_STACK_TOPICS"] = str(self.home / "topics")
         env["AGENT_STACK_LIFE_DIR"] = str(self.home / "life")
         res = subprocess.run(
-            ["bash", str(ROOT / "bin" / "agent-stack"), "rsi", "status"],
+            [bash, str(ROOT / "bin" / "agent-stack"), "rsi", "status"],
             cwd=str(ROOT), env=env, capture_output=True, text=True,
             timeout=60)
         self.assertEqual(res.returncode, 0, res.stderr or res.stdout)

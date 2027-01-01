@@ -116,6 +116,15 @@ class QuadKernelV2Tests(unittest.TestCase):
         self.assertTrue(ok, detail)
         self.assertEqual(changed, ["src/app.py", "tests/test_app.py"])
 
+    def test_peer_write_sets_ignore_concurrent_unit_files(self):
+        scope = {"strict": True,
+                 "sibling_write_sets": [],
+                 "locked_contract_paths": [],
+                 "peer_write_sets": [["src/peer.py"]]}
+        ok, detail, _ = self._commit_with(
+            ["src/app.py", "src/peer.py"], scope, ["src/app.py"])
+        self.assertTrue(ok, detail)
+
     def test_coupled_builds_require_u0_contracts_unless_ready(self):
         decision = _coupled_decision(False)
         problems = QD.tree_problems(

@@ -525,6 +525,25 @@ class GitHardeningTests(unittest.TestCase):
         self.assertEqual(BC.integrity_violations(["src/app.py"]), [])
         self.assertEqual(BC.integrity_violations([]), [])
 
+    def test_commit_optimistic_leaves_peer_unit_files_unstaged(self):
+        with tempfile.TemporaryDirectory() as td:
+            ws = Path(td) / "ws"
+            ws.mkdir()
+            WS.ensure_git(ws)
+            (ws / "mine.txt").write_text("mine\n", encoding="utf-8")
+            (ws / "peer.txt").write_text("peer\n", encoding="utf-8")
+            ok, detail, changed = WS.commit_optimistic(ws, {
+                "goal": "mine", "write_set": ["mine.txt"],
+                "_write_scope": {"strict": True, "sibling_write_sets": [],
+                                 "locked_contract_paths": [],
+                                 "peer_write_sets": [["peer.txt"]]}})
+            self.assertTrue(ok, detail)
+            self.assertEqual(changed, ["mine.txt"])
+            status = subprocess.run(["git", "status", "--porcelain"], cwd=ws,
+                                    capture_output=True, text=True).stdout
+            self.assertIn("?? peer.txt", status)
+            self.assertNotIn("?? mine.txt", status)
+
     def test_commit_optimistic_rejects_startup_hook(self):
         with tempfile.TemporaryDirectory() as td:
             ws = Path(td) / "ws"

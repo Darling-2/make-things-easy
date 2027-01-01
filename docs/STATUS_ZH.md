@@ -30,10 +30,10 @@
 
 **真实试跑（2026-12-31，Topic `mte-intro-video`）**：真实 doubao CLI 跑完 60 秒中文介绍视频交付并 `closed/succeeded`（scorecard 100，F1 干净快照复验 14/14）。过程中修复：严格沙箱预检与最小 profile 补建、Node 工具链闭包、人工 resume 清熔断计数、大 manifest 截断 verify 证据、F1 快照 symlink/overlay、交付密钥闸误拒。遗留：strict Seatbelt 对第三方 Node CLI 运行期足迹不兼容、会话超时丢工作树、父级拆分后原 executor 任务重复、单家族 checker 全程降级；16 项问题与证据见 `docs/REAL_RUN_INTRO_VIDEO_2026-12-31.md`。
 
-**验证口径（v6.88.0，2026-12-31）**
-- `tests/run-local.py`：**383 通过 / 0 失败 / 4 跳过（EXIT=0）**（macOS 本机，conda Python 3.12.16）。
-- 静态闸门：`lint`（529 文件）、`docscheck`、`privacy-scan`（1167 跟踪文件 0 命中）、`arch-map.py --check` 0 失败、`entrypoint-check`、`test-architecture` 64/0、`test-layering` 15/0、`hygiene --summary`（死代码 0 / 复杂度热点 0 / 上帝模块 0）；桌面冒烟 `node desktop/scripts/smoke.mjs` 全部视图通过。
-- 测试清单：`tests/unit/` **308** 个 `test_*.py` + `tests/` **75** 个顶层 `test*.py`（详见 [TESTING-INVENTORY.md](TESTING-INVENTORY.md)）。
+**验证口径（v6.88.0，2027-01-01 Batch 4 复验）**
+- `tests/run-local.py -j 8`：**390 通过 / 0 失败 / 4 跳过（EXIT=0）**（macOS 本机，conda Python 3.12.16）。
+- 静态闸门：`lint`（539 文件）、`docscheck`、`privacy-scan`（1195 跟踪文件 0 命中）、`arch-map.py --check` 0 失败、`entrypoint-check`、`test-architecture` 64/0、`test-layering` 15/0、`hygiene --summary`（死代码 0 / 复杂度热点 1 处 / 上帝模块 1 个，均报告型）；桌面冒烟 `node desktop/scripts/smoke.mjs` 全部视图通过。
+- 测试清单：`tests/unit/` **315** 个 `test_*.py` + `tests/` **75** 个顶层 `test*.py`（详见 [TESTING-INVENTORY.md](TESTING-INVENTORY.md)）。
 - CI：Linux / macOS / Windows 三平台矩阵与 `cross-platform-smoke` 由 GitHub Actions 执行。
 
 **未做项（详见 §8 / §9）**

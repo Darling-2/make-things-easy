@@ -591,7 +591,7 @@ def _write_set_shrinkage_issues(parent_write_set, children: list,
                    if path not in parent_paths and not any(
                        WP.path_contains(parent, path)
                        for parent in directory_roots)]
-        if outside:
+        if outside and (directory_roots or len(parent_paths) > 1):
             bad.append(f"{name} 的 write_set 超出父级范围：{outside[:3]}")
             continue
         builds.append((name, child_paths))

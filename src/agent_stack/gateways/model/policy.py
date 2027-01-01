@@ -1013,7 +1013,7 @@ def _try_affinity(agent: str, affinity: str, cap: float | None,
         return None, left
 
 
-from . import escalation as _ESC
+from .policy_scoring import escalation as _ESC
 ESCALATION_MAX_SHARE = _ESC.ESCALATION_MAX_SHARE
 ESCALATION_STAGES = _ESC.ESCALATION_STAGES
 escalation_stage_ok = _ESC.escalation_stage_ok

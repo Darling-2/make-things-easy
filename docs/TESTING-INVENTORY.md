@@ -1,12 +1,12 @@
 # 测试清单与验证边界
 
-版本：agent-stack 6.85.0（2026-12-28 **全量功能测试与发布前复验**：本地 macOS 全量 `tests/run-local.py` **325 通过 / 0 失败 / 31 跳过（EXIT=0）**；`test_quad_unit.py` 92/92；`test_prompt_pack.py` 通过；真实本地端到端验收：多文件任务 10/10 判据、多子 Unit 拆分/根整合任务 21/21 判据（3 子 Unit + 根整合）均 `closed/succeeded`、scorecard 100、F1 pass；历史基线：2026-12-27 第二轮 314/0/40、首轮 313/0/40、2026-12-26 292 通过 / 1 失败 / 44 跳过）
+版本：agent-stack 6.88.0（2027-01-01 **Batch 4 差集补齐后全量复验**：本地 macOS 全量 `tests/run-local.py -j 8` **390 通过 / 0 失败 / 4 跳过（EXIT=0）**；`test_quad_unit.py` 111/111；`test_rsi_delta_final.py` 18/18；真实本地端到端验收：多文件任务 10/10 判据、多子 Unit 拆分/根整合任务 21/21 判据（3 子 Unit + 根整合）均 `closed/succeeded`、scorecard 100、F1 pass；历史基线：2026-12-28 325 通过 / 0 失败 / 31 跳过、2026-12-27 第二轮 314/0/40、首轮 313/0/40、2026-12-26 292 通过 / 1 失败 / 44 跳过）
 
 ## 规模
 
 - `tests/unit/`：**315 个** `test_*.py` 单元/集成脚本（含 1 个在无 Node.js 时明确跳过的前端 JS 行为测试；2026-12-30 深度合并后新增本地开发线 `test_agent_brief.py`、`test_console_session_cards.py`、`test_session_live.py`，上游/Alma/证明线/跨平台线 `test_console_outbox_view.py`、`test_packaging_smoke.py`、`test_acp_driver.py`、`test_live_proof_a2a_v1.py`/`test_live_proof_webhook_proxy.py`/`test_live_proof_script.py`、opt-in 真机 `test_mcp_real.py`/`test_otel_real.py`/`test_a2a_official_real.py`/`test_agents_sdk_real.py`（缺条件 skip 不假绿）、`test_sandbox_macos.py`、`test_sandbox_policy.py` 及 Windows/跨平台适配若干；2026-12-29 新增 `test_prompt_eval.py`、`test_benchmark_contracts.py`、`test_trajectory_annotation.py`；2026-12-28/29 新增 `test_prompt_pack.py`、`test_proposal_fidelity.py`、`test_security_interaction_closure.py`，批F 删除 5 个纯 legacy 单测；2026-12-30 新增覆盖率棘轮 `test_coverage_gate.py`、出站 webhook `test_outbound_webhook.py`、OTel logs `test_otel_logs.py`、Python CLI 收敛 parity `test_stack_cli_parity.py`；2027-01-01 新增 lint 左移规则单测 `test_lint_left_shift.py`、Quad 拆桥收口 `test_quad_kernel_v2.py`、RSI/pstack 收口 `test_rsi_pstack_closure.py`、Batch 4 差集补齐 `test_rsi_delta_final.py`）
 - `tests/`：**75 个**顶层 `test*.py` 回归脚本
-- lint 覆盖：**539 个文件**（`scripts/lint.py` 默认路径实测口径；与跟踪文件数、unit 数一起由 `scripts/docscheck.py` 计数闸核对，漂移即红；2027-01-01 拆桥删除 quad_flow_bridge.py 后 538→537，Batch 4 新增 flow/spike_verify.py 与 gateways/model/escalation.py 后 537→539）
+- lint 覆盖：**539 个文件**（`scripts/lint.py` 默认路径实测口径；与跟踪文件数、unit 数一起由 `scripts/docscheck.py` 计数闸核对，漂移即红；2027-01-01 拆桥删除 quad_flow_bridge.py 后 538→537，Batch 4 新增 flow/spike_verify.py 与 gateways/model/policy_scoring/escalation.py 后 537→539）
 - 离线跨组件联调 harness：`scripts/integration-harness.py`（标准库起临时 gateway + 假 A2A 对端，覆盖 Agent Card v1.0.1、Slack/GitHub 验签与重放、A2A 拉卡→send→get→push 与 v1 push 回调归属/SSRF、gateway A2A 服务端 JSON-RPC 入口（SendMessage/GetTask/CancelTask/ListTasks）自环、MCP 2026-07-28 stateless 协商、outbox 幂等/退避/死信/错误分类与时钟跳变，43 项断言；离线、无外网、不写仓库文件）
 - 另有 `tests/run-local.py` 汇总器、`tests/functest.sh`、`tests/_fixtures.py`
 - 单测文件名与磁盘的逐一对应由 `tests/test-architecture.py` A14 核对；

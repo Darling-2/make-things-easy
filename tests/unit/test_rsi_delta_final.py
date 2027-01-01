@@ -377,14 +377,18 @@ class LeakageCriticTests(unittest.TestCase):
         self.assertIn("eval/", why)
         ok, why = EV.leakage_critic("改 flow 文件", ["src/flow/eval/x.py"])
         self.assertFalse(ok)
-        ok, why = EV.leakage_critic("复现 breadth-modules 的实现", [])
+        ids = sorted(EV._benchmark_ids())
+        self.assertTrue(ids)
+        probe_id = ids[0]
+        ok, why = EV.leakage_critic(f"复现 {probe_id} 的实现", [])
         self.assertFalse(ok)
         self.assertIn("基准题 ID", why)
         self.assertIs(LS.leakage_critic, EV.leakage_critic)
 
     def test_lesson_and_capsule_and_proposal_blocking(self):
+        ids = sorted(EV._benchmark_ids())
         obj = {"category": "planning", "action": "rule",
-               "principle": "复现 breadth-modules 的那个标准答案步骤",
+               "principle": f"复现 {ids[0]} 的那个标准答案步骤",
                "why": "因为基准题", "compare": "旧 vs 新",
                "applies": ["类似项目"], "avoid": [], "evidence": ["x"]}
         lesson, why = LS._validate(obj)
@@ -396,14 +400,14 @@ class LeakageCriticTests(unittest.TestCase):
         self.assertTrue(lesson2, why2)
         with tempfile.TemporaryDirectory(prefix="leak-cap-") as td:
             content = ("---\nname: dom-leak\ndescription: \"x\"\n---\n\n"
-                       "复现 breadth-modules 的答案\n")
+                       f"复现 {ids[0]} 的答案\n")
             with self.assertRaises(SC.CuratorError) as ctx:
                 SC.draft("dom-leak", content, author="a", topic="t",
                          skills_dir=Path(td) / "skills")
             self.assertEqual(ctx.exception.code, "leakage_blocked")
         with tempfile.TemporaryDirectory(prefix="leak-evo-") as td:
             prop = {"id": "leak-1", "source": "manager", "author": "manager",
-                    "origin_kind": "internal", "problem": "复现 breadth-modules 的题",
+                    "origin_kind": "internal", "problem": f"复现 {ids[0]} 的题",
                     "proposal": "照抄", "evidence": ["e"], "risks": [],
                     "expected_benefit": "b", "cost": "small", "theme": "x"}
             r = EV.record_proposals([prop], now=1.0,

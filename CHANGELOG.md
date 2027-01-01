@@ -34,7 +34,7 @@
 - **旧 life 环限额退役**：删除 22 个无运行时消费者的旧 life/idle 面板旋钮（每日额度/自动落地上限/候选写入上限/自审间隔/冷却与门控/用户忙让路等）及整条 life/idle 影子同步链；旧 life 示例配置收敛为 `gateway_url` 覆盖示例（v7 校准已物理删除，可选本机 `config/life.json` 直接覆盖），doctor 删除旧 life 配置检查；`config/limits.json` 面板 7 组 64 键。
 - **旧 life 残留清扫**：清理源码注释/docstring、测试夹具与现役文档中已删除的 `scripts/life.py`、`life_archive` 等入口；保留合法的 `life` 角色/profile/数据根与带日期历史快照。
 - **测试与文档**：`tests/unit/test_demo.py` 的验收摘录改为首尾保留，避免超长沙箱解释器路径把末尾 `OK` 截掉；README/STATUS/PROJECT-MAP/TESTING-INVENTORY/运行手册计数与 2027-01-01 全量实跑（390 通过 / 0 失败 / 0 跳过）对齐；`.gitignore` 补 `.dev_handoff/`。
-- **跨平台 CI 修复**：`ports.process.parent_pid` 补齐 Linux `/proc`、macOS libproc、Windows Toolhelp32 原生父进程读取，委派祖先链与 liveness 进程树在 Windows 生效；checkpoint 的 tar/清单相对路径统一正斜杠，Windows 下 verify/restore 不再把绝对路径当成员失配；limits 写盘后清 filecache 与合并缓存；修正依赖 LF 字节、Windows 文件索引与同尺寸同时间戳写入语义的 5 处测试夹具。
+- **跨平台 CI 修复**：`ports.process.parent_pid` 补齐 Linux `/proc`、macOS libproc、Windows Toolhelp32 原生父进程读取，委派祖先链与 liveness 进程树在 Windows 生效；`ports.process.identity` 在 Windows 先核对进程退出码，已退出进程不再返回启动令牌；checkpoint 的 tar/清单相对路径统一正斜杠，Windows 下 verify/restore 不再把绝对路径当成员失配；limits 写盘后清 filecache 与合并缓存；修正依赖 LF 字节、Windows 文件索引与同尺寸同时间戳写入语义的测试夹具。
 
 ## [6.88.0] — 2026-12-31（整合发布：多智能体研究落地 / 真实试跑修复 / 交付与平台收口）
 

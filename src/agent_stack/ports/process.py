@@ -109,6 +109,9 @@ def _win_identity(pid: int) -> str | None:
     if not handle:
         return None
     try:
+        code = wintypes.DWORD(0)
+        if not k32.GetExitCodeProcess(handle, ctypes.byref(code)) or code.value != 259:
+            return None
         created, exited, kernel, user = (filetime(), filetime(),
                                          filetime(), filetime())
         if not k32.GetProcessTimes(handle, ctypes.byref(created),

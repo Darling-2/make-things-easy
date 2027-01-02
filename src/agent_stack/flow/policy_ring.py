@@ -252,7 +252,7 @@ def _write_values(cfg: dict, text: str, values: dict,
         new_text = json.dumps(cfg, ensure_ascii=False, indent=2) + "\n"
     tmp = target.parent / f".{target.name}.tmp"
     try:
-        tmp.write_text(new_text, encoding="utf-8")
+        tmp.write_bytes(new_text.encode("utf-8"))
         os.replace(tmp, target)
         return True
     except OSError:  # noqa: swallow（写回失败清临时文件，目标保持旧字节）

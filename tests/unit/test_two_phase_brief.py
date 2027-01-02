@@ -556,13 +556,8 @@ class CommittedDeliverablesSyncTests(unittest.TestCase):
         TB.ensure_brief(self.store, name)
         frozen = TB.freeze_provisional_brief(self.store, name, FINDINGS)
         target = FE.path_for_committed(self.store, name)
-        target.parent.mkdir(parents=True, exist_ok=True)
-        target.parent.chmod(0o500)
-        self.addCleanup(target.parent.chmod, 0o755)
-        try:
-            out = FE.sync_committed_deliverables(self.store, name, frozen)
-        finally:
-            pass
+        target.mkdir(parents=True, exist_ok=True)
+        out = FE.sync_committed_deliverables(self.store, name, frozen)
         self.assertEqual(out["ok"], False)
         self.assertTrue(str(out.get("why") or ""))
 

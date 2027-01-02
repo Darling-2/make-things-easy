@@ -213,13 +213,30 @@ def check(name: str, cond: bool, detail: str = "") -> None:
 
 
 # ── A：耳朵与门牌号对齐 ────────────────────────────────────────────────
-watched = [ln.split("=", 1)[1].strip()
-           for ln in UNIT.splitlines()
-           if ln.strip().startswith(("PathModified=", "PathChanged="))]
-rel_queue = str(AC.QUEUE_DIR)[len(str(HOME)):]
+def _posix_path(value) -> str:
+    """统一为正斜杠并去掉尾部斜杠，供跨平台路径后缀比较。"""
+    return str(value).replace("\\", "/").strip().rstrip("/")
+
+
+_home_posix = _posix_path(HOME)
+watched = []
+for ln in UNIT.splitlines():
+    if not ln.strip().startswith(("PathModified=", "PathChanged=")):
+        continue
+    entry = _posix_path(ln.split("=", 1)[1])
+    if entry.startswith("%h"):
+        entry = _home_posix + entry[2:]
+    watched.append(entry)
+
+_queue_posix = _posix_path(AC.QUEUE_DIR)
+if _queue_posix == _home_posix or _queue_posix.startswith(_home_posix + "/"):
+    rel_queue = _queue_posix[len(_home_posix):]
+else:
+    rel_queue = _queue_posix
 check("A1 单元监听的目录就是库的队列根目录",
-      all(w.endswith(rel_queue) for w in watched) and bool(watched),
-      f"watched={watched} rel_queue={rel_queue}")
+      bool(watched) and all(
+          w == _queue_posix or w.endswith(rel_queue) for w in watched),
+      f"watched={watched} queue={_queue_posix} rel_queue={rel_queue}")
 check("A2 敲门文件在被监听目录的**直接子层**（inotify 不递归）",
       AC.WAKE_FILE.parent == AC.QUEUE_DIR,
       f"{AC.WAKE_FILE} 的父目录不是 {AC.QUEUE_DIR}")

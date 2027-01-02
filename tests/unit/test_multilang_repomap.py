@@ -455,13 +455,21 @@ class MultilangCouplingSignalsTests(unittest.TestCase):
         self.assertNotIn("coupling_basis", signals.get("_evidence", {}))
 
 
+def _git_env() -> dict:
+    env = {
+        **os.environ,
+        "GIT_CONFIG_NOSYSTEM": "1",
+        "GIT_CONFIG_GLOBAL": os.devnull,
+        "GIT_CONFIG_SYSTEM": os.devnull,
+    }
+    return env
+
+
 def _init_git_repo(root: Path) -> Path:
     repo = root / "repo"
     repo.mkdir()
     env = {
-        **os.environ,
-        "GIT_CONFIG_GLOBAL": os.devnull,
-        "GIT_CONFIG_SYSTEM": os.devnull,
+        **_git_env(),
         "GIT_AUTHOR_NAME": "alice",
         "GIT_AUTHOR_EMAIL": "alice@example.invalid",
         "GIT_COMMITTER_NAME": "alice",
@@ -503,8 +511,9 @@ class SharedCheckpointResumeTests(unittest.TestCase):
 
     def _discard_feature(self) -> None:
         subprocess.run(
-            ["git", "checkout", "HEAD", "--", "src/feature.py"],
-            cwd=self.repo, capture_output=True, check=True)
+            ["git", "-c", "core.autocrlf=false", "checkout", "HEAD",
+             "--", "src/feature.py"],
+            cwd=self.repo, env=_git_env(), capture_output=True, check=True)
 
     def test_restore_only_write_set_files_and_keep_peer_changes(self):
         self._save_timeout_checkpoint()
@@ -683,8 +692,9 @@ class SharedSessionInjectionTests(unittest.TestCase):
         write_file(self.repo, "src/feature.py", "partial work\n")
         WCP.save_checkpoint(self.repo, self.topic, self.unit, self.task)
         subprocess.run(
-            ["git", "checkout", "HEAD", "--", "src/feature.py"],
-            cwd=self.repo, capture_output=True, check=True)
+            ["git", "-c", "core.autocrlf=false", "checkout", "HEAD",
+             "--", "src/feature.py"],
+            cwd=self.repo, env=_git_env(), capture_output=True, check=True)
         ctx = _SharedCtx(self.topic)
         task = {"id": self.task, "write_set": ["src/feature.py"],
                 "attempt_level": 1}

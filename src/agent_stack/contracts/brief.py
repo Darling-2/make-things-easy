@@ -436,10 +436,22 @@ def derive_depth_tier(goal: str, *, task_type: str = "general",
     return "medium"
 
 
+def _independent_heavy_words(goal: str) -> list[str]:
+    """收集命中的重型词，去掉互为子串的短词，只保留最长独立词。"""
+    text = str(goal or "").lower()
+    hits = list(dict.fromkeys(w for w in _HEAVY_WORDS if w in text))
+    kept = []
+    for word in hits:
+        if any(other != word and word in other for other in hits):
+            continue
+        kept.append(word)
+    return kept
+
+
 def needs_root_recon(goal, delivery=None, *, depth_tier="",
                      explicit_deliverables=None,
                      success_metrics=None) -> bool:
-    """Heavy 且缺少显式交付/验收指标时，需先做根级勘探再锁合同。"""
+    """Heavy 且目标开放/足够长/含多个独立重型词时，先做根级勘探再锁合同。"""
     if str(depth_tier or "") != "heavy":
         return False
     open_ended = isinstance(delivery, dict) and delivery.get("open_ended") is True
@@ -454,7 +466,12 @@ def needs_root_recon(goal, delivery=None, *, depth_tier="",
                else _extract_block_items(goal, _METRIC_BLOCK_KEYS))
     if metrics and not open_ended:
         return False
-    return True
+    if open_ended:
+        return True
+    compact = "".join(str(goal or "").split())
+    if len(compact) >= 80:
+        return True
+    return len(_independent_heavy_words(goal)) >= 2
 
 
 def extract_constraints(goal: str) -> list[str]:

@@ -83,15 +83,18 @@ def _sha(p: Path) -> str:
     return h.hexdigest()
 
 
-def _norm_rel(value: str | Path) -> str:
-    """tar 与清单共用的相对路径：统一正斜杠、去前导斜杠。"""
-    return str(value).replace("\\", "/").lstrip("/")
-
-
 def _has_drive_prefix(value: str) -> bool:
     """识别 Windows 盘符前缀，POSIX 上的 Path.is_absolute 不会识别它。"""
     return (len(value) >= 3 and value[1] == ":"
             and value[2] in "/\\" and value[0].isalpha())
+
+
+def _norm_rel(value: str | Path) -> str:
+    """tar 与清单共用的相对路径：统一正斜杠、剥 Windows 盘符与前导斜杠。"""
+    text = str(value).replace("\\", "/")
+    if _has_drive_prefix(text):
+        text = text[2:]
+    return text.lstrip("/")
 
 
 def _is_absolute_path(value: str) -> bool:

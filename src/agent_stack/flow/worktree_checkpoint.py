@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import json
-import os
 import re
 import tempfile
 from pathlib import Path
@@ -229,11 +228,9 @@ def _metadata_from_message(message: str) -> dict:
 
 
 def _write_index_tree(wd: Path, parent: str, files: list[str]) -> str:
-    index_fd, index_name = tempfile.mkstemp(prefix="quad-checkpoint-index-")
-    os.close(index_fd)
-    index_path = Path(index_name)
-    env = {"GIT_INDEX_FILE": str(index_path)}
-    try:
+    with tempfile.TemporaryDirectory(prefix="quad-checkpoint-index-") as td:
+        index_path = Path(td) / "index"
+        env = {"GIT_INDEX_FILE": str(index_path)}
         if parent:
             _git(["read-tree", parent], cwd=wd, env=env)
         else:
@@ -244,11 +241,6 @@ def _write_index_tree(wd: Path, parent: str, files: list[str]) -> str:
         if not tree:
             raise CheckpointError("checkpoint tree creation returned empty")
         return tree
-    finally:
-        try:
-            index_path.unlink(missing_ok=True)
-        except OSError:  # noqa: swallow（临时索引删除失败不影响已生成的 Git 对象）
-            pass
 
 
 def build_diff_summary(wd: Path, parent: str, tree: str, files: list[str],

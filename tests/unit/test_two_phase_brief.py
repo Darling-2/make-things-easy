@@ -16,6 +16,7 @@ sys.path.insert(0, str(ROOT / "src"))
 
 from agent_stack.contracts.brief import (  # noqa: E402
     CONTRACT_STATES,
+    _independent_heavy_words,
     brief_prompt_text,
     brief_summary,
     brief_to_markdown,
@@ -134,6 +135,76 @@ class NeedsRootReconTests(unittest.TestCase):
         self.assertFalse(needs_root_recon(
             HEAVY_VAGUE + EXPLICIT_DELIV_BLOCK,
             delivery={"open_ended": True}, depth_tier="heavy"))
+
+    def test_short_goal_with_nested_heavy_word_is_committed(self) -> None:
+        goal = "做一个命令行记账工具，必须跨平台"
+        self.assertFalse(needs_root_recon(goal, depth_tier="heavy"))
+        brief = build_brief(goal, now="2026-12-31 00:00:00")
+        self.assertEqual(brief["depth_tier"], "heavy")
+        self.assertEqual(brief["contract_state"], "committed")
+
+    def test_single_nested_heavy_group_does_not_trigger_recon(self) -> None:
+        self.assertFalse(needs_root_recon(
+            "需要跨平台支持", depth_tier="heavy"))
+
+    def test_two_independent_heavy_words_short_goal_triggers_recon(self) -> None:
+        goal = "重构现有系统"
+        self.assertTrue(needs_root_recon(goal, depth_tier="heavy"))
+        brief = build_brief(goal, now="2026-12-31 00:00:00")
+        self.assertEqual(brief["contract_state"], "provisional")
+
+    def test_long_goal_without_heavy_words_still_needs_recon_when_heavy(self) -> None:
+        goal = "做一个工具，" + "功能细节需要逐项确认并补齐边界条件。" * 6
+        self.assertGreaterEqual(len("".join(goal.split())), 80)
+        self.assertTrue(needs_root_recon(goal, depth_tier="heavy"))
+
+    def test_single_heavy_word_short_goals_stay_committed(self) -> None:
+        for goal in ("需要迁移历史数据", "update the platform banner"):
+            self.assertEqual(len(_independent_heavy_words(goal)), 1)
+            self.assertFalse(needs_root_recon(goal, depth_tier="heavy"))
+            brief = build_brief(goal, now="2026-12-31 00:00:00")
+            self.assertEqual(brief["depth_tier"], "heavy")
+            self.assertEqual(brief["contract_state"], "committed")
+
+    def test_substring_overlap_heavy_words_counted_once(self) -> None:
+        self.assertEqual(_independent_heavy_words("必须跨平台"), ["跨平台"])
+        self.assertEqual(
+            set(_independent_heavy_words("platform 与 跨平台")),
+            {"platform", "跨平台"})
+        self.assertFalse(needs_root_recon("必须跨平台", depth_tier="heavy"))
+
+    def test_multi_heavy_composite_goal_is_provisional(self) -> None:
+        goal = "重构平台架构，必须跨平台"
+        self.assertGreaterEqual(len(_independent_heavy_words(goal)), 2)
+        self.assertTrue(needs_root_recon(goal, depth_tier="heavy"))
+        brief = build_brief(goal, now="2026-12-31 00:00:00")
+        self.assertEqual(brief["depth_tier"], "heavy")
+        self.assertEqual(brief["contract_state"], "provisional")
+
+    def test_long_single_heavy_word_goal_is_provisional(self) -> None:
+        goal = "迁移历史数据，" + "逐步核对并确认每条记录的边界条件与异常处理。" * 4
+        compact = "".join(goal.split())
+        self.assertGreaterEqual(len(compact), 80)
+        self.assertLess(len(compact), 200)
+        self.assertEqual(len(_independent_heavy_words(goal)), 1)
+        self.assertTrue(needs_root_recon(goal, depth_tier="heavy"))
+        brief = build_brief(goal, now="2026-12-31 00:00:00")
+        self.assertEqual(brief["depth_tier"], "heavy")
+        self.assertEqual(brief["contract_state"], "provisional")
+
+    def test_open_ended_short_goal_triggers_recon(self) -> None:
+        goal = "做一个命令行记账工具，必须跨平台"
+        self.assertTrue(needs_root_recon(
+            goal, delivery={"open_ended": True}, depth_tier="heavy"))
+        brief = build_brief(goal, delivery={"open_ended": True},
+                            now="2026-12-31 00:00:00")
+        self.assertEqual(brief["contract_state"], "provisional")
+        self.assertTrue(needs_root_recon(
+            goal, delivery={"open_ended": True}, depth_tier="heavy",
+            explicit_deliverables=[], success_metrics=["验收通过"]))
+        self.assertFalse(needs_root_recon(
+            goal, depth_tier="heavy",
+            explicit_deliverables=[], success_metrics=["验收通过"]))
 
 
 class BriefContractStateTests(unittest.TestCase):

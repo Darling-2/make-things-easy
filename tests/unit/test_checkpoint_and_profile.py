@@ -415,16 +415,28 @@ class CheckpointScriptTests(unittest.TestCase):
         self.assertEqual(pointer.read_text(encoding="utf-8"), cid)
         self.assertEqual(self.ck.resolve_id("latest"), cid)
 
+    def test_norm_rel_strips_windows_drive_and_keeps_posix(self) -> None:
+        self.assertEqual(
+            self.ck._norm_rel(r"C:\Work\a\f.txt"), "Work/a/f.txt")
+        self.assertEqual(
+            self.ck._norm_rel("C:/Work/a/f.txt"), "Work/a/f.txt")
+        self.assertEqual(
+            self.ck._norm_rel("/srv/app/f.txt"), "srv/app/f.txt")
+        self.assertEqual(
+            self.ck._norm_rel("var/log/app.log"), "var/log/app.log")
+
     def test_windows_drive_manifest_maps_tar_member_back_to_original(self) -> None:
         original = r"C:\Work\demo\config.yaml"
-        arcname = "C:/Work/demo/config.yaml"
-        self.assertEqual(self.ck._norm_rel(original), arcname)
+        raw_arcname = "C:/Work/demo/config.yaml"
+        rel_key = "Work/demo/config.yaml"
+        self.assertEqual(self.ck._norm_rel(original), rel_key)
+        self.assertEqual(self.ck._norm_rel(raw_arcname), rel_key)
         cid = "20260101-000000"
         checkpoint_dir = self.ck.ROOT / cid
         checkpoint_dir.mkdir(parents=True)
         content = b"gateway: {}\n"
         with tarfile.open(checkpoint_dir / "files.tar.gz", "w:gz") as tar:
-            info = tarfile.TarInfo(arcname)
+            info = tarfile.TarInfo(rel_key)
             info.size = len(content)
             tar.addfile(info, io.BytesIO(content))
         manifest = {
@@ -441,8 +453,17 @@ class CheckpointScriptTests(unittest.TestCase):
         self.assertTrue(self.ck.verify(cid))
         with tarfile.open(checkpoint_dir / "files.tar.gz") as tar:
             member = next(iter(tar))
+        self.assertEqual(member.name, rel_key)
         self.assertEqual(
             self.ck._restore_destination(member.name, manifest),
+            Path(original))
+
+    def test_stripped_windows_member_maps_to_original_absolute_path(self) -> None:
+        original = r"C:\Work\a\f.txt"
+        stripped_member = "Work/a/f.txt"
+        manifest = {"files": [{"path": original, "sha256": "", "size": 0}]}
+        self.assertEqual(
+            self.ck._restore_destination(stripped_member, manifest),
             Path(original))
 
     def test_legacy_relative_and_drive_arcnames_restore_without_manifest(self) -> None:

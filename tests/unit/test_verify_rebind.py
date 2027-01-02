@@ -65,6 +65,13 @@ def _executable(path: Path) -> Path:
     return path
 
 
+def _quoted_executable(exe: str) -> str:
+    """与 verify_rebind._quote_executable 同口径，含空格或引号时加引号。"""
+    if any(ch.isspace() or ch in "\"'" for ch in exe):
+        return '"' + exe.replace('"', '\\"') + '"'
+    return exe
+
+
 def _plan(*commands: str, task_id: str = "build", kind: str = "executor") -> dict:
     return {"schema": "micro_plan_v2", "tasks": [{
         "id": task_id, "kind": kind, "goal": "goal",
@@ -136,7 +143,7 @@ class ProbeAndRebindTests(unittest.TestCase):
         with patch("agent_stack.flow.verify_rebind.shutil.which",
                    side_effect=_no_python_which()):
             new_plan, audit = probe_and_rebind_plan(_plan(cmd), self.ws)
-        expected = "PYTHONPATH=src " + sys.executable + tail
+        expected = "PYTHONPATH=src " + _quoted_executable(sys.executable) + tail
         self.assertEqual(new_plan["tasks"][0]["verify_commands"], [expected])
         self.assertEqual(audit[0]["reason"], "sys.executable")
         self.assertEqual(audit[0]["after"], expected)
@@ -181,7 +188,10 @@ class ProbeAndRebindTests(unittest.TestCase):
         after2 = first["tasks"][0]["verify_commands"][1]
         self.assertTrue(after.startswith("PYTHONPATH=src bin/probe --flag 'a b' | tee run.log && "))
         self.assertTrue(after.endswith("echo pipe | grep -q keep  "))
-        self.assertEqual(after2, sys.executable + ' -c "assert 1 == 1 && assert \'keep\' in \'keep\'"')
+        self.assertEqual(
+            after2,
+            _quoted_executable(sys.executable)
+            + ' -c "assert 1 == 1 && assert \'keep\' in \'keep\'"')
         self.assertEqual(first, second)
         self.assertEqual(second_audit, [])
         self.assertEqual(plan["tasks"][0]["verify_commands"], [cmd, cmd2])
@@ -353,7 +363,7 @@ class MainFlowWiringTests(unittest.TestCase):
         self.assertTrue(changed)
         after = json.loads((node / "phase1_plan.json").read_text(
             encoding="utf-8"))
-        expected = sys.executable + ' -c "assert 1"'
+        expected = _quoted_executable(sys.executable) + ' -c "assert 1"'
         self.assertEqual(after["tasks"][1]["verify_commands"], [expected])
         events = [e for e in self._unit_events(name)
                   if e.get("event") == "unit.verify.rebound"]

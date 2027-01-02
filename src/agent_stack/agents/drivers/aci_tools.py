@@ -8,6 +8,7 @@ from pathlib import Path
 
 from agent_stack.core.repomap import LANGUAGE_BY_SUFFIX, extract_symbols
 from agent_stack.core.velocity_control import (
+    adaptive_step_extension,
     extend_step_budget,
     velocity_halt_signal,
 )
@@ -112,6 +113,37 @@ def velocity_step_decision(current_steps, samples, **kwargs):
     if halt is not None:
         return steps, halt
     return extend_step_budget(current_steps, samples, **kwargs)
+
+
+def step_progress_sample(name, args, result, *, ok=None):
+    """Build one objective progress sample from a single tool call outcome."""
+    text = str(result or "")
+    success = (not text.startswith("ERROR")) if ok is None else bool(ok)
+    canon = _canon_args(args)[:120]
+    sample = {
+        "passed_checks_delta": 1 if success else 0,
+        "error_reduction": 0,
+        "errors_delta": 0 if success else 1,
+        "artifacts_delta": 1 if (
+            success and name in ("edit_file", "write_file")) else 0,
+        "probes_passed": 1 if (
+            success and name in ("run_command", "run_script")) else 0,
+        "invalid_calls": 0,
+    }
+    if not success:
+        sample["failure_fingerprints"] = [f"{name}:{canon}:{text[:80]}"]
+    return sample
+
+
+def extend_steps_on_progress(steps, samples, *, batch=4, **kwargs):
+    """Extend the loop step limit by one batch while the progress slope is positive."""
+    current = max(0, int(steps or 0))
+    if not samples:
+        return current
+    decision = adaptive_step_extension(samples, batch=batch, **kwargs)
+    if decision.get("action") == "extend":
+        return current + int(decision.get("extra_steps") or 0)
+    return current
 
 
 def _canon_args(args):

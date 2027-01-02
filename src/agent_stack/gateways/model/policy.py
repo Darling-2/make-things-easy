@@ -1024,7 +1024,12 @@ dynamic_escalation_decision = _ESC.dynamic_escalation_decision
 
 def claim_escalation(topic: str, stage: str, *,
                      same_error_streak: int = 0,
-                     observed_calls: int = 0) -> dict:
+                     observed_calls: int = 0,
+                     dynamic: bool = False,
+                     leverage_score: float = 0.0,
+                     uncertainty_score: float = 0.0,
+                     zero_gain_streak: int = 0,
+                     foundation_support: float = 0.0) -> dict:
     """Record one topic call and grant/deny the escalation slot atomically."""
     key = str(topic or "").strip() or "unknown"
     with _Locked():
@@ -1042,8 +1047,16 @@ def claim_escalation(topic: str, stage: str, *,
         except (TypeError, ValueError):  # noqa: swallow（坏观测调用数忽略，不放开配额）
             observed = 0
         calls = max(calls, observed)
-        allowed = escalation_allowed(calls, escalated, stage=stage,
-                                     same_error_streak=same_error_streak)
+        extra = {}
+        if dynamic:
+            extra = _ESC.dynamic_claim(
+                stage, calls, escalated, same_error_streak,
+                leverage_score, uncertainty_score, zero_gain_streak,
+                foundation_support)
+            allowed = bool(extra.get("consume_slot"))
+        else:
+            allowed = escalation_allowed(calls, escalated, stage=stage,
+                                         same_error_streak=same_error_streak)
         calls += 1
         if allowed:
             escalated += 1
@@ -1054,7 +1067,7 @@ def claim_escalation(topic: str, stage: str, *,
             "allowed": allowed, "slot": "high" if allowed else "economy",
             "topic_calls": calls, "escalated_calls": escalated,
             "share": round(escalated / max(1, calls), 4),
-            "quota_share": ESCALATION_MAX_SHARE}
+            "quota_share": ESCALATION_MAX_SHARE, **extra}
 
 
 def acquire_stage(agent: str = "", *, stage: str, topic: str = "",

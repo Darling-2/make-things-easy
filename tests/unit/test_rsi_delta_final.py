@@ -246,6 +246,78 @@ class DepthTierAndEscalationTests(unittest.TestCase):
             "strong-final")
         self.assertEqual(MT.ESCALATION_MAX_SHARE, 0.05)
 
+    def test_dynamic_claim_defaults_and_consume_slot_semantics(self):
+        with tempfile.TemporaryDirectory(prefix="esc-dyn-") as td:
+            tmp = Path(td)
+            with mock.patch.object(POL, "_state_path",
+                                   lambda: tmp / "state.json"), \
+                    mock.patch.object(POL, "_lock_path",
+                                      lambda: tmp / "state.lock"):
+                default = POL.claim_escalation("topic-d", "f1_final")
+                self.assertFalse(default["allowed"])
+                self.assertEqual(default["slot"], "economy")
+                low = POL.claim_escalation(
+                    "topic-d", "f1_final", observed_calls=19, dynamic=True,
+                    leverage_score=0.1, uncertainty_score=0.1,
+                    foundation_support=1.0)
+                self.assertFalse(low["allowed"])
+                self.assertFalse(low["consume_slot"])
+                self.assertEqual(low["action"], "economy")
+                self.assertEqual(low["escalated_calls"], 0)
+                high = POL.claim_escalation(
+                    "topic-d", "f1_final", observed_calls=19, dynamic=True,
+                    leverage_score=0.7, uncertainty_score=0.8)
+                self.assertTrue(high["allowed"])
+                self.assertTrue(high["consume_slot"])
+                self.assertEqual(high["escalated_calls"], 1)
+                self.assertLessEqual(high["share"], 0.05)
+                second = POL.claim_escalation(
+                    "topic-d", "f1_final", observed_calls=19, dynamic=True,
+                    leverage_score=0.7, uncertainty_score=0.8)
+                self.assertFalse(second["allowed"])
+                self.assertFalse(second["consume_slot"])
+                self.assertEqual(second["escalated_calls"], 1)
+                bogus = POL.claim_escalation(
+                    "topic-d", "random_stage", observed_calls=40,
+                    dynamic=True, leverage_score=1.0, uncertainty_score=1.0)
+                self.assertFalse(bogus["allowed"])
+                diag = POL.claim_escalation(
+                    "topic-d", "same_error_diag", same_error_streak=1,
+                    observed_calls=40, dynamic=True, zero_gain_streak=2)
+                self.assertFalse(diag["allowed"])
+                halt = POL.claim_escalation(
+                    "topic-d", "same_error_diag", same_error_streak=2,
+                    observed_calls=40, dynamic=True, zero_gain_streak=2)
+                self.assertTrue(halt["allowed"])
+                self.assertTrue(halt["consume_slot"])
+                self.assertEqual(halt["action"], "escalate")
+                self.assertLessEqual(halt["share"], 0.05)
+
+    def test_resolve_escalation_dynamic_keeps_legacy_default(self):
+        with tempfile.TemporaryDirectory(prefix="esc-res-") as td:
+            tmp = Path(td)
+            with mock.patch.object(POL, "_state_path",
+                                   lambda: tmp / "state.json"), \
+                    mock.patch.object(POL, "_lock_path",
+                                      lambda: tmp / "state.lock"), \
+                    mock.patch.object(MT, "escalation_model",
+                                      lambda *a, **k: "strong-default"):
+                legacy = MT.resolve_escalation(
+                    "f1_final", topic="t-legacy", observed_calls=19)
+                self.assertTrue(legacy["allowed"])
+                self.assertTrue(legacy["consume_slot"])
+                self.assertEqual(legacy["model"], "strong-default")
+                low = MT.resolve_escalation(
+                    "f1_final", topic="t-dyn", observed_calls=19,
+                    dynamic=True, leverage_score=0.1,
+                    uncertainty_score=0.1, foundation_support=1.0)
+                self.assertFalse(low["allowed"])
+                self.assertFalse(low["consume_slot"])
+                self.assertEqual(low["model"], "")
+                state = json.loads((tmp / "state.json").read_text())
+                self.assertEqual(
+                    state["escalation_topics"]["t-dyn"]["escalated"], 0)
+
 
 class HarnessTracksTests(unittest.TestCase):
     def setUp(self):

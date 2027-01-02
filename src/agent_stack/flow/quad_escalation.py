@@ -71,6 +71,47 @@ def velocity_escalation_context(samples, *, stage: str = "same_error_diag",
     }
 
 
+def task_velocity_samples(row: dict) -> list[dict]:
+    """Build objective progress samples from one task run's attempt/verify trail."""
+    row = row if isinstance(row, dict) else {}
+    fingerprints = [str(x) for x in (row.get("attempt_fingerprints") or [])
+                    if str(x)]
+    if not fingerprints:
+        error = str(row.get("verify") or row.get("error") or "").strip()
+        if error:
+            fingerprints = [f"error:{error[:80]}"]
+    samples = [{
+        "passed_checks_delta": 0, "error_reduction": 0,
+        "artifacts_delta": 0, "failure_fingerprints": [fp],
+    } for fp in fingerprints]
+    if str(row.get("status") or "") == "completed":
+        samples.append({
+            "passed_checks_delta": 1, "error_reduction": 1,
+            "artifacts_delta": 1, "failure_fingerprints": [],
+        })
+    return samples
+
+
+def task_velocity_context(row: dict, *, stage: str = "same_error_diag",
+                          node_signals: dict | None = None, **kwargs):
+    """Persist a velocity-halt context for one task row, or None while moving."""
+    return velocity_escalation_context(
+        task_velocity_samples(row), stage=stage,
+        node_signals=node_signals, **kwargs)
+
+
+def unit_velocity_context(task_runs: dict, *, stage: str = "same_error_diag",
+                          node_signals: dict | None = None) -> dict | None:
+    """Return the first velocity-halt context across a unit's task runs."""
+    rows = (task_runs or {}).get("tasks") if isinstance(task_runs, dict) else {}
+    for row in (rows or {}).values():
+        context = task_velocity_context(row, stage=stage,
+                                        node_signals=node_signals)
+        if context:
+            return context
+    return None
+
+
 def fail(ctx, unit, *, cause: str, label: str = "", reason: str,
          verdict: dict | None = None, source_ids: list[str] | None = None,
          resume_phase: str = "", velocity: dict | None = None) -> tuple:
@@ -210,7 +251,8 @@ def _fail(ctx, unit, *, cause: str, label: str = "", reason: str,
 
 
 def exhausted(ctx, unit, *, label: str, reason: str,
-              verdict: dict | None = None, resume_phase: str = "") -> tuple:
+              verdict: dict | None = None, resume_phase: str = "",
+              velocity: dict | None = None) -> tuple:
     fresh = ctx.store.load(unit.unit_id)
     current = int((fresh.rounds or {}).get(label) or 0)
     if current < int(ctx.max_check_rounds):
@@ -219,7 +261,7 @@ def exhausted(ctx, unit, *, label: str, reason: str,
     cause = ("aggregation_rounds_exhausted" if label == "aggregation"
              else "check_rounds_exhausted")
     return fail(ctx, fresh, cause=cause, label=label, reason=reason,
-                verdict=verdict, resume_phase=resume_phase)
+                verdict=verdict, resume_phase=resume_phase, velocity=velocity)
 
 
 def list_topic(store: TopicStore, topic: str) -> dict:

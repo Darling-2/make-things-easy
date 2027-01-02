@@ -10,6 +10,7 @@ QuadContext 是引擎的依赖注入面；预算硬闸同住一处——fail-clo
 """
 from __future__ import annotations
 
+import json
 import math
 import os
 import time
@@ -540,9 +541,67 @@ def _ensure_running(ctx: QuadContext, u: QuadUnit) -> QuadUnit:
     return fresh
 
 
+def _escalation_signals(ctx: QuadContext, unit_id: str, stage: str, *,
+                        same_error_streak: int = 0,
+                        zero_gain_streak: int = 0) -> dict:
+    """Derive continuous leverage/uncertainty/foundation signals for a stage."""
+    from agent_stack.core.velocity_control import score_leverage_and_route
+    ws = ctx.topics.dir(ctx.topic) / "workspace"
+    has_foundation = (ws / ".foundation" / "INDEX.md").is_file()
+    unit = None
+    try:
+        unit = ctx.store.load(unit_id) if unit_id else None
+    except Exception:  # noqa: BLE001  # noqa: swallow（信号缺 unit 时仍按阶段与地基推导）
+        unit = None
+    children = list(getattr(unit, "children_ids", None) or [])
+    depends = list(getattr(unit, "depends_on", None) or [])
+    signals = {
+        "role": "planner" if stage == "c4_decompose" else "checker",
+        "phase": str(getattr(unit, "phase", "") or "") if unit else "",
+        "root_level_foundation": stage in ("c4_decompose", "f1_final"),
+        "foundation_synthesis": bool(has_foundation and stage == "c4_decompose"),
+        "shared_contract": bool(children or depends),
+        "fanout": len(children) + len(depends),
+        "core_abstraction": stage in ("c4_decompose", "f1_final"),
+        "leaf_independent": bool(unit and not children
+                                 and stage == "same_error_diag"),
+        "uncertainty": 0.8 if stage == "f1_final" else (
+            0.6 if stage == "c4_decompose" else 0.7),
+        "blocked": zero_gain_streak >= 2 or same_error_streak >= 2,
+        "zero_gain_streak": int(zero_gain_streak or 0),
+        "same_error_streak": int(same_error_streak or 0),
+        "foundation_support": 1.0 if has_foundation else 0.0,
+    }
+    routed = score_leverage_and_route(signals)
+    return {"leverage_score": routed["leverage_score"],
+            "uncertainty_score": routed["uncertainty_score"],
+            "zero_gain_streak": int(zero_gain_streak or 0),
+            "foundation_support": routed["foundation_support"]}
+
+
+def _task_zero_gain_streak(ctx: QuadContext, unit_id: str) -> int:
+    """Read the persisted velocity-halt streak for a unit, zero when unavailable."""
+    if not unit_id:
+        return 0
+    try:
+        path = (ctx.topics.dir(ctx.topic) / "nodes" / unit_id
+                / "task_runs.json")
+        if not path.is_file():
+            return 0
+        from agent_stack.flow import quad_escalation as QE
+        velocity = QE.unit_velocity_context(
+            json.loads(path.read_text(encoding="utf-8")))
+        return int((velocity or {}).get("zero_gain_streak") or 0)
+    except Exception:  # noqa: BLE001  # noqa: swallow（速度上下文读不到按 0 信号处理）
+        return 0
+
+
 def _apply_stage_escalation(ctx: QuadContext, stage: str,
                             same_error_streak: int = 0, *,
-                            unit_id: str = "") -> dict:
+                            unit_id: str = "", dynamic: bool = False,
+                            leverage_score=None, uncertainty_score=None,
+                            zero_gain_streak: int = 0,
+                            foundation_support=None) -> dict:
     """Resolve a stage escalation slot, record the claim event, return result."""
     st = str(stage or "").strip().lower()
     if not st:
@@ -554,11 +613,25 @@ def _apply_stage_escalation(ctx: QuadContext, stage: str,
         root_calls = max(0, int((root_row.usage or {}).get("calls") or 0))
     except Exception:  # noqa: BLE001  # noqa: swallow（根用量读不到按 0 常规调用处理，不挡主调用）
         root_calls = 0
+    dyn_kw = {}
+    if dynamic:
+        zgs = int(zero_gain_streak or 0) or _task_zero_gain_streak(
+            ctx, unit_id or str(getattr(ctx, "root_id", "") or ""))
+        signals = _escalation_signals(
+            ctx, unit_id or str(getattr(ctx, "root_id", "") or ""), st,
+            same_error_streak=same_error_streak, zero_gain_streak=zgs)
+        if leverage_score is not None:
+            signals["leverage_score"] = leverage_score
+        if uncertainty_score is not None:
+            signals["uncertainty_score"] = uncertainty_score
+        if foundation_support is not None:
+            signals["foundation_support"] = foundation_support
+        dyn_kw = {"dynamic": True, **signals}
     try:
         result = MT.resolve_escalation(
             st, topic=str(ctx.topic or ""),
             same_error_streak=same_error_streak,
-            observed_calls=root_calls)
+            observed_calls=root_calls, **dyn_kw)
     except Exception as exc:  # noqa: BLE001  # noqa: swallow（提权解析异常按未获批处理，不挡主调用）
         result = {"stage": st, "eligible": False, "allowed": False,
                   "model": "", "claim": {},
@@ -576,7 +649,12 @@ def _apply_stage_escalation(ctx: QuadContext, stage: str,
                 "slot": str(claim.get("slot") or "economy"),
                 "topic_calls": claim.get("topic_calls"),
                 "escalated_calls": claim.get("escalated_calls"),
-                "share": claim.get("share")})
+                "share": claim.get("share"),
+                "consume_slot": bool(claim.get("consume_slot",
+                                               claim.get("allowed"))),
+                "route": str(claim.get("route") or ""),
+                "priority_score": claim.get("priority_score"),
+                "reason": str(claim.get("reason") or "")})
         except Exception:  # noqa: BLE001  # noqa: swallow（提权留痕事件写失败不影响本次模型调用）
             pass
     return result
@@ -587,9 +665,11 @@ def _call_llm(ctx: QuadContext, u: QuadUnit, prompt: str, **kw):
     _ensure_running(ctx, u)
     stage = str(kw.pop("stage", "") or "")
     streak = kw.pop("same_error_streak", 0)
+    zero_gain = kw.pop("zero_gain_streak", 0)
     if stage:
         escalation = _apply_stage_escalation(
-            ctx, stage, streak, unit_id=u.unit_id)
+            ctx, stage, streak, unit_id=u.unit_id, dynamic=True,
+            zero_gain_streak=int(zero_gain or 0))
         if escalation.get("model"):
             kw["model"] = escalation["model"]
     reservation = _reserve_call(ctx, u, "llm")

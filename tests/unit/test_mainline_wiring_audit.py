@@ -395,6 +395,54 @@ class MainlineWiringAuditTests(unittest.TestCase):
         self.assertTrue(captured)
         self.assertEqual(captured[-1].get("model"), "strong-escalated")
 
+    def test_dynamic_stage_escalation_consumes_slot_only_when_high_priority(self):
+        from agent_stack.agents import model_tier as MT
+        from agent_stack.flow import quad_context as QCX
+        from agent_stack.gateways.model import policy as POL
+        store, qs, name = self._topic("dynesc")
+        root = qs.load("root")
+        usage = dict(root.usage or {})
+        usage["calls"] = 19
+        qs.update("root", expected_rev=root.rev, usage=usage)
+        ws = store.dir(name) / "workspace"
+        (ws / ".foundation").mkdir(parents=True, exist_ok=True)
+        (ws / ".foundation" / "INDEX.md").write_text("# map", encoding="utf-8")
+        ctx = QuadContext(store, name, "root", lambda *a, **k: {},
+                          lambda *a, **k: None, lambda *a, **k: {},
+                          max_check_rounds=2, max_units=10)
+        state_path = self.home / f"dynesc-{name}.json"
+        with mock.patch.object(POL, "_state_path", lambda: state_path), \
+                mock.patch.object(POL, "_lock_path",
+                                  lambda: state_path.with_suffix(".lock")), \
+                mock.patch.object(MT, "escalation_model",
+                                  lambda *a, **k: "strong-dyn"):
+            low = QCX._apply_stage_escalation(
+                ctx, "c4_decompose", 0, unit_id="root", dynamic=True,
+                leverage_score=0.1, uncertainty_score=0.1,
+                foundation_support=1.0)
+            self.assertFalse(low["allowed"])
+            self.assertFalse(low["consume_slot"])
+            self.assertEqual(low["model"], "")
+            row = json.loads(state_path.read_text())[
+                "escalation_topics"][name]
+            self.assertEqual(row["escalated"], 0)
+            high = QCX._apply_stage_escalation(
+                ctx, "f1_final", 0, unit_id="root", dynamic=True)
+            self.assertTrue(high["allowed"])
+            self.assertTrue(high["consume_slot"])
+            self.assertEqual(high["model"], "strong-dyn")
+            row = json.loads(state_path.read_text())[
+                "escalation_topics"][name]
+            self.assertEqual(row["escalated"], 1)
+        events_path = store.dir(name) / "nodes" / "root" / "events.jsonl"
+        events = [json.loads(line) for line in
+                  events_path.read_text(encoding="utf-8").splitlines()
+                  if line.strip()]
+        esc = [e for e in events
+               if e.get("event") == "topic.model.escalation"]
+        self.assertTrue(esc[-1]["consume_slot"])
+        self.assertEqual(esc[-1]["route"], "frontier")
+
     def test_explorer_tick_model_proposal_reaches_spike_verify(self):
         from agent_stack.store.topic import TopicStore
         store = TopicStore()

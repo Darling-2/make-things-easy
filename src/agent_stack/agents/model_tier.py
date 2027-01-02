@@ -44,7 +44,12 @@ def escalation_stage_allowed(stage: str, *, same_error_streak: int = 0) -> bool:
 
 def resolve_escalation(stage: str, *, topic: str = "",
                        same_error_streak: int = 0,
-                       observed_calls: int = 0) -> dict:
+                       observed_calls: int = 0,
+                       dynamic: bool = False,
+                       leverage_score: float = 0.0,
+                       uncertainty_score: float = 0.0,
+                       zero_gain_streak: int = 0,
+                       foundation_support: float = 0.0) -> dict:
     """Claim a stage escalation slot and resolve the configured high-tier model."""
     st = str(stage or "").strip().lower()
     try:
@@ -69,14 +74,23 @@ def resolve_escalation(stage: str, *, topic: str = "",
     out["configured_model"] = configured
     from agent_stack.gateways.model import policy as _policy
     try:
-        claim = _policy.claim_escalation(topic, st,
-                                         same_error_streak=streak,
-                                         observed_calls=observed)
+        if dynamic:
+            claim = _policy.claim_escalation(
+                topic, st, same_error_streak=streak, observed_calls=observed,
+                dynamic=True, leverage_score=leverage_score,
+                uncertainty_score=uncertainty_score,
+                zero_gain_streak=zero_gain_streak,
+                foundation_support=foundation_support)
+        else:
+            claim = _policy.claim_escalation(
+                topic, st, same_error_streak=streak, observed_calls=observed)
     except Exception as exc:  # noqa: swallow（配额账本异常按拒绝提权处理）
         claim = {"allowed": False,
                  "why": f"{type(exc).__name__}: {exc}"[:160]}
     out["claim"] = claim if isinstance(claim, dict) else {}
     out["allowed"] = bool(out["claim"].get("allowed"))
+    out["consume_slot"] = bool(out["claim"].get("consume_slot",
+                                                out["allowed"]))
     out["model"] = configured if out["allowed"] else ""
     return out
 

@@ -347,6 +347,18 @@ class AciWiringTests(unittest.TestCase):
         self.assertEqual(ACI.request_step_budget(req, None, 8), 16)
         self.assertEqual(ACI.request_step_budget(req, 5, 8), 5)
 
+    def test_step_progress_sample_and_extension(self):
+        ok = ACI.step_progress_sample("edit_file", {"path": "a.py"}, "OK: wrote")
+        self.assertEqual(ok["passed_checks_delta"], 1)
+        self.assertEqual(ok["artifacts_delta"], 1)
+        self.assertEqual(ok["errors_delta"], 0)
+        bad = ACI.step_progress_sample(
+            "edit_file", {"path": "a.py"}, "ERROR: nope")
+        self.assertEqual(bad["errors_delta"], 1)
+        self.assertTrue(bad["failure_fingerprints"])
+        self.assertEqual(ACI.extend_steps_on_progress(3, []), 3)
+        self.assertEqual(ACI.extend_steps_on_progress(3, [ok] * 4), 7)
+
     def test_repeat_guard_behavior_unchanged(self):
         guard = ACI.RepeatGuard()
         self.assertEqual(guard.observe("edit_file", {"a": 1}, "ERROR x"), "")

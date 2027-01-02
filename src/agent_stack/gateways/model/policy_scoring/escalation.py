@@ -173,6 +173,22 @@ def dynamic_escalation_decision(leverage_score, uncertainty_score, *,
     return decision
 
 
+def dynamic_claim(stage, topic_calls, escalated_calls,
+                  same_error_streak: int = 0, leverage_score=0.0,
+                  uncertainty_score=0.0, zero_gain_streak: int = 0,
+                  foundation_support=0.0) -> dict:
+    """Evaluate one atomic dynamic claim under the stage whitelist and hard cap."""
+    decision = dynamic_escalation_decision(
+        leverage_score, uncertainty_score, stage=stage,
+        topic_calls=topic_calls, escalated_calls=escalated_calls,
+        same_error_streak=same_error_streak, dynamic=True,
+        zero_gain_streak=zero_gain_streak,
+        foundation_support=foundation_support)
+    return {key: decision.get(key) for key in (
+        "dynamic", "consume_slot", "route", "priority_score", "action",
+        "reason", "leverage_score", "uncertainty_score")}
+
+
 __all__ = ["ESCALATION_MAX_SHARE", "ESCALATION_STAGES", "escalation_stage_ok",
            "escalation_quota_remaining", "escalation_allowed",
-           "dynamic_escalation_decision"]
+           "dynamic_escalation_decision", "dynamic_claim"]

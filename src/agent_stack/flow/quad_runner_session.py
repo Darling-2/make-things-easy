@@ -795,7 +795,7 @@ def _run_session(ctx: QuadContext, u: QuadUnit, role: str, prompt: str, cwd: Pat
     _ensure_running(ctx, u)
     if stage:
         escalation = _apply_stage_escalation(
-            ctx, stage, same_error_streak, unit_id=u.unit_id)
+            ctx, stage, same_error_streak, unit_id=u.unit_id, dynamic=True)
         if escalation.get("model"):
             model = str(escalation["model"])
     try:

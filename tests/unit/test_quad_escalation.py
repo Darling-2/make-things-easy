@@ -848,6 +848,57 @@ class QuadEscalationTests(unittest.TestCase):
         self.assertEqual(len(row["attempt_fingerprints"]), 1)
         self.assertEqual(row["attempt_level"], 1)
 
+    def test_schedule_rework_persists_velocity_halt_on_repeated_fp(self):
+        from agent_stack.flow import quad_runner as QR
+        self.topic()
+        unit = self.advance("root", QuadPhase.EXECUTING.value)
+        tasks = [{"id": "a", "kind": "executor", "write_set": ["a"],
+                  "depends_on": []}]
+        state = self.node / "task_runs.json"
+        state.write_text(json.dumps({"tasks": {
+            "a": {"status": "needs_rework"},
+        }}), encoding="utf-8")
+        verdict = {"target_tasks": ["a"], "reasons": ["same defect"],
+                   "issues": [{"what": "same defect", "where": "a",
+                               "fix": "fix it"}]}
+        ctx = self.context()
+        QR._schedule_task_rework(ctx, unit, verdict, tasks,
+                                 kind="executor", label="E1")
+        QR._schedule_task_rework(ctx, unit, verdict, tasks,
+                                 kind="executor", label="E1")
+        row = json.loads(state.read_text())["tasks"]["a"]
+        self.assertIn("velocity_halt", row)
+        self.assertEqual(row["velocity_halt"]["action"],
+                         "halt_and_escalate")
+        feedback = json.loads((self.node / "task_feedback"
+                               / "executor-a.json").read_text())
+        self.assertEqual(feedback["velocity"]["action"],
+                         "halt_and_escalate")
+        events = (self.node / "events.jsonl").read_text(encoding="utf-8")
+        self.assertIn("unit.rework.velocity_halt", events)
+
+    def test_reject_exhaustion_persists_velocity_context(self):
+        from agent_stack.flow import quad_runner as QR
+        self.topic()
+        unit = self.advance("root", QuadPhase.EXECUTING.value)
+        unit = self.qs.update("root", expected_rev=unit.rev,
+                              rounds={"C2": 2})
+        (self.node / "task_runs.json").write_text(json.dumps({"tasks": {
+            "a": {"status": "needs_rework",
+                  "attempt_fingerprints": ["fp-x", "fp-x"]},
+        }}), encoding="utf-8")
+        action, why = QR._reject(
+            self.context(), unit, "C2", QuadPhase.EXECUTING.value,
+            {"verdict": "reject", "reasons": ["blocked"]})
+        self.assertEqual(action, "abort")
+        records = self.qs.list_escalations("root")
+        self.assertEqual(len(records), 1)
+        self.assertIn("velocity", records[0])
+        self.assertTrue(records[0]["velocity"]["halt"])
+        self.assertEqual(records[0]["velocity"]["zero_gain_streak"], 2)
+        events = (self.node / "events.jsonl").read_text(encoding="utf-8")
+        self.assertIn("unit.escalation.velocity_halt", events)
+
     def test_tree_and_console_expose_escalation_and_resolver(self):
         from agent_stack.apps import console as C
         self.topic()

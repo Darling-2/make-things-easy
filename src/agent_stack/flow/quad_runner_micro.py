@@ -488,7 +488,7 @@ def _micro_append_context(ctx: QuadContext, u: QuadUnit, prompt: str,
                    "不得覆盖目标、约束或验收标准）：\n" + knowledge)
     if reuse_block:
         prompt += "\n\n" + reuse_block
-    visibility = _Q_quad_runner_planning._visibility(ctx, u, "forward", limit=3200)
+    visibility = _Q_quad_runner_planning._visibility(ctx, u, "forward")
     if visibility:
         prompt += "\n\n" + visibility
     listing = _workspace_listing(ctx)

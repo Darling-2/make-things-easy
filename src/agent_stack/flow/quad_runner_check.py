@@ -645,7 +645,7 @@ def _check(ctx: QuadContext, u: QuadUnit, label: str, gate: str,
     esc_model = ""
     if stage:
         escalation = _apply_stage_escalation(
-            ctx, stage, same_error_streak, unit_id=u.unit_id)
+            ctx, stage, same_error_streak, unit_id=u.unit_id, dynamic=True)
         esc_model = str(escalation.get("model") or "")
     # 上一轮缺陷 + 待复核申辩放 evidence 头部（受保护节，不被材料12K 章节装配省略）；
     prior_section, prior_defects = _prior_defects_section(u, label)
@@ -765,9 +765,15 @@ def _reject(ctx: QuadContext, u: QuadUnit, label: str, phase: str,
                 "note": "vague 缺陷分流待补证，本轮不计入返工轮次"})
             n = int((ctx.store.load(u.unit_id).rounds or {}).get(label) or 0)
     if n >= ctx.max_check_rounds:
+        velocity = None
+        try:
+            velocity = QE.unit_velocity_context(
+                _Q_quad_runner_planning._load_task_runs(ctx, u))
+        except Exception:  # noqa: BLE001  # noqa: swallow（速度上下文读不到保持原升级路径）
+            velocity = None
         u, _ = QE.exhausted(ctx, u, label=label,
                             reason=f"{label} 连续未过：{reasons[:200]}",
-                            verdict=verdict)
+                            verdict=verdict, velocity=velocity)
         ctx.store.append_event(u.unit_id, {"event": "unit.failed", "why": u.failure_reason})
         return FlowAction.ABORT.value, u.failure_reason
     return FlowAction.STAY.value, f"{label} 未过：{reasons[:160]}"
@@ -1000,7 +1006,8 @@ def _schedule_task_rework(ctx: QuadContext, u: QuadUnit, verdict: dict,
                          "attempt_fingerprints": history[-12:],
                          "attempt_level": strategy["level"]})
         runs[tid] = previous
-        _write_json(node / "task_feedback" / f"{task['kind']}-{tid}.json", {
+        velocity = QE.task_velocity_context(previous)
+        feedback_doc = {
             "kind": "checker_rework", "gate": label, "task_id": tid,
             "round": round_no,
             "defects": task_defects,
@@ -1012,7 +1019,17 @@ def _schedule_task_rework(ctx: QuadContext, u: QuadUnit, verdict: dict,
             "route_to_next": route if route in ("explorer", "planner")
             and route != task.get("kind") else "",
             "route_to_consumed": False,
-        })
+        }
+        if velocity:
+            previous["velocity_halt"] = velocity
+            feedback_doc["velocity"] = velocity
+            ctx.store.append_event(u.unit_id, {
+                "event": "unit.rework.velocity_halt", "gate": label,
+                "task_id": tid, "route": velocity.get("route"),
+                "zero_gain_streak": velocity.get("zero_gain_streak"),
+                "reason": velocity.get("reason")})
+        _write_json(node / "task_feedback" / f"{task['kind']}-{tid}.json",
+                    feedback_doc)
     _write_json(_Q_quad_runner_planning._task_state_path(ctx, u), {"tasks": runs})
     return [t["id"] for t in targets]
 

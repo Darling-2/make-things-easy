@@ -365,7 +365,7 @@ def _ancestor_ids(ctx: QuadContext, u: QuadUnit) -> list[str]:
 
 
 def _visibility(ctx: QuadContext, u: QuadUnit, phase: str,
-                *, limit: int = 4000) -> str:
+                *, limit: int | None = None) -> str:
     """装配并渲染当前 Unit 的正向/反向可见性视图（并留档）。"""
     from agent_stack.flow import context_budget as CB
     try:
@@ -384,7 +384,8 @@ def _visibility(ctx: QuadContext, u: QuadUnit, phase: str,
         _write_json(_node_dir(ctx, u.unit_id) / f"visibility_{phase}.json", view)
     except OSError:  # noqa: swallow（留档失败不影响本次注入）
         pass
-    text = CB.render_visibility(view, limit=limit)
+    text = CB.render_visibility(
+        view, limit=CB.adaptive_render_limit(explicit_limit=limit))
     try:
         from agent_stack.flow import quad_contracts as QC
         cr_text = QC.pending_cr_text(ctx.store, u.unit_id)
@@ -959,13 +960,13 @@ def _copy_dead_attempt_payload(snapshot_dir: str, pack_dir: Path, *,
 def _files_mode_prompt(*, role: str, task: dict, pack: dict,
                        brief_path: str, visibility, recalled,
                        human: str, governance: str,
-                       time_budget_s: int = 0) -> str:
+                       time_budget_s: int = 0, workspace: str = "") -> str:
     """可读文件角色的短指针提示词，人工/治理指令始终内联在最高优先级位置。"""
     from agent_stack.flow import prompt_pack as PP
     prompt = PP.task_pointer_prompt(
         role=role, task=task, pack=pack, brief_path=brief_path,
         has_visibility=bool(visibility), has_recalled=bool(recalled),
-        time_budget_s=time_budget_s)
+        time_budget_s=time_budget_s, workspace=workspace)
     if human:
         prompt += "\n\n人工指令（最高优先级，必须落实）：\n" + human
     if governance:
@@ -979,7 +980,7 @@ def _inline_mode_prompt(*, role: str, unit_id: str, unit_goal: str, task: dict,
                          feedback: str, guidance: str, visibility,
                          recalled, brief: str, brief_path: str,
                          upstream, time_budget_s: int = 0,
-                         dead_attempt: str = "") -> str:
+                         dead_attempt: str = "", workspace: str = "") -> str:
     """无文件通道（api/http/纯文本）的内联完整提示词，保留旧字段行。"""
     from agent_stack.flow import prompt_pack as PP
     return PP.task_inline_fallback(
@@ -989,7 +990,8 @@ def _inline_mode_prompt(*, role: str, unit_id: str, unit_goal: str, task: dict,
         sibling_contracts=sibling_contracts, feedback=feedback,
         guidance=guidance, visibility=visibility, recalled=recalled,
         brief_text=brief, brief_path=brief_path, upstream=upstream,
-        time_budget_s=time_budget_s, dead_attempt=dead_attempt)
+        time_budget_s=time_budget_s, dead_attempt=dead_attempt,
+        workspace=workspace)
 
 
 def _emit_task_prompt_event(ctx: QuadContext, u: QuadUnit, task: dict,
@@ -1029,8 +1031,9 @@ def _task_prompt(ctx: QuadContext, u: QuadUnit, role: str, task: dict,
     sibling_contracts = list(
         (u.inherit_context or {}).get("sibling_contracts") or [])
     brief, brief_path = _resolve_brief_path(ctx)
+    workspace = str(ctx.topics.dir(ctx.topic) / "workspace")
     visibility = _visibility(
-        ctx, u, "forward" if role == "explorer" else "reverse", limit=3600)
+        ctx, u, "forward" if role == "explorer" else "reverse")
     recalled = _recall_task_context(ctx, u, task)
     guidance = QDL.delegation_reference_text() if role == "executor" else ""
     node = _node_dir(ctx, u.unit_id)
@@ -1045,7 +1048,7 @@ def _task_prompt(ctx: QuadContext, u: QuadUnit, role: str, task: dict,
         brief_path=brief_path, visibility=visibility, recalled=recalled,
         feedback=feedback, sibling_contracts=sibling_contracts,
         upstream=upstream, time_budget_s=time_budget_s,
-        dead_attempt=dead_attempt)
+        dead_attempt=dead_attempt, workspace=workspace)
     if PP.can_read_files(role, agent=agent_override):
         mode = "files"
         pack_dir = node / "prompts" / PP.safe_name(f"task-{task.get('id') or role}")
@@ -1053,7 +1056,8 @@ def _task_prompt(ctx: QuadContext, u: QuadUnit, role: str, task: dict,
         prompt = _files_mode_prompt(
             role=role, task=task, pack=pack, brief_path=brief_path,
             visibility=visibility, recalled=recalled,
-            human=human, governance=governance, time_budget_s=time_budget_s)
+            human=human, governance=governance, time_budget_s=time_budget_s,
+            workspace=workspace)
     else:
         mode = "inline"
         prompt = _inline_mode_prompt(
@@ -1063,7 +1067,8 @@ def _task_prompt(ctx: QuadContext, u: QuadUnit, role: str, task: dict,
             sibling_contracts=sibling_contracts, feedback=feedback,
             guidance=guidance, visibility=visibility, recalled=recalled,
             brief=brief, brief_path=brief_path, upstream=upstream,
-            time_budget_s=time_budget_s, dead_attempt=dead_attempt)
+            time_budget_s=time_budget_s, dead_attempt=dead_attempt,
+            workspace=workspace)
     if role == "executor":
         prompt += ("\n\n架构取舍与方案决策请记录到决策日志（decision_journal）"
                    "或交接摘要的 decisions/risks 字段；源码里不堆砌解释性注释。")

@@ -29,6 +29,8 @@ class QuadEscalationMixin:
             "failed_from_phase", "round", "limit", "epoch", "reason",
             "reasons", "defects", "verdict", "source_unit_ids",
         )}
+        if "velocity" in row:
+            payload["velocity"] = row.get("velocity")
         expected_fingerprint = _json_fingerprint(payload)
         if row.get("fingerprint") != expected_fingerprint:
             raise ValueError(f"升级记录指纹不匹配：{uid}/{esc_id}")

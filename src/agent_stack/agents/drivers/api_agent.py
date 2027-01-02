@@ -276,6 +276,7 @@ class ApiAgent:
         self._configure_session(opts)
         self._configure_computer_use(opts)
         self._repeat_guard = _ACI.RepeatGuard()
+        self._step_samples: list[dict] = []
 
     def _load_provider_defaults(self, name: str) -> dict:
         defaults: dict = {}
@@ -919,6 +920,8 @@ class ApiAgent:
 
     def _note_failure_repeat(self, name: str, args: dict, result: str, messages: list) -> None:
         correction = self._repeat_guard.observe(name, args, result)
+        self._step_samples.append(
+            _ACI.step_progress_sample(name, args, result))
         if correction: messages.append({"role": "user", "content": correction})
 
     def _run_command_denied(self, req: RunRequest, command: str) -> str | None:
@@ -1400,6 +1403,7 @@ class ApiAgent:
         started = time.time()
         self._approval_log = []
         self._repeat_guard.reset()
+        self._step_samples.clear()
         preflight = self._preflight_error(req)
         if preflight is not None:
             return preflight
@@ -1416,7 +1420,9 @@ class ApiAgent:
         session_key = f"{req.topic or ''}|{req.key or ''}|{req.role}"
         steps = (_ACI.request_step_budget(
             req, self._max_steps_explicit, self.max_steps) if tools else 1)
-        for step in range(1, steps + 1):
+        step = 0
+        while step < steps:
+            step += 1
             if SHUTDOWN.requested():
                 return self._shutdown_result(
                     req, started, last, messages, compressor)
@@ -1436,6 +1442,7 @@ class ApiAgent:
                 supply_chain=supply_chain, last=last)
             if terminal is not None:
                 return terminal
+            steps = _ACI.extend_steps_on_progress(steps, self._step_samples)
         return RunResult(
             rc=1, out=last, model=req.model or self.model,
             input_tokens=total_in, output_tokens=total_out,

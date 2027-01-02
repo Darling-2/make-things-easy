@@ -541,5 +541,40 @@ class ApiWiringTests(unittest.TestCase):
         self.assertIn("连续 3 次", messages[0]["content"])
 
 
+class ApiResilientStepTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory(prefix="api-steps-")
+        self.root = Path(self.tmp.name)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_positive_progress_extends_tool_loop_budget(self):
+        from agent_stack.agents.drivers.base import RunResult
+        agent = ApiAgent("x", {"tools": "files", "tool_approval": False,
+                               "endpoint": "http://127.0.0.1:9/v1",
+                               "model": "m", "max_steps": 3})
+        calls = {"n": 0}
+        agent._call_step = lambda *a, **k: (None, {})
+
+        def outcome(req, res, **kw):
+            calls["n"] += 1
+            messages = kw.get("messages") or []
+            agent._note_failure_repeat(
+                "edit_file", {"path": "x.py"}, "OK: 写入", messages)
+            terminal = None
+            if calls["n"] >= 5:
+                terminal = RunResult(rc=0, out="done", model="m")
+            return ("", messages, terminal, 0, 0, "")
+
+        agent._process_step_outcome = outcome
+        req = RunRequest(role="executor", prompt="p", cwd=self.root,
+                         difficulty="heavy")
+        res = agent.run(req)
+        self.assertEqual(res.rc, 0, res.error)
+        self.assertEqual(res.out, "done")
+        self.assertEqual(calls["n"], 5)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

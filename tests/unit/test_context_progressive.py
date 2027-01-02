@@ -239,6 +239,121 @@ class FoundationIndexTest(unittest.TestCase):
         self.assertNotIn("地基索引", plain)
 
 
+class PlanningRenderWiringTests(unittest.TestCase):
+    SECRET = "INLINE-REF-SECRET-77d1"
+
+    def _workspace(self, tmp):
+        root = Path(tmp.name)
+        ws = root / ".foundation"
+        (ws / "refs").mkdir(parents=True)
+        (ws / "INDEX.md").write_text("# 地基地图\n- 架构见 ARCHITECTURE.md\n",
+                                     encoding="utf-8")
+        (ws / "ARCHITECTURE.md").write_text("架构正文", encoding="utf-8")
+        (ws / "refs" / "impl.py").write_text(
+            f"VALUE = '{self.SECRET}'\n", encoding="utf-8")
+        return root
+
+    def test_visibility_scales_with_window_and_honors_explicit_limit(self):
+        from types import SimpleNamespace
+        from agent_stack.flow import quad_runner_planning as QRP
+        tmp = tempfile.TemporaryDirectory(prefix="vis-adaptive-")
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name)
+        (root / "nodes" / "u1").mkdir(parents=True)
+        topics = SimpleNamespace(dir=lambda topic: root)
+        store = SimpleNamespace(append_event=lambda *a, **k: None)
+        ctx = SimpleNamespace(topics=topics, topic="t", store=store,
+                              planner_model="")
+        u = SimpleNamespace(unit_id="u1", children_ids=[], parent_id="")
+        seen = []
+
+        def render(view, limit=0):
+            seen.append(limit)
+            return "visible"
+
+        with mock.patch.object(CB, "assemble_visibility",
+                               return_value={"view": True}), \
+                mock.patch.object(CB, "render_visibility", side_effect=render):
+            with mock.patch.object(CB, "model_window_tokens",
+                                   return_value=200_000):
+                expected = CB.adaptive_render_limit()
+                QRP._visibility(ctx, u, "forward")
+            QRP._visibility(ctx, u, "forward", limit=999)
+        self.assertEqual(seen, [expected, 999])
+        self.assertGreater(expected, CB.TIER1_MAX_CHARS)
+
+    def test_inline_mode_prompt_mounts_foundation_without_refs(self):
+        from agent_stack.flow import quad_runner_planning as QRP
+        tmp = tempfile.TemporaryDirectory(prefix="inline-found-")
+        self.addCleanup(tmp.cleanup)
+        workspace = self._workspace(tmp)
+        task = {"id": "t1", "kind": "executor", "goal": "实现功能 x",
+                "deliverable": "x.py", "write_set": ["x.py"]}
+        common = dict(role="executor", unit_id="u1", unit_goal="实现功能 x",
+                      task=task, context_bounded="{}", contract="", human="",
+                      governance="", sibling_contracts=[], feedback="",
+                      guidance="", visibility="", recalled=None, brief="",
+                      brief_path="", upstream=None)
+        prompt = QRP._inline_mode_prompt(workspace=str(workspace), **common)
+        self.assertIn("地基索引", prompt)
+        self.assertIn(".foundation/ARCHITECTURE.md", prompt)
+        self.assertNotIn(self.SECRET, prompt)
+        plain = QRP._inline_mode_prompt(**common)
+        self.assertNotIn("地基索引", plain)
+
+    def test_task_prompt_forwards_topic_workspace_to_modes(self):
+        from types import SimpleNamespace
+        from agent_stack.flow import quad_runner_planning as QRP
+        tmp = tempfile.TemporaryDirectory(prefix="task-prompt-ws-")
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name)
+        topic_dir = root / "topics" / "demo"
+        ws = topic_dir / "workspace"
+        (ws / ".foundation").mkdir(parents=True)
+        (ws / ".foundation" / "INDEX.md").write_text("# map", encoding="utf-8")
+        captured = {}
+
+        def pack(*a, **k):
+            captured["pack"] = k
+            return {"TASK.md": str(topic_dir / "TASK.md")}
+
+        def inline(**k):
+            captured["inline"] = k
+            return "inline-prompt"
+
+        topics = SimpleNamespace(dir=lambda topic: root / "topics" / topic)
+        store = SimpleNamespace(append_event=lambda *a, **k: None)
+        ctx = SimpleNamespace(topics=topics, topic="demo", store=store,
+                              planner_model="", session_timeout_s=0)
+        u = SimpleNamespace(unit_id="root", goal="g", inherit_context={},
+                            spec={}, worktree="", parent_id=None,
+                            children_ids=[], usage={})
+        task = {"id": "t1", "goal": "g", "kind": "executor"}
+        with mock.patch.object(QRP, "_human_text", return_value=""), \
+                mock.patch.object(QRP, "_governance_text", return_value=""), \
+                mock.patch.object(QRP, "_resolve_brief_path",
+                                  return_value=("", "")), \
+                mock.patch.object(QRP, "_visibility", return_value=""), \
+                mock.patch.object(QRP, "_recall_task_context",
+                                  return_value=None), \
+                mock.patch.object(QRP, "_node_dir",
+                                  return_value=topic_dir / "nodes" / "root"), \
+                mock.patch.object(QRP, "_task_upstream", return_value=None), \
+                mock.patch.object(QRP, "_dead_attempt_hint",
+                                  return_value=("", "")), \
+                mock.patch.object(QRP, "_emit_task_prompt_event"), \
+                mock.patch.object(PP, "compact_context", return_value="{}"), \
+                mock.patch.object(PP, "write_task_pack", side_effect=pack), \
+                mock.patch.object(PP, "can_read_files", return_value=False), \
+                mock.patch.object(QRP, "_inline_mode_prompt",
+                                  side_effect=inline):
+            out = QRP._task_prompt(ctx, u, "executor", task, "")
+        self.assertTrue(out.startswith("inline-prompt"))
+        expected = str(ws)
+        self.assertEqual(captured["pack"]["workspace"], expected)
+        self.assertEqual(captured["inline"]["workspace"], expected)
+
+
 class RoleMetaPrincipleTest(unittest.TestCase):
     def test_explorer_foundation_forger(self):
         text = (ROOT / "roles" / "explorer.md").read_text(encoding="utf-8")

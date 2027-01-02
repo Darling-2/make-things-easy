@@ -219,7 +219,8 @@ def _panel_final_check(ctx: QuadContext, u: QuadUnit, *,
     与 attempt 账本，与单裁判同账。预算/暂停控制信号原样上抛。
     """
     _ensure_running(ctx, u)
-    esc = _apply_stage_escalation(ctx, "f1_final", 0, unit_id=u.unit_id)
+    esc = _apply_stage_escalation(ctx, "f1_final", 0, unit_id=u.unit_id,
+                                  dynamic=True)
     panel_model = str(esc.get("model") or "")
     reservation = _reserve_call(
         ctx, u, "final_panel", est_tokens=2 * _EST_SESSION_TOKENS,
@@ -591,10 +592,17 @@ def _final_apply_rework(ctx: QuadContext, u: QuadUnit, verdict: dict,
         _Q_quad_runner_aggregation._record_reconciliation(ctx, u, "failed")
         fresh = ctx.store.load(u.unit_id)
         if fresh.phase == QuadPhase.COMPLETED.value:
+            velocity = None
+            try:
+                velocity = QE.unit_velocity_context(
+                    _Q_quad_runner_planning._load_task_runs(ctx, fresh))
+            except Exception:  # noqa: BLE001  # noqa: swallow（速度上下文读不到保持原升级路径）
+                velocity = None
             failed, _ = QE.fail(
                 ctx, fresh, cause="check_rounds_exhausted", label="F1",
                 reason="F1 终审轮次耗尽", verdict=verdict,
-                resume_phase=QuadPhase.MACRO_PLANNING.value)
+                resume_phase=QuadPhase.MACRO_PLANNING.value,
+                velocity=velocity)
             return FlowAction.ABORT.value, failed.failure_reason
         return ctx.hooks.resolve("_reject")(ctx, u, "F1", QuadPhase.MACRO_PLANNING.value, verdict)
     try:

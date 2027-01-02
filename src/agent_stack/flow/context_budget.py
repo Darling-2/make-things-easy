@@ -701,12 +701,28 @@ def render_visibility(view: dict, *, limit: int = 0) -> str:
     return _clip(text, limit) if limit else text
 
 
+ADAPTIVE_RENDER_OVERHEAD = 3600
+
+
+def adaptive_render_limit(model_context_tokens: int = 0, *,
+                          explicit_limit: int | None = None) -> int:
+    """Render ceiling: honor an explicit positive limit, else scale with adaptive caps."""
+    try:
+        limit = int(explicit_limit or 0)
+    except (TypeError, ValueError):  # noqa: swallow（坏显式上限按未指定处理）
+        limit = 0
+    if limit > 0:
+        return limit
+    caps = adaptive_tier_caps(model_context_tokens)
+    return int(caps["tier1"]) + ADAPTIVE_RENDER_OVERHEAD
+
+
 __all__ = [
     "ENV_MAX_CHARS", "ZONES",
     "bounded_child_results", "dynamic_max_chars", "model_window_chars",
     "model_window_tokens", "ensure_unit_zones", "node_dir",
     "assemble_visibility", "build_tiered_context", "render_visibility",
-    "adaptive_tier_caps",
+    "adaptive_tier_caps", "adaptive_render_limit",
     "WINDOW_RATIO", "DEFAULT_SOFT_CAP", "TIER1_MAX_CHARS",
     "ADAPTIVE_TIER1_RATIO", "ADAPTIVE_TIER2_RATIO",
     "ADAPTIVE_PER_ITEM_RATIO",

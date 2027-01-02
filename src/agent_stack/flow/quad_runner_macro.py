@@ -118,7 +118,7 @@ def _macro_prompt(ctx: QuadContext, u: QuadUnit, node: Path,
     )
     if feedback.exists():
         prompt += "\n上一版被 C4 拒绝，必须修正：" + feedback.read_text(encoding="utf-8", errors="replace")
-    visibility = _Q_quad_runner_planning._visibility(ctx, u, "forward", limit=2800)
+    visibility = _Q_quad_runner_planning._visibility(ctx, u, "forward")
     if visibility:
         prompt += "\n\n" + visibility
     return prompt

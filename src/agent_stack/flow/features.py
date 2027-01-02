@@ -15,12 +15,14 @@
   · 终审前，未完成且未明示取消的功能是 blocker。
 
 与 `workstreams.json` 的分工：那是调度状态（pending/running/…），
-这是**交付真相**（哪些可交付单元真的过了验证）。两者由同一份状态
-推导，不各写一套；`sync()` 是唯一推导处。
+这是**交付真相**（哪些可交付单元真的过了验证）；`sync()` 是唯一推导处。
+合同固化后 `sync_committed_deliverables()` 幂等落盘 `committed_deliverables.json`（不变不重写）。
 """
 
 from __future__ import annotations
 
+import json
+import os
 from pathlib import Path
 
 from agent_stack.contracts import WorkstreamState
@@ -216,5 +218,68 @@ def path_for(store, topic: str) -> Path:
     return store.dir(topic) / "feature-list.json"
 
 
+def path_for_committed(store, topic: str) -> Path:
+    """固化交付账本路径（committed_deliverables.json）。"""
+    return store.dir(topic) / "committed_deliverables.json"
+
+
+def _committed_payload(brief: dict, topic: str) -> dict:
+    rows: list[dict] = []
+    for d in brief.get("deliverables") or []:
+        if not isinstance(d, dict):
+            continue
+        rows.append({
+            "id": str(d.get("id") or ""),
+            "name": str(d.get("name") or ""),
+            "acceptance": str(d.get("acceptance") or ""),
+            "source": str(d.get("source") or "recon"),
+        })
+    return {
+        "schema": "committed_deliverables_v1",
+        "topic": str(topic),
+        "frozen_at": str(brief.get("created_at") or ""),
+        "deliverables": rows,
+        "success_metrics": [str(x) for x in
+                            (brief.get("success_metrics") or [])
+                            if str(x).strip()],
+    }
+
+
+def sync_committed_deliverables(store, topic: str,
+                                brief: dict | None = None) -> dict:
+    """合同 committed 后把正式交付清单幂等落盘；未固化不写文件。"""
+    if brief is None:
+        from agent_stack.flow import task_brief as TB
+        try:
+            brief = TB.load_brief(store, topic)
+        except Exception:  # noqa: BLE001 # noqa: swallow（读失败按未固化处理）
+            brief = {}
+    if (not isinstance(brief, dict) or not brief
+            or str(brief.get("contract_state") or "") != "committed"):
+        return {"ok": False, "why": "brief_not_committed"}
+    payload = _committed_payload(brief, str(topic))
+    path = path_for_committed(store, str(topic))
+    try:
+        if path.is_file():
+            try:
+                current = json.loads(path.read_text(encoding="utf-8"))
+            except ValueError:  # noqa: swallow（坏档视为内容不一致，走下方重写覆盖）
+                current = None
+            if current == payload:
+                return {"ok": True, "updated": False}
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_name(path.name + ".tmp")
+        tmp.write_text(
+            json.dumps(payload, ensure_ascii=False, indent=2,
+                       sort_keys=True) + "\n", encoding="utf-8")
+        os.replace(tmp, path)
+    except OSError as exc:
+        return {"ok": False, "why": f"{type(exc).__name__}: {exc}"[:200]}
+    return {"ok": True, "updated": True,
+            "deliverable_count": len(payload["deliverables"])}
+
+
 __all__ = ["seed", "sync", "counts", "summary_line", "section",
-           "executor_section", "final_problems", "path_for", "MAX_FEATURES"]
+           "executor_section", "final_problems", "path_for",
+           "path_for_committed", "sync_committed_deliverables",
+           "MAX_FEATURES"]

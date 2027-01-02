@@ -26,6 +26,8 @@ from agent_stack.contracts.brief import (  # noqa: E402
     validate_brief,
 )
 from agent_stack.contracts.unit import QuadPhase  # noqa: E402
+from agent_stack.flow import delivery_standard as DS  # noqa: E402
+from agent_stack.flow import features as FE  # noqa: E402
 from agent_stack.flow import quad_runner as QR  # noqa: E402
 from agent_stack.flow import task_brief as TB  # noqa: E402
 from agent_stack.store.quad import QuadStore  # noqa: E402
@@ -459,6 +461,242 @@ class RootProvisionalGateTests(unittest.TestCase):
         self.assertFalse(any(
             e.get("event") == "unit.mode.provisional_recon_required"
             for e in self._unit_events(name)))
+
+
+class CommittedDeliverablesSyncTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory(prefix="committed-deliv-")
+        self.addCleanup(self.tmp.cleanup)
+        self.home = Path(self.tmp.name)
+        self.env = patch.dict(os.environ, _env(self.home))
+        self.env.start()
+        self.addCleanup(self.env.stop)
+        self.store = TopicStore()
+
+    def _path(self, name: str) -> Path:
+        return FE.path_for_committed(self.store, name)
+
+    def test_sync_after_freeze_writes_and_is_idempotent(self) -> None:
+        name = "cd-1"
+        _topic(self.store, name)
+        TB.ensure_brief(self.store, name)
+        frozen = TB.freeze_provisional_brief(
+            self.store, name, FINDINGS, log=lambda msg: None)
+        self.assertEqual(frozen["contract_state"], "committed")
+        first = FE.sync_committed_deliverables(self.store, name, frozen)
+        self.assertEqual(first, {"ok": True, "updated": True,
+                                 "deliverable_count": 2})
+        path = self._path(name)
+        self.assertTrue(path.is_file())
+        data = json.loads(path.read_text(encoding="utf-8"))
+        self.assertEqual(data["schema"], "committed_deliverables_v1")
+        self.assertEqual(data["topic"], name)
+        self.assertEqual(data["frozen_at"], frozen["created_at"])
+        recon = [d for d in frozen["deliverables"] if d["source"] == "recon"]
+        self.assertEqual(len(data["deliverables"]), len(recon))
+        for row, src in zip(data["deliverables"], recon):
+            self.assertEqual(row["id"], src["id"])
+            self.assertEqual(row["name"], src["name"])
+            self.assertEqual(row["acceptance"], src["acceptance"])
+            self.assertEqual(row["source"], "recon")
+        self.assertEqual(data["success_metrics"], frozen["success_metrics"])
+        before = path.read_bytes()
+        out = FE.sync_committed_deliverables(self.store, name, frozen)
+        self.assertEqual(out, {"ok": True, "updated": False})
+        self.assertEqual(path.read_bytes(), before)
+        mtime = path.stat().st_mtime_ns
+        FE.sync_committed_deliverables(self.store, name)
+        self.assertEqual(path.stat().st_mtime_ns, mtime)
+
+    def test_provisional_brief_never_writes(self) -> None:
+        name = "cd-2"
+        _topic(self.store, name)
+        TB.ensure_brief(self.store, name)
+        out = FE.sync_committed_deliverables(self.store, name)
+        self.assertEqual(out["ok"], False)
+        self.assertEqual(out["why"], "brief_not_committed")
+        self.assertFalse(self._path(name).is_file())
+        self.assertFalse(FE.sync_committed_deliverables(
+            self.store, name, {})["ok"])
+        self.assertFalse(FE.sync_committed_deliverables(
+            self.store, name, {"contract_state": "provisional"})["ok"])
+        self.assertFalse(self._path(name).is_file())
+
+    def test_changed_findings_resync_updates_file(self) -> None:
+        name = "cd-3"
+        _topic(self.store, name)
+        TB.ensure_brief(self.store, name)
+        TB.freeze_provisional_brief(self.store, name, FINDINGS)
+        FE.sync_committed_deliverables(self.store, name)
+        path = self._path(name)
+        before = path.read_bytes()
+        brief = TB.load_brief(self.store, name)
+        self.assertEqual(brief["contract_state"], "committed")
+        brief["deliverables"] = list(brief["deliverables"]) + [{
+            "id": "r3", "name": "回滚演练记录",
+            "acceptance": "演练步骤可复现且结果留档",
+            "source": "recon"}]
+        TB.brief_path(self.store, name).write_text(
+            json.dumps(brief, ensure_ascii=False, indent=2),
+            encoding="utf-8")
+        out = FE.sync_committed_deliverables(self.store, name)
+        self.assertEqual(out["ok"], True)
+        self.assertEqual(out["updated"], True)
+        self.assertEqual(out["deliverable_count"], 3)
+        data = json.loads(path.read_text(encoding="utf-8"))
+        self.assertEqual([d["id"] for d in data["deliverables"]],
+                         ["r1", "r2", "r3"])
+        self.assertNotEqual(path.read_bytes(), before)
+        again = FE.sync_committed_deliverables(self.store, name)
+        self.assertEqual(again, {"ok": True, "updated": False})
+
+    def test_sync_write_failure_reports_without_raising(self) -> None:
+        name = "cd-4"
+        _topic(self.store, name)
+        TB.ensure_brief(self.store, name)
+        frozen = TB.freeze_provisional_brief(self.store, name, FINDINGS)
+        target = FE.path_for_committed(self.store, name)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.parent.chmod(0o500)
+        self.addCleanup(target.parent.chmod, 0o755)
+        try:
+            out = FE.sync_committed_deliverables(self.store, name, frozen)
+        finally:
+            pass
+        self.assertEqual(out["ok"], False)
+        self.assertTrue(str(out.get("why") or ""))
+
+
+class CommittedDeliverablesHookTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory(prefix="cd-hook-")
+        self.addCleanup(self.tmp.cleanup)
+        self.home = Path(self.tmp.name)
+        self.env = patch.dict(os.environ, _env(self.home))
+        self.env.start()
+        self.addCleanup(self.env.stop)
+        self.store = TopicStore()
+
+    def _ctx(self, name):
+        def _boom(*a, **k):
+            raise AssertionError("本用例不应调用模型")
+        return QR.QuadContext(
+            topics=self.store, topic=name, root_id="root", llm=_boom,
+            session=lambda *a, **k: (0, ""),
+            checker=lambda *a, **k: {"verdict": "pass", "reasons": []},
+            max_check_rounds=3)
+
+    def _unit_events(self, name: str) -> list[dict]:
+        return _events(self.store.dir(name) / "nodes" / "root"
+                       / "events.jsonl")
+
+    def _decision(self, name: str) -> None:
+        path = (self.store.dir(name) / "nodes" / "root"
+                / "phase4_subdivision.json")
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(
+            {"schema": "decomposition_v2", "subdivide": False,
+             "reason": "leaf"}, ensure_ascii=False), encoding="utf-8")
+
+    def _seed_recon_aggregation(self, name: str) -> None:
+        agg = self.store.dir(name) / "nodes" / "root" / "phase3_aggregated"
+        agg.mkdir(parents=True, exist_ok=True)
+        (agg / "report.md").write_text(
+            "## 结论\n已确认交付边界\n"
+            "## 交付物\n- 架构现状清单\n- 分阶段迁移计划\n"
+            "## 验证\n- 全量单测通过率 100%\n"
+            "## 约束\n- 必须保持现有公开接口不变\n"
+            "## 限制\n无\n", encoding="utf-8")
+        _write_json_like(agg / "handoff.json", {
+            "decisions": ["确认交付边界：架构现状清单"],
+            "deliverables": [{"path": "docs/migration.md"}],
+            "complete": True})
+
+    def test_hook_writes_committed_deliverables_in_macro_planning(self) -> None:
+        name = "cd-hook-1"
+        qs = _topic(self.store, name)
+        provisional = TB.ensure_brief(self.store, name)
+        self.assertEqual(provisional["contract_state"], "provisional")
+        self.assertFalse(FE.path_for_committed(self.store, name).is_file())
+        self._seed_recon_aggregation(name)
+        self._decision(name)
+        ctx = self._ctx(name)
+        ctx.hooks._check = lambda *a, **k: ({"verdict": "pass"}, True, False)
+        with patch.object(QR, "_maybe_generate_holdout",
+                          side_effect=lambda c, u: {}):
+            action, _ = QR._macro_planning(ctx, qs.load("root"))
+        self.assertEqual(action, "advance")
+        committed = TB.load_brief(self.store, name)
+        self.assertEqual(committed["contract_state"], "committed")
+        path = FE.path_for_committed(self.store, name)
+        self.assertTrue(path.is_file())
+        data = json.loads(path.read_text(encoding="utf-8"))
+        self.assertEqual(data["schema"], "committed_deliverables_v1")
+        self.assertTrue(data["deliverables"])
+        self.assertFalse(any(
+            e.get("event") == "topic.deliverables.sync_error"
+            for e in self._unit_events(name)))
+
+    def test_hook_sync_error_does_not_block_freeze(self) -> None:
+        name = "cd-hook-2"
+        qs = _topic(self.store, name)
+        TB.ensure_brief(self.store, name)
+        self._seed_recon_aggregation(name)
+        self._decision(name)
+        ctx = self._ctx(name)
+        ctx.hooks._check = lambda *a, **k: ({"verdict": "pass"}, True, False)
+        with patch.object(QR, "_maybe_generate_holdout",
+                          side_effect=lambda c, u: {}), \
+                patch("agent_stack.flow.features.sync_committed_deliverables",
+                      side_effect=RuntimeError("boom")):
+            action, _ = QR._macro_planning(ctx, qs.load("root"))
+        self.assertEqual(action, "advance")
+        committed = TB.load_brief(self.store, name)
+        self.assertEqual(committed["contract_state"], "committed")
+        errors = [e for e in self._unit_events(name)
+                  if e.get("event") == "topic.deliverables.sync_error"]
+        self.assertEqual(len(errors), 1)
+        self.assertIn("RuntimeError", errors[0]["why"])
+        self.assertFalse(FE.path_for_committed(self.store, name).is_file())
+        out = FE.sync_committed_deliverables(self.store, name)
+        self.assertEqual(out["updated"], True)
+
+    def test_final_review_alignment_with_recon_deliverables(self) -> None:
+        name = "cd-align"
+        _topic(self.store, name)
+        TB.ensure_brief(self.store, name)
+        frozen = TB.freeze_provisional_brief(
+            self.store, name, FINDINGS, log=lambda msg: None)
+        reloaded = TB.load_brief(self.store, name)
+        self.assertEqual(reloaded, frozen)
+        FE.sync_committed_deliverables(self.store, name, reloaded)
+        names = [d["name"] for d in reloaded["deliverables"]]
+        self.assertIn("架构现状清单", names)
+        self.assertIn("分阶段迁移计划", names)
+        prompt = brief_prompt_text(reloaded)
+        self.assertIn("架构现状清单", prompt)
+        self.assertIn("分阶段迁移计划", prompt)
+        self.assertIn("清单覆盖全部现有模块且可定位", prompt)
+        summary = brief_summary(reloaded)
+        self.assertEqual(summary["deliverable_count"],
+                         len(reloaded["deliverables"]))
+        self.assertEqual([d["name"] for d in summary["deliverables"]], names)
+        check = DS._brief_check(self.store, name)
+        self.assertTrue(check["ok"])
+        self.assertEqual(check["id"], "brief")
+        self.assertIn(f"交付物={len(reloaded['deliverables'])}",
+                      check["detail"])
+        ledger = json.loads(
+            FE.path_for_committed(self.store, name).read_text(
+                encoding="utf-8"))
+        self.assertEqual([d["name"] for d in ledger["deliverables"]], names)
+        self.assertEqual(ledger["success_metrics"], frozen["success_metrics"])
+
+
+def _write_json_like(path: Path, data: dict) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(data, ensure_ascii=False, indent=2),
+                    encoding="utf-8")
 
 
 if __name__ == "__main__":

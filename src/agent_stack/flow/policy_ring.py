@@ -3,6 +3,8 @@ from __future__ import annotations
 
 import json
 import math
+import os
+import re
 from pathlib import Path
 
 from agent_stack.runtime.paths import config_file
@@ -11,8 +13,9 @@ __all__ = [
     "RING0", "RING1", "POLICY_KNOBS_PATH", "POLICY_KNOBS_SCHEMA",
     "RING1_MAX_KEYS", "EVAL_RING0_PATTERN", "SECTIONS",
     "ring0_patterns", "ring1_path_hits", "load_policy_knobs",
-    "section_values", "knob_domains", "flat_defaults",
+    "section_values", "section_keys", "knob_domains", "flat_defaults",
     "validate_candidate_knobs", "is_ring1_candidate",
+    "apply_candidate_knobs", "rollback_knobs",
 ]
 
 RING0 = "ring0"
@@ -102,6 +105,15 @@ def section_values(section: str, defaults: dict,
         if ok and lo <= value <= hi:
             out[key] = value
     return out
+
+
+def section_keys(section: str, *, path: Path | None = None) -> set[str]:
+    """某节全部合法旋钮键名；配置不可读返回空集。"""
+    cfg = load_policy_knobs(path)
+    if cfg is None:
+        return set()
+    bucket = cfg.get(section)
+    return set(bucket) if isinstance(bucket, dict) else set()
 
 
 def knob_domains(*, path: Path | None = None) -> dict[str, tuple[float, float]]:
@@ -203,3 +215,129 @@ def is_ring1_candidate(prop: dict) -> bool:
     rows = paths if isinstance(paths, (list, tuple, set)) \
         else ([paths] if paths else [])
     return all(clean_path(raw_p) == POLICY_KNOBS_PATH for raw_p in rows)
+
+
+_VALUE_ENTRY_RE_TMPL = (r'("{key}":\s*\{{"value":\s*)'
+                        r'(-?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][-+]?\d+)?)')
+
+
+def _entry_for(cfg: dict, key: str) -> dict | None:
+    for section in SECTIONS:
+        entry = (cfg.get(section) or {}).get(key) \
+            if isinstance(cfg.get(section), dict) else None
+        if isinstance(entry, dict):
+            return entry
+    return None
+
+
+def _write_values(cfg: dict, text: str, values: dict,
+                  target: Path) -> bool:
+    """把 values 原子写回 target：优先逐键原位替换 value 字面量（保留其余字节），定位失败再整文件重序列化；临时文件 + os.replace 原子替换，失败清临时文件且目标保持旧字节。"""
+    new_text = text
+    patched = 0
+    for key, value in values.items():
+        pat = re.compile(_VALUE_ENTRY_RE_TMPL.format(key=re.escape(str(key))))
+        new_text, n = pat.subn(
+            lambda m: m.group(1) + json.dumps(value), new_text, count=1)
+        patched += n
+    if patched != len(values):
+        for section in SECTIONS:
+            bucket = cfg.get(section) if isinstance(cfg, dict) else None
+            if not isinstance(bucket, dict):
+                continue
+            for key, value in values.items():
+                entry = bucket.get(key)
+                if isinstance(entry, dict):
+                    entry["value"] = value
+        new_text = json.dumps(cfg, ensure_ascii=False, indent=2) + "\n"
+    tmp = target.parent / f".{target.name}.tmp"
+    try:
+        tmp.write_text(new_text, encoding="utf-8")
+        os.replace(tmp, target)
+        return True
+    except OSError:  # noqa: swallow（写回失败清临时文件，目标保持旧字节）
+        try:
+            tmp.unlink()
+        except OSError:  # noqa: swallow（临时文件本就可能未落盘，删不掉即留待系统清理）
+            pass
+        return False
+
+
+def _read_knobs_text(target: Path) -> tuple[str, dict] | None:
+    try:
+        text = target.read_text(encoding="utf-8")
+        cfg = json.loads(text)
+    except (OSError, UnicodeDecodeError, ValueError):  # noqa: swallow（配置缺/坏/坏编码统一视为不可读，消费方 fail-closed 拒绝立项）
+        return None
+    return (text, cfg) if isinstance(cfg, dict) else None
+
+
+def apply_candidate_knobs(candidate_knobs: dict, *, path: Path | None = None,
+                          reason: str = "") -> dict:
+    """落地应用 Ring 1 候选旋钮：强校验 → 快照旧值 → 原子写回（只改 value，schema/domain 不动）；失败返回 {"ok": False, "why"} 不抛异常，成功返回 {"ok": True, "applied", "previous", "reason", "path"}，previous 仅含本次将改动的键，供观察窗退化时 rollback_knobs 幂等恢复。"""
+    target = path or config_file("policy-knobs.json")
+    ok, why, info = validate_candidate_knobs(candidate_knobs, path=path)
+    if not ok:
+        return {"ok": False, "why": why}
+    flat = dict(info["flat"])
+    loaded = _read_knobs_text(Path(target))
+    if loaded is None:
+        return {"ok": False, "why": "Ring 1 策略配置不可读，拒绝自动应用"}
+    text, cfg = loaded
+    defaults = flat_defaults(path=path)
+    previous: dict[str, float] = {}
+    for key, value in flat.items():
+        entry = _entry_for(cfg, key)
+        previous[key] = entry["value"] if (
+            isinstance(entry, dict) and _num(entry.get("value"))
+        ) else defaults.get(key, value)
+    if not _write_values(cfg, text, flat, Path(target)):
+        return {"ok": False, "why": "Ring 1 策略配置原子写回失败，旧值未变"}
+    out = {"ok": True, "applied": flat, "previous": previous,
+           "path": str(target)}
+    if reason:
+        out["reason"] = reason
+    return out
+
+
+def rollback_knobs(previous_values: dict, *,
+                   path: Path | None = None) -> dict:
+    """按落地前快照幂等恢复 Ring 1 旋钮（仅处理快照内键，原子写回）：每键先过合法域校验，任一非法整体拒绝并逐键报告 rejected；当前值已等于目标值的键跳过（幂等重放无副作用），返回 {"ok": True, "restored", "skipped"} 或 {"ok": False, "why"}。"""
+    if not isinstance(previous_values, dict) or not previous_values:
+        return {"ok": False, "why": "回滚快照为空或非 dict"}
+    target = Path(path or config_file("policy-knobs.json"))
+    domains = knob_domains(path=path)
+    if not domains:
+        return {"ok": False, "why": "Ring 1 策略配置不可读，无法回滚"}
+    rejected: dict[str, str] = {}
+    restore: dict[str, float] = {}
+    for key, value in previous_values.items():
+        if key not in domains or not _num(value):
+            rejected[str(key)] = "未知键或非数值"
+        elif not domains[key][0] <= float(value) <= domains[key][1]:
+            rejected[str(key)] = (f"越界：{value} 不在 "
+                                  f"[{domains[key][0]}, {domains[key][1]}]")
+        else:
+            restore[key] = value
+    if rejected:
+        return {"ok": False,
+                "why": "回滚快照含非法键：" + "；".join(
+                    f"{k}({v})" for k, v in sorted(rejected.items())),
+                "rejected": rejected}
+    loaded = _read_knobs_text(target)
+    if loaded is None:
+        return {"ok": False, "why": "Ring 1 策略配置不可读，无法回滚"}
+    text, cfg = loaded
+    restore_eff: dict[str, float] = {}
+    skipped: list[str] = []
+    for key, value in restore.items():
+        entry = _entry_for(cfg, key)
+        cur = entry.get("value") if isinstance(entry, dict) else None
+        if isinstance(cur, (int, float)) and not isinstance(cur, bool) \
+                and float(cur) == float(value):
+            skipped.append(key)
+        else:
+            restore_eff[key] = value
+    if restore_eff and not _write_values(cfg, text, restore_eff, target):
+        return {"ok": False, "why": "Ring 1 策略配置原子写回失败，旧值未变"}
+    return {"ok": True, "restored": restore_eff, "skipped": sorted(skipped)}

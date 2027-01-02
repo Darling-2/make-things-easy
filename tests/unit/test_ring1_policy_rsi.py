@@ -6,8 +6,10 @@ import json
 import os
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "src"))
@@ -274,6 +276,287 @@ class Ring1PolicyRsiTests(unittest.TestCase):
             self.assertEqual(ignored, [])
         finally:
             PR.config_file = original
+
+
+class Ring1ApplyRollbackTests(unittest.TestCase):
+    """建议转提案 → 原子应用 → 观察窗退化自动回滚 全闭环钉子。"""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory(prefix="ring1-apply-")
+        self.home = Path(self.tmp.name)
+        self.ledger = self.home / "ledger.jsonl"
+        self._env = {
+            "AGENT_STACK_HOME": os.environ.get("AGENT_STACK_HOME"),
+            "AGENT_STACK_LIFE_DIR": os.environ.get("AGENT_STACK_LIFE_DIR"),
+            "AGENT_STACK_EVOLUTION_LEDGER": os.environ.get(
+                "AGENT_STACK_EVOLUTION_LEDGER"),
+        }
+        os.environ["AGENT_STACK_HOME"] = str(self.home)
+        os.environ["AGENT_STACK_LIFE_DIR"] = str(self.home / "life")
+        os.environ["AGENT_STACK_EVOLUTION_LEDGER"] = str(self.ledger)
+        _write_world_pool(self.home)
+        self.knobs = self._copy_knobs()
+
+    def tearDown(self):
+        for key, value in self._env.items():
+            if value is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = value
+        self.tmp.cleanup()
+
+    def _copy_knobs(self) -> Path:
+        target = self.home / "config" / "policy-knobs.json"
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(
+            (ROOT / "config" / "policy-knobs.json").read_bytes())
+        return target
+
+    def _record(self, props, now=T0):
+        return EV.record_proposals(props, now=now, path=self.ledger)
+
+    def _patch_config_file(self) -> None:
+        target = self.knobs
+        original = PR.config_file
+        PR.config_file = lambda name="": (
+            target if name == "policy-knobs.json" else original(name))
+        self.addCleanup(setattr, PR, "config_file", original)
+
+    def _entry_value(self, key: str):
+        cfg = json.loads(self.knobs.read_text(encoding="utf-8"))
+        for section in PR.SECTIONS:
+            if key in cfg[section]:
+                return cfg[section][key]["value"]
+        return None
+
+    def test_apply_and_rollback_roundtrip_bytes(self):
+        before = self.knobs.read_bytes()
+        res = PR.apply_candidate_knobs(
+            {"delegation_net_threshold": 0.04, "fanout_min_slices": 0.7},
+            path=self.knobs, reason="t")
+        self.assertTrue(res["ok"], res)
+        self.assertEqual(res["reason"], "t")
+        self.assertEqual(res["applied"],
+                         {"delegation_net_threshold": 0.04,
+                          "fanout_min_slices": 0.7})
+        self.assertEqual(res["previous"],
+                         {"delegation_net_threshold": 0.02,
+                          "fanout_min_slices": 0.65})
+        after = json.loads(self.knobs.read_text(encoding="utf-8"))
+        orig = json.loads(before.decode("utf-8"))
+        self.assertEqual(after["schema"], orig["schema"])
+        for section in PR.SECTIONS:
+            for key, entry in orig[section].items():
+                self.assertEqual(list(after[section][key]["domain"]),
+                                 list(entry["domain"]), key)
+                if key not in res["applied"]:
+                    self.assertEqual(after[section][key]["value"],
+                                     entry["value"], key)
+        self.assertEqual(after["delegation_thresholds"]
+                         ["delegation_net_threshold"]["value"], 0.04)
+        rb = PR.rollback_knobs(res["previous"], path=self.knobs)
+        self.assertTrue(rb["ok"], rb)
+        self.assertEqual(rb["restored"], res["previous"])
+        self.assertEqual(rb["skipped"], [])
+        self.assertEqual(self.knobs.read_bytes(), before)
+
+    def test_apply_rejections_leave_file_untouched(self):
+        before = self.knobs.read_bytes()
+        cases = [
+            {"delegation_net_threshold": 0.5},
+            {"no_such_knob": 1},
+            {"floor_failed": 250, "floor_critical": 210,
+             "floor_normal": 90, "floor_leaf": 50},
+            {"economics": 0.5},
+        ]
+        for cand in cases:
+            res = PR.apply_candidate_knobs(cand, path=self.knobs)
+            self.assertFalse(res["ok"], cand)
+            self.assertTrue(res.get("why"), cand)
+            self.assertEqual(self.knobs.read_bytes(), before, cand)
+
+    def test_rollback_idempotent_and_invalid_snapshot(self):
+        res = PR.apply_candidate_knobs(
+            {"delegation_net_threshold": 0.04}, path=self.knobs)
+        self.assertTrue(res["ok"], res)
+        rb1 = PR.rollback_knobs(res["previous"], path=self.knobs)
+        self.assertTrue(rb1["ok"], rb1)
+        self.assertEqual(rb1["restored"], res["previous"])
+        rb2 = PR.rollback_knobs(res["previous"], path=self.knobs)
+        self.assertTrue(rb2["ok"], rb2)
+        self.assertEqual(rb2["restored"], {})
+        self.assertEqual(rb2["skipped"], ["delegation_net_threshold"])
+        bad_unknown = PR.rollback_knobs({"nope": 1}, path=self.knobs)
+        self.assertFalse(bad_unknown["ok"])
+        bad_oob = PR.rollback_knobs(
+            {"delegation_net_threshold": 0.9}, path=self.knobs)
+        self.assertFalse(bad_oob["ok"])
+        self.assertIn("越界", bad_oob["why"])
+        empty = PR.rollback_knobs({}, path=self.knobs)
+        self.assertFalse(empty["ok"])
+
+    def test_apply_atomic_when_replace_fails(self):
+        before = self.knobs.read_bytes()
+        with mock.patch("agent_stack.flow.policy_ring.os.replace",
+                        side_effect=OSError("boom")):
+            res = PR.apply_candidate_knobs(
+                {"delegation_net_threshold": 0.04}, path=self.knobs)
+        self.assertFalse(res["ok"])
+        self.assertEqual(self.knobs.read_bytes(), before)
+        leftovers = [p.name for p in self.knobs.parent.iterdir()
+                     if p.name != self.knobs.name]
+        self.assertEqual(leftovers, [])
+
+    def test_landing_snapshots_previous_knobs_for_ring1(self):
+        from agent_stack.flow import autonomy as A
+        self._patch_config_file()
+        out = self._record([_prop("land-ok", candidate_knobs={
+            "delegation_net_threshold": 0.03})])
+        self.assertEqual(len(out["added"]), 1)
+        A._record_proposal_outcome(None, "land-ok", True, "topic-land",
+                                   store=None)
+        rows = {p["id"]: p for p in EV.proposals()}
+        self.assertEqual(rows["land-ok"]["state"], "selected")
+        exp = rows["land-ok"].get("experiment") or {}
+        self.assertEqual(exp.get("previous_knobs"),
+                         {"delegation_net_threshold": 0.02})
+        self.assertEqual(exp.get("applied_knobs"),
+                         {"delegation_net_threshold": 0.03})
+        self.assertTrue(exp.get("knobs_applied_at"))
+        self.assertEqual(self._entry_value("delegation_net_threshold"), 0.03)
+
+    def test_landing_non_ring1_skips_apply(self):
+        from agent_stack.flow import autonomy as A
+        self._patch_config_file()
+        before = self.knobs.read_bytes()
+        out = self._record([_prop("land-plain",
+                                  touched_paths=["docs/notes.md"])])
+        self.assertEqual(len(out["added"]), 1)
+        A._record_proposal_outcome(None, "land-plain", True, "topic-plain",
+                                   store=None)
+        rows = {p["id"]: p for p in EV.proposals()}
+        self.assertEqual(rows["land-plain"]["state"], "selected")
+        self.assertNotIn("previous_knobs",
+                         rows["land-plain"].get("experiment") or {})
+        self.assertEqual(self.knobs.read_bytes(), before)
+
+    def test_regressed_ring1_auto_rollback_via_reconcile(self):
+        from agent_stack.flow import autonomy as A
+        self._patch_config_file()
+        out = self._record([_prop("auto-rb", candidate_knobs={
+            "delegation_net_threshold": 0.03})])
+        self.assertEqual(len(out["added"]), 1)
+        A._record_proposal_outcome(None, "auto-rb", True, "topic-auto-rb",
+                                   store=None)
+        self.assertEqual(self._entry_value("delegation_net_threshold"), 0.03)
+        self.assertTrue(EV.audit_proposal("auto-rb", {
+            "metric": "success_rate", "baseline": 0.8, "target": 0.9,
+            "window_days": 7, "min_samples": 1}))
+        real_now = time.time()
+        self.assertTrue(EV.mark_outcome(
+            "auto-rb", landed=True, outcome={"topic": "topic-auto-rb"},
+            now=real_now - 8 * 86400))
+        metrics = {"window_recent": {"success_rate": 0.5, "judged": 30}}
+        with mock.patch(
+                "agent_stack.flow.autonomy_roles.collect_internal_metrics",
+                return_value=metrics):
+            A.reconcile_evolution(None)
+        rows = {p["id"]: p for p in EV.proposals()}
+        self.assertEqual(rows["auto-rb"]["verification"]["verdict"],
+                         "regressed")
+        exp = rows["auto-rb"]["experiment"]
+        self.assertEqual(exp.get("knobs_rolled_back"),
+                         ["delegation_net_threshold"])
+        self.assertTrue((exp.get("rollback_result") or {}).get("ok"))
+        self.assertEqual(self._entry_value("delegation_net_threshold"), 0.02)
+        fixes = [p for p in EV.pending() if p["id"] == "rollback-auto-rb"]
+        self.assertEqual(len(fixes), 1)
+        self.assertIn("已自动回滚", fixes[0]["problem"])
+        self.assertIn("仅需复盘", fixes[0]["proposal"])
+
+    def test_auto_rollback_guard_and_failure_paths(self):
+        from agent_stack.flow import autonomy as A
+        self._patch_config_file()
+        before = self.knobs.read_bytes()
+        none_case = A._auto_rollback_ring1_knobs(
+            {"id": "x3", "experiment": {}}, lambda m: None)
+        self.assertIsNone(none_case)
+        fail_unknown = A._auto_rollback_ring1_knobs(
+            {"id": "x1", "risk_grade": "ring1_guarded",
+             "experiment": {"previous_knobs": {"nope": 1}}},
+            lambda m: None)
+        self.assertIsNotNone(fail_unknown)
+        self.assertFalse(fail_unknown["ok"])
+        fail_oob = A._auto_rollback_ring1_knobs(
+            {"id": "x2", "track": "INV",
+             "touched_paths": [PR.POLICY_KNOBS_PATH],
+             "candidate_knobs": {"delegation_net_threshold": 0.05},
+             "experiment": {"previous_knobs":
+                            {"delegation_net_threshold": 0.9}}},
+            lambda m: None)
+        self.assertIsNotNone(fail_oob)
+        self.assertFalse(fail_oob["ok"])
+        self.assertIn("越界", fail_oob["why"])
+        self.assertEqual(self.knobs.read_bytes(), before)
+
+    def test_bridge_weight_suggestion_to_proposal(self):
+        sug = {"signal": "evidence_coverage",
+               "success_diff_high_minus_low": 0.18,
+               "rework_diff_low_minus_high": 0.4,
+               "n_low": 8, "n_high": 9, "action": "review_weight",
+               "note": "高桶显著更好，建议上调该维度权重",
+               "weight": {"key": "evidence_coverage", "current": 0.10,
+                          "suggested": 0.13}}
+        prop = EV.proposal_from_weight_suggestion(sug, path=self.knobs)
+        self.assertIsNotNone(prop)
+        self.assertEqual(prop["track"], EV.TRACK_INV)
+        self.assertEqual(prop["touched_paths"], [PR.POLICY_KNOBS_PATH])
+        self.assertEqual(prop["source"], "calibration")
+        self.assertEqual(prop["analyzer"], "deterministic")
+        self.assertEqual(prop["theme"], "calibration")
+        self.assertEqual(prop["cost"], "small")
+        self.assertTrue(prop["evidence"])
+        cand = prop["candidate_knobs"]
+        self.assertEqual(set(cand), {"evidence_coverage", "economics"})
+        self.assertAlmostEqual(cand["evidence_coverage"], 0.13, places=9)
+        self.assertAlmostEqual(cand["economics"], 0.27, places=9)
+        self.assertLessEqual(len(cand), PR.RING1_MAX_KEYS)
+        plan_keys = PR.section_keys("plan_weights", path=self.knobs)
+        defaults = PR.flat_defaults(path=self.knobs)
+        total = sum(cand.get(k, defaults[k]) for k in plan_keys)
+        self.assertAlmostEqual(total, 1.0, places=9)
+        ok, why, _info = PR.validate_candidate_knobs(cand, path=self.knobs)
+        self.assertTrue(ok, why)
+
+    def test_bridge_none_cases(self):
+        base = {"signal": "evidence_coverage",
+                "success_diff_high_minus_low": 0.18,
+                "rework_diff_low_minus_high": 0.4,
+                "n_low": 8, "n_high": 9, "action": "review_weight",
+                "note": "n"}
+        self.assertIsNone(EV.proposal_from_weight_suggestion(
+            {"signal": "plan_score",
+             "success_diff_high_minus_low": 0.2,
+             "rework_diff_low_minus_high": None,
+             "n_low": 8, "n_high": 9, "action": "review_weight",
+             "note": "n"}, path=self.knobs))
+        self.assertIsNone(EV.proposal_from_weight_suggestion(
+            {**base, "weight": {"key": "delegation_net_threshold",
+                                "current": 0.02, "suggested": 0.05}},
+            path=self.knobs))
+        self.assertIsNone(EV.proposal_from_weight_suggestion(
+            {**base, "weight": {"key": "evidence_coverage",
+                                "current": 0.10, "suggested": -0.05}},
+            path=self.knobs))
+        self.assertIsNone(EV.proposal_from_weight_suggestion(
+            {**base, "weight": {"key": "evidence_coverage",
+                                "current": 0.10, "suggested": 0.10}},
+            path=self.knobs))
+        self.assertIsNone(EV.proposal_from_weight_suggestion(
+            {**base, "weight": {"key": "economics", "current": 0.30,
+                                "suggested": 1.0}}, path=self.knobs))
+        self.assertIsNone(EV.proposal_from_weight_suggestion(
+            {}, path=self.knobs))
 
 
 if __name__ == "__main__":

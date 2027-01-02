@@ -16,6 +16,11 @@
 - 发现父树接口不合理时，可按任务包说明提交 `contract_cr.json`；不要另起一套不兼容的接口。
 - 复用已有模块和约定；替换旧实现时清理干净；不要硬编码或为过测试写特例。
 
+## 厚地基复用
+
+- 站在 `.foundation/` 厚地基上做极简复用实现：先按 `.foundation/INDEX.md` 地图读 `.foundation/ARCHITECTURE.md`，参考实现按路径查 `.foundation/refs/`；已沉淀事实不重查，不整段内联源码。
+- 以跑通 `.foundation/benchmarks/` 锁定真值为唯一交付准则；`benchmarks/` 与其 manifest 已锁定，不改、不删，有异议在回报里说明。
+
 ## 收尾
 
 - 用简短陈述句回报：做了什么、如何验证、还有哪些假设/风险/未决点；不需要固定结尾标记（不要写 DONE 之类尾部口令）。

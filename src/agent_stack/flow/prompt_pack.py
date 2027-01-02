@@ -1155,14 +1155,18 @@ def task_markdown(*, role: str, unit_id: str, unit_goal: str, task: dict,
                   context_json: str, contract_json: str = "",
                   guidance: str = "", brief_path: str = "",
                   sibling_contracts=None, sibling_cr_note: str = CR_NOTE,
-                  upstream=None, time_budget_s: int = 0) -> str:
+                  upstream=None, time_budget_s: int = 0,
+                  foundation_block: str = "") -> str:
     """任务书文件：交付目标/边界/验收与按需材料，不写死执行步骤。"""
     title = AB.task_title(task, role=role)
     uid_short = AB.clip_text(unit_id, 8)
     heading = (f"# 任务：{title}（{task.get('id', '')} · {role}）· Unit {uid_short}"
                if title else f"# 任务 {task.get('id', '')}（{role}）· Unit {uid_short}")
     lines = [heading, "", "## 当前 Unit 目标",
-             str(unit_goal or "").strip() or "（无）", "", "## 本任务"]
+             str(unit_goal or "").strip() or "（无）", ""]
+    if str(foundation_block or "").strip():
+        lines += [str(foundation_block).strip(), ""]
+    lines.append("## 本任务")
     if title:
         lines.append(f"- 标题：{title}")
     lines += [
@@ -1250,7 +1254,8 @@ def write_task_pack(node_dir, *, pack_name: str, role: str, unit_id: str,
                     sibling_contracts=None,
                     sibling_cr_note: str = CR_NOTE,
                     upstream=None, time_budget_s: int = 0,
-                    dead_attempt: str = "") -> dict[str, str]:
+                    dead_attempt: str = "",
+                    workspace: str = "") -> dict[str, str]:
     """写 task 文件包：TASK.md（必有）+ DELEGATION/FEEDBACK/VISIBILITY/RECALLED（有才写）。"""
     draft: dict[str, str] = {}
     if role == "executor" and str(guidance or "").strip():
@@ -1263,12 +1268,15 @@ def write_task_pack(node_dir, *, pack_name: str, role: str, unit_id: str,
         draft["RECALLED.md"] = recalled_markdown(recalled)
     if str(dead_attempt or "").strip():
         draft["DEAD_ATTEMPT.md"] = dead_attempt_markdown(dead_attempt)
+    if not str(workspace or "").strip():
+        workspace = str(Path(node_dir).parent.parent / "workspace")
+    foundation_block = AB.foundation_index_brief(workspace)
     task_md = task_markdown(
         role=role, unit_id=unit_id, unit_goal=unit_goal, task=task,
         context_json=context_json, contract_json=contract_json, guidance=guidance,
         brief_path=brief_path, sibling_contracts=sibling_contracts,
         sibling_cr_note=sibling_cr_note, upstream=upstream,
-        time_budget_s=time_budget_s)
+        time_budget_s=time_budget_s, foundation_block=foundation_block)
     task_md += ("\n## 本包同目录材料\n"
                 + "\n".join(f"- {name}" for name in [*draft, PACK_MANIFEST])
                 + "\n")
@@ -1279,7 +1287,8 @@ def write_task_pack(node_dir, *, pack_name: str, role: str, unit_id: str,
 def task_pointer_prompt(*, role: str, task: dict, pack: dict[str, str],
                         brief_path: str = "", has_visibility: bool = False,
                         has_recalled: bool = False,
-                        time_budget_s: int = 0) -> str:
+                        time_budget_s: int = 0,
+                        workspace: str = "") -> str:
     """文件模式下的短提示词：交代任务与材料入口，不替 agent 规定做法。"""
     goal = task.get("goal", "")
     title = AB.task_title(task, role=role)
@@ -1290,6 +1299,10 @@ def task_pointer_prompt(*, role: str, task: dict, pack: dict[str, str],
     lines.append(f"你是 {role}。本任务：{goal}")
     if deliverable:
         lines.append(f"交付物：{deliverable}")
+    foundation = AB.foundation_pointer(
+        workspace, str(pack.get("TASK.md") or ""))
+    if foundation:
+        lines += ["", foundation, ""]
     lines += [
         f"写集（软建议）：{AB.path_list(task.get('write_set') or []) or '（无）'}",
         f"任务说明（目标、交付物、验收、背景与约束）：{pack.get('TASK.md', '')}",
@@ -1333,12 +1346,14 @@ def task_inline_fallback(*, role: str, unit_id: str, unit_goal: str, task: dict,
                          visibility: str = "", recalled=None,
                          brief_text: str = "", brief_path: str = "",
                          upstream=None, time_budget_s: int = 0,
-                         dead_attempt: str = "") -> str:
+                         dead_attempt: str = "",
+                         workspace: str = "") -> str:
     """无工具会话的内联版本：与文件包内容等价，并保留旧关键字段行。
 
     读不了文件的通道（api/http/纯文本后端）只能内联；这里按原语义拼装，
     不丢字段（本任务 / 允许写集 / 验收命令 / rubric / 契约 / 继承 / 反馈 / 召回）。
     """
+    foundation_block = AB.foundation_index_brief(workspace)
     cmd_text = "\n".join(f"  {i + 1}. {c}" for i, c in enumerate(
         task.get("verify_commands") or []))
     rubric_text = "\n".join(f"  - {r}" for r in (task.get("rubric") or []))
@@ -1350,6 +1365,7 @@ def task_inline_fallback(*, role: str, unit_id: str, unit_goal: str, task: dict,
     prompt = (
         f"你是 {role}。当前 Unit 目标：{unit_goal}\n"
         + (f"【任务】{title}\n" if title else "")
+        + (("\n" + foundation_block + "\n\n") if foundation_block else "")
         + f"父树契约：\n{contract_text}\n"
         f"继承约束：\n{context_text}\n"
         f"人工指令：{human}\n"

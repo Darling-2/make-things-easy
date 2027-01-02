@@ -83,6 +83,7 @@ def write_scope_violations(changed: list[str], write_set: list[str], *,
                            sibling_write_sets: list[list[str]] | None = None,
                            locked_contract_paths: list[str] | None = None,
                            peer_write_sets: list[list[str]] | None = None,
+                           protected_paths: list[str] | None = None,
                            strict: bool = False) -> list[str]:
     """三区写集硬门禁：contracts/ 只读、上游锁定契约、兄弟独占与严格越界。"""
     try:
@@ -92,6 +93,7 @@ def write_scope_violations(changed: list[str], write_set: list[str], *,
         peers = [normalize_write_set(paths)
                  for paths in (peer_write_sets or [])]
         locked = normalize_write_set(locked_contract_paths or [])
+        protected = normalize_write_set(protected_paths or [])
         files = [normalize_write_path(path) for path in changed]
     except ValueError as exc:
         return [f"写集硬门禁拒绝非法路径：{exc}"]
@@ -101,6 +103,9 @@ def write_scope_violations(changed: list[str], write_set: list[str], *,
     for path in files:
         if path == "contracts" or path.startswith("contracts/"):
             out.append(f"修改 contracts/ 只读区：{path}{guidance}")
+            continue
+        if any(within_write_set(path, [root]) for root in protected):
+            out.append(f"修改已锁定地基基准：{path}")
             continue
         if any(within_write_set(path, paths)
                and not within_write_set(path, own) for paths in peers):

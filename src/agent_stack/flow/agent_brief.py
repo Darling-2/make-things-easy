@@ -14,12 +14,14 @@ from __future__ import annotations
 
 import json
 import re
+from pathlib import Path
 
 __all__ = [
     "PURPOSE_LABEL", "KIND_LABEL", "unit_label", "task_title",
     "contract_lines", "context_brief", "sibling_contracts_brief",
     "recalled_brief", "one_line", "clip_text", "action_phrase",
     "path_list", "inline_value", "field_lines",
+    "foundation_index_brief", "foundation_nav_lines", "foundation_pointer",
 ]
 
 PURPOSE_LABEL = {
@@ -738,3 +740,115 @@ def recalled_brief(items, *, limit: int = 6, width: int = 160) -> str:
     if len(rows) > limit:
         lines.append(f"- …另有 {len(rows) - limit} 条（完整条目见节点召回记录）")
     return "\n".join(lines)
+
+
+FOUNDATION_DIRNAME = ".foundation"
+FOUNDATION_INDEX_NAME = "INDEX.md"
+FOUNDATION_MARKER = ".foundation/INDEX.md"
+FOUNDATION_NAV_LIMIT = 1200
+FOUNDATION_NAV_MAX_LINES = 40
+FOUNDATION_POINTER_FALLBACK = (
+    "## .foundation 地基索引\n"
+    "任务材料已挂 `.foundation/INDEX.md` 地图；优先用 read_file/search_code "
+    "按路径查阅 `.foundation/ARCHITECTURE.md`、`.foundation/refs/` 参考实现与 "
+    "`.foundation/benchmarks/` 基准，不要把 refs 源码整段内联。"
+)
+
+
+def _foundation_index_path(workspace) -> Path | None:
+    if not workspace:
+        return None
+    path = Path(workspace) / FOUNDATION_DIRNAME / FOUNDATION_INDEX_NAME
+    return path if path.is_file() else None
+
+
+def _bounded_index_map(text: str, limit: int) -> str:
+    raw_lines = str(text or "").splitlines()
+    kept: list[str] = []
+    used = 0
+    cut = False
+    for line in raw_lines:
+        if len(kept) >= FOUNDATION_NAV_MAX_LINES or (
+                kept and used + len(line) + 1 > limit):
+            cut = True
+            break
+        kept.append(line)
+        used += len(line) + 1
+    body = "\n".join(kept).strip()
+    if cut and body:
+        body += f"\n…（其余条目见 `{FOUNDATION_DIRNAME}/{FOUNDATION_INDEX_NAME}`）"
+    return body
+
+
+def foundation_nav_lines(workspace, *,
+                         limit: int = FOUNDATION_NAV_LIMIT) -> list[str]:
+    """工作区有 .foundation/INDEX.md 时返回第一层常驻导航行，否则空列表。"""
+    index_path = _foundation_index_path(workspace)
+    if index_path is None:
+        return []
+    try:
+        raw = index_path.read_text(encoding="utf-8", errors="replace")
+    except OSError:  # noqa: swallow（INDEX 不可读时不阻断任务投递）
+        return []
+    index_map = _bounded_index_map(raw, limit)
+    if not index_map:
+        return []
+    return [
+        "## .foundation 地基索引（路径即上下文）",
+        f"项目沉淀的地基地图（完整原文见 "
+        f"`{FOUNDATION_DIRNAME}/{FOUNDATION_INDEX_NAME}`；此处只给地图，"
+        "不内联 refs 参考源码正文）：",
+        "",
+        index_map,
+        "",
+        "需要时用 read_file / search_code 按路径查阅：",
+        "- 架构、核心数据结构、状态流转与取舍：`.foundation/ARCHITECTURE.md`",
+        "- 提纯参考实现：`.foundation/refs/`（按文件路径读，勿整目录粘贴）",
+        "- 可运行基准与锁定真值：`.foundation/benchmarks/`（已锁定，勿改、勿删）",
+    ]
+
+
+def foundation_index_brief(workspace, *,
+                           limit: int = FOUNDATION_NAV_LIMIT) -> str:
+    """返回可直接挂进 TASK/提示词的地基导航块；无 INDEX 时返回空串。"""
+    return "\n".join(foundation_nav_lines(workspace, limit=limit)).rstrip()
+
+
+def _workspace_from_task_ref(task_ref) -> Path | None:
+    path = Path(str(task_ref or ""))
+    if not path.is_file():
+        return None
+    for parent in path.parents:
+        if parent.name == "nodes":
+            workspace = parent.parent / "workspace"
+            if (workspace / FOUNDATION_DIRNAME / FOUNDATION_INDEX_NAME).is_file():
+                return workspace
+    return None
+
+
+def _task_ref_text(task_ref) -> str:
+    text = str(task_ref or "")
+    if "\n" in text:
+        return text
+    try:
+        if Path(text).is_file():
+            return Path(text).read_text(encoding="utf-8", errors="replace")
+    except OSError:  # noqa: swallow（TASK 正文读不出时按原始引用判断）
+        return ""
+    return text
+
+
+def foundation_pointer(workspace: str = "", task_ref: str = "", *,
+                       limit: int = 700) -> str:
+    """指针/内联提示用的轻量地基导航：显式 workspace、节点路径推导或 TASK 标记。"""
+    brief = foundation_index_brief(workspace, limit=limit)
+    if brief:
+        return brief
+    derived = _workspace_from_task_ref(task_ref)
+    if derived is not None:
+        brief = foundation_index_brief(derived, limit=limit)
+        if brief:
+            return brief
+    if FOUNDATION_MARKER in _task_ref_text(task_ref):
+        return FOUNDATION_POINTER_FALLBACK
+    return ""

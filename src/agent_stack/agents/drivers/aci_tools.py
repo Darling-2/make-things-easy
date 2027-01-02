@@ -7,6 +7,10 @@ import tempfile
 from pathlib import Path
 
 from agent_stack.core.repomap import LANGUAGE_BY_SUFFIX, extract_symbols
+from agent_stack.core.velocity_control import (
+    extend_step_budget,
+    velocity_halt_signal,
+)
 
 MAX_TOOL_OUTPUT = 8 * 1024
 MAX_SEARCH_MATCHES = 50
@@ -91,6 +95,23 @@ def request_step_budget(req, explicit, configured=8):
     if tier in STEP_BUDGETS:
         return STEP_BUDGETS[tier]
     return resolve_max_steps(None, None, configured)
+
+
+def adaptive_step_budget(req, explicit, configured=8, samples=None, **kwargs):
+    """Return (steps, extension_decision); no samples keeps fixed budget behavior."""
+    base = request_step_budget(req, explicit, configured)
+    if not samples:
+        return base, None
+    return extend_step_budget(base, samples, **kwargs)
+
+
+def velocity_step_decision(current_steps, samples, **kwargs):
+    """Return (steps, decision); a detected spin keeps the budget flat and escalates."""
+    steps = max(0, int(current_steps or 0))
+    halt = velocity_halt_signal(samples, **kwargs)
+    if halt is not None:
+        return steps, halt
+    return extend_step_budget(current_steps, samples, **kwargs)
 
 
 def _canon_args(args):

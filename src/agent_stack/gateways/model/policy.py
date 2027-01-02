@@ -1019,6 +1019,7 @@ ESCALATION_STAGES = _ESC.ESCALATION_STAGES
 escalation_stage_ok = _ESC.escalation_stage_ok
 escalation_quota_remaining = _ESC.escalation_quota_remaining
 escalation_allowed = _ESC.escalation_allowed
+dynamic_escalation_decision = _ESC.dynamic_escalation_decision
 
 
 def claim_escalation(topic: str, stage: str, *,

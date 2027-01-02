@@ -5,6 +5,10 @@ from __future__ import annotations
 import re
 
 from agent_stack.contracts.unit import ControlState, QuadPhase, ScheduleState
+from agent_stack.core.velocity_control import (
+    adaptive_step_extension,
+    score_leverage_and_route,
+)
 from agent_stack.flow.quad_unit_archive import _archive_unit, _clean_live
 from agent_stack.flow import quad_governance_queue as QG
 from agent_stack.store.quad import QuadStore, _json_fingerprint
@@ -36,13 +40,44 @@ def _reasons(verdict: dict) -> list[str]:
     return [str(x)[:500] for x in (verdict.get("reasons") or [])[:6]]
 
 
+def velocity_escalation_context(samples, *, stage: str = "same_error_diag",
+                                node_signals: dict | None = None, **kwargs):
+    """Build a persisted velocity-halt context, or None while slope stays positive."""
+    decision = adaptive_step_extension(samples, **kwargs)
+    if decision.get("action") != "halt_and_escalate":
+        return None
+    routing_signals = {
+        "blocked": True,
+        "zero_gain_streak": decision.get("zero_gain_streak"),
+        "repeated_fingerprints": decision.get("repeated_fingerprints"),
+        "repeated_invalid_calls": decision.get("repeated_invalid_calls"),
+        "same_error_streak": decision.get("zero_gain_streak"),
+    }
+    if isinstance(node_signals, dict):
+        routing_signals.update(node_signals)
+    routing = score_leverage_and_route(routing_signals)
+    return {
+        "halt": True,
+        "stage": str(stage or "same_error_diag"),
+        "action": decision.get("action"),
+        "reason": decision.get("reason"),
+        "route": routing.get("route"),
+        "priority_score": routing.get("priority_score"),
+        "leverage_score": routing.get("leverage_score"),
+        "uncertainty_score": routing.get("uncertainty_score"),
+        "zero_gain_streak": decision.get("zero_gain_streak"),
+        "repeated_fingerprints": decision.get("repeated_fingerprints"),
+        "repeated_invalid_calls": decision.get("repeated_invalid_calls"),
+    }
+
+
 def fail(ctx, unit, *, cause: str, label: str = "", reason: str,
          verdict: dict | None = None, source_ids: list[str] | None = None,
-         resume_phase: str = "") -> tuple:
+         resume_phase: str = "", velocity: dict | None = None) -> tuple:
     with ctx.store.escalation_control_locked():
         return _fail(ctx, unit, cause=cause, label=label, reason=reason,
                      verdict=verdict, source_ids=source_ids,
-                     resume_phase=resume_phase)
+                     resume_phase=resume_phase, velocity=velocity)
 
 
 def _fail_infra_guard(verdict: dict) -> None:
@@ -70,9 +105,9 @@ def _validate_fail_phase(failed_from: str) -> None:
 
 def _build_fail_payload(ctx, fresh, *, cause: str, label: str, reason: str,
                         verdict: dict, source_ids: list[str] | None,
-                        failed_from: str) -> dict:
+                        failed_from: str, velocity: dict | None = None) -> dict:
     rounds = dict(fresh.rounds or {})
-    return {
+    payload = {
         "version": 1,
         "topic_id": ctx.topic,
         "unit_id": fresh.unit_id,
@@ -88,6 +123,9 @@ def _build_fail_payload(ctx, fresh, *, cause: str, label: str, reason: str,
         "verdict": verdict,
         "source_unit_ids": sorted({str(x) for x in (source_ids or [])}),
     }
+    if velocity:
+        payload["velocity"] = velocity
+    return payload
 
 
 def _collect_check_evidence(ctx, fresh, label: str) -> list[str]:
@@ -133,7 +171,7 @@ def _route_fail_review(ctx, fresh, *, esc_id: str, cause: str, label: str,
 
 def _fail(ctx, unit, *, cause: str, label: str = "", reason: str,
           verdict: dict | None = None, source_ids: list[str] | None = None,
-          resume_phase: str = "") -> tuple:
+          resume_phase: str = "", velocity: dict | None = None) -> tuple:
     verdict = verdict if isinstance(verdict, dict) else {}
     _fail_infra_guard(verdict)
     fresh = ctx.store.load(unit.unit_id)
@@ -142,7 +180,7 @@ def _fail(ctx, unit, *, cause: str, label: str = "", reason: str,
     _validate_fail_phase(failed_from)
     payload = _build_fail_payload(
         ctx, fresh, cause=cause, label=label, reason=reason, verdict=verdict,
-        source_ids=source_ids, failed_from=failed_from)
+        source_ids=source_ids, failed_from=failed_from, velocity=velocity)
     fingerprint = _fingerprint(payload)
     esc_id = "esc-" + fingerprint[:24]
     evidence = _collect_check_evidence(ctx, fresh, label)
@@ -154,6 +192,17 @@ def _fail(ctx, unit, *, cause: str, label: str = "", reason: str,
         "event": "unit.escalated", "escalation_id": esc_id,
         "cause": cause, "gate": label, "failed_from_phase": failed_from,
     })
+    if velocity:
+        ctx.store.append_event(fresh.unit_id, {
+            "event": "unit.escalation.velocity_halt",
+            "escalation_id": esc_id,
+            "route": velocity.get("route"),
+            "priority_score": velocity.get("priority_score"),
+            "leverage_score": velocity.get("leverage_score"),
+            "uncertainty_score": velocity.get("uncertainty_score"),
+            "reason": velocity.get("reason"),
+            "zero_gain_streak": velocity.get("zero_gain_streak"),
+        })
     _route_fail_review(
         ctx, fresh, esc_id=esc_id, cause=cause, label=label,
         failed_from=failed_from, reason=reason)

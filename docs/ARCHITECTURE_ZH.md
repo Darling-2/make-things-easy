@@ -532,7 +532,7 @@ preload 窄 IPC 代理调用同一组 `/api/console/*` 只读数据层与既有�
 
 ## 附：独立测试与拼接
 
-### 14.1 单测清单（324 个，[A14] 会核对这张表）
+### 14.1 单测清单（327 个，[A14] 会核对这张表）
 
 | 文件 | 钉住什么 |
 |---|---|
@@ -861,3 +861,6 @@ preload 窄 IPC 代理调用同一组 `/api/console/*` 只读数据层与既有�
 | `test_two_phase_brief.py` | 两阶段根级合同：needs_root_recon 重型模糊判据、build_brief 默认 committed 向后兼容、commit_recon_brief 保真与强校验、freeze_provisional_brief 唯一一次单向升格与 topic.brief.committed 审计、根级 holdout 暂缓与 direct→standard 升级 |
 | `test_verify_rebind.py` | 探索后验证命令确定性重绑：env 前缀跳过与首可执行 token 替换、workspace/tool_hints/shutil.which 可达性、参数与管道断言 100% 保真、幂等与 unit.verify.rebound 事件、根级合同固化与 holdout 补调接线 |
 | `test_ring1_policy_rsi.py` | Ring 0 / Ring 1 权限圈与 Dream-RSI 0-Token 重放晋升门：冻结区与外拓轨物理拒止、旋钮合法域与 L0 ≤3 键稀疏槽位及归一化守恒、replay_world_pool 拒止/放行与 ring1_guarded 风险等级、缺省权重逐位一致 |
+| `test_foundation_pack.py` | `.foundation/` 递归厚地基协议：四件套布局（INDEX/ARCHITECTURE/refs/benchmarks/manifest）、源/许可证兼容与 SHA256 登记、INDEX 路径导航有界不倾倒源码、子地基无冲突归集与冲突不静默覆盖、基准锁定与写集门禁物理拦截修改删除并回滚、认知饱和动态判据（架构/可运行基准/连续低边际增益收敛） |
+| `test_velocity_control.py` | 进展斜率控制器与高杠杆动态路由：符号级/错误面/产物客观进展斜率、正斜率弹性续供突破固定步数、连续零增益（指纹重复/无效工具调用）熔断 halt_and_escalate、杠杆×不确定性连续路由（根级熔炼/核心契约 vs 叶子经济档）、动态升级决策保留白名单与 Topic 级 ≤5% 硬帽、aci_tools 接线向后兼容 |
+| `test_context_progressive.py` | 窗口自适应渐进披露：adaptive_tier_caps 随 64k/128k/200k/1M 窗口单调伸缩与显式 caps 原样保留、assemble_visibility 生产默认按窗口自适应而显式 max_chars 保持旧上限、`.foundation/INDEX.md` 轻量导航自动挂载（文件包与指针/内联第一层，不内联 refs 正文）、explorer/executor 角色元原则升级 |

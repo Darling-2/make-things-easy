@@ -66,6 +66,15 @@ EXECUTOR_JOURNAL = set(WP.EXECUTOR_JOURNAL)
 write_scope_violations = WP.write_scope_violations
 stray_files = WP.stray_files
 
+
+def _foundation_protected_paths(wd: Path) -> list[str]:
+    try:
+        from agent_stack.flow import foundation_pack as FP
+        return FP.foundation_protected_paths(wd)
+    except (ImportError, OSError, ValueError):  # noqa: swallow（地基锁不可读时不阻断普通提交）
+        return []
+
+
 # 上游全挂时 hermes/网关的输出特征。用它们区分"执行者做错了"和"没额度"。
 INFRA_PAT = re.compile(
     r"No reply: every provider|All models exhausted|rate-limited|"
@@ -800,6 +809,7 @@ def commit_worktree(wd: Path, task: dict) -> tuple[bool, str]:
         before, task.get("write_set") or [],
         sibling_write_sets=scope.get("sibling_write_sets"),
         locked_contract_paths=scope.get("locked_contract_paths"),
+        protected_paths=_foundation_protected_paths(wd),
         strict=bool(scope.get("strict")))
     if violations:
         return False, "写集硬门禁：" + "；".join(violations[:3])
@@ -953,6 +963,7 @@ def commit_paths(wd: Path, paths: list[str], task: dict) -> tuple[bool, str]:
         list(changed), paths,
         sibling_write_sets=scope.get("sibling_write_sets"),
         locked_contract_paths=scope.get("locked_contract_paths"),
+        protected_paths=_foundation_protected_paths(wd),
         strict=bool(scope.get("strict")))
     if violations:
         return False, "写集硬门禁：" + "；".join(violations[:3])
@@ -1297,6 +1308,7 @@ def commit_optimistic(wd: Path, task: dict, *, base_ref: str = ""
         sibling_write_sets=scope.get("sibling_write_sets"),
         locked_contract_paths=scope.get("locked_contract_paths"),
         peer_write_sets=scope.get("peer_write_sets"),
+        protected_paths=_foundation_protected_paths(wd),
         strict=bool(scope.get("strict")))
     if violations:
         return False, "写集硬门禁：" + "；".join(violations[:3]), normalized

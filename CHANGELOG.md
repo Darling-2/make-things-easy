@@ -7,6 +7,15 @@
 格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)。
 
 
+## [Unreleased] — v8 分形能力放大器（2027-01-02）
+
+- **远端 CI #254 全平台红灯根治**：`contracts/brief.py::needs_root_recon` 收紧为仅当 `open_ended`、去空白长度 ≥80 或命中 ≥2 个互不为子串的独立重型词时才判 `provisional`，修复短目标 "做一个命令行记账工具，必须跨平台" 误触发导致 `test_holdout_panel.py`/`test_holdout_quality.py` 的 `KeyError: 'commands'/'degraded'`；`flow/worktree_checkpoint.py::_write_index_tree` 改用 `TemporaryDirectory` 下尚不存在的索引路径修复 Git for Windows 0 字节临时索引；`scripts/checkpoint.py::_norm_rel` 统一剥离 Windows 盘符与正斜杠口径，修复 Windows 下 tar 成员名与清单失配导致的 verify/restore 失效；`tests/test-delivery-wiring.py` A1 统一路径分隔符并展开 `%h`；多语言/重绑单测补 `core.autocrlf=false` 与可执行文件引号口径。
+- **递归厚地基协议 `.foundation/`**：新增 `flow/foundation_pack.py`（四件套 `INDEX.md`/`ARCHITECTURE.md`/`refs/`/`benchmarks/`/`manifest.json`、来源/许可证兼容与 SHA256 登记、有界路径导航、`merge_child_foundations` 无误覆盖归集、`lock_foundation_benchmarks` 基准锁、`assess_foundation_saturation` 动态饱和判据）；`core/workspace_paths.py::write_scope_violations` 新增 `protected_paths`，`flow/workspace.py` 三处任务提交门禁在基准锁定后物理禁止修改/删除 `.foundation/benchmarks/**` 与 `manifest.json` 并拒绝回滚。
+- **进展斜率控制器与高杠杆动态路由**：新增 `core/velocity_control.py` 与 `flow/velocity_control.py`（`compute_velocity` / `adaptive_step_extension` 正斜率弹性续供与连续零增益 `halt_and_escalate` / `score_leverage_and_route` 杠杆×不确定性连续路由）；`agents/drivers/aci_tools.py` 薄接线；`gateways/model/policy_scoring/escalation.py` 新增 `dynamic_escalation_decision`（保留白名单与 Topic 级 ≤5% 硬帽）；`flow/quad_escalation.py` 可透传 velocity 上下文并记 `unit.escalation.velocity_halt` 事件。
+- **窗口自适应渐进披露**：`flow/context_budget.py` 新增 `adaptive_tier_caps` 并按模型真实窗口装配 `assemble_visibility`（显式 `caps` 或显式 `max_chars` 保持旧上限兼容）；`flow/agent_brief.py` 新增 `.foundation/INDEX.md` 轻量导航助手，`flow/prompt_pack.py` 在文件包与指针/内联第一层自动挂载路径地图（不内联 refs 正文）；`roles/explorer.md` 升级为递归地基锻造师、`roles/executor.md` 升级为站在厚地基上以锁定真实验证为唯一交付准则。
+- **测试与文档**：新增 `test_foundation_pack.py`、`test_velocity_control.py`、`test_context_progressive.py`，同步 `TESTING-INVENTORY.md`、`ARCHITECTURE_ZH.md` §14.1、`PUBLICATION_MANIFEST.md`。
+
+
 ## [Unreleased] — v7.1 核心智能与受控自进化（2027-01-01）
 
 - **两阶段根级合同（Provisional → Committed）**：`contracts/brief.py` 新增 `CONTRACT_STATES`、`TaskBrief.contract_state`、`needs_root_recon` 与 `commit_recon_brief`；对已明确交付物/外部 requirements/成功指标的目标及 `lite`/`medium` 任务仍默认 `committed`，存量确定性单测零回归。`flow/task_brief.py::freeze_provisional_brief` 实现生命周期唯一一次单向升格，原子写回 `brief.json`/`BRIEF.md` 并记 `topic.brief.committed` 审计；`flow/quad_runner_micro.py` 在 provisional 根单元暂缓生成式 holdout 并强制 `direct→standard` 保证必经探索阶段。

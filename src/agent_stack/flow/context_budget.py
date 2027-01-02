@@ -31,6 +31,16 @@ DEFAULT_SOFT_CAP = 12000
 TIER1_MAX_CHARS = 2048
 CHARS_PER_TOKEN = TC.CHARS_PER_TOKEN
 
+ADAPTIVE_TIER1_RATIO = 0.012
+ADAPTIVE_TIER2_RATIO = 0.04
+ADAPTIVE_PER_ITEM_RATIO = 0.0025
+TIER1_ADAPTIVE_FLOOR = 2048
+TIER1_ADAPTIVE_CEIL = 24000
+TIER2_ADAPTIVE_FLOOR = 4096
+TIER2_ADAPTIVE_CEIL = 48000
+PER_ITEM_ADAPTIVE_FLOOR = 320
+PER_ITEM_ADAPTIVE_CEIL = 4000
+
 
 def _quad_archive() -> Path:
     """scripts/quad-archive.py：仓库根走 runtime.paths 唯一推导
@@ -79,6 +89,38 @@ def dynamic_max_chars(model: str = "", *, soft_cap: int | None = None,
     soft_cap = max(256, int(soft_cap))
     window = model_window_chars(model)
     return max(256, min(int(window * max(0.01, float(ratio))), soft_cap))
+
+
+def _clamped_ratio(window_chars: int, ratio: float, low: int, high: int) -> int:
+    return max(low, min(high, int(window_chars * max(0.0, float(ratio)))))
+
+
+def adaptive_tier_caps(model_context_tokens: int = 0, *,
+                       explicit_caps: dict | None = None) -> dict:
+    """按真实上下文窗口与注意力比例推导各层容量（字符当量，与 TC 同口径）。"""
+    if explicit_caps is not None:
+        return dict(explicit_caps)
+    try:
+        tokens = int(model_context_tokens or 0)
+    except (TypeError, ValueError):  # noqa: swallow（坏输入按未给窗口处理）
+        tokens = 0
+    if tokens <= 0:
+        tokens = model_window_tokens()
+    tokens = max(1024, int(tokens))
+    window_chars = tokens * CHARS_PER_TOKEN
+    return {
+        "source": "adaptive_window",
+        "window_tokens": tokens,
+        "window_chars": window_chars,
+        "tier1": _clamped_ratio(window_chars, ADAPTIVE_TIER1_RATIO,
+                                TIER1_ADAPTIVE_FLOOR, TIER1_ADAPTIVE_CEIL),
+        "tier2": _clamped_ratio(window_chars, ADAPTIVE_TIER2_RATIO,
+                                TIER2_ADAPTIVE_FLOOR, TIER2_ADAPTIVE_CEIL),
+        "per_item": _clamped_ratio(window_chars, ADAPTIVE_PER_ITEM_RATIO,
+                                   PER_ITEM_ADAPTIVE_FLOOR,
+                                   PER_ITEM_ADAPTIVE_CEIL),
+        "tier1_ratio": ADAPTIVE_TIER1_RATIO,
+    }
 
 
 HANDOFF_FIELDS = ("decisions", "risks", "open_questions",
@@ -517,7 +559,8 @@ def assemble_visibility(topic_dir: Path | str, *, unit_id: str,
                         children: list[str] | None = None,
                         parent_id: str = "", phase: str = "forward",
                         max_chars: int | None = None,
-                        model: str = "") -> dict:
+                        model: str = "",
+                        caps: dict | None = None) -> dict:
     """三层递进式信息摄入（Tier 1/2/3）装配器。
 
     Tier 1（必看/常驻）：正向=祖先链 forward_out/summary.md + 父级 contracts/；
@@ -529,9 +572,27 @@ def assemble_visibility(topic_dir: Path | str, *, unit_id: str,
     带审计的 inspect_artifact，不设物理屏蔽。
     """
     topic = Path(topic_dir)
-    budget = int(max_chars) if max_chars is not None else dynamic_max_chars(model)
-    tier1_budget = min(budget, TIER1_MAX_CHARS)
+    explicit_max_chars = max_chars is not None
+    budget = int(max_chars) if explicit_max_chars else dynamic_max_chars(model)
+    if caps is not None:
+        caps_view = dict(caps)
+        tier1_ceiling = int(caps_view.get("tier1", budget))
+        per_item_ceiling = caps_view.get("per_item")
+        caps_source = "explicit_caps"
+    elif explicit_max_chars:
+        caps_view = {"tier1": TIER1_MAX_CHARS}
+        tier1_ceiling = TIER1_MAX_CHARS
+        per_item_ceiling = None
+        caps_source = "legacy_max_chars"
+    else:
+        caps_view = adaptive_tier_caps(model_window_tokens())
+        tier1_ceiling = int(caps_view["tier1"])
+        per_item_ceiling = caps_view.get("per_item")
+        caps_source = "adaptive_window"
+    tier1_budget = min(budget, tier1_ceiling)
     per_item = max(200, tier1_budget // max(1, len(ancestors or []) + len(children or []) + 2))
+    if isinstance(per_item_ceiling, (int, float)) and per_item_ceiling > 0:
+        per_item = min(per_item, int(per_item_ceiling))
     ancestors = list(ancestors or [])
     children = list(children or [])
     items: list[dict] = []
@@ -555,6 +616,7 @@ def assemble_visibility(topic_dir: Path | str, *, unit_id: str,
     return {
         "phase": phase, "unit_id": unit_id, "budget_chars": budget,
         "counting_mode": TC.counting_mode(),
+        "caps_source": caps_source,
         "tier1_budget_chars": tier1_budget,
         "tier1_chars": used,
         "topic_dir": str(topic),
@@ -644,5 +706,8 @@ __all__ = [
     "bounded_child_results", "dynamic_max_chars", "model_window_chars",
     "model_window_tokens", "ensure_unit_zones", "node_dir",
     "assemble_visibility", "build_tiered_context", "render_visibility",
+    "adaptive_tier_caps",
     "WINDOW_RATIO", "DEFAULT_SOFT_CAP", "TIER1_MAX_CHARS",
+    "ADAPTIVE_TIER1_RATIO", "ADAPTIVE_TIER2_RATIO",
+    "ADAPTIVE_PER_ITEM_RATIO",
 ]

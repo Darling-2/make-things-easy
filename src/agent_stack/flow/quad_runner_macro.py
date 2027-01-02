@@ -422,6 +422,16 @@ def _maybe_freeze_root_brief(ctx: QuadContext, u: QuadUnit) -> dict:
             "why": f"{type(exc).__name__}: {exc}"[:200]})
         return {}
     QR._maybe_generate_holdout(ctx, ctx.store.load(u.unit_id))
+    try:
+        from agent_stack.flow import features
+        synced = features.sync_committed_deliverables(
+            ctx.topics, ctx.topic, committed)
+        if not synced.get("ok"):
+            raise RuntimeError(str(synced.get("why") or "sync_failed"))
+    except Exception as exc:  # noqa: BLE001 # noqa: swallow（账本同步失败不阻断固化主流程，留痕待下拍幂等重试）
+        ctx.store.append_event(u.unit_id, {
+            "event": "topic.deliverables.sync_error",
+            "why": f"{type(exc).__name__}: {exc}"[:200]})
     return committed
 
 

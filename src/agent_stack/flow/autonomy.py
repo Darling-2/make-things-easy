@@ -915,6 +915,47 @@ def _proposal_feedback(r) -> str:
     return ""
 
 
+def _apply_ring1_knobs_on_select(row: dict, pid: str,
+                                 experiment: dict) -> dict:
+    """立项落账时对 Ring 1 候选提案原子应用旋钮并快照旧值：失败只记 knobs_apply_error 不阻断立项（提案本就在 7 天观察窗内），成功则 previous_knobs/applied_knobs 入账供观察窗退化时 0-Token 自动回滚。"""
+    from agent_stack.flow import policy_ring as PR
+    if not row or not PR.is_ring1_candidate(row):
+        return experiment
+    result = PR.apply_candidate_knobs(row.get("candidate_knobs"),
+                                      reason=f"ring1_guarded:{pid}")
+    experiment["knobs_applied_at"] = now()
+    if result.get("ok"):
+        experiment["previous_knobs"] = dict(result.get("previous") or {})
+        experiment["applied_knobs"] = dict(result.get("applied") or {})
+    else:
+        experiment["knobs_apply_error"] = str(result.get("why") or "")[:300]
+    return experiment
+
+
+def _auto_rollback_ring1_knobs(bad: dict, log) -> dict | None:
+    """观察窗退化时对 ring1_guarded 提案自动回滚旋钮（0-Token 秒级止损）：仅当 experiment.previous_knobs 存在才触发；结果经 evolution 事件账本审计进账，未触发返回 None，触发但失败返回 {"ok": False, "why"} 供人工提案 evidence 留证据。"""
+    from agent_stack.flow import policy_ring as PR
+    exp = bad.get("experiment")
+    exp = exp if isinstance(exp, dict) else {}
+    prev = exp.get("previous_knobs")
+    guarded = (str(bad.get("risk_grade") or "") == _evolution().RING1_GRADE
+               or PR.is_ring1_candidate(bad))
+    if not guarded or not isinstance(prev, dict) or not prev:
+        return None
+    result = PR.rollback_knobs(prev)
+    audit = {"knobs_rolled_back": sorted(str(k) for k in prev),
+             "rollback_result": result, "knobs_rolled_back_at": now()}
+    _evolution().audit_proposal(str(bad.get("id") or ""), audit)
+    exp.update(audit)
+    if result.get("ok"):
+        log(f"  · Ring 1 旋钮自动回滚：{bad.get('id')} 恢复 "
+            f"{len(result.get('restored') or {})} 键（0-Token）")
+    else:
+        log(f"  ! Ring 1 旋钮自动回滚失败：{bad.get('id')} "
+            f"{str(result.get('why') or '')[:200]}")
+    return result
+
+
 def _record_proposal_outcome(r, pid: str, ok: bool, topic: str,
                              store=None) -> None:
     if not pid:
@@ -922,6 +963,7 @@ def _record_proposal_outcome(r, pid: str, ok: bool, topic: str,
     EV = _evolution()
     if ok and topic:
         experiment = None
+        row: dict = {}
         try:
             from agent_stack.flow import autonomy_roles as _AR
             from agent_stack.flow.evolution_experiment import (
@@ -933,7 +975,11 @@ def _record_proposal_outcome(r, pid: str, ok: bool, topic: str,
             experiment = derive_experiment(row, metrics)
         except Exception:  # noqa: BLE001  # noqa: swallow（实验派生失败不挡立项，fitness 按未验证封顶）
             experiment = None
-        EV.mark_selected(pid, topic, experiment=experiment)
+        if row:
+            experiment = _apply_ring1_knobs_on_select(
+                row, pid,
+                experiment if isinstance(experiment, dict) else {})
+        EV.mark_selected(pid, topic, experiment=experiment or None)
         return
     EV.mark_evaluation_failed(
         pid, note=(_proposal_feedback(r) or str(r.note or ""))[:1000])
@@ -1088,16 +1134,30 @@ def reconcile_evolution(store: TopicStore, *, log=None) -> dict:
             verified = EV.verify_landed(metrics, log=log)
             for bad in verified["regressed"]:
                 ver = bad.get("verification") or {}
+                rb = _auto_rollback_ring1_knobs(bad, log)
+                evidence = [f"verification={ver}",
+                            f"topic={bad.get('topic')}"]
+                if rb is not None and rb.get("ok"):
+                    problem = (f"已落地提案「{str(bad.get('problem') or '')[:80]}」"
+                               f"兑现验证 regressed：{ver.get('detail')}"
+                               "（Ring 1 旋钮已自动回滚，仅需复盘）")
+                    fix_text = ("旋钮已自动回滚到落地前快照，仅需复盘该变更"
+                                "的实际影响，并补负向测试防止同类回归")
+                else:
+                    problem = (f"已落地提案「{str(bad.get('problem') or '')[:80]}」"
+                               f"兑现验证 regressed：{ver.get('detail')}")
+                    fix_text = ("复盘该变更的实际影响，回滚或修复引入的"
+                                "退化，并补负向测试防止同类回归")
+                    if rb is not None:
+                        evidence.append(
+                            f"knobs_auto_rollback_failed={rb.get('why')}")
                 rollback = {
                     "id": f"rollback-{bad['id']}",
                     "source": "manager", "author": "manager",
                     "origin_kind": "internal",
-                    "problem": (f"已落地提案「{str(bad.get('problem') or '')[:80]}」"
-                                f"兑现验证 regressed：{ver.get('detail')}"),
-                    "proposal": ("复盘该变更的实际影响，回滚或修复引入的"
-                                 "退化，并补负向测试防止同类回归"),
-                    "evidence": [f"verification={ver}",
-                                 f"topic={bad.get('topic')}"],
+                    "problem": problem,
+                    "proposal": fix_text,
+                    "evidence": evidence,
                     "root_cause": "落地变更未兑现预期收益且指标显著恶化",
                     "expected_benefit": "指标回到落地前基线或更好",
                     "cost": "medium",

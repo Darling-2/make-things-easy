@@ -61,6 +61,7 @@ __all__ = [
     "research_memory", "record_verification", "verification_due",
     "verify_landed", "TRACK_DOM", "TRACK_INV", "leakage_critic",
     "kernel_path_hits", "track_for", "RING1_GRADE",
+    "audit_proposal", "proposal_from_weight_suggestion",
 ]
 
 STATES = ("proposed", "selected", "landed", "failed",
@@ -284,6 +285,16 @@ def _fold(events: list[dict]) -> dict[str, dict]:
                 continue
             cur["verification"] = dict(e.get("verification") or {})
             cur["history"].append(e)
+            continue
+        if kind == "audited":
+            audit = e.get("audit")
+            if isinstance(audit, dict) and audit:
+                exp = cur.get("experiment")
+                if not isinstance(exp, dict):
+                    exp = {}
+                    cur["experiment"] = exp
+                exp.update(audit)
+                cur["history"].append(e)
             continue
         if kind not in _TRANSITIONS.get(cur["state"], set()):
             continue
@@ -892,6 +903,23 @@ def record_verification(pid: str, verification: dict, *,
                      "at": _fmt(ts), "verification": clean}], path)
 
 
+def audit_proposal(pid: str, audit: dict, *, now: float | None = None,
+                   path: Path | None = None) -> bool:
+    """向既有提案追加实验审计字段（audited 事件折叠时合并进 experiment）：复用事件账本不自造存储，供 Ring 1 落地/自动回滚链路留痕，失败返回 False 不挡主流程。"""
+    pid = str(pid or "").strip()
+    if not pid or not isinstance(audit, dict) or not audit:
+        return False
+    cur = _fold(_read_events(path)).get(pid)
+    if cur is None:
+        return False
+    ts = _now_ts(now)
+    clean = {k: v for k, v in audit.items() if v not in (None, "")}
+    if not clean:
+        return False
+    return _append([{"event": "audited", "id": pid, "ts": ts,
+                     "at": _fmt(ts), "audit": clean}], path)
+
+
 def verification_due(*, now: float | None = None,
                      path: Path | None = None) -> list[dict]:
     """观察窗已满、尚未终判的 landed 提案。"""
@@ -941,6 +969,69 @@ def verify_landed(metrics: dict, *, now: float | None = None,
                 regressed.append({**p, "verification": ver})
     return {"judged": judged, "regressed": regressed,
             "count": len(judged)}
+
+
+def proposal_from_weight_suggestion(suggestion: dict, *,
+                                    path: Path | None = None) -> dict | None:
+    """把 calibration 高置信权重建议归一化为标准 Ring 1 提案（纯函数，只经 policy_ring 读配置现值）：无 weight 字段、键不在 plan_weights、建议越出合法域或 |delta|==0 → None；±δ 确定性由现值最大的非目标键等量补偿（同值按键序稳定 tie-break，donor 越出自身合法域 → None），保证 plan_weights 全键和恒等 1.0，产出 ≤3 键的守恒 candidate_knobs。"""
+    s = suggestion if isinstance(suggestion, dict) else {}
+    weight = s.get("weight")
+    if not isinstance(weight, dict):
+        return None
+    defaults = PR.flat_defaults(path=path)
+    plan_keys = PR.section_keys("plan_weights", path=path)
+    key = str(weight.get("key") or "")
+    if key not in plan_keys or key not in defaults:
+        return None
+    suggested = weight.get("suggested")
+    if not isinstance(suggested, (int, float)) or isinstance(suggested, bool):
+        return None
+    suggested = float(suggested)
+    domains = PR.knob_domains(path=path)
+    if key not in domains or not domains[key][0] <= suggested <= domains[key][1]:
+        return None
+    delta = suggested - float(defaults[key])
+    if abs(delta) < 1e-9:
+        return None
+    rank = {k: i for i, k in enumerate(defaults)}
+    others = [k for k in defaults if k in plan_keys and k != key]
+    if not others:
+        return None
+    donor = min(others, key=lambda k: (-float(defaults[k]), rank.get(k, 0)))
+    donor_new = round(float(defaults[donor]) - delta, 10)
+    dlo, dhi = domains.get(donor, domains[key])
+    if not dlo <= donor_new <= dhi:
+        return None
+    candidate = {key: suggested, donor: donor_new}
+    ok, _why, _info = PR.validate_candidate_knobs(candidate, path=path)
+    if not ok:
+        return None
+    signal = str(s.get("signal") or "plan_score")
+    return {
+        "track": TRACK_INV,
+        "touched_paths": [PR.POLICY_KNOBS_PATH],
+        "candidate_knobs": candidate,
+        "source": "calibration",
+        "author": "calibration",
+        "origin_kind": "internal",
+        "analyzer": "deterministic",
+        "problem": (f"计划权重 {key} 的高低桶证据显示权重口径偏离"
+                    f"（signal={signal}），建议归一化调整"),
+        "proposal": (f"将 Ring 1 计划权重 {key} 调整为 {suggested}，并从"
+                     f" {donor} 补偿 {-delta:+.4f} 保持 plan_weights 守恒"),
+        "evidence": [
+            f"signal={signal} "
+            f"success_diff_high_minus_low={s.get('success_diff_high_minus_low')}",
+            f"rework_diff_low_minus_high={s.get('rework_diff_low_minus_high')}"
+            f" n_low={s.get('n_low')} n_high={s.get('n_high')}",
+            f"weight {key}: {defaults[key]} -> {suggested}；donor {donor}: "
+            f"{defaults[donor]} -> {donor_new}（守恒补偿）",
+        ],
+        "expected_benefit": str(s.get("note") or "权重与证据方向对齐"),
+        "cost": "small",
+        "risks": ["权重互偿可能拖低被补偿维度贡献，观察窗内复核"],
+        "theme": "calibration",
+    }
 
 
 def _count_states(rows: list[dict]) -> dict[str, int]:
